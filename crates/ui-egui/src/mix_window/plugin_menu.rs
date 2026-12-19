@@ -1,8 +1,10 @@
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
-use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
+use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass, removal, moving and copying, and the plugins by category and format.
+/// Bypass, removal, moving and copying, and the plugins by category and format. On an instrument
+/// or MIDI track it also offers the instruments, in a group of their own: picking one loads it as
+/// the track's instrument, as the Instrument section does.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
     plugin_menu_with_search(app, ui, id, slot, occupied, "plugin-search");
 }
@@ -15,9 +17,15 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
     let mac = ui.ctx().os().is_mac();
     let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac)));
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
+    let hosts_instrument = app.engine.session().track(id).is_some_and(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi));
     if search.typing() {
-        if let Some(plugin) = plugin_search(ui, &mut search, false, &marks) {
-            pick_insert(app, ui, id, slot, &plugin);
+        let kinds: &[bool] = if hosts_instrument { &[false, true] } else { &[false] };
+        if let Some(plugin) = plugin_search(ui, &mut search, kinds, &marks) {
+            if plugin_info(&plugin).is_some_and(|p| p.is_instrument) {
+                pick_instrument(app, ui, id, &plugin);
+            } else {
+                pick_insert(app, ui, id, slot, &plugin);
+            }
         }
         return;
     }
@@ -58,6 +66,14 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
     }
     if let Some(plugin) = hosted_menus(ui, false, &marks) {
         pick_insert(app, ui, id, slot, &plugin);
+    }
+    if hosts_instrument {
+        ui.separator();
+        let mut picked = None;
+        ui.menu_button(crate::localization::text("Instruments"), |ui| picked = instrument_list(ui, &marks));
+        if let Some(plugin) = picked {
+            pick_instrument(app, ui, id, &plugin);
+        }
     }
 }
 
@@ -284,7 +300,7 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
     }
 }
 
-/// The instrument picker of an instrument track: a search field that takes typing at once, then
+/// The instrument picker of an instrument or MIDI track: a search field that takes typing at once, then
 /// (until something is typed) its instrument's editor and the built-in, CLAP, VST3 and Audio Units
 /// instruments.
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
@@ -292,7 +308,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let mut search = MenuSearch::show(ui, egui::Id::unique(("instrument-search", id.0)), crate::localization::text("Search instruments…"));
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
     if search.typing() {
-        if let Some(plugin) = plugin_search(ui, &mut search, true, &marks) {
+        if let Some(plugin) = plugin_search(ui, &mut search, &[true], &marks) {
             run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
         }
         return;
@@ -328,7 +344,15 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         super::instrument_drag::move_or_copy_menus(app, ui, id);
         ui.separator();
     }
-    let mut picked = favorites(ui, &marks, true);
+    let favorite = favorites(ui, &marks, true);
+    if let Some(plugin) = instrument_list(ui, &marks).or(favorite) {
+        run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+    }
+}
+
+/// The built-in, CLAP, VST3 and Audio Units instruments not hidden, as submenus; returns the id picked.
+fn instrument_list(ui: &mut Ui, marks: &MenuMarks) -> Option<String> {
+    let mut picked = None;
     ui.menu_button(crate::localization::text("Built-in"), |ui| {
         for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
             if ui.button(p.name).clicked() {
@@ -336,12 +360,21 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             }
         }
     });
-    if let Some(p) = hosted_menus(ui, true, &marks) {
+    if let Some(p) = hosted_menus(ui, true, marks) {
         picked = Some(p);
     }
-    if let Some(plugin) = picked {
-        run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+    picked
+}
+
+/// Loads the instrument picked in an insert's menu as the track's instrument (the command the
+/// Instrument section runs) and shows the Instrument section, where it now lives.
+fn pick_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
+    match app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
+        Ok(_) if !app.ui.mix_views.iter().any(|v| v == "instruments") => app.ui.mix_views.push("instruments".into()),
+        Ok(_) => {}
+        Err(e) => app.ui.status = e,
     }
+    ui.close();
 }
 
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
@@ -449,18 +482,28 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
 
 /// The plugins whose name or vendor holds the search text: the built-in ones, then Audio Units
 /// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with a
-/// button to scan each of the others. Returns the id picked.
-fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, instruments: bool, marks: &MenuMarks) -> Option<String> {
+/// button to scan each of the others. `kinds` holds which to list (`is_instrument` values); when
+/// it mixes effects and instruments, the instruments come after the effects (favorites still lead)
+/// and say so. Returns the id picked.
+fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, kinds: &[bool], marks: &MenuMarks) -> Option<String> {
     let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
-        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
-    built_in.sort_by_cached_key(|p| p.name.to_lowercase());
+        soundcraft_dsp::plugins().iter().copied().filter(|p| kinds.contains(&p.is_instrument) && search.matches(p.name)).collect();
+    built_in.sort_by_cached_key(|p| (p.is_instrument, p.name.to_lowercase()));
     // Hidden plugins stay findable here, marked; favorites come first.
     marks.arrange(&mut built_in, |p| p.id, true);
     // Matched on the menu's own lists, borrowed: nothing is copied but the matches' references.
     let mut hosted: Vec<&Hosted> =
-        marks.hosted().filter(|d| d.instrument == instruments && (search.matches(&d.name) || search.matches(&d.vendor))).collect();
-    hosted.sort_by_cached_key(|p| (p.name.to_lowercase(), p.format));
+        marks.hosted().filter(|d| kinds.contains(&d.instrument) && (search.matches(&d.name) || search.matches(&d.vendor))).collect();
+    hosted.sort_by_cached_key(|p| (p.instrument, p.name.to_lowercase(), p.format));
     marks.arrange(&mut hosted, |p| p.id.as_str(), true);
+    // Marked only where the list mixes both kinds.
+    let mark = |name: &str, inst: bool| {
+        if inst && kinds.len() > 1 { format!("{name} — {}", crate::localization::text("Instrument")) } else { name.to_string() }
+    };
+    let hosted_name = |p: &Hosted| {
+        let name = mark(&p.name, p.instrument);
+        if p.vendor.is_empty() { format!("{name} ({})", p.format) } else { format!("{name} — {} ({})", p.vendor, p.format) }
+    };
     // A favorite of either kind leads the whole list.
     let (fav_built_in, fav_hosted) =
         (built_in.iter().take_while(|p| marks.favorite(p.id)).count(), hosted.iter().take_while(|p| marks.favorite(&p.id)).count());
@@ -475,10 +518,10 @@ fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, instruments: bool, marks:
     // The highlight stays on its plugin when a mark or a scan reorders the matches.
     search.follow(ui, &ids);
     let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| match order[i] {
-        (true, k) => menu_row(ui, highlighted, &marks.label(built_in[k].id, built_in[k].name)),
+        (true, k) => menu_row(ui, highlighted, &marks.label(built_in[k].id, &mark(built_in[k].name, built_in[k].is_instrument))),
         (false, k) => {
             let p = hosted[k];
-            menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name()))
+            menu_row(ui, highlighted, &marks.label(&p.id, &hosted_name(p)))
         }
     });
     if n == 0 {

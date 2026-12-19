@@ -39,11 +39,19 @@ fn instrument(h: &Harness<'_, SoundApp>, track: &str) -> Option<Insert> {
 }
 
 fn instrument_slot(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
-    h.get_by_label(&format!("Instrument for {track}")).rect()
+    h.get_by_label_contains(&format!("Instrument for {track}")).rect()
 }
 
 fn insert_slot(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
     h.get_by_label(&format!("Insert A for {track}")).rect()
+}
+
+/// The notice under a slot that says `why`: an alert. The Mix window's status line says it too.
+fn notice_saying<'h>(h: &'h Harness<'_, SoundApp>, why: &'h str) -> Option<egui_kittest::Node<'h>> {
+    let mut alerts = h.query_all_by_label_contains(why).filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Alert);
+    let first = alerts.next();
+    assert!(alerts.next().is_none(), "one notice says {why:?}");
+    first
 }
 
 /// Drags from `from` to `to` and drops there, `alt` held at the drop.
@@ -93,12 +101,12 @@ fn an_instrument_and_an_insert_do_not_trade_slots() {
     let (synth, comp) = (instrument(&h, "Keys"), h.state().engine.session().track_by_name("Vox").unwrap().mixer.inserts[0].clone());
     let (keys, vox) = (instrument_slot(&h, "Keys"), insert_slot(&h, "Vox"));
     drag_and_drop::<InstrumentDrag>(&mut h, keys, vox, false);
-    let notice = h.get_by_label_contains("instrument slot");
+    let notice = notice_saying(&h, "instrument slot").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= vox.bottom(), "the reason shows under the slot it was dropped on");
     let (vox, bass) = (insert_slot(&h, "Vox"), instrument_slot(&h, "Bass"));
     drag_and_drop::<InsertDrag>(&mut h, vox, bass, false);
-    assert!(h.query_by_label_contains("can't go in the instrument slot").is_some());
+    assert!(notice_saying(&h, "can't go in the instrument slot").is_some());
     assert_eq!(instrument(&h, "Keys"), synth, "the instrument stayed");
     assert_eq!(h.state().engine.session().track_by_name("Vox").unwrap().mixer.inserts[0], comp, "the insert stayed");
     assert_ne!(instrument(&h, "Bass").map(|i| i.plugin).as_deref(), Some("compressor"));
@@ -109,7 +117,7 @@ fn the_instrument_menu_moves_and_copies_without_a_drag() {
     let mut h = mix();
     let synth = instrument(&h, "Keys");
     for (item, copy) in [("Copy to", true), ("Move to", false)] {
-        h.get_by_label("Instrument for Keys").click_secondary();
+        h.get_by_label_contains("Instrument for Keys").click_secondary();
         h.run_steps(2);
         h.get_by_label(item).hover();
         h.run_steps(2);
@@ -208,7 +216,7 @@ fn an_unknown_instrument_still_has_move_to() {
     let keys = h.state().engine.session().track_by_name("Keys").unwrap().id;
     h.state_mut().engine.session_mut().track_mut(keys).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.not-installed"));
     h.run_steps(2);
-    h.get_by_label("Instrument for Keys").click_secondary();
+    h.get_by_label_contains("Instrument for Keys").click_secondary();
     h.run_steps(2);
     assert!(h.query_by_label("Move to").is_some() && h.query_by_label("Copy to").is_some());
 }

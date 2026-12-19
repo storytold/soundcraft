@@ -144,8 +144,8 @@ fn an_instrument_menu_searches_as_soon_as_it_opens() {
     h.state_mut().ui.mix_views.push("instruments".into());
     h.run_steps(2);
     // A new instrument track has a built-in instrument: a click opens its window (#2242), and
-    // right-click opens the picker, as on a used insert.
-    h.get_by_label("Instrument for Keys").click_secondary();
+    // right-click opens the picker, as on a used insert. The slot's name starts with the instrument it holds.
+    h.get_by_label_contains("Instrument for Keys").click_secondary();
     h.run_steps(3);
     type_text(&mut h, "drum");
     press(&mut h, Key::Enter);

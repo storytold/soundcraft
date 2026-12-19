@@ -275,11 +275,16 @@ fn an_instrument_slot_reuses_and_closes_its_window() {
         );
     h.run_steps(4);
     let keys = (track(&h, "Keys"), soundcraft_mix::INSTRUMENT_SLOT);
-    click(&mut h, "Instrument for Keys", Modifiers::NONE);
+    // The slot's name starts with the instrument it shows, then says whose slot it is.
+    let click_slot = |h: &mut Harness<SoundApp>, mods: Modifiers| {
+        h.get_by_label_contains("Instrument for Keys").click_modifiers(mods);
+        h.run_steps(4);
+    };
+    click_slot(&mut h, Modifiers::NONE);
     assert_eq!(open(&h), vec![keys], "a click opened the instrument's window, not the picker");
-    click(&mut h, "Instrument for Keys", Modifiers::NONE);
+    click_slot(&mut h, Modifiers::NONE);
     assert!(open(&h).is_empty(), "the next click closed it");
-    click(&mut h, "Instrument for Keys", Modifiers::SHIFT);
+    click_slot(&mut h, Modifiers::SHIFT);
     assert!(title(&h, "Keys · Instrument").unwrap().contains("kept"));
 }
 
