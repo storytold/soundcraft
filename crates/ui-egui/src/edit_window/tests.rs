@@ -6348,3 +6348,14 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
 }
+
+/// The frame-time option shows the readout at any frame time, slow frames included, and nothing while it is off.
+#[test]
+fn the_frame_time_readout_shows_slow_frames_when_asked() {
+    let undo = || "Undo Move".to_string();
+    for ms in [4.2, 49.9, 50.0, 120.0, 250.0] {
+        let shown = status_right(undo(), true, ms);
+        assert!(shown.starts_with("Undo Move") && shown.contains("ms/frame"), "{ms} ms is shown: {shown}");
+        assert_eq!(status_right(undo(), false, ms), "Undo Move", "off shows only the undo label");
+    }
+}

@@ -125,7 +125,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
-    let right = if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo };
+    let right = status_right(undo, app.ui.show_frame_time, app.frame_ms);
     let right = ui.painter().layout_no_wrap(right, regular(11.0), t.text_dim);
     let left = ui.painter().layout(left, regular(11.0), t.text_dim, (ui.available_width() - right.size().x - 40.0).max(80.0));
     let height = (left.size().y + 8.0).max(22.0);
@@ -279,3 +279,10 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests;
+
+/// The right end of the status bar: the undo label, then the frame time when the option is on, however slow the
+/// frames are (a slow frame is what the readout is for). While the app is idle, frames are only drawn every quarter
+/// second or so, and the readout counts those gaps too.
+fn status_right(undo: String, show_frame_time: bool, frame_ms: f32) -> String {
+    if show_frame_time { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = frame_ms) } else { undo }
+}

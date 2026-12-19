@@ -23,6 +23,7 @@ mod edit_menu;
 mod edit_modes;
 mod edit_window_headers;
 mod focused_dialog_buttons;
+mod frame_time_option;
 mod group_dialog;
 mod groups_list_actions;
 mod header_meters;
