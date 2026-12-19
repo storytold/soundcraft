@@ -145,7 +145,11 @@ pub(crate) struct AudioState {
     /// Stereo fold-down gains per main channel (used when the device has fewer channels).
     fold: [(f32, f32); MAX_CHANNELS],
     pub(crate) pending_len: usize,
-    read: f64,
+    /// The main mix's delay compensation ([`MixEngine::latency`]) the frames in `pending` were
+    /// rendered with: a stamp of one of them counts with it, not with that of a block rendered
+    /// after it.
+    pending_latency: usize,
+    pub(crate) read: f64,
     pub(crate) device_rate: f64,
     /// When the device callback that is filling now was called (set by the output stream; `None`
     /// for the silent clock).
@@ -276,6 +280,7 @@ impl AudioState {
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
+            pending_latency: 0,
             read: 0.0,
             device_rate,
             callback_at: None,
@@ -759,6 +764,7 @@ impl AudioState {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
             self.pending_len = BLOCK;
+            self.pending_latency = self.mix.latency;
             return;
         }
         if let Some(ring) = &self.input {
@@ -781,6 +787,7 @@ impl AudioState {
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         self.send_garbage();
         self.pending_len = n;
+        self.pending_latency = self.mix.latency;
         self.publish_meters();
         if self.playing {
             self.pos += n as i64;
@@ -810,13 +817,13 @@ impl AudioState {
     }
 
     /// Note when `next`, the first sample this fill outputs (see `next_heard`, taken before the
-    /// fill renders), is heard, and publish it: moved later by the delay compensation of the
-    /// main mix (`compensated`), read once the fill has rendered, so that a pass's first block
-    /// counts with the compensation it was rendered with.
-    fn stamp_heard(&mut self, next: Option<super::latency::Heard>) {
+    /// fill renders), is heard, and publish it: moved later by `latency`, the delay compensation
+    /// of the main mix that sample's block was rendered with (`compensated`): one rendered by an
+    /// earlier fill, or the first this fill rendered, as for a pass's first block.
+    fn stamp_heard(&mut self, next: Option<super::latency::Heard>, latency: usize) {
         let pass_started = std::mem::take(&mut self.pass_started);
-        let Some(heard) = next.and_then(|h| self.compensated(h)) else { return };
-        self.shared.heard.note_compensation(self.mix.latency);
+        let Some(heard) = next.and_then(|h| self.compensated(h, latency)) else { return };
+        self.shared.heard.note_compensation(latency);
         self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
         if let Some(n) = self.record_begun.take() {
             self.pending_record = Some((n, heard));
@@ -844,14 +851,15 @@ impl AudioState {
         Some(super::latency::Heard { sample, when, speed, output_latency, round, compensation: 0 })
     }
 
-    /// `heard` moved later by the main mix's delay compensation ([`MixEngine::latency`], session
-    /// samples; 0 with compensation off): the mix delays every track to the slowest one, the
-    /// aux returns to the slowest return, and adds the master faders' inserts, so the sample at
-    /// `heard.sample` reaches the output that much after the frame `next_heard` timed. At the
-    /// speed the callback renders, session samples go by at the session rate times that speed.
-    fn compensated(&self, heard: super::latency::Heard) -> Option<super::latency::Heard> {
-        let seconds = self.mix.latency as f64 / (self.session.sample_rate.as_f64() * heard.speed).max(1.0);
-        Some(super::latency::Heard { when: heard.when.shifted(seconds)?, compensation: self.mix.latency, ..heard })
+    /// `heard` moved later by `latency`, the main mix's delay compensation its block was rendered
+    /// with ([`MixEngine::latency`], session samples; 0 with compensation off): the mix delays
+    /// every track to the slowest one, the aux returns to the slowest return, and adds the master
+    /// faders' inserts, so the sample at `heard.sample` reaches the output that much after the
+    /// frame `next_heard` timed. At the speed the callback renders, session samples go by at the
+    /// session rate times that speed.
+    fn compensated(&self, heard: super::latency::Heard, latency: usize) -> Option<super::latency::Heard> {
+        let seconds = latency as f64 / (self.session.sample_rate.as_f64() * heard.speed).max(1.0);
+        Some(super::latency::Heard { when: heard.when.shifted(seconds)?, compensation: latency, ..heard })
     }
 
     /// A record pass punched in while the transport was rendering, read by this callback together
@@ -861,7 +869,7 @@ impl AudioState {
     /// (the caller, `drain`, latches here only while rendering).
     fn latch_record_before_jump(&mut self, speed: f64) {
         if self.record_begun.is_some()
-            && let Some(heard) = self.next_heard(speed).and_then(|h| self.compensated(h))
+            && let Some(heard) = self.next_heard(speed).and_then(|h| self.compensated(h, self.pending_latency))
             && let Some(n) = self.record_begun.take()
         {
             self.pending_record = Some((n, heard));
@@ -978,13 +986,16 @@ impl AudioState {
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
             }
-            self.stamp_heard(next);
+            self.stamp_heard(next, self.pending_latency);
             return;
         }
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
         if !midi_live {
             self.drop_midi();
         }
+        // The compensation of the block this fill's first frame comes from: one rendered before
+        // it while frames are left in `pending`, else the first block it renders.
+        let mut first_latency = (self.read < self.pending_len as f64).then_some(self.pending_latency);
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
                 self.read -= self.pending_len as f64;
@@ -992,6 +1003,7 @@ impl AudioState {
                     break;
                 }
                 self.render_next(quantum);
+                first_latency.get_or_insert(self.pending_latency);
                 if self.pending_len == 0 {
                     break;
                 }
@@ -1010,7 +1022,7 @@ impl AudioState {
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
         }
-        self.stamp_heard(next);
+        self.stamp_heard(next, first_latency.unwrap_or(self.pending_latency));
     }
 }
 
