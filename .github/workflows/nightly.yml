@@ -28,6 +28,7 @@ jobs:
     with:
       tooling-revision: main
       app-name: soundcraft
+      web-packages: true
       manual-actors: '["bflatastic","dylanmtaylor","echelon","FredApps","skylartaylor"]'
       craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795
       # One producer run builds every listed platform for one all-or-nothing release. The pin is the
