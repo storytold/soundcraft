@@ -48,6 +48,46 @@ fn h264_info_and_exact_frames() {
 }
 
 #[test]
+fn matroska_avc_pictures_seek_and_generate_thumbnails() {
+    let bytes = crate::synth::h264_mkv(0, Some(0)).unwrap();
+    let mut movie = Movie::open(bytes).unwrap();
+    assert!(movie.info().decodable && movie.info().has_audio);
+    assert_eq!(movie.info().frame_count, 3);
+    assert!((movie.info().duration - 0.12).abs() < 1e-9);
+    assert!((movie.info().frame_rate - 25.0).abs() < 1e-9);
+    for (time, index) in [(0.001, 0), (0.041, 1), (0.081, 2), (0.001, 0)] {
+        let frame = movie.frame_at(time).unwrap();
+        assert_eq!(frame.index, index);
+        assert_solid(&frame, expected_rgb(index), 1);
+    }
+    let thumb = movie.thumbnail_at(0.081, 24).unwrap();
+    assert_eq!((thumb.index, thumb.width, thumb.height), (2, 32, 24));
+    assert_solid(&thumb, expected_rgb(2), 1);
+    assert!(movie.frame_at(0.121).is_err());
+
+    let picture_only = Movie::open(crate::synth::h264_mkv(20_000_000, None).unwrap()).unwrap();
+    assert!(!picture_only.info().has_audio);
+    assert_eq!(picture_only.frame_index_at(0.019), None);
+    assert_eq!(picture_only.frame_index_at(0.021), Some(0));
+}
+
+#[test]
+fn matroska_rejects_field_capable_avc_at_open() {
+    // Both fixtures use ordinary AVC frame pictures. The second SPS also allows field coding,
+    // which the pinned 8-bit playback decoder rejects even without container interlace metadata.
+    let progressive = crate::synth::h264_mkv_with_frame_coding(0, Some(0), true).unwrap();
+    assert!(Movie::open(progressive).unwrap().info().decodable);
+    let field_capable = crate::synth::h264_mkv_with_frame_coding(0, Some(0), false).unwrap();
+    assert!(matches!(Movie::open(field_capable), Err(VideoError::Unsupported(why)) if why.contains("interlaced")));
+
+    // 8192×4320 exceeds the provider's default cap but fits Movie's configured decoder cap.
+    // Check the level 6.2 parameter set without allocating a picture.
+    let mut large = crate::synth::sps(512, 270, true);
+    large[3] = 62;
+    assert!(crate::movie::check_matroska_sps(&large).is_ok());
+}
+
+#[test]
 fn h264_random_seeks_decode_from_the_keyframe() {
     let mut m = Movie::open(h264_mp4(40, 20).unwrap()).unwrap();
     m.set_cache_frames(1);
@@ -342,7 +382,7 @@ fn rng(seed: &mut u64) -> u64 {
 
 #[test]
 fn mutated_and_truncated_movies_never_panic() {
-    let sources = [h264_mp4(12, 4).unwrap(), prores_mov(3).unwrap(), mjpeg_mov(3).unwrap()];
+    let sources = [h264_mp4(12, 4).unwrap(), prores_mov(3).unwrap(), mjpeg_mov(3).unwrap(), crate::synth::h264_mkv(0, Some(0)).unwrap()];
     let mut seed = 0x5eed_u64;
     for src in &sources {
         for round in 0..150 {
