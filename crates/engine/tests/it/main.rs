@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+mod armed_input_monitoring;
 mod bounce;
 mod clap_e2e;
 mod commit_multichannel;
@@ -21,6 +22,7 @@ mod new_track_rows;
 mod processing_keeps_crossfades;
 mod random_edits;
 mod recording;
+mod selection_repeat;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;
