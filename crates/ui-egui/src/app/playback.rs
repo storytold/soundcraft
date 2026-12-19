@@ -284,9 +284,10 @@ impl SoundApp {
     /// compensation and `record_offset` apply: the mix delays what is heard by the compensation
     /// whatever the driver reports, so a take recorded with it on still lands where it was
     /// played, as far as the record offset makes up the devices' share. The
-    /// output's latency is the one the stamp of `start` included: one the stream reported only
-    /// after it does not time it, and one lost since (the output went away during the take) does
-    /// not stop it timing the take. When
+    /// output's latency is the one the stamp of `start` included, and the input's the one the
+    /// take's first sample was latched with: one a stream reported only after does not time it,
+    /// and one lost since (the device went away during the take) does not stop it timing the
+    /// take. When
     /// `start` was heard is the moment latched as the record pass began, which neither a PlayFrom
     /// while recording (a new pass from another position) nor a Locate moves. In `looped`
     /// playback the sample at `start` is heard once a round: the round the take began in counts.
@@ -300,7 +301,9 @@ impl SoundApp {
         let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
         let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured)).unzip();
         let output = output.flatten();
-        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.input_latency()));
+        // Both latencies as the stamps that time the take included them: a report changed, or a
+        // device lost, since does not change what was measured.
+        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.first_capture_latency()));
         // The compensation the record start's stamp included; the timed offset has it already.
         let compensation = player.map_or(0, |p| p.take_start_compensation(start, rate));
         // Without both latencies the capture moment lacks the input's share, and the punch-out

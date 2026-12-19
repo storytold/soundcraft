@@ -115,8 +115,9 @@ struct Shared {
     first_capture: crate::latency::InstantCell,
     /// The same on the stream clock.
     first_capture_clock: crate::latency::ClockCell,
-    /// Whether the input had reported its latency when the take's first sample was latched.
-    first_capture_timed: AtomicBool,
+    /// The input latency the take's first sample was latched with, in nanoseconds + 1; 0 when
+    /// the input had reported none (see [`Recorder::first_capture_latency`]).
+    first_capture_latency: AtomicU64,
 }
 
 impl Shared {
@@ -132,16 +133,17 @@ impl Shared {
             input_latency: Default::default(),
             first_capture: crate::latency::InstantCell::new(),
             first_capture_clock: Default::default(),
-            first_capture_timed: AtomicBool::new(false),
+            first_capture_latency: AtomicU64::new(0),
         }
     }
 
     /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
-    /// the input does not share the output's clock), the first time only: `timed` says whether the
-    /// input had reported its latency, which `at` is moved back by. Only the input callback latches.
-    fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, timed: bool) {
+    /// the input does not share the output's clock), the first time only, with the input latency
+    /// `at` is moved back by (`None`: the input had reported none). Only the input callback latches.
+    fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, latency: Option<std::time::Duration>) {
         if self.first_capture.get().is_none() {
-            self.first_capture_timed.store(timed, Ordering::Relaxed);
+            let nanos = latency.map_or(0, |l| u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1).saturating_add(1));
+            self.first_capture_latency.store(nanos, Ordering::Relaxed);
             if let Some(clock) = clock {
                 self.first_capture_clock.set_if_empty(clock);
             }
@@ -152,13 +154,22 @@ impl Shared {
     fn clear_first_capture(&self) {
         self.first_capture.clear();
         self.first_capture_clock.clear();
-        self.first_capture_timed.store(false, Ordering::Relaxed);
+        self.first_capture_latency.store(0, Ordering::Relaxed);
     }
 
     /// The latched first sample, when it was latched with the input latency known.
     fn first_capture(&self) -> Option<crate::latency::Moment> {
         let at = self.first_capture.get()?;
-        self.first_capture_timed.load(Ordering::Relaxed).then_some(crate::latency::Moment { at, clock: self.first_capture_clock.get() })
+        self.first_capture_latency().map(|_| crate::latency::Moment { at, clock: self.first_capture_clock.get() })
+    }
+
+    /// The input latency the latched first sample was moved back by.
+    fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.first_capture.get()?;
+        match self.first_capture_latency.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(std::time::Duration::from_nanos(n - 1)),
+        }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -242,7 +253,7 @@ where
                         let into = (index * chunk / frame) as f64 / rate;
                         let back = latency.unwrap_or_default().as_secs_f64();
                         if let Some(at) = crate::latency::shift(called, into - back) {
-                            sh.latch_first_capture(at, captured.map(|c| c + into), latency.is_some());
+                            sh.latch_first_capture(at, captured.map(|c| c + into), latency);
                         }
                         sh.capture(s, &mut owed);
                     } else {
@@ -362,6 +373,13 @@ impl Recorder {
     /// reported its latency (a later report does not tell when that sample was captured).
     pub fn first_capture(&self) -> Option<crate::latency::Moment> {
         self.shared.first_capture()
+    }
+
+    /// The input latency [`Recorder::first_capture`] was moved back by: what the input reported
+    /// when the take's first sample was latched, which a later report, or an input lost since,
+    /// does not change. `None` with no capture moment.
+    pub fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.shared.first_capture_latency()
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
@@ -629,17 +647,36 @@ mod tests {
     fn a_first_capture_latched_without_the_input_latency_is_not_a_capture_moment() {
         let shared = Shared::new(CaptureRing::new(8));
         let t = std::time::Instant::now();
-        shared.latch_first_capture(t, Some(10.0), false);
-        shared.latch_first_capture(t + std::time::Duration::from_millis(5), Some(10.005), true);
+        let ms = std::time::Duration::from_millis;
+        shared.latch_first_capture(t, Some(10.0), None);
+        shared.latch_first_capture(t + ms(5), Some(10.005), Some(ms(6)));
         assert_eq!(shared.first_capture(), None);
+        assert_eq!(shared.first_capture_latency(), None);
         // The next take, latched with the latency known.
         shared.clear_first_capture();
-        shared.latch_first_capture(t, Some(10.0), true);
-        shared.latch_first_capture(t + std::time::Duration::from_millis(5), Some(10.005), false);
+        shared.latch_first_capture(t, Some(10.0), Some(ms(6)));
+        shared.latch_first_capture(t + ms(5), Some(10.005), None);
         let moment = shared.first_capture().unwrap();
         assert_eq!(moment.clock, Some(10.0));
         let d = moment.at.max(t) - moment.at.min(t);
         assert!(d < std::time::Duration::from_micros(1), "{d:?}");
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+    }
+
+    /// The input latency a take's first sample was latched with stays with it: an input lost
+    /// since (its report cleared) or a later report does not change what timed that sample.
+    #[test]
+    fn a_first_capture_keeps_the_input_latency_it_was_latched_with() {
+        let shared = Shared::new(CaptureRing::new(8));
+        let ms = std::time::Duration::from_millis;
+        shared.input_latency.observe(Some(ms(6)));
+        shared.latch_first_capture(std::time::Instant::now(), None, shared.input_latency.get());
+        shared.input_latency.lose();
+        assert_eq!(shared.input_latency.get(), None);
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+        assert!(shared.first_capture().is_some());
+        shared.clear_first_capture();
+        assert_eq!(shared.first_capture_latency(), None);
     }
 
     #[test]
