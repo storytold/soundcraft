@@ -38,6 +38,10 @@ impl Editor {
                 if ui.button(text("Select bar")).clicked() {
                     let i = first + (self.rhythm.bar.clamp(1, count) - 1) * m;
                     self.selection = g.beats[i]..g.beats[i + m];
+                    self.tools.points.clear();
+                    self.tools.more.clear();
+                    self.tools.mode = super::Mode::Rectangle;
+                    self.band = None;
                     self.message = crate::localized_format!("Bar {}, samples {} to {}", self.rhythm.bar, self.selection.start, self.selection.end);
                     self.rhythm.bar_message = Some(self.message.clone());
                     self.view = 0..self.audio[0].len();
