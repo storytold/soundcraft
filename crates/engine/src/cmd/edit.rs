@@ -1,7 +1,7 @@
 //! Edit menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, has_clipboard, has_range, has_selection, has_tracks,
-    i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, flag_param, has_clipboard, has_range, has_selection,
+    has_tracks, i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
 };
 use soundcraft_time::Samples;
 
@@ -191,7 +191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance}",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none",
             has_selection,
             move_clips
         ),
@@ -360,16 +360,22 @@ fn prepare_paste(e: &mut Engine, lanes: usize, limit: Option<i64>) -> Result<Cli
     }
     super::waveform::adopt_clipboard(e, &mut cb)?;
     if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
+        // Remap only the pasted subset. Keep the original clipboard intact for a wider paste.
+        let used: std::collections::BTreeSet<_> = cb.tracks.iter().flatten().filter_map(|c| c.auto_name).collect();
+        cb.auto_names.retain(|key, _| used.contains(key));
         let mut names = e.clipboard.clone();
+        names.auto_names.retain(|key, _| used.contains(key));
         names.adopt_auto_names(e.session_mut());
-        // Keep the clipboard's source IDs independent from this paste's remapping.
         for (row, original) in cb.tracks.iter_mut().zip(&names.tracks) {
             for (clip, reference) in row.iter_mut().zip(original.iter().filter(|c| limit.is_none_or(|end| c.start < end))) {
                 clip.auto_name = reference.auto_name;
             }
         }
         cb.auto_names = names.auto_names.clone();
-        e.clipboard = names;
+        // Preserve schemes needed by unpasted lanes, including numeric key collisions.
+        if used.len() == e.clipboard.auto_names.len() {
+            e.clipboard = names;
+        }
     }
     Ok(cb)
 }
@@ -793,7 +799,7 @@ fn trim_to_file(e: &mut Engine, p: &Value) -> Result<Value> {
             c.trim_end_to(file_end.min(hi));
             let exact = c.source_offset() == 0 && c.start == file_start && c.end() == file_end && frames > 0;
             let key = format!("clip.len0.{}", id.0);
-            if exact && s.edit.values.contains_key(&key) {
+            if exact && (c.stretch != 1. || s.edit.values.contains_key(&key)) {
                 // Restoring both file boundaries recovers the true source duration,
                 // even if the stretched timeline rounded up by half a frame.
                 s.edit.values.insert(key, frames as f64);
@@ -1046,6 +1052,9 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     let first = ops::first_movable(s, &ids);
+    let copy = flag_param(p, "edit.move_clips", "copy")?;
+    // A copy leaves the clips, so their edges stay grid points it can snap to.
+    let excluded: &[ClipId] = if copy { &[] } else { &ids };
     let delta = match (position_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
         (Some(by), _) => by,
         (None, Some(to)) => to.saturating_sub(first.map_or(0, |c| c.start)),
@@ -1054,14 +1063,42 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let mode = s.edit.edit_mode;
     let delta = match first {
         Some(_) if mode.is_grid() && p.get("to").is_some() && delta == 0 && dest.iter().all(|(from, to)| from == to) => 0,
-        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, &ids),
+        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, excluded),
         _ => delta,
     };
     let effective_delta = first.map_or(delta, |clip| delta.max(clip.start.saturating_neg()));
+    let stays = dest.iter().all(|(from, to)| from == to);
+    if copy {
+        let by = if mode == EditMode::Shuffle { delta } else { effective_delta };
+        // A copy needs somewhere else to go: one landing on its clip would only replace it. In
+        // Shuffle that is every clip's group landing back on the slot it starts at.
+        let home = |(d, first): (TrackId, Samples)| ops::shuffle_slot(s, d, first.saturating_add(delta), &[]) == first;
+        let lands_home = if mode == EditMode::Shuffle { ops::shuffle_groups(s, &ids, &dest).into_iter().all(home) } else { by == 0 };
+        // Nothing to copy (every clip locked or gone) is no edit, so it leaves the undo and redo
+        // history alone.
+        if first.is_none() || lands_home && stays {
+            return Ok(json!({"moved": 0, "by": 0, "copy": true, "clips": []}));
+        }
+        e.name_undo("Copy Clips");
+        let s = e.session_mut();
+        let copies = if mode == EditMode::Shuffle {
+            ops::shuffle_copy(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
+        } else {
+            ops::copy_clips(s, &ids, effective_delta, &dest)
+        };
+        if !copies.is_empty() {
+            // The copies are what the next edit acts on: their range and tracks too, not the
+            // originals' (a Cut would take an original otherwise).
+            let mut ed = s.edit.clone();
+            select_clip_ids(s, &mut ed, copies.clone());
+            s.edit = ed;
+        }
+        return Ok(json!({"moved": copies.len(), "by": by, "copy": true, "clips": copies.iter().map(|c| c.0).collect::<Vec<_>>()}));
+    }
     let s = e.session_mut();
     let n = if mode == EditMode::Shuffle {
         ops::shuffle_clips(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
-    } else if effective_delta == 0 && dest.iter().all(|(from, to)| from == to) {
+    } else if effective_delta == 0 && stays {
         0
     } else {
         ops::move_clips(s, &ids, effective_delta, &dest)
@@ -1087,21 +1124,27 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
     if let Some(old) = original
         && old.stretch != 1.
-        && c.length < old.length
-        && c.end() == old.end()
-        && let (soundcraft_model::ClipContent::Audio { source, offset }, soundcraft_model::ClipContent::Audio { offset: left, .. }) =
-            (old.content.clone(), c.content.clone())
+        && start.is_some()
+        && end.is_none()
+        && let soundcraft_model::ClipContent::Audio { source, offset } = old.content
         && let Ok(total) = super::clip::source_frames(s, &old)
-        && let Some(n) = offset.checked_add(total).and_then(|n| n.checked_sub(left)).filter(|n| *n > 0)
     {
+        let (base, prior) = super::clip::trim_origin(s, &old).unwrap_or((offset, 0));
+        let delta = prior.saturating_add(old.length.saturating_sub(c.length));
+        let left =
+            base.saturating_add(soundcraft_time::to_samples(delta as f64 / old.stretch)).max(0).min(offset.saturating_add(total).saturating_sub(1));
+        let n = offset.saturating_add(total).saturating_sub(left);
+        if let Some(clip) = s.find_clip_mut(id) {
+            clip.content = soundcraft_model::ClipContent::Audio { source, offset: left };
+        }
         s.edit.values.insert(format!("clip.len0.{}", id.0), n as f64);
         for (k, x) in [
             ("source", source.0 as f64),
             ("offset", left as f64),
             ("length", c.length as f64),
             ("rate", c.stretch),
-            ("base", left as f64),
-            ("delta", 0.),
+            ("base", if delta < 0 { left } else { base } as f64),
+            ("delta", delta.max(0) as f64),
         ] {
             s.edit.values.insert(format!("wave_trim.{}.{k}", id.0), x);
         }
