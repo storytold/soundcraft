@@ -259,13 +259,14 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, closed: 
     });
     // The memory-location dialog's OK files its values for `finish` to check, so a refused number or position keeps it
     // open with the reason, whichever pass or client pressed OK.
-    // Each memory-location dialog, and each rename form's track or clips, is its own instance on the host, so one set in
-    // the place of another opens anew.
+    // Location and rename forms use distinct instances. MIDI Input Filter uses the current document's instance so a
+    // close or confirmation addressed to the outgoing document cannot reach the replacement form.
     let form = form.on_close_values(move |_, _, _| closed.store(true, std::sync::atomic::Ordering::Relaxed));
     // New Session holds its Create too, so a template that can't be used keeps the form open ([`held_create`]).
     match d {
         Dialog::MemoryLocation(_) => form.held_ok().instance(n),
         Dialog::NewSession { .. } => form.held_ok(),
+        Dialog::MidiInputFilter { .. } => form.instance(n),
         d if rename_forms::handles(d) => form.instance(n),
         _ => form,
     }
