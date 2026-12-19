@@ -30,10 +30,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         }
         Ok(Some(done)) => {
             crate::localized_format!(
-                "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)",
+                "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)",
                 job.path().file_name().unwrap_or_default().to_string_lossy(),
                 done.peak_db,
-                done.lufs
+                done.lufs,
+                done.true_peak_db
             )
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
