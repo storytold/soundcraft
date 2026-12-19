@@ -107,7 +107,10 @@ impl SoundApp {
             if keep && reusable == Some(at) {
                 self.ui.reusable_plugin_window = None;
             }
-            if let Some(p) = &self.player
+            if self.instance_outdated(at) {
+                // The editor open now is the replaced plugin's: the new one's opens instead.
+                self.open_slot_editor(at);
+            } else if let Some(p) = &self.player
                 && p.editor_open(at.0, at.1)
             {
                 // Opening an open editor raises it.
@@ -146,13 +149,36 @@ impl SoundApp {
     /// Opens the own editor of the hosted plugin in `at`, if it has one, as its window opens. A
     /// failure goes to the status line. When a command just gave the slot another plugin, the
     /// player doesn't have it yet (it takes the session after the commands of a frame): the editor
-    /// then opens once it does, as for a plugin picked from the menu (see `defer_open`).
+    /// then opens once it does (see `open_pending_editors`).
     pub(crate) fn open_slot_editor(&mut self, at: Slot) {
-        let behind = self.player.is_some() && self.engine.state_generation_count() != self.last_gen_count;
-        if behind && self.pending_open.is_none() {
-            self.defer_open(at, false, false);
+        if self.instance_outdated(at) {
+            if !self.pending_editors.contains(&at) {
+                self.pending_editors.push(at);
+            }
             return;
         }
+        self.open_editor_now(at);
+    }
+
+    /// Opens the editors that waited for the player to take the session, each only if its slot
+    /// still has a window.
+    pub(crate) fn open_pending_editors(&mut self) {
+        for at in std::mem::take(&mut self.pending_editors) {
+            if self.plugin_window_role(at).is_some() {
+                self.open_editor_now(at);
+            }
+        }
+    }
+
+    /// Whether the player has yet to take the session and its instance in `at`, if any, isn't the
+    /// one the session now holds there.
+    fn instance_outdated(&self, at: Slot) -> bool {
+        let Some(p) = &self.player else { return false };
+        let behind = self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count;
+        behind && p.state_generation(at.0, at.1) != Some(self.engine.state_generation(at.0, at.1))
+    }
+
+    fn open_editor_now(&mut self, at: Slot) {
         let Some(p) = &self.player else { return };
         if !p.has_editor(at.0, at.1) {
             return;

@@ -96,8 +96,10 @@ impl SoundApp {
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
     /// plugin's own editor with it (`show_plugin_window` opens it). The editor belongs to that
-    /// window (#2242): it closes when the window moves on to another insert or closes.
+    /// window (#2242): it closes when the window moves on to another insert or closes. Editors of
+    /// windows shown before the player had the session open first.
     pub(crate) fn open_inserted(&mut self) {
+        self.open_pending_editors();
         let Some(d) = self.pending_open.take() else { return };
         if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
             return;
@@ -337,22 +339,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_window_command_right_after_an_insert_opens_the_editor_once_the_player_has_it() {
+    /// An app whose track has the compressor in inserts A and B, each with a fake editor, and
+    /// whether each editor is open.
+    fn app_with_editors() -> (crate::SoundApp, u64, Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
         let track = soundcraft_model::TrackId(t);
-        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
+        for slot in 0..2 {
+            app.run("mix.insert", json!({"track": t, "slot": slot, "plugin": "compressor"})).unwrap();
+        }
         let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
-        let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        player.set_editor(track, 0, Box::new(Editor(open.clone())));
+        let open: Vec<_> = (0..2).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
+        for (slot, flag) in open.iter().enumerate() {
+            player.set_editor(track, slot, Box::new(Editor(flag.clone())));
+        }
         app.player = Some(player);
-        // The slot is given another plugin and its window asked for in the same batch.
+        (app, t, open)
+    }
+
+    #[test]
+    fn window_commands_right_after_inserts_open_the_editors_once_the_player_has_them() {
+        let (mut app, t, open) = app_with_editors();
+        let is_open = |slot: usize| open[slot].load(std::sync::atomic::Ordering::Relaxed);
+        // Both slots are given another plugin and their windows asked for in the same batch.
+        for slot in 0..2 {
+            app.run("mix.insert", json!({"track": t, "slot": slot, "plugin": "chorus"})).unwrap();
+            app.run("window.plugin", json!({"track": t, "slot": slot, "keep": true})).unwrap();
+            assert!(app.plugin_window_role((soundcraft_model::TrackId(t), slot)).is_some());
+        }
+        assert!(!is_open(0) && !is_open(1), "the player still holds the old instances");
+        app.open_inserted();
+        assert!(is_open(0) && is_open(1), "the editors open once the player has caught up");
+    }
+
+    #[test]
+    fn an_editor_waiting_for_the_player_stays_closed_when_its_window_closes_first() {
+        let (mut app, t, open) = app_with_editors();
         app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "chorus"})).unwrap();
         app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
-        assert!(app.plugin_window_role((track, 0)).is_some());
-        assert!(!open.load(std::sync::atomic::Ordering::Relaxed), "the player still holds the old instance");
+        app.run("window.plugin_close", json!({"track": t, "slot": 0})).unwrap();
         app.open_inserted();
-        assert!(open.load(std::sync::atomic::Ordering::Relaxed), "the editor opens once the player has caught up");
+        assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "no editor opens without its window");
     }
 }
