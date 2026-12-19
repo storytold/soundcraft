@@ -323,6 +323,11 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
         ui.separator();
     }
+    // A set instrument can move even when its plugin's details aren't known on this system.
+    if current.is_some() {
+        super::instrument_drag::move_or_copy_menus(app, ui, id);
+        ui.separator();
+    }
     let mut picked = favorites(ui, &marks, true);
     ui.menu_button(crate::localization::text("Built-in"), |ui| {
         for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
