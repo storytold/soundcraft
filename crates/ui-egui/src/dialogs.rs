@@ -141,6 +141,7 @@ pub enum Dialog {
     MidiInputFilter {
         mode: String,
         kinds: [bool; 8],
+        document_epoch: u64,
     },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
@@ -271,6 +272,8 @@ pub struct Dialogs {
     /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
     /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
     ids_epoch: u64,
+    /// The current document's epoch, supplied by the app when it replaces the session.
+    document_epoch: u64,
 }
 
 impl Dialogs {
@@ -320,7 +323,8 @@ impl Dialogs {
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
     /// session can reuse those ids for other objects.
-    pub(crate) fn session_replaced(&mut self) {
+    pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
+        self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
@@ -581,6 +585,7 @@ impl Dialogs {
                 };
                 Dialog::MidiInputFilter {
                     mode: mode.into(),
+                    document_epoch: self.document_epoch,
                     kinds: std::array::from_fn(|i| {
                         let filtered = e.session().edit.flag(&format!("midi.filter.{}", MIDI_FILTER_CHOICES[i].0));
                         if mode == "only" { !filtered } else { filtered }
@@ -1743,7 +1748,7 @@ mod tests {
         let mut dialogs = Dialogs::default();
         assert!(dialogs.open_for_command(&engine, "setup.midi_input_filter"));
         assert!(
-            matches!(&dialogs.open, Some(Dialog::MidiInputFilter { mode, kinds }) if mode == "only" && kinds[0] && kinds[5] && kinds.iter().enumerate().all(|(i, selected)| *selected == (i == 0 || i == 5)))
+            matches!(&dialogs.open, Some(Dialog::MidiInputFilter { mode, kinds, .. }) if mode == "only" && kinds[0] && kinds[5] && kinds.iter().enumerate().all(|(i, selected)| *selected == (i == 0 || i == 5)))
         );
     }
 

@@ -144,6 +144,43 @@ fn midi_input_filter_ok_applies_the_selected_kind_once() {
 }
 
 #[test]
+fn midi_input_filter_confirmation_survives_undo_but_not_session_replacement() {
+    const COMMAND: &str = "setup.midi_input_filter";
+    let mut h = harness(|app| {
+        app.engine.execute(COMMAND, &json!({"mode": "all_except", "kinds": []})).unwrap();
+        app.run("track.new", json!({"name": "Undo this track"})).unwrap();
+        menus::invoke_menu(app, COMMAND, "Setup > MIDI > MIDI Input Filter...");
+    });
+    let host_id = |h: &AppHarness| h.state().framework_dialogs.open_dialogs().iter().find(|d| d.key.as_deref() == Some(COMMAND)).unwrap().id;
+    let first = host_id(&h);
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, first, "notes", json!(true)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, first);
+    let undo = h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(undo["undone"], true);
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "same-document Undo leaves the existing confirmation valid");
+    assert!(h.state().engine.session().edit.flag("midi.filter.notes"));
+
+    let app = h.state_mut();
+    app.engine.execute(COMMAND, &json!({"mode": "all_except", "kinds": []})).unwrap();
+    menus::invoke_menu(app, COMMAND, "Setup > MIDI > MIDI Input Filter...");
+    h.run_steps(4);
+    let outgoing = host_id(&h);
+    let app = h.state_mut();
+    app.framework_dialogs.set_json_field(&ctx, outgoing, "notes", json!(true)).unwrap();
+    app.framework_dialogs.confirm_by_id(&ctx, outgoing);
+    app.run("session.new", json!({"template": "demo"})).unwrap();
+    app.engine.execute(COMMAND, &json!({"mode": "all_except", "kinds": []})).unwrap();
+    menus::invoke_menu(app, COMMAND, "Setup > MIDI > MIDI Input Filter...");
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
+    assert_ne!(host_id(&h), outgoing, "the replacement document gets its own form");
+    assert!(!h.state().engine.session().edit.flag("midi.filter.notes"), "the outgoing confirmation cannot change the new session");
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Notes").accesskit_node().toggled(), Some(Toggled::False));
+}
+
+#[test]
 fn score_setup_opens_on_its_title_and_enter_applies_every_row() {
     let mut h = harness(|app| menus::invoke_menu(app, "file.score_setup", "File > Score Setup..."));
     let names = names_under(&h, "Score Setup");

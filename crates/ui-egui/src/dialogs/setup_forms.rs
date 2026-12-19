@@ -31,11 +31,11 @@ pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog, id
 
 /// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one), a
 /// rename form is the one for its track or clips as they were when it opened (`ids_epoch`, which counts the session's
-/// replacements and Undo/Redo steps: either can reuse the ids). The MIDI filter also belongs to the session it edits.
+/// replacements and Undo/Redo steps: either can reuse the ids). The MIDI filter belongs to the document, which survives Undo/Redo.
 fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
     match d {
         Dialog::MemoryLocation(l) => l.serial(),
-        Dialog::MidiInputFilter { .. } => ids_epoch,
+        Dialog::MidiInputFilter { document_epoch, .. } => *document_epoch,
         d if rename_forms::handles(d) => {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
@@ -84,7 +84,7 @@ fn params(d: &Dialog, can_pick: bool) -> Vec<Param> {
                 Param::new("bit_depth", text("Bit Depth"), ParamKind::choice(depths, Some(bit_depth.clone()))),
             ]
         }
-        Dialog::MidiInputFilter { mode, kinds } => {
+        Dialog::MidiInputFilter { mode, kinds, .. } => {
             let modes = [("all", "All"), ("only", "Only"), ("all_except", "All Except")]
                 .iter()
                 .map(|(id, label)| ((*id).to_owned(), text(label).into()))
@@ -126,7 +126,7 @@ fn fields(d: &Dialog) -> DialogFields {
         Dialog::Session { frame_rate, bit_depth } => {
             DialogFields::from_pairs([("frame_rate", FieldValue::Text(frame_rate.clone())), ("bit_depth", FieldValue::Text(bit_depth.clone()))])
         }
-        Dialog::MidiInputFilter { mode, kinds } => {
+        Dialog::MidiInputFilter { mode, kinds, .. } => {
             let mut pairs = vec![("mode", FieldValue::Text(mode.clone()))];
             for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
                 pairs.push((*key, FieldValue::Bool(kinds[i])));
@@ -167,7 +167,7 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
             store_text(frame_rate, fields, "frame_rate");
             store_text(bit_depth, fields, "bit_depth");
         }
-        Dialog::MidiInputFilter { mode, kinds } => {
+        Dialog::MidiInputFilter { mode, kinds, .. } => {
             store_text(mode, fields, "mode");
             for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
                 kinds[i] = fields.bool(key).unwrap_or(kinds[i]);
@@ -199,7 +199,7 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::Session { frame_rate, bit_depth } => Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth}))),
-        Dialog::MidiInputFilter { mode, kinds } => Some(("setup.midi_input_filter".into(), {
+        Dialog::MidiInputFilter { mode, kinds, .. } => Some(("setup.midi_input_filter".into(), {
             let selected: Vec<&str> =
                 super::MIDI_FILTER_CHOICES.iter().zip(kinds).filter_map(|((name, _), enabled)| enabled.then_some(*name)).collect();
             json!({"mode": mode, "kinds": selected})
