@@ -43,6 +43,8 @@ overrides:
       - libxrandr2
       - mesa-vulkan-drivers
       - xdg-desktop-portal
+      # Shows the message box when the window can't start (rfd's message dialogs use it).
+      - zenity
       - pipewire-alsa | pulseaudio
   rpm:
     depends:
@@ -57,6 +59,7 @@ overrides:
       - libXrandr
       - mesa-vulkan-drivers
       - xdg-desktop-portal
+      - zenity
       - (pipewire-alsa or alsa-plugins-pulseaudio)
 
 contents:
