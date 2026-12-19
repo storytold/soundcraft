@@ -75,7 +75,9 @@ When the pass stops, each track that was record-enabled and active when it start
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
 program changes. What a pass records is settled when it starts: a track put in record while it
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
+that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
+it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
 One **Undo** removes the take.
