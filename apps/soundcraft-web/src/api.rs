@@ -31,7 +31,8 @@ const QUEUE: usize = 64;
 pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
     let (queue, requests) = sync_channel::<ControlRequest>(QUEUE);
     let request: Request = Rc::new(move |method, params| {
-        let (control, reply) = ControlRequest::new(method, params);
+        let (mut control, reply) = ControlRequest::new(method, params);
+        let pending = control.bind_waveform(&ctx);
         if let Err(refused) = queue.try_send(control) {
             let error = match refused {
                 TrySendError::Full(_) => format!("soundcraft is busy: {QUEUE} requests are already waiting for the app"),
@@ -40,7 +41,7 @@ pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
             return Box::pin(async move { json!({"ok": false, "error": error}) });
         }
         ctx.request_repaint();
-        Box::pin(wait(reply))
+        Box::pin(wait(reply, pending))
     });
     if let Err(e) = Rc::new(PageApi::new(APP, Methods::default(), request)).install() {
         log::warn!("couldn't install window.{APP}: {e:?}");
@@ -49,12 +50,21 @@ pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
 }
 
 /// The app's reply, polled about once a frame.
-async fn wait(reply: Receiver<Value>) -> Value {
+async fn wait(reply: Receiver<Value>, pending: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Value {
     loop {
         match reply.try_recv() {
             Ok(reply) => return reply,
             Err(TryRecvError::Empty) => {
                 if !sleep(POLL_MS).await {
+                    if let Some(flag) = pending {
+                        if let Ok(result) = reply.try_recv() {
+                            return result;
+                        }
+                        if flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            return json!({"ok":false,"error":"Timer unavailable. Pending waveform request cancelled."});
+                        }
+                        return json!({"ok":false,"error":"Waveform result unknown. Inspect the session before retrying."});
+                    }
                     return json!({"ok": false, "error": "this page has no timer to wait for the app with"});
                 }
             }

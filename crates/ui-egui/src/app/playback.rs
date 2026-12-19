@@ -30,6 +30,9 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        if self.wave_origin.is_some() {
+            self.stop_play();
+        }
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -54,6 +57,42 @@ impl SoundApp {
         self.edit_layout.last_follow_to = None;
     }
 
+    pub(crate) fn monitor_wave(&mut self, session: soundcraft_model::Session, range: Range) -> Result<(), String> {
+        if self.engine.transport.recording {
+            return Err(crate::localization::text("Stop recording first").to_owned());
+        }
+        if self.player.as_ref().is_some_and(|p| !p.audition_available()) {
+            return Err(crate::localization::text("Reconnect audio output before starting a preview").to_owned());
+        }
+        // Finish a running document pass at its own position before audition owns transport.
+        if self.wave_origin.is_none() {
+            self.engine.transport.playing = false;
+            self.write_automation();
+            if self.engine.revision != self.last_rev
+                && let Some(player) = &self.player
+            {
+                player.update_session(self.engine.session_arc(), self.engine.state_generations());
+            }
+        }
+        // This preview already reflects edits made before its admission.
+        self.last_rev = self.engine.revision;
+        self.wave_origin.get_or_insert(self.engine.transport.position);
+        let looped = Some(range).filter(|r| soundcraft_playback::loops(*r));
+        if let Some(player) = &self.player {
+            player.set_speed(1.0);
+            if let Err(err) = player.start_audition(std::sync::Arc::new(session), range, looped) {
+                self.stop_play();
+                return Err(err);
+            }
+        } else {
+            self.sim = Some((range.start, Some(range.end), looped));
+        }
+        self.play_loop = looped;
+        self.engine.transport.playing = true;
+        self.engine.transport.position = range.start;
+        Ok(())
+    }
+
     pub(crate) fn stop_play(&mut self) {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
@@ -63,6 +102,16 @@ impl SoundApp {
         // Stopped before the takes are placed: a long take then plays from its file, which the
         // engine opens only once the transport no longer runs.
         self.engine.transport.playing = false;
+        if let Some(pos) = self.wave_origin.take() {
+            self.engine.transport.position = pos;
+            self.play_loop = None;
+            self.sim = None;
+            if let Some(player) = &self.player {
+                player.update_session(self.engine.session_arc(), self.engine.state_generations());
+                player.locate(pos);
+            }
+            return;
+        }
         if self.engine.transport.recording {
             self.finish_recording();
         }
@@ -334,6 +383,10 @@ impl SoundApp {
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
     /// dragged during it, its fader included, are one undo step.
     pub(crate) fn write_automation(&mut self) {
+        if self.wave_origin.is_some() {
+            self.engine.hold_merge(None);
+            return;
+        }
         use soundcraft_model::AutomationMode as M;
         const PASS: &str = "automation_pass";
         let playing = self.is_playing();
@@ -428,7 +481,7 @@ impl SoundApp {
         let sel = s.edit.selection;
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
-        if s.edit.loop_playback && !sel.is_empty() {
+        if s.edit.loop_playback && soundcraft_playback::loops(sel) {
             self.start_play(sel.start, None, Some(sel));
         } else if !sel.is_empty() {
             self.start_play((sel.start - preroll).max(0), Some(sel.end + postroll), None);
@@ -437,15 +490,56 @@ impl SoundApp {
         }
     }
 
+    fn play_document_at(&mut self, at: Samples) {
+        if self.is_playing() {
+            // Playing on from `at` drops the end and loop of the earlier selection.
+            if let Some(p) = &self.player {
+                soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+                p.play(at, None, None);
+            }
+            if let Some(sim) = &mut self.sim {
+                *sim = (at, None, None);
+            }
+            self.play_loop = None;
+            self.last_write_at = i64::MIN;
+            self.engine.transport.position = at;
+        } else {
+            self.start_play(at, None, None);
+        }
+    }
+
+    fn toggle_recording_request(&mut self) {
+        if self.engine.transport.recording {
+            // Punching out ends the take; while playing, the transport keeps
+            // running, like QuickPunch. `finish_recording` places the take
+            // without touching playback.
+            if self.is_playing() {
+                self.finish_recording();
+            } else {
+                self.stop_play();
+            }
+        } else {
+            self.start_recording();
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
+            if self.wave_origin.is_some() && !matches!(r, TransportRequest::ResetSession | TransportRequest::AllNotesOff) {
+                self.stop_play();
+                if matches!(r, TransportRequest::Stop | TransportRequest::Pause | TransportRequest::TogglePlay) {
+                    continue;
+                }
+            }
             match r {
                 TransportRequest::ResetSession => {
+                    self.wave_origin = None;
                     if let Some(p) = &self.player {
                         p.stop();
+                        p.update_session(self.engine.session_arc(), self.engine.state_generations());
                         p.set_recording(false);
                         p.set_speed(1.0);
                         p.locate(self.engine.transport.position);
@@ -468,23 +562,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::PlayFrom(at) => {
-                    if self.is_playing() {
-                        // Playing on from `at` drops the end and loop of the earlier selection.
-                        if let Some(p) = &self.player {
-                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            p.play(at, None, None);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            *sim = (at, None, None);
-                        }
-                        self.play_loop = None;
-                        self.last_write_at = i64::MIN;
-                        self.engine.transport.position = at;
-                    } else {
-                        self.start_play(at, None, None);
-                    }
-                }
+                TransportRequest::PlayFrom(at) => self.play_document_at(at),
                 TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
@@ -493,20 +571,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::Record => {
-                    if self.engine.transport.recording {
-                        // Punching out ends the take; while playing, the transport keeps
-                        // running, like QuickPunch. `finish_recording` places the take
-                        // without touching playback.
-                        if self.is_playing() {
-                            self.finish_recording();
-                        } else {
-                            self.stop_play();
-                        }
-                    } else {
-                        self.start_recording();
-                    }
-                }
+                TransportRequest::Record => self.toggle_recording_request(),
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
                         if let Some(p) = &self.player {
@@ -543,7 +608,8 @@ impl SoundApp {
         }
         // Read back the position.
         if let Some(p) = &self.player {
-            let playing = p.is_playing();
+            let playing =
+                if self.wave_origin.is_some() { p.audition_available() && (p.audition_pending() || p.is_playing()) } else { p.is_playing() };
             let ended = self.engine.transport.playing && !playing;
             if ended {
                 p.set_speed(1.0);
@@ -600,6 +666,26 @@ impl SoundApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn waveform_preview_restores_transport() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.transport.position = 500;
+        app.engine.transport.playing = true;
+        app.last_write_at = 123;
+        app.touched.insert(soundcraft_model::TrackId(77));
+        app.monitor_wave(soundcraft_model::Session::default(), Range::new(0, 1)).unwrap();
+        assert!(app.play_loop.is_none());
+        assert_eq!(app.last_write_at, i64::MIN);
+        assert!(app.touched.is_empty());
+        app.handle_transport(0.1);
+        assert!(app.wave_origin.is_none());
+        assert_eq!(app.engine.transport.position, 500);
+        app.monitor_wave(soundcraft_model::Session::default(), Range::new(3000, 5000)).unwrap();
+        app.engine.transport_requests.push(TransportRequest::PlayFrom(9100));
+        app.handle_transport(0.);
+        assert!(app.wave_origin.is_none());
+        assert_eq!(app.engine.transport.position, 9100);
+    }
     #[test]
     fn the_fallback_take_folder_is_made_once_under_the_temporary_folder() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());

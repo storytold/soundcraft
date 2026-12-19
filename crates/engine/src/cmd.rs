@@ -44,6 +44,7 @@ mod video;
 mod view;
 mod view_more;
 mod vst3;
+pub mod waveform;
 mod zoom_toggle;
 
 /// See [`Engine::plugin_slots_moved`].
@@ -165,6 +166,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(query::specs());
         v.extend(health::specs());
         v.extend(audiosuite::specs());
+        v.extend(waveform::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
         v.extend(view_more::specs());
