@@ -19,7 +19,7 @@ UI-layer commands (windows, AudioSuite) are counted by the app's own report (`en
 | View | 92 | 112 |
 | Window | 1 | 52 |
 
-**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 397 yes, 115 no (window 68, os 9, engine-gap 38), 0 partial, 0 unknown.**
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 397 yes, 115 no (window 67, os 9, engine-gap 39), 0 partial, 0 unknown.**
 A leaf the engine implements is `headless: yes`: `soundcraft-cli` and the MCP server load that registry. The rest carry the hand mark from `HEADLESS` in `crates/engine/src/catalog.rs`, or `unknown`.
 
 ## Not yet implemented
@@ -44,7 +44,7 @@ A leaf the engine implements is `headless: yes`: `soundcraft-cli` and the MCP se
 - View > Mix Window Views > Sends F-J: headless: no, reach: window (shows or hides part of a desktop window)
 - View > Mix Window Views > EQ Curve: headless: no, reach: window (shows or hides part of a desktop window)
 - View > Mix Window Views > I/O: headless: no, reach: window (shows or hides part of a desktop window)
-- View > Mix Window Views > Object: headless: no, reach: window (shows or hides part of a desktop window)
+- View > Mix Window Views > Object: headless: no, reach: engine-gap (object routing isn't implemented: no immersive renderer yet)
 - View > Mix Window Views > Meters and Faders: headless: no, reach: window (shows or hides part of a desktop window)
 - View > Mix Window Views > Delay Compensation: headless: no, reach: window (shows or hides part of a desktop window)
 - View > Mix Window Views > Track Color: headless: no, reach: window (shows or hides part of a desktop window)
