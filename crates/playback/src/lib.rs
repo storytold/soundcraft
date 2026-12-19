@@ -35,7 +35,7 @@ pub mod record;
 pub use devices::AudioConfig;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{Auditions, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -132,8 +132,9 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 pub type EditorEdit = (TrackId, usize, String, f32);
 
 enum Cmd {
-    /// A new snapshot plus the third-party instances it needs (created on the UI thread).
-    Session(Arc<Session>, Vec<PreparedInstance>),
+    /// A new snapshot plus the third-party instances it needs (created on the UI thread), and the
+    /// auditions that changed with it, taken in the same step.
+    Session(Arc<Session>, Vec<PreparedInstance>, Option<Auditions>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
     Input(Arc<record::InputRing>),
@@ -152,6 +153,8 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::Audition`]).
+    Auditions(Auditions),
     /// Slots given a new state whose new instance could not be made: their old one goes.
     Unload(Vec<(TrackId, usize)>),
 }
@@ -486,12 +489,19 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
+        self.update_session_with(s, gens, None);
+    }
+
+    /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
+    /// takes both at once, so it never plays an audition on the slot the old session had (an insert
+    /// moved while it is auditioned).
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) {
         let (instances, failed, gone) = {
             let mut side = self.side();
             let instances = side.prepare(&s, gens);
             (instances, side.take_failed(), side.gone_tracks(&s))
         };
-        let _ = self.tx.send(Cmd::Session(s, instances));
+        let _ = self.tx.send(Cmd::Session(s, instances, auditions));
         if !failed.is_empty() {
             let _ = self.tx.send(Cmd::Unload(failed));
         }
@@ -640,6 +650,12 @@ impl Player {
     pub fn stop(&self) {
         self.shared.playing.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
+    }
+
+    /// Hold `a` over the instances it names (see [`soundcraft_mix::Audition`]) until the next
+    /// call; the session is not touched.
+    pub fn set_auditions(&self, a: Auditions) {
+        let _ = self.tx.send(Cmd::Auditions(a));
     }
 
     pub fn locate(&self, at: Samples) {

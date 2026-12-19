@@ -215,7 +215,7 @@ fn stopping_zeroes_meters_in_place_and_removed_tracks_are_pruned() {
     let empty = soundcraft_model::Session::default();
     let gone = side.gone_tracks(&empty);
     assert_eq!(gone, vec![t]);
-    tx.send(Cmd::Session(Arc::new(empty), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(empty), Vec::new(), None)).unwrap();
     tx.send(Cmd::Forget(gone)).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
@@ -516,24 +516,25 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     let (gtx, grx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(soundcraft_model::Session::default()), 48_000.0, gtx);
     let plugin = soundcraft_dsp::create("gain").unwrap();
-    tx.send(Cmd::Session(Arc::clone(&s), vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }])).unwrap();
+    tx.send(Cmd::Session(Arc::clone(&s), vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }], None)).unwrap();
     let mut out = vec![0.0f32; 256];
     st.fill(&mut out, 2);
     assert!(grx.try_recv().is_err(), "nothing retired yet");
     // A session without the insert retires the instance to the return channel.
-    tx.send(Cmd::Session(Arc::new(soundcraft_model::Session::default()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(soundcraft_model::Session::default()), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(grx.try_recv().unwrap().len(), 1);
     // A sample-rate change rebuilds the engine without dropping plugins on this thread.
     tx.send(Cmd::Session(
         Arc::clone(&s),
         vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() }],
+        None,
     ))
     .unwrap();
     st.fill(&mut out, 2);
     let mut s44 = (*s).clone();
     s44.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-    tx.send(Cmd::Session(Arc::new(s44), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s44), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(grx.try_recv().unwrap().len(), 1);
 }
@@ -771,7 +772,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         let s = Arc::new(soundcraft_model::Session::default());
         watched.push(Arc::downgrade(&s));
         side.collect_garbage();
-        tx.send(Cmd::Session(s, Vec::new())).unwrap();
+        tx.send(Cmd::Session(s, Vec::new(), None)).unwrap();
         st.fill(&mut out, 2);
         let replaced = watched.len().checked_sub(2).and_then(|i| watched.get(i));
         assert!(replaced.is_none_or(|w| w.strong_count() == 1), "freed on the audio thread");
@@ -930,7 +931,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_none_or(|m| m.peak[0] < 1e-6), "nor metered");
     let mut s = (*st.session).clone();
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     ring.push(&[0.1; 4096]);
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.05), "input-monitored: the input is heard");
@@ -993,11 +994,11 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     assert!(out.iter().any(|x| x.abs() > 0.3), "monitored: the input is heard");
     let mut off = (*st.session).clone();
     off.track_mut(t).unwrap().mixer.input_monitor = false;
-    tx.send(Cmd::Session(Arc::new(off.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(off.clone()), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "unmonitored: silence");
     off.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(off), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(off), Vec::new(), None)).unwrap();
     ring.push(&[0.1; 4096]);
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.05), "monitored again: the input is heard");
@@ -1032,7 +1033,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
     ring.push(&[0.1; 2048]);
     let mut on = (*st.session).clone();
     on.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(on), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(on), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.05), "monitored: the input is heard");
     assert!(out.iter().all(|x| x.abs() < 0.2), "only the newest input, not the 0.5 queued before it");
@@ -1073,7 +1074,7 @@ fn monitoring_turned_on_in_a_mixed_rate_session_keeps_a_whole_callback_of_input(
     ring.push(&[0.5; 4096]);
     ring.push(&[0.1; 1024]);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     let left: Vec<f32> = out.iter().step_by(2).copied().collect();
     assert!(left.iter().all(|x| *x < 0.2), "only the newest input, not the 0.5 queued before it");
@@ -1090,7 +1091,7 @@ fn monitor_input_is_silent_until_stale_input_is_trimmed() {
     st.fill(&mut out, 2);
     ring.push(&[0.5; 4096]);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     ring.busy.store(true, Ordering::Relaxed);
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "trimming failed: silence, not the stale input");
@@ -1114,7 +1115,7 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
     comp.params.insert("lookahead".into(), 10.0);
     s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
     let mut out = vec![0.0f32; 512 * 2];
     for _ in 0..4 {
         ring.push(&[0.5; 512]);
@@ -1122,14 +1123,14 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
     }
     assert!(out.iter().any(|x| x.abs() > 0.3), "on: the input is heard");
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, false);
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
     for _ in 0..4 {
         ring.push(&[0.0; 512]);
         st.fill(&mut out, 2);
         assert!(out.iter().all(|x| x.abs() < 1e-6), "off: silence");
     }
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     for _ in 0..3 {
         ring.push(&[0.0; 512]);
         st.fill(&mut out, 2);
@@ -1226,11 +1227,11 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     feed.set_clock(1);
     // Not record-enabled: the engine stays idle and the key press is not kept for later.
     s.track_mut(t).unwrap().mixer.record_arm = false;
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
     feed.receive(0, &[0x90, 60, 100]);
     assert!(!heard(&mut st, 4));
     s.track_mut(t).unwrap().mixer.record_arm = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     assert!(!heard(&mut st, 4), "the earlier key press is gone");
     feed.receive(0, &[0x90, 60, 100]);
     assert!(heard(&mut st, 4), "stopped, a record-enabled instrument plays the keyboard");
@@ -1302,12 +1303,12 @@ fn keys_held_while_nothing_listens_or_the_port_closes_do_not_stay_on() {
     assert!(heard(&mut st, 4));
     // The track leaves record with the key down; its note-off comes while nothing listens.
     s.track_mut(t).unwrap().mixer.record_arm = false;
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
     heard(&mut st, 2);
     feed.receive(0, &[0x80, 60, 0]);
     heard(&mut st, 2);
     s.track_mut(t).unwrap().mixer.record_arm = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     assert!(!heard(&mut st, 60), "the note does not come back");
     // The device is unplugged with a key down: no note-off will come.
     feed.receive(0, &[0x90, 62, 100]);
@@ -2033,7 +2034,7 @@ fn a_session_at_another_sample_rate_is_rendered_at_that_rate_from_the_callback_t
     st.fill(&mut out, 2);
     // The device runs at 48 kHz. A 96 kHz session takes two session frames to a device frame.
     let s = soundcraft_model::Session::new("t", soundcraft_time::SampleRate::new(96_000).unwrap());
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 2048, "1024 device frames");
@@ -2828,7 +2829,7 @@ fn a_new_sample_rate_read_with_the_end_of_a_pass_does_not_change_how_far_back_it
     // age and the latency in frames of the new rate.
     let mut s = soundcraft_model::Session::clone(&st.session);
     s.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
-    let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Session(Arc::new(s), Vec::new()));
+    let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Session(Arc::new(s), Vec::new(), None));
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144 - 480)]);
 }
 

@@ -237,6 +237,122 @@ pub struct Tokens {
     pub slot_pre_fader: Color32,
     pub slot_bypassed: [Color32; 2],
     pub slot_mark: Color32,
+    /// CleanQ's editor: its own ground and band colours (see [`CleanQColours`]).
+    pub cleanq: CleanQColours,
+}
+
+/// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
+/// own tokens; the Light set keeps the same roles with ink dark enough for a light ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CleanQColours {
+    /// The editor's ground.
+    pub ground: Color32,
+    /// The top bar's gradient, top and bottom, and its lit and shaded edges.
+    pub bar: [Color32; 2],
+    pub bar_edge: [Color32; 2],
+    /// The boxes in the bar (Out) and the value fields.
+    pub panel: Color32,
+    pub field: Color32,
+    /// The band card's ground and edge.
+    pub card: Color32,
+    pub card_edge: Color32,
+    pub border: Color32,
+    pub border_hover: Color32,
+    /// The accent (the Q of the title, a lit button) and the ink on it.
+    pub accent: Color32,
+    pub on_accent: Color32,
+    /// Bypass and polarity when lit, the solo ring and the warnings.
+    pub warn: Color32,
+    pub text_bright: Color32,
+    pub text_dim: Color32,
+    pub text_faint: Color32,
+    /// The remove button's cross while hovered.
+    pub danger: Color32,
+    /// The graph's ground, from the bottom to the top.
+    pub graph: [Color32; 3],
+    /// The graph's grid lines and their labels (the lines take a share of it).
+    pub grid: Color32,
+    /// The summed curve.
+    pub sum: Color32,
+    /// The band colours, in turn by band number.
+    pub bands: [Color32; 8],
+    /// The marks of the places: Stereo, Left, Right, Mid, Side.
+    pub places: [Color32; 5],
+}
+
+impl CleanQColours {
+    const fn hex(v: u32) -> Color32 {
+        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    }
+
+    pub const DARK: CleanQColours = CleanQColours {
+        ground: Self::hex(0x101317),
+        bar: [Self::hex(0x1C2128), Self::hex(0x161A1F)],
+        bar_edge: [Self::hex(0x262C34), Self::hex(0x06080A)],
+        panel: Self::hex(0x12161B),
+        field: Self::hex(0x0E1115),
+        card: Self::hex(0x14181D),
+        card_edge: Self::hex(0x2F3842),
+        // Control edges at 3:1 on the field and the surfaces around it.
+        border: Self::hex(0x657383),
+        border_hover: Self::hex(0x8A98A8),
+        accent: Self::hex(0x5ED1FF),
+        on_accent: Self::hex(0x08121A),
+        warn: Self::hex(0xFFD166),
+        text_bright: Self::hex(0xEEF1F4),
+        text_dim: Self::hex(0x8FA1B3),
+        // Lighter than the FreeDAWm version's faint grey, for 4.5:1 on the ground.
+        text_faint: Self::hex(0x8893A0),
+        danger: Self::hex(0xFFB4B4),
+        graph: [Self::hex(0x1A2530), Self::hex(0x12161B), Self::hex(0x0D1013)],
+        grid: Self::hex(0xFFFFFF),
+        sum: Self::hex(0xF3F6F8),
+        bands: [
+            Self::hex(0x5ED1FF),
+            Self::hex(0xFF7A59),
+            Self::hex(0x8DFF8A),
+            Self::hex(0xFFD166),
+            Self::hex(0xD38CFF),
+            Self::hex(0xFF6FB1),
+            Self::hex(0x5EFFD4),
+            Self::hex(0xFFA94D),
+        ],
+        places: [Self::hex(0xF3F6F8), Self::hex(0x5EA8FF), Self::hex(0xFF6B6B), Self::hex(0x7BE0B0), Self::hex(0xC9A2FF)],
+    };
+
+    pub const LIGHT: CleanQColours = CleanQColours {
+        ground: Self::hex(0xE9EDF1),
+        bar: [Self::hex(0xF4F6F8), Self::hex(0xE2E6EB)],
+        bar_edge: [Self::hex(0xFFFFFF), Self::hex(0xB8C1CB)],
+        panel: Self::hex(0xF7F8FA),
+        field: Self::hex(0xFFFFFF),
+        card: Self::hex(0xFBFCFD),
+        card_edge: Self::hex(0x9AA6B2),
+        border: Self::hex(0x6F7B88),
+        border_hover: Self::hex(0x4E5966),
+        accent: Self::hex(0x006D99),
+        on_accent: Self::hex(0xFFFFFF),
+        // Dark enough for 4.5:1 as text on the graph's lightest-to-darkest ground.
+        warn: Self::hex(0x8A5100),
+        text_bright: Self::hex(0x14181D),
+        text_dim: Self::hex(0x3F4A56),
+        text_faint: Self::hex(0x505B67),
+        danger: Self::hex(0xB3261E),
+        graph: [Self::hex(0xD5DEE7), Self::hex(0xE6EBF0), Self::hex(0xF3F5F8)],
+        grid: Self::hex(0x14181D),
+        sum: Self::hex(0x14181D),
+        bands: [
+            Self::hex(0x006D99),
+            Self::hex(0xC8401A),
+            Self::hex(0x2B7A27),
+            Self::hex(0x8F6800),
+            Self::hex(0x7E36B8),
+            Self::hex(0xB82A68),
+            Self::hex(0x0B7A65),
+            Self::hex(0xB25A08),
+        ],
+        places: [Self::hex(0x2A2F35), Self::hex(0x2D63C2), Self::hex(0xC23535), Self::hex(0x1C7A4F), Self::hex(0x7346BD)],
+    };
 }
 
 impl Tokens {
@@ -345,6 +461,7 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
+        cleanq: CleanQColours::DARK,
     };
 
     pub const LIGHT: Tokens = Tokens {
@@ -440,6 +557,7 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
+        cleanq: CleanQColours::LIGHT,
     };
 
     /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
@@ -1140,9 +1258,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_edit_mode_has_its_own_readable_active_colour() {
-        // WCAG relative luminance and contrast ratio.
+    /// WCAG contrast ratio between two colours.
+    fn contrast(a: Color32, b: Color32) -> f64 {
         fn lum(c: Color32) -> f64 {
             let lin = |v: u8| {
                 let v = f64::from(v) / 255.0;
@@ -1150,10 +1267,38 @@ mod tests {
             };
             0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
         }
-        fn contrast(a: Color32, b: Color32) -> f64 {
-            let (a, b) = (lum(a), lum(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn cleanq_control_edges_stand_out_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (what, ground) in [("field", c.field), ("card", c.card), ("panel", c.panel), ("ground", c.ground)] {
+                for (edge, colour) in [("edge", c.border), ("hovered edge", c.border_hover)] {
+                    let ratio = contrast(colour, ground);
+                    assert!(ratio >= 3.0, "{name}: a control's {edge} on the {what} is {ratio:.2}:1, below 3:1");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn cleanq_text_on_its_graph_reads_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (i, ground) in c.graph.into_iter().enumerate() {
+                for (what, ink) in [("scale label", c.text_faint), ("warning", c.warn)] {
+                    let ratio = contrast(ink, ground);
+                    assert!(ratio >= 4.5, "{name}: a {what} on graph stop {i} is {ratio:.2}:1, below 4.5:1");
+                }
+            }
+            let lit = contrast(c.on_accent, c.warn);
+            assert!(lit >= 4.5, "{name}: a lit warning button's label is {lit:.2}:1");
+        }
+    }
+
+    #[test]
+    fn each_edit_mode_has_its_own_readable_active_colour() {
         let modes = [EditMode::Shuffle, EditMode::Spot, EditMode::Slip, EditMode::Grid, EditMode::GridRelative];
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             for (i, a) in modes.into_iter().enumerate() {

@@ -98,6 +98,7 @@ pub(crate) fn view(id: &str) -> Option<PluginView> {
     Some(match id {
         "eq_7band" => PluginView::Eq(&eq::EQ7_VIEW),
         "eq_1band" => PluginView::Eq(&eq::EQ1_VIEW),
+        "cleanq" => PluginView::CleanQ,
         _ => return None,
     })
 }

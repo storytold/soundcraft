@@ -35,7 +35,7 @@ impl SoundApp {
         });
         self.attach_midi(&player);
         player.locate(at);
-        self.player = Some(player);
+        self.install_player(player);
         Ok(())
     }
 
@@ -136,7 +136,7 @@ impl SoundApp {
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
         self.attach_midi(&player);
-        self.player = Some(player);
+        self.install_player(player);
     }
 }
 
