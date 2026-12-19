@@ -935,6 +935,9 @@ fn moving_a_group_left_past_zero_keeps_its_spacing() {
     assert_eq!(clips(&e, t), [(0, 100), (1500, 100)]);
 }
 
+/// Range edits keep a time- or edit-locked clip whole. Separate keeps an edit-locked clip whole, but a
+/// time lock protects only the clip's place: Separate cuts a time-locked clip, and each piece keeps the
+/// lock (see `separate_cuts_a_time_locked_clip_and_its_pieces_stay_put`).
 #[test]
 fn separate_and_range_edits_leave_locked_clips_whole() {
     let edits = [
@@ -953,12 +956,43 @@ fn separate_and_range_edits_leave_locked_clips_whole() {
             let mut p = p.clone();
             p["tracks"] = json!([t.0]);
             run(&mut e, cmd, p);
-            if lock.is_some() {
+            let separates = cmd.starts_with("edit.separate");
+            if lock == Some("clip.time_lock") && separates {
+                assert_ne!(clips(&e, t), vec![(0, 48_000)], "{lock:?} {cmd}: a time-locked clip is cut");
+                assert!(e.session().track(t).unwrap().clips().iter().all(|c| c.time_locked && !c.edit_locked), "{cmd}: the pieces keep the lock");
+            } else if lock.is_some() {
                 assert_eq!(clips(&e, t), vec![(0, 48_000)], "{lock:?} {cmd}");
             } else {
                 assert_ne!(clips(&e, t), vec![(0, 48_000)], "unlocked control {cmd}");
             }
         }
+    }
+}
+
+/// Separate inside a time-locked clip cuts it in place: both pieces keep the time lock, so a Shuffle
+/// clear of an earlier clip still leaves them where they are. An edit-locked clip is not cut.
+#[test]
+fn separate_cuts_a_time_locked_clip_and_its_pieces_stay_put() {
+    // A 0-2 s, B 2-4 s, C 4-6 s (locked), D 6-8 s.
+    let s = 48_000;
+    for lock in ["clip.time_lock", "clip.edit_lock"] {
+        let (mut e, t, ids) = long("slip", &[(0, 2 * s, 0), (2 * s, 2 * s, 0), (4 * s, 2 * s, 0), (6 * s, 2 * s, 0)]);
+        run(&mut e, lock, json!({"clips": [ids[2].0]}));
+        let out = e.execute("edit.separate", &json!({"tracks": [t.0], "at": 5 * s})).unwrap();
+        if lock == "clip.edit_lock" {
+            assert_eq!(out["separated"], 0);
+            assert_eq!(clips(&e, t), [(0, 2 * s), (2 * s, 2 * s), (4 * s, 2 * s), (6 * s, 2 * s)]);
+            continue;
+        }
+        assert_eq!(out["separated"], 1);
+        assert_eq!(clips(&e, t), [(0, 2 * s), (2 * s, 2 * s), (4 * s, s), (5 * s, s), (6 * s, 2 * s)]);
+        let locked: Vec<bool> = e.session().track(t).unwrap().clips().iter().map(|c| c.time_locked).collect();
+        assert_eq!(locked, [false, false, true, true, false]);
+        run(&mut e, "edit.mode", json!({"mode": "shuffle"}));
+        run(&mut e, "edit.clear", json!({"tracks": [t.0], "start": 0, "end": 2 * s}));
+        assert_eq!(clips(&e, t), [(0, 2 * s), (4 * s, s), (5 * s, s), (6 * s, 2 * s)], "B closes up; the locked pieces stay");
+        assert!(e.undo() && e.undo());
+        assert_eq!(clips(&e, t), [(0, 2 * s), (2 * s, 2 * s), (4 * s, 2 * s), (6 * s, 2 * s)]);
     }
 }
 
