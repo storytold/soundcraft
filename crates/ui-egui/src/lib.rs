@@ -47,6 +47,7 @@ pub mod theme;
 pub mod toolbar;
 pub mod updates_ui;
 pub mod video_track;
+mod wave_editor;
 pub mod waveform;
 pub mod widgets;
 
@@ -507,6 +508,7 @@ pub struct SoundApp {
     /// records from it even if the track is switched to another device meanwhile.
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
     /// The loop the transport is playing round, when it was started with one.
+    live_rack: Option<(serde_json::Value, soundcraft_model::Session)>,
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
@@ -545,6 +547,9 @@ pub struct SoundApp {
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
     pub extra: extra_windows::ExtraState,
+    wave_generation: u64,
+    wave_origin: Option<i64>,
+    pub(crate) wave_editor: Option<wave_editor::Editor>,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
@@ -712,3 +717,10 @@ type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<sound
 
 #[cfg(test)]
 mod tests;
+
+impl SoundApp {
+    /// Ownership token for asynchronous browser file pickers.
+    pub fn file_picker_owner(&self) -> (u64, u64) {
+        (self.doc_epoch, self.wave_generation)
+    }
+}

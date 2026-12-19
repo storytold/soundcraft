@@ -1,0 +1,198 @@
+//! Constant-tempo grid inferred from multiband energy attacks, independent of session tempo.
+pub struct Grid {
+    pub bpm: f64,
+    pub confidence: f32,
+    pub beats: Vec<usize>,
+    /// Index of the first accented beat and number of beats per bar, if clear.
+    pub meter: Option<(usize, usize)>,
+}
+fn attacks(audio: &[&[f32]], hop: usize) -> Vec<f32> {
+    let mut flux = vec![0f32; audio[0].len().div_ceil(hop)];
+    for ch in audio {
+        let mut prev = [0f32; 3];
+        let (mut low, mut mid) = (0., 0.);
+        for (out, block) in flux.iter_mut().zip(ch.chunks(hop)) {
+            let mut energy = [0f32; 3];
+            for &x in block {
+                low += 0.025 * (x - low);
+                mid += 0.25 * (x - mid);
+                for (e, v) in energy.iter_mut().zip([low, mid - low, x - mid]) {
+                    *e += v * v;
+                }
+            }
+            for (last, e) in prev.iter_mut().zip(energy) {
+                let rms = (e / hop as f32).sqrt();
+                *out += (rms - *last).max(0.);
+                *last = rms.max(*last * 0.86);
+            }
+        }
+    }
+    let peak = flux.iter().copied().fold(0., f32::max);
+    for x in &mut flux {
+        if *x < peak * 0.07 {
+            *x = 0.;
+        }
+    }
+    flux
+}
+fn accent(strength: &[f32]) -> Option<(usize, usize)> {
+    let mut best = 0.18;
+    let mut result = None;
+    for m in [3, 4] {
+        if strength.len() < m * 2 {
+            continue;
+        }
+        let avg: Vec<_> = (0..m)
+            .map(|p| {
+                let iter = strength[p..].iter().step_by(m);
+                iter.clone().sum::<f32>() / iter.count() as f32
+            })
+            .collect();
+        for (i, &v) in avg.iter().enumerate() {
+            let next = avg.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(0., f32::max);
+            let score = (v - next) / (v + 1e-8);
+            let repeated = strength[i..].iter().step_by(m).filter(|x| **x > next * 1.1).count();
+            if repeated >= 2 && (score - best).abs() < 0.0001 && result.is_some() {
+                result = None;
+            } else if repeated >= 2 && score > best {
+                best = score;
+                result = Some((i, m));
+            }
+        }
+    }
+    result
+}
+pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
+    let n = audio.first()?.len();
+    if rate < 1000 || n == 0 || audio.iter().any(|c| c.len() != n) {
+        return None;
+    }
+    let hop = (rate as usize / 200).max(1);
+    let fps = rate as f64 / hop as f64;
+    let x = attacks(audio, hop);
+    let power = x.iter().map(|v| v * v).sum::<f32>();
+    if !power.is_finite() || power < 1e-8 {
+        return None;
+    }
+    let correlation = |lag: usize| x.iter().zip(x.iter().skip(lag)).map(|(a, b)| a * b).sum::<f32>() / power;
+    let scores: Vec<_> = (0..=(fps * 1.04) as usize).map(correlation).collect();
+    let weight = |i: usize| scores[i] + 0.85 * (scores[i - 1] + scores[i + 1]) + 0.45 * (scores[i - 2] + scores[i + 2]);
+    let lag = ((fps * 0.30) as usize..=fps as usize).max_by(|&a, &b| weight(a).total_cmp(&weight(b)))?;
+    let third = lag / 3;
+    let lag = if (third as f64) >= fps * 0.30 && weight(third) > 0.62 * weight(lag) { third } else { lag };
+    let half = lag / 2;
+    let lag = if (half as f64) >= fps * 0.30 && weight(half) > 0.62 * weight(lag) && ((lag as f64) >= fps * 0.78 || weight(half) > 0.92 * weight(lag))
+    {
+        half
+    } else {
+        lag
+    };
+    let confidence = weight(lag).min(1.);
+    if confidence < 0.24 {
+        return None;
+    }
+    let mut phase = vec![0f32; lag];
+    for (i, v) in x.iter().enumerate() {
+        phase[i % lag] += v;
+    }
+    let start = (0..lag).max_by(|&a, &b| phase[a].total_cmp(&phase[b]))?;
+    // Follow nearby attacks and regress their positions to avoid accumulating hop rounding.
+    // A peak a few bins before the phase wraps can represent an attack
+    // at sample zero when the period is a fractional number of hops.
+    let mut pos = if lag - start <= lag / 8 && x.iter().take(lag / 8 + 1).any(|v| *v > 0.) { 0 } else { start };
+    let first = x.iter().position(|v| *v > 0.)?;
+    while pos + lag / 8 < first {
+        pos += lag;
+    }
+    let mut hits = Vec::new();
+    let mut strength = Vec::new();
+    let radius = lag / 8;
+    while pos.saturating_sub(radius) < x.len() {
+        let a = pos.saturating_sub(radius);
+        let b = (pos + radius + 1).min(x.len());
+        let i = (a..b).max_by(|&i, &j| x[i].total_cmp(&x[j]))?;
+        if x[i] > 0. {
+            hits.push((strength.len() as f64, i as f64));
+            pos = i;
+        }
+        if !hits.is_empty() {
+            strength.push(x[i]);
+        }
+        pos += lag;
+    }
+    let supported = hits.last()?.0 as usize + 1;
+    strength.truncate(supported);
+    if hits.len() < 5 || hits.len() * 2 < strength.len() {
+        return None;
+    }
+    let count = hits.len() as f64;
+    let mean = hits.iter().map(|p| p.0).sum::<f64>() / count;
+    let step = hits.iter().map(|(i, t)| (i - mean) * t).sum::<f64>() / hits.iter().map(|(i, _)| (i - mean).powi(2)).sum::<f64>();
+    let offset = hits.iter().map(|(i, t)| t - step * i).sum::<f64>() / count;
+    let mut beats: Vec<_> = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
+    if beats.windows(2).any(|v| v[0] >= v[1]) {
+        return None;
+    }
+    let nearest = ((n as f64 / hop as f64 - offset) / step).round();
+    let boundary = ((offset + nearest * step) * hop as f64).round() as usize;
+    if nearest <= supported as f64 && boundary.abs_diff(n) <= hop {
+        if beats.last().is_some_and(|b| b.abs_diff(n) <= hop) {
+            beats.pop();
+        }
+        beats.push(n);
+    }
+    Some(Grid { bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn waveform_leading_silence_and_exclusive_bar_end() {
+        let mut x = vec![0.; 480000 + 192000];
+        for i in 0..8 {
+            x[480000 + i * 24000] = if i % 4 == 0 { 1. } else { 0.6 };
+        }
+        let grid = detect(&[&x], 48000).unwrap();
+        assert_eq!(grid.beats[0], 480000);
+        assert_eq!(grid.beats.last(), Some(&x.len()));
+        assert_eq!(grid.meter, Some((0, 4)));
+        assert_eq!(accent(&[1., 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4]), None);
+        let mut x = vec![0.; 20 * 19200];
+        for i in 0..20 {
+            x[i * 19200] = if i % 2 == 0 { 1. } else { 0.4 };
+        }
+        assert!((detect(&[&x], 48000).unwrap().bpm - 150.).abs() < 1.);
+        let mut x = vec![0.; 16 * 34560];
+        for i in 0..16 {
+            x[i * 34560] = 1.;
+            x[i * 34560 + 17280] = 0.5;
+        }
+        assert!((detect(&[&x], 48000).unwrap().bpm - 83.333).abs() < 1.);
+    }
+    #[test]
+    fn fractional_period_preserves_first_downbeat() {
+        let mut x = vec![0.; 270000];
+        for i in 0..12 {
+            x[22500 * i] = if i % 4 == 0 { 1. } else { 0.4 };
+        }
+        let g = detect(&[&x], 48000).unwrap();
+        assert!(g.beats[0] < 240);
+        assert_eq!(g.meter, Some((0, 4)));
+    }
+    #[test]
+    fn accented_bars_and_leading_silence() {
+        for (bpm, meter) in [(90., 3), (120., 4), (140., 4)] {
+            let mut x = vec![0.; (16. * 48000. * 60. / bpm) as usize];
+            for i in 0..16 {
+                let t = 6000 + (i as f64 * 48000. * 60. / bpm) as usize;
+                x[t] = if i % meter == 0 { 1. } else { 0.4 };
+                x[t + 4000] = 0.08;
+            }
+            let g = detect(&[&x], 48000).unwrap();
+            assert!((g.bpm - bpm).abs() < 0.3, "{}", g.bpm);
+            assert_eq!(g.meter, Some((0, meter)));
+            assert!(g.beats[0].abs_diff(6000) < 260);
+        }
+        assert!(detect(&[&[0.; 96000]], 48000).is_none());
+    }
+}
