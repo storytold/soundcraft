@@ -2,6 +2,7 @@
 use super::{AudioBuffer, EDIT, Engine, FileFormat, Result, Session, Value, bad, files, json};
 use std::sync::Arc;
 pub struct Render {
+    serial: u64,
     source: Arc<Session>,
     params: Value,
     pub report: Value,
@@ -9,6 +10,9 @@ pub struct Render {
 }
 impl Render {
     pub fn current(&self, e: &Engine) -> bool {
+        if self.serial != e.session_serial() {
+            return false;
+        }
         if e.transport.recording {
             return false;
         }
@@ -58,12 +62,15 @@ impl Render {
     }
 }
 
-pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Render> {
+pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Render> {
     if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(EDIT, "Start the local processor outside automation"));
     }
     if params.get("channel").is_some_and(|v| v != "both") {
         return Err(bad(EDIT, "Studio processes all channels"));
+    }
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
     }
     let input = files::interval(&source, &params)?;
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
@@ -73,7 +80,7 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     if cancel() {
         return Err(bad(EDIT, "Cancelled"));
     }
-    Ok(Render { source, params, report, audio })
+    Ok(Render { serial, source, params, report, audio })
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -82,15 +89,21 @@ fn process(_: &AudioBuffer, _: &Value, _: impl Fn() -> bool) -> Result<(Value, V
 }
 #[cfg(any(windows, unix))]
 fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<(Value, Vec<Vec<f32>>)> {
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
+    }
     let script = match p["tool"].as_str() {
         Some("studio_voice") => include_str!("studio_voice.py"),
         _ => return Err(bad(EDIT, "Unknown audio tool")),
     };
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
+    }
     crate::io::neural::render(input, p, script, cancel)
 }
 
 pub(super) fn analyze(e: &mut Engine, p: &Value) -> Result<Value> {
-    Ok(prepare(e.session_arc(), p.clone(), synchronous_deadline())?.report)
+    Ok(prepare(e.session_serial(), e.session_arc(), p.clone(), synchronous_deadline())?.report)
 }
 pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     if e.transport.recording {
@@ -105,8 +118,11 @@ pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let job = match e.wave_render.take() {
         Some(job) => job,
-        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
+        None => prepare(e.session_serial(), e.session_arc(), p.clone(), synchronous_deadline())?,
     };
+    if p["tool"] == "studio_voice" && p["amount"].as_f64() == Some(0.) {
+        return Ok(json!({"frames":job.audio[0].len(),"report":job.report,"unchanged":true}));
+    }
     let report = job.report.clone();
     let frames = job.audio[0].len();
     let mut local = p.clone();

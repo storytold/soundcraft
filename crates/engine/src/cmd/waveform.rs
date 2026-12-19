@@ -86,30 +86,30 @@ fn selection_shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Resul
 }
 
 fn shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Result<Shape> {
-    let nyquist = rate as f32 * 0.5;
+    let nyquist = rate as f64 * 0.5;
     let Some(path) = p.get("points") else {
-        let (lo, hi) = (p["low_hz"].as_f64().unwrap_or(-1.0) as f32, p["high_hz"].as_f64().unwrap_or(-1.0) as f32);
-        if lo < 0.0 || lo >= hi || hi > nyquist || p.get("brush_hz").is_some() || p.get("brush_ms").is_some() {
+        let (lo, hi) = (p["low_hz"].as_f64().unwrap_or(-1.0), p["high_hz"].as_f64().unwrap_or(-1.0));
+        if lo < 0.0 || lo as f32 >= hi as f32 || hi > nyquist || p.get("brush_hz").is_some() || p.get("brush_ms").is_some() {
             return Err(bad(EDIT, "Invalid frequency interval"));
         }
-        return Ok(Shape::Band(lo, hi));
+        return Ok(Shape::Band(lo as f32, hi as f32));
     };
     let path = path.as_array().filter(|v| (1..=1024).contains(&v.len())).ok_or_else(|| bad(EDIT, "Supply 1 to 1024 spectral points"))?;
     let mut points = Vec::with_capacity(path.len());
     for pair in path {
-        let (x, y): (usize, f32) = serde_json::from_value(pair.clone()).map_err(|_| bad(EDIT, "Expected [sample, Hz]"))?;
+        let (x, y): (usize, f64) = serde_json::from_value(pair.clone()).map_err(|_| bad(EDIT, "Expected [sample, Hz]"))?;
         if x < range.start || x > range.end || !(0.0..=nyquist).contains(&y) {
             return Err(bad(EDIT, "Point outside spectral range"));
         }
-        points.push((x, y));
+        points.push((x, y as f32));
     }
     if p.get("brush_hz").is_some() || p.get("brush_ms").is_some() {
-        let hz = p["brush_hz"].as_f64().unwrap_or_default() as f32;
-        let ms = p["brush_ms"].as_f64().unwrap_or_default() as f32;
+        let hz = p["brush_hz"].as_f64().unwrap_or_default();
+        let ms = p["brush_ms"].as_f64().unwrap_or_default();
         if !(1.0..=nyquist).contains(&hz) || !(1.0..=500.0).contains(&ms) || p["operation"] != "repair" {
             return Err(bad(EDIT, "Repair brush requires positive radii in milliseconds and Hz"));
         }
-        return Ok(Shape::Brush { points, hz, samples: (ms * rate as f32 / 1000.0).round() as usize });
+        return Ok(Shape::Brush { points, hz: hz as f32, samples: (ms * rate as f64 / 1000.0).round() as usize });
     }
     if points.len() < 3 {
         return Err(bad(EDIT, "A lasso needs at least three points"));
@@ -138,10 +138,10 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
     let s = original;
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
     let id = clip_id(p, EDIT)?;
-    if mode == "before" || (dry_repair(p) && matches!(mode, "after" | "difference")) {
+    if mode == "before" || (unchanged_operation(p)? && matches!(mode, "after" | "difference")) {
         let pos = |k: &str| p[k].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(EDIT, "Missing selection"));
         let range = pos("start")?..pos("end")?;
-        if mode != "before" {
+        if mode != "before" && dry_repair(p) {
             selection_shape(p, range.clone(), original.sample_rate.hz())?;
         }
         let mut audio = files::interval(original, p)?;
@@ -235,6 +235,11 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
     Ok((out, soundcraft_time::Range::new(start, start.saturating_add(len))))
 }
 
+fn unchanged_operation(p: &Value) -> Result<bool> {
+    Ok(dry_repair(p)
+        || (p["operation"] == "gain" && p["db"].as_f64() == Some(0.))
+        || (p["operation"] == "rack" && rack::parse(&p["rack"])?.iter().all(|slot| slot.bypass)))
+}
 fn dry_repair(p: &Value) -> bool {
     p["operation"] == "repair" && p["strength"].as_f64().is_some_and(|x| (0.0..=1.0).contains(&x) && x as f32 == 0.)
 }
@@ -274,7 +279,37 @@ pub(super) fn authorize_stream(stream: &soundcraft_mix::StreamedAudio) -> Result
     }
     Ok(())
 }
+fn overlaps_fade(s: &Session, id: ClipId) -> bool {
+    let Some((tid, c)) = s.find_clip(id) else { return false };
+    s.track(tid).is_some_and(|t| {
+        t.clips().iter().any(|o| {
+            o.id != id
+                && o.start < c.end()
+                && c.start < o.end()
+                && ((o.start >= c.start && (c.fade_out.len > 0 || o.fade_in.len > 0))
+                    || (o.start <= c.start && (o.fade_out.len > 0 || c.fade_in.len > 0)))
+        })
+    })
+}
+
+fn preserve_warp_original(s: &mut Session, id: ClipId) {
+    // Once the warp link is gone, retain its original as ordinary project media.
+    if let Some(src) = s.edit.values.get(&format!("elastic.{}.src", id.0)).copied() {
+        s.edit.values.remove(&format!("wave_private.{}", src as u64));
+    }
+    for part in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len", "split_at", "split_frames"] {
+        s.edit.values.remove(&format!("elastic.{}.{part}", id.0));
+    }
+}
 fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
+    let clipboard = e.wave_copy.clone();
+    let result = edit_inner(e, p);
+    if result.is_err() {
+        e.wave_copy = clipboard;
+    }
+    result
+}
+fn edit_inner(e: &mut Engine, p: &Value) -> Result<Value> {
     if e.transport.recording {
         return Err(bad(EDIT, "Stop recording first"));
     }
@@ -284,10 +319,7 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(EDIT, "Cut waveform samples locally"));
     }
     let session = e.session();
-    if dry_repair(p)
-        || (p["operation"] == "gain" && p["db"].as_f64() == Some(0.))
-        || (p["operation"] == "rack" && rack::parse(&p["rack"])?.iter().all(|slot| slot.bypass))
-    {
+    if unchanged_operation(p)? {
         let (_, clip) = session.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
         if crate::edit::locked(clip) {
             return Err(bad(EDIT, "Locked clip"));
@@ -356,6 +388,9 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         super::clip::detach_baked_warp(&mut staged, id);
         if a == 0 && b == clip.length {
             return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
+        }
+        if overlaps_fade(s, id) {
+            return Err(bad(EDIT, "Resolve overlapping crossfade before trimming"));
         }
         super::clip::normalize_legacy(&mut staged, id, clip.length)?;
         let total = super::clip::source_frames(s, clip)?;
@@ -433,6 +468,8 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     let compare = matches!(
         op,
         "reverse"
+            | "fade_in"
+            | "fade_out"
             | "silence"
             | "prepared"
             | "declick"
@@ -452,10 +489,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     let name = format!("{}-edit", clip.name);
     let previous = clip.length;
     let has_gain = !clip.gain_env.is_empty();
-    let crossfade = clip.fade_out.len > 0
-        && s.find_clip(id)
-            .and_then(|(tid, _)| s.track(tid))
-            .is_some_and(|t| t.clips().iter().any(|other| other.id != id && other.start >= clip.start && other.start < clip.end()));
+    let crossfade = overlaps_fade(s, id);
     let (track, _) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let room = s
         .track(track)
@@ -556,9 +590,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     }
     c.length = len;
     c.content = ClipContent::Audio { source, offset: 0 };
-    for part in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len", "split_at", "split_frames"] {
-        s.edit.values.remove(&format!("elastic.{}.{part}", id.0));
-    }
+    preserve_warp_original(s, id);
     s.edit.values.remove(&format!("clip.len0.{}", id.0));
     s.edit.values.insert(format!("wave_private.{}", source.0), 1.);
     retire_private(e, old);
@@ -742,7 +774,11 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     if let Some(roots) = crate::file_access::current()
         && !ids().any(|key| s.pool.get(key).is_some_and(|a| media.knows(a)))
         && !detached
-        && !media.3.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|owner| std::sync::Arc::ptr_eq(&owner, &roots))
+        && !media
+            .3
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|owner| std::sync::Arc::ptr_eq(&owner, &roots) || (owner.is_local() && roots.is_local()))
     {
         return Err(bad("edit.paste", "Copy the recording again in this session"));
     }
@@ -816,7 +852,6 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         // take again without pinning a previous document or its undo history.
         if let Some(entry) = e.clipboard.retained_audio.get_mut(&old) {
             entry.remember(id, &media.1);
-            entry.1 = media.1.clone();
         }
         remap.insert(old, id);
         cb.retained_audio.insert(id, media);
@@ -876,6 +911,17 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    #[test]
+    fn failed_cut_preserves_sample_clipboard() {
+        let (mut e, id, _) = fixture();
+        let revision = e.revision;
+        e.execute("clip.wave_copy", &json!({"clip":id.0,"start":1,"end":2})).unwrap();
+        assert_eq!(e.revision, revision);
+        let before = e.wave_copy.clone().unwrap();
+        e.session_mut().find_clip_mut(id).unwrap().gain_env.push((0, 0.));
+        assert!(e.execute(EDIT, &json!({"clip":id.0,"operation":"cut","start":1,"end":3})).is_err());
+        assert!(std::sync::Arc::ptr_eq(&before, e.wave_copy.as_ref().unwrap()));
+    }
     fn fixture() -> (Engine, ClipId, ClipId) {
         let mut s = Session::default();
         let rate = s.sample_rate.hz();
@@ -896,7 +942,7 @@ mod tests {
     fn waveform_stems_align_undo_and_reject_stale_jobs() {
         let (mut e, a, _) = fixture();
         let p = json!({"clip":a.0,"start":1,"end":4});
-        let job = stems::prepare(e.session_arc(), p.clone(), || false).unwrap();
+        let job = stems::prepare(e.session_serial(), e.session_arc(), p.clone(), || false).unwrap();
         let v = e.execute("clip.wave_stems", &p).unwrap();
         assert_eq!(v["start"], 101);
         assert_eq!(v["stems"].as_array().unwrap().len(), 4);
