@@ -565,6 +565,595 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
+/// Two mono tracks, each with a Gain insert and a send in every slot, grouped with `attributes`.
+fn linked_pair(attributes: &[&str]) -> Engine {
+    let mut e = Engine::default();
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    for name in ["A", "B"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+        for slot in 0..INSERT_SLOTS {
+            e.execute("mix.insert", &json!({"track": name, "slot": slot, "plugin": "gain"})).unwrap();
+        }
+        for slot in 0..SEND_SLOTS {
+            e.execute("mix.send", &json!({"track": name, "slot": slot, "bus": "Verb", "level_db": -10.0})).unwrap();
+        }
+    }
+    e.execute("track.group", &json!({"tracks": ["A", "B"], "attributes": attributes})).unwrap();
+    e
+}
+
+/// `mix.send` with `level_db` on an existing send moves linked sends in the same slot by the same amount.
+#[test]
+fn mix_send_level_on_an_existing_send_moves_linked_sends() {
+    let mut e = linked_pair(&["send_a_level"]);
+    e.execute("mix.send", &json!({"track": "A", "slot": 0, "bus": "Verb", "level_db": -4.0})).unwrap();
+    let level = |e: &Engine, n: &str, slot: usize| e.session().track_by_name(n).unwrap().mixer.sends[slot].as_ref().unwrap().level_db;
+    assert_eq!(level(&e, "A", 0), -4.0);
+    assert_eq!(level(&e, "B", 0), -4.0, "B moved by the same 6 dB");
+    assert_eq!(level(&e, "B", 1), -10.0, "another slot is not linked");
+}
+
+/// Grouped tracks in one `mix.insert_bypass` call with no `value`: each plugin flips once. A
+/// partner reached through the group must not flip the other back.
+#[test]
+fn grouped_tracks_in_one_bypass_call_each_flip_once() {
+    let mut e = linked_pair(&["insert_a_bypass"]);
+    let bypass = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().mixer.inserts[0].as_ref().unwrap().bypass;
+    e.execute("mix.insert_bypass", &json!({"tracks": ["A", "B"], "slot": 0})).unwrap();
+    assert!(bypass(&e, "A") && bypass(&e, "B"), "both were active, so both are bypassed");
+    // Mixed states: each requested plugin swaps its own.
+    let b = e.session().track_by_name("B").unwrap().id;
+    e.session_mut().track_mut(b).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = false;
+    e.execute("mix.insert_bypass", &json!({"tracks": ["A", "B"], "slot": 0})).unwrap();
+    assert_eq!((bypass(&e, "A"), bypass(&e, "B")), (false, true));
+    // One requested track: its partner follows it.
+    e.execute("mix.insert_bypass", &json!({"track": "A", "slot": 0})).unwrap();
+    assert_eq!((bypass(&e, "A"), bypass(&e, "B")), (true, true));
+}
+
+/// `insert_c_bypass` is ("insert_bypass", slot 2); `mute` is ("mute", 0).
+fn kind_and_slot(a: &GroupAttribute) -> (String, usize) {
+    match a.slot {
+        Some(slot) => {
+            let mut parts = a.id.split('_');
+            let (kind, _, control) = (parts.next().unwrap(), parts.next(), parts.next().unwrap());
+            (format!("{kind}_{control}"), slot)
+        }
+        None => (a.id.to_string(), 0),
+    }
+}
+
+/// The state of track `name` that `a` links, as text so every control compares alike.
+fn linked_state(e: &Engine, name: &str, a: &GroupAttribute) -> String {
+    let m = &e.session().track_by_name(name).unwrap().mixer;
+    let (kind, slot) = kind_and_slot(a);
+    let ins = m.inserts[slot].as_ref().unwrap();
+    let send = m.sends[slot].as_ref().unwrap();
+    match kind.as_str() {
+        "volume" => format!("{}", m.volume_db),
+        "mute" => format!("{}", m.mute),
+        "pan" => format!("{:?}", m.pan),
+        "insert_controls" => format!("{:?}", ins.params),
+        "insert_bypass" => format!("{}", ins.bypass),
+        "send_level" => format!("{}", send.level_db),
+        "send_mute" => format!("{}", send.mute),
+        "send_pan" => format!("{}", send.pan),
+        "record" => format!("{}", m.record_arm),
+        "input_monitor" => format!("{}", m.input_monitor),
+        "solo" => format!("{}", m.solo),
+        "automation_mode" => format!("{:?}", m.automation_mode),
+        other => panic!("no test for group attribute `{other}`"),
+    }
+}
+
+/// The command that changes `a` on track A.
+fn change_on_a(a: &GroupAttribute) -> (&'static str, Value) {
+    let (kind, slot) = kind_and_slot(a);
+    match kind.as_str() {
+        "volume" => ("mix.volume", json!({"tracks": ["A"], "db": -6.0})),
+        "mute" => ("mix.mute", json!({"tracks": ["A"], "value": true})),
+        "pan" => ("mix.pan", json!({"tracks": ["A"], "pan": 0.5})),
+        "insert_controls" => ("mix.insert_param", json!({"track": "A", "slot": slot, "param": "gain", "value": -6.0})),
+        "insert_bypass" => ("mix.insert_bypass", json!({"track": "A", "slot": slot, "value": true})),
+        "send_level" => ("mix.send_level", json!({"track": "A", "slot": slot, "db": -4.0})),
+        "send_mute" => ("mix.send_level", json!({"track": "A", "slot": slot, "mute": true})),
+        "send_pan" => ("mix.send_level", json!({"track": "A", "slot": slot, "pan": -0.5})),
+        "record" => ("mix.record_arm", json!({"tracks": ["A"], "value": true})),
+        "input_monitor" => ("mix.input_monitor", json!({"tracks": ["A"], "value": true})),
+        "solo" => ("mix.solo", json!({"tracks": ["A"], "value": true})),
+        "automation_mode" => ("mix.automation_mode", json!({"tracks": ["A"], "mode": "write"})),
+        other => panic!("no test for group attribute `{other}`"),
+    }
+}
+
+#[test]
+fn each_group_attribute_links_only_when_the_group_has_it() {
+    for a in GROUP_ATTRIBUTES {
+        let (cmd, params) = change_on_a(a);
+        // Linked: B follows A.
+        let mut e = linked_pair(&[a.id]);
+        let before = linked_state(&e, "B", a);
+        e.execute(cmd, &params).unwrap();
+        assert_ne!(linked_state(&e, "A", a), before, "`{cmd}` did not change `{}` on A", a.id);
+        assert_ne!(linked_state(&e, "B", a), before, "`{}` is linked, but B did not move with A", a.id);
+        // Every other attribute linked, this one not, also the same control in other slots: B stays put.
+        let others: Vec<&str> = GROUP_ATTRIBUTES.iter().map(|x| x.id).filter(|id| *id != a.id).collect();
+        let mut e = linked_pair(&others);
+        e.execute(cmd, &params).unwrap();
+        assert_eq!(linked_state(&e, "B", a), before, "`{}` is not linked, but B moved with A", a.id);
+    }
+}
+
+/// Six vocals with the same plugin in insert A: one key change reaches every one of them, but
+/// never a different plugin or an empty slot, and the reply counts those skips.
+#[test]
+fn linked_plugin_controls_reach_only_the_same_plugin_in_the_same_slot() {
+    let mut e = Engine::default();
+    let names = ["V1", "V2", "V3", "V4", "Other", "Empty"];
+    for name in names {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+    }
+    for name in &names[..4] {
+        e.execute("mix.insert", &json!({"track": name, "slot": 0, "plugin": "gain"})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Other", "slot": 0, "plugin": "compressor"})).unwrap();
+    e.execute("track.group", &json!({"tracks": names, "attributes": ["insert_a_controls"]})).unwrap();
+    let other = e.session().track_by_name("Other").unwrap().mixer.inserts[0].clone();
+    let undo = e.undo_history().len();
+
+    let r = e.execute("mix.insert_param", &json!({"track": "V1", "slot": 0, "param": "gain", "value": -6.0})).unwrap();
+    assert_eq!(r["linked"].as_array().map(Vec::len), Some(3), "{r}");
+    assert_eq!(r["skipped"], 2, "the compressor and the empty slot are skipped: {r}");
+    for name in &names[..4] {
+        assert_eq!(e.session().track_by_name(name).unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0, "{name}");
+    }
+    assert_eq!(e.session().track_by_name("Other").unwrap().mixer.inserts[0], other, "another plugin keeps its controls");
+    assert!(e.session().track_by_name("Empty").unwrap().mixer.inserts[0].is_none(), "an empty slot stays empty");
+    assert_eq!(e.undo_history().len(), undo + 1, "one change and its links are one undo step");
+    e.execute("edit.undo", &json!({})).unwrap();
+    for name in &names[..4] {
+        assert_eq!(e.session().track_by_name(name).unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], 0.0, "{name}");
+    }
+
+    // Preset recall links its values too.
+    let r = e.execute("mix.insert_params", &json!({"track": "V2", "slot": 0, "params": {"gain": 3.0}})).unwrap();
+    assert_eq!((r["linked"].as_array().map(Vec::len), r["skipped"].as_u64()), (Some(3), Some(2)));
+    assert_eq!(e.session().track_by_name("V4").unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], 3.0);
+
+    // Saving a preset only names it on the insert it was saved from: the others may hold other settings.
+    let r = e.execute("mix.insert_params", &json!({"track": "V1", "slot": 0, "params": {}, "preset": "Bright"})).unwrap();
+    assert_eq!((r["linked"].as_array().map(Vec::len), r["skipped"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!(e.session().track_by_name("V1").unwrap().mixer.inserts[0].as_ref().unwrap().preset, "Bright");
+    for name in &names[1..4] {
+        assert_ne!(e.session().track_by_name(name).unwrap().mixer.inserts[0].as_ref().unwrap().preset, "Bright", "{name}");
+    }
+    // Recalling it sets values, so the members that took them take the name too.
+    e.execute("mix.insert_params", &json!({"track": "V1", "slot": 0, "params": {"gain": 1.0}, "preset": "Bright"})).unwrap();
+    assert_eq!(e.session().track_by_name("V3").unwrap().mixer.inserts[0].as_ref().unwrap().preset, "Bright");
+}
+
+#[test]
+fn group_attributes_are_validated_and_reported() {
+    let mut e = linked_pair(&["volume"]);
+    let err = e.execute("track.group", &json!({"tracks": ["A"], "attributes": ["volume", "fader_flip", "colour"]})).unwrap_err().to_string();
+    assert!(err.contains("fader_flip") && err.contains("colour"), "the error names each unknown attribute: {err}");
+    assert_eq!(e.session().groups.len(), 1, "a refused group is not made");
+    assert!(e.execute("track.group", &json!({"tracks": ["A"], "attributes": "volume"})).is_err(), "a bare string is not a list");
+
+    let r = e.execute("track.group", &json!({"tracks": ["A"]})).unwrap();
+    assert_eq!(r["attributes"], json!(DEFAULT_GROUP_ATTRIBUTES), "a group made without `attributes` links the defaults");
+
+    let g = e.session().groups[0].id.0;
+    let err = e.execute("track.group_modify", &json!({"group": g, "attributes": ["pan", "nope"]})).unwrap_err().to_string();
+    assert!(err.contains("nope"), "{err}");
+    assert_eq!(e.session().groups[0].attributes, ["volume"], "a refused modify changes nothing");
+    let r = e.execute("track.group_modify", &json!({"group": g, "attributes": ["solo", "pan", "solo"]})).unwrap();
+    assert_eq!(r["attributes"], json!(["pan", "solo"]));
+}
+
+#[test]
+fn modifying_a_group_without_attributes_keeps_its_saved_ones() {
+    let mut e = linked_pair(&["volume"]);
+    // A session saved by another build can hold names this one does not link.
+    e.session_mut().groups[0].attributes = vec!["volume".into(), "future_control".into()];
+    let g = e.session().groups[0].id.0;
+    let r = e.execute("track.group_modify", &json!({"group": g, "name": "Pair"})).unwrap();
+    assert_eq!(r["attributes"], json!(["volume", "future_control"]));
+}
+
+#[test]
+fn linked_pan_skips_a_member_with_a_different_channel_count() {
+    let mut e = linked_pair(&["pan"]);
+    e.execute("track.new", &json!({"count": 1, "name": "S", "format": "stereo"})).unwrap();
+    let g = e.session().groups[0].id.0;
+    e.execute("track.group_modify", &json!({"group": g, "tracks": ["A", "B", "S"]})).unwrap();
+    let stereo = e.session().track_by_name("S").unwrap().mixer.pan.clone();
+    e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.5})).unwrap();
+    assert_eq!(e.session().track_by_name("B").unwrap().mixer.pan, [0.5]);
+    assert_eq!(e.session().track_by_name("S").unwrap().mixer.pan, stereo, "a mono pan must not move one side of a stereo pair");
+}
+
+/// A, B and C (mono), each with a Gain insert and a send to "Verb" in slots A and B, in two
+/// overlapping groups {A, B} and {B, C} that both link `attributes`.
+fn overlapping_groups(attributes: &[&str]) -> Engine {
+    let mut e = Engine::default();
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    for name in ["A", "B", "C"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+        for slot in 0..2 {
+            e.execute("mix.insert", &json!({"track": name, "slot": slot, "plugin": "gain"})).unwrap();
+            e.execute("mix.send", &json!({"track": name, "slot": slot, "bus": "Verb", "level_db": -10.0})).unwrap();
+        }
+        e.execute("mix.volume", &json!({"tracks": [name], "db": 0.0})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks": ["A", "B"], "attributes": attributes})).unwrap();
+    e.execute("track.group", &json!({"tracks": ["B", "C"], "attributes": attributes})).unwrap();
+    e
+}
+
+fn track<'a>(e: &'a Engine, name: &str) -> &'a soundcraft_model::Track {
+    e.session().track_by_name(name).unwrap()
+}
+
+/// With groups {A, B} and {B, C}, targeting A and B moves C too, in either order: B's move reaches
+/// its other group even when B already moved as A's sibling.
+#[test]
+fn overlapping_groups_move_the_same_whatever_the_target_order() {
+    let positions = |e: &Engine| ["A", "B", "C"].map(|n| (track(e, n).mixer.volume_db, track(e, n).mixer.pan[0]));
+    let mut results = Vec::new();
+    for order in [["A", "B"], ["B", "A"]] {
+        let mut e = overlapping_groups(&["pan", "volume"]);
+        let c = e.session().track_by_name("C").unwrap().id;
+        let tc = e.session_mut().track_mut(c).unwrap();
+        tc.mixer.volume_db = -6.0;
+        tc.mixer.pan[0] = -0.2;
+        e.execute("mix.volume", &json!({"tracks": order, "db": -3.0})).unwrap();
+        e.execute("mix.pan", &json!({"tracks": order, "pan": 0.4})).unwrap();
+        results.push(positions(&e));
+    }
+    assert_eq!(results[0], results[1], "the target order changed the result");
+    let [a, b, c] = results[0];
+    assert_eq!((a, b), ((-3.0, 0.4), (-3.0, 0.4)), "A and B start level, so both end at the value asked for");
+    assert_eq!(c.0, -9.0, "C follows B's 3 dB move from its own level");
+    assert!((c.1 - 0.2).abs() < 1e-6, "C follows B's pan move from its own position: {}", c.1);
+}
+
+/// A track in two groups moves once when both its groups' targets move, not once per group.
+#[test]
+fn overlapping_groups_move_a_shared_member_once() {
+    let mut e = overlapping_groups(&["pan", "volume"]);
+    e.execute("mix.pan", &json!({"tracks": ["A", "C"], "pan": 0.4})).unwrap();
+    assert_eq!([track(&e, "A").mixer.pan[0], track(&e, "B").mixer.pan[0], track(&e, "C").mixer.pan[0]], [0.4, 0.4, 0.4]);
+    e.execute("mix.volume", &json!({"tracks": ["A", "C"], "delta_db": -3.0})).unwrap();
+    assert_eq!([track(&e, "A").mixer.volume_db, track(&e, "B").mixer.volume_db, track(&e, "C").mixer.volume_db], [-3.0, -3.0, -3.0]);
+}
+
+/// Relative links keep each member's offset, stop at the control's end, and leave other slots alone.
+#[test]
+fn relative_links_keep_offsets_clamp_and_stay_in_their_slot() {
+    let mut e = linked_pair(&["pan", "send_a_level", "send_a_pan"]);
+    // Unequal starts, set past the link.
+    let b = e.session().track_by_name("B").unwrap().id;
+    let tb = e.session_mut().track_mut(b).unwrap();
+    tb.mixer.pan[0] = 0.8;
+    // B's send A sits 5 dB above A's (-10) and left of it (A's is centred).
+    let sb = tb.mixer.sends[0].as_mut().unwrap();
+    sb.level_db = -5.0;
+    sb.pan = -0.5;
+    e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.5})).unwrap();
+    assert_eq!(track(&e, "B").mixer.pan[0], 1.0, "0.8 moved by +0.5 stops at the right end");
+    e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.pan[0], 0.5, "the move back is by the same amount, from where B stopped");
+
+    let send_b = |e: &Engine| track(e, "B").mixer.sends[0].clone().unwrap();
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": -4.0, "pan": 0.25})).unwrap();
+    assert_eq!(track(&e, "A").mixer.sends[0].as_ref().unwrap().level_db, -4.0);
+    assert_eq!((send_b(&e).level_db, send_b(&e).pan), (1.0, -0.25), "B keeps its offsets from A: +5 dB and 0.5 to the left");
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": 12.0, "pan": 1.0})).unwrap();
+    assert_eq!((send_b(&e).level_db, send_b(&e).pan), (12.0, 0.5), "B's send stops at +12 dB, 5 dB short of its offset");
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": -144.0, "pan": -1.0})).unwrap();
+    assert_eq!((send_b(&e).level_db, send_b(&e).pan), (-144.0, -1.0), "a send stops at silence and at the left end");
+    for name in ["A", "B"] {
+        let other = track(&e, name).mixer.sends[1].clone().unwrap();
+        assert_eq!((other.level_db, other.pan), (-10.0, 0.0), "send B of {name} is not linked");
+    }
+
+    let mut e = linked_pair(&["insert_a_controls"]);
+    e.execute("mix.insert_param", &json!({"track": "A", "slot": 0, "param": "gain", "value": -6.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0);
+    assert_eq!(track(&e, "B").mixer.inserts[1].as_ref().unwrap().params["gain"], 0.0, "insert B of B is not linked");
+}
+
+/// A save that replaced a preset in place and stopped halfway (the app quit mid-write) leaves the
+/// preset cut short, but opening it again puts the old preset back from the synced copy, and the
+/// next save goes through.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_in_place_preset_save_is_recovered_when_it_is_opened() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-crash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": "Vox", "attributes": ["pan"]})).unwrap();
+    let saved = std::fs::read(&file).unwrap();
+
+    let quit_halfway = std::panic::catch_unwind(|| {
+        crate::io::write_in_place(&file, b"{\"format\": \"a preset that never lands\"}", |f, bytes| {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            panic!("the app quit during the save")
+        })
+    });
+    assert!(quit_halfway.is_err());
+    assert_ne!(std::fs::read(&file).unwrap(), saved, "the preset itself was left cut short");
+
+    let r = e.execute("track.group_attributes_load_preset", &json!({"path": path})).unwrap();
+    assert_eq!((r["name"].as_str(), &r["attributes"]), (Some("Vox"), &json!(["pan"])), "the old preset came back");
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the copy was removed once it was put back");
+
+    let _ = std::panic::catch_unwind(|| {
+        crate::io::write_in_place(&file, b"cut", |f, _| -> std::io::Result<()> {
+            f.write_all(b"cu")?;
+            panic!("quit again")
+        })
+    });
+    crate::io::write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"new", "a save after an interrupted one goes through");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy an interrupted save left behind never overwrites a newer preset: not after the preset
+/// was deleted and saved again, not after it was replaced by another file, and not when the save
+/// had finished writing and only stopped before removing the copy. A preset reached through a link
+/// is put back like any other.
+#[cfg(unix)]
+#[test]
+fn a_stale_copy_from_an_interrupted_save_never_overwrites_a_newer_preset() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    let save = |e: &mut Engine, name: &str| {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": name, "attributes": ["pan"], "replace": true})).unwrap();
+    };
+    let loaded = |e: &mut Engine, at: &str| {
+        e.execute("track.group_attributes_load_preset", &json!({"path": at})).unwrap()["name"].as_str().map(str::to_string)
+    };
+    let quit_after = |stop: usize| {
+        let interrupted = std::panic::catch_unwind(|| {
+            crate::io::write_in_place(&file, b"{\"format\": \"a preset that never lands\"}", |f, bytes| {
+                f.write_all(&bytes[..stop.min(bytes.len())])?;
+                panic!("the app quit during the save")
+            })
+        });
+        assert!(interrupted.is_err());
+    };
+    let left_beside = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+
+    // Deleted after the interruption and saved again.
+    save(&mut e, "Old");
+    quit_after(5);
+    std::fs::remove_file(&file).unwrap();
+    save(&mut e, "Fresh");
+    assert_eq!(loaded(&mut e, &path).as_deref(), Some("Fresh"), "the new preset stays");
+    assert_eq!(left_beside(&dir), 1, "the stale copy went with the save");
+
+    // Replaced by another file (as a save by rename does), then opened.
+    let fresh = std::fs::read(&file).unwrap();
+    quit_after(5);
+    let other = dir.join("other.json");
+    std::fs::write(&other, &fresh).unwrap();
+    std::fs::rename(&other, &file).unwrap();
+    assert_eq!(loaded(&mut e, &path).as_deref(), Some("Fresh"), "the file that replaced it stays");
+    assert_eq!(left_beside(&dir), 1);
+
+    // The save wrote everything and stopped only before removing its copy.
+    let mut done = linked_pair(&["volume"]);
+    let keys = dir.join("keys.json");
+    done.execute("track.group_attributes_save_preset", &json!({"path": keys.to_string_lossy(), "name": "Keys", "attributes": ["pan"]})).unwrap();
+    let keys_bytes = std::fs::read(&keys).unwrap();
+    std::fs::remove_file(&keys).unwrap();
+    let interrupted = std::panic::catch_unwind(|| {
+        crate::io::write_in_place(&file, &keys_bytes, |f, bytes| {
+            f.write_all(bytes)?;
+            panic!("the app quit before the copy was removed")
+        })
+    });
+    assert!(interrupted.is_err());
+    assert_eq!(loaded(&mut e, &path).as_deref(), Some("Keys"), "a whole new preset is kept, not rolled back");
+    assert_eq!(left_beside(&dir), 1);
+
+    // Opened through a link: the file the link names is put back.
+    let link = dir.join("link.json");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    quit_after(5);
+    assert_eq!(loaded(&mut e, &link.to_string_lossy()).as_deref(), Some("Keys"), "the old preset came back through the link");
+    assert_eq!(std::fs::read(&file).unwrap(), keys_bytes);
+    assert_eq!(left_beside(&dir), 2, "the preset and the link, no copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Group attribute presets: what is saved loads back the same, from a list or from a group, and a
+/// file this build can't use is refused with the reason.
+#[test]
+fn group_attribute_presets_round_trip_and_refuse_bad_files() {
+    let dir = std::env::temp_dir().join(format!("sc-attr-presets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume", "send_c_level"]);
+
+    let r = e
+        .execute("track.group_attributes_save_preset", &json!({"path": path("vox.json"), "name": "Vox", "attributes": ["pan", "insert_a_controls"]}))
+        .unwrap();
+    assert_eq!(r["attributes"], json!(["pan", "insert_a_controls"]));
+    let r = e.execute("track.group_attributes_load_preset", &json!({"path": path("vox.json")})).unwrap();
+    assert_eq!((r["name"].as_str(), &r["attributes"]), (Some("Vox"), &json!(["pan", "insert_a_controls"])));
+
+    // From a group, named after the file when no name is given.
+    let g = e.session().groups[0].id.0;
+    e.execute("track.group_attributes_save_preset", &json!({"path": path("pair.json"), "group": g})).unwrap();
+    let r = e.execute("track.group_attributes_load_preset", &json!({"path": path("pair.json")})).unwrap();
+    assert_eq!((r["name"].as_str(), &r["attributes"]), (Some("pair"), &json!(["volume", "send_c_level"])));
+
+    // Loading changes no group: applying is track.group_modify's job.
+    assert_eq!(e.session().groups[0].attributes, ["volume", "send_c_level"]);
+
+    let err = e.execute("track.group_attributes_save_preset", &json!({"path": path("bad.json"), "attributes": ["warp"]})).unwrap_err().to_string();
+    assert!(err.contains("warp"), "{err}");
+    assert!(!dir.join("bad.json").exists(), "a refused preset writes nothing");
+    std::fs::write(dir.join("future.json"), r#"{"format":"soundcraft-group-attributes","version":1,"name":"F","attributes":["volume","warp"]}"#)
+        .unwrap();
+    let err = e.execute("track.group_attributes_load_preset", &json!({"path": path("future.json")})).unwrap_err().to_string();
+    assert!(err.contains("warp"), "a name this build can't link is named: {err}");
+    std::fs::write(dir.join("other.json"), r#"{"format":"soundcraft-plugin-preset"}"#).unwrap();
+    assert!(e.execute("track.group_attributes_load_preset", &json!({"path": path("other.json")})).is_err());
+    for (version, why) in [("999", "newer"), ("0", "older than any"), ("null", "missing")] {
+        let text = format!(r#"{{"format":"soundcraft-group-attributes","version":{version},"name":"V","attributes":["volume"]}}"#);
+        std::fs::write(dir.join("versioned.json"), text).unwrap();
+        assert!(e.execute("track.group_attributes_load_preset", &json!({"path": path("versioned.json")})).is_err(), "a {why} version is refused");
+    }
+
+    // "Vox/Lead" and "Vox_Lead" share a file name: the second save keeps the first preset
+    // unless told to replace it. Saving a preset under its own name again updates it.
+    let save = |e: &mut Engine, name: &str, attributes: &[&str], replace: bool| {
+        e.execute(
+            "track.group_attributes_save_preset",
+            &json!({"path": path("Vox_Lead.json"), "name": name, "attributes": attributes, "replace": replace}),
+        )
+    };
+    let loaded = |e: &mut Engine| e.execute("track.group_attributes_load_preset", &json!({"path": path("Vox_Lead.json")})).unwrap();
+    save(&mut e, "Vox/Lead", &["volume"], false).unwrap();
+    let err = save(&mut e, "Vox_Lead", &["mute"], false).unwrap_err().to_string();
+    assert!(err.contains("Vox/Lead"), "the refusal names the preset it keeps: {err}");
+    assert_eq!(loaded(&mut e)["attributes"], json!(["volume"]));
+    save(&mut e, "Vox/Lead", &["pan"], false).unwrap();
+    assert_eq!(loaded(&mut e)["attributes"], json!(["pan"]), "the same name updates its preset");
+    save(&mut e, "Vox_Lead", &["mute"], true).unwrap();
+    assert_eq!((loaded(&mut e)["name"].as_str(), loaded(&mut e)["attributes"].clone()), (Some("Vox_Lead"), json!(["mute"])));
+
+    // A file the check can't read, or a preset of a version this build doesn't write, is kept too.
+    std::fs::write(dir.join("Vox_Lead.json"), [0xff, 0xfe, 0x00]).unwrap();
+    assert!(save(&mut e, "Vox_Lead", &["mute"], false).is_err(), "an unreadable file is not written over");
+    assert_eq!(std::fs::read(dir.join("Vox_Lead.json")).unwrap(), [0xff, 0xfe, 0x00]);
+    let newer = r#"{"format":"soundcraft-group-attributes","version":2,"name":"Vox_Lead","attributes":["volume"]}"#;
+    std::fs::write(dir.join("Vox_Lead.json"), newer).unwrap();
+    assert!(save(&mut e, "Vox_Lead", &["mute"], false).is_err(), "a newer version under the same name is kept");
+    assert_eq!(std::fs::read_to_string(dir.join("Vox_Lead.json")).unwrap(), newer);
+
+    // A group holding a name this build can't link (saved by a newer build) saves no preset it
+    // couldn't load again.
+    e.session_mut().groups[0].attributes.push("future_control".into());
+    let err = e.execute("track.group_attributes_save_preset", &json!({"path": path("future_group.json"), "group": g})).unwrap_err().to_string();
+    assert!(err.contains("future_control"), "{err}");
+    assert!(!dir.join("future_group.json").exists(), "a refused preset writes nothing");
+
+    // A file the write root holds but the read root doesn't is still a file: the check can't
+    // read it, so it is kept, not taken for a free name.
+    let elsewhere = dir.join("read-root");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(dir.join("hidden.json"), b"keep me").unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[&elsewhere], &[&dir]).unwrap();
+    let saved = crate::file_access::confine(roots.as_ref(), || {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path("hidden.json"), "name": "hidden", "attributes": ["volume"]}))
+    });
+    assert!(saved.is_err(), "a file outside the read root is not written over");
+    assert_eq!(std::fs::read(dir.join("hidden.json")).unwrap(), b"keep me");
+
+    // Files already at the names a save writes through first are someone else's: kept as they are.
+    save(&mut e, "Vox_Lead", &["mute"], true).unwrap();
+    let temps: Vec<_> = crate::io::temp_names(&dir.join("Vox_Lead.json")).collect();
+    std::fs::write(dir.join("Vox_Lead.json.tmp"), b"not ours").unwrap();
+    std::fs::write(&temps[0], b"not ours either").unwrap();
+    save(&mut e, "Vox_Lead", &["volume"], true).unwrap();
+    assert_eq!(loaded(&mut e)["attributes"], json!(["volume"]));
+    assert_eq!(std::fs::read(dir.join("Vox_Lead.json.tmp")).unwrap(), b"not ours");
+    assert_eq!(std::fs::read(&temps[0]).unwrap(), b"not ours either");
+
+    // A save that fails partway (here: every name it could write through is taken) keeps the
+    // preset it was replacing.
+    for t in &temps[1..] {
+        std::fs::create_dir_all(t).unwrap();
+    }
+    assert!(save(&mut e, "Vox_Lead", &["pan"], true).is_err(), "the new preset could not be written");
+    assert_eq!(loaded(&mut e)["attributes"], json!(["volume"]), "the old preset is whole");
+    assert_eq!(std::fs::read(&temps[0]).unwrap(), b"not ours either");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Replacing a preset keeps the old file's permissions: a private preset stays private, and one
+/// shared with its group stays shared, rather than taking the default mode. Unix only; the
+/// Windows test below checks the swap that keeps a preset's access list there.
+#[cfg(unix)]
+#[test]
+fn replacing_a_preset_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    let save = |e: &mut Engine, attributes: &[&str]| {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": "vox", "attributes": attributes, "replace": true}))
+    };
+    let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    save(&mut e, &["volume"]).unwrap();
+    assert_eq!(mode(), 0o600, "a new preset is created private");
+    for (kept, attributes) in [(0o600, ["pan"]), (0o640, ["mute"])] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(kept)).unwrap();
+        save(&mut e, &attributes).unwrap();
+        let loaded = e.execute("track.group_attributes_load_preset", &json!({"path": path})).unwrap();
+        assert_eq!(loaded["attributes"], json!(attributes), "the new preset replaced the old one");
+        assert_eq!(mode(), kept, "the replaced preset kept its permissions");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Windows, replacing a preset swaps the files rather than renaming over the old one, so the
+/// preset keeps what it held beyond its bytes: its access list, and attributes such as hidden.
+/// The hidden flag stands in for the access list here, as it is easy to set and read back.
+#[cfg(windows)]
+#[test]
+fn replacing_a_preset_keeps_its_attributes() {
+    use std::os::windows::fs::MetadataExt as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-attrs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    let save = |e: &mut Engine, attributes: &[&str]| {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": "vox", "attributes": attributes, "replace": true}))
+    };
+    save(&mut e, &["volume"]).unwrap();
+    let hidden = winsafe::co::FILE_ATTRIBUTE::HIDDEN;
+    winsafe::SetFileAttributes(&path, winsafe::GetFileAttributes(&path).unwrap() | hidden).unwrap();
+    save(&mut e, &["pan"]).unwrap();
+    let loaded = e.execute("track.group_attributes_load_preset", &json!({"path": path})).unwrap();
+    assert_eq!(loaded["attributes"], json!(["pan"]), "the new preset replaced the old one");
+    let attributes = std::fs::metadata(&file).unwrap().file_attributes();
+    assert_ne!(attributes & u32::from(hidden), 0, "the replaced preset kept its attributes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `mix.pan` reports where each target ended. A target in the same group as an earlier one keeps
+/// its offset, so it doesn't end at the value asked for.
+#[test]
+fn pan_reports_each_targets_final_position() {
+    let mut e = linked_pair(&["pan"]);
+    let (a, b) = (e.session().track_by_name("A").unwrap().id.0, e.session().track_by_name("B").unwrap().id.0);
+    e.session_mut().track_mut(TrackId(b)).unwrap().mixer.pan[0] = -0.5;
+    let r = e.execute("mix.pan", &json!({"tracks": ["A", "B"], "pan": 0.5})).unwrap();
+    let held = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().mixer.pan[0];
+    assert_eq!(r["pans"], json!([{"track": a, "pan": held(&e, "A")}, {"track": b, "pan": held(&e, "B")}]));
+    assert!(held(&e, "B") < 0.5, "B kept its offset below A");
+}
+
 /// Vox has a compressor on A (state "SA", threshold automated); Gtr has another compressor
 /// on B with its own settings, state "SB" and automation on two parameters.
 fn two_compressors() -> (Engine, Insert, Insert) {
