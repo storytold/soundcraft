@@ -415,25 +415,20 @@ fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_a
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 #[test]
 fn file_new_says_why_the_templates_folder_cannot_be_read_instead_of_calling_it_empty() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("sc-ui-template-denied-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-    // The owner of a folder, root above all, may still read it: nothing to show then.
-    if std::fs::read_dir(&dir).is_err() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        app.dialogs.template_dir = Some(dir.clone());
-        menus::invoke_menu(&mut app, "session.new", "File > New...");
-        let h = harness(app);
-        assert!(h.query_by_label_contains("are listed here").is_none(), "not the empty-library hint");
-        assert!(h.query_by_label_contains(&dir.to_string_lossy()).is_some(), "the failure is shown");
-    }
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    // A file where the folder should be cannot be listed on any platform, whoever runs the test.
+    let not_a_folder = std::env::temp_dir().join(format!("sc-ui-templates-file-{}", std::process::id()));
+    std::fs::write(&not_a_folder, b"not a folder").unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.template_dir = Some(not_a_folder.clone());
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let h = harness(app);
+    let no_hint = h.query_by_label_contains("are listed here").is_none();
+    let shown = h.query_by_label_contains(&not_a_folder.to_string_lossy()).is_some();
+    let _ = std::fs::remove_file(&not_a_folder);
+    assert!(no_hint, "not the empty-library hint");
+    assert!(shown, "the failure is shown");
 }
 
 #[test]

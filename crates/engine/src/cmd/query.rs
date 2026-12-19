@@ -118,6 +118,8 @@ mod tests {
 
         let gone = e.execute("session.templates", &json!({"folder": dir.join("missing").to_string_lossy()})).unwrap();
         assert!(gone["templates"].as_array().unwrap().is_empty(), "no folder, no templates");
+        let file = e.execute("session.templates", &json!({"folder": dir.join("notes.txt").to_string_lossy()}));
+        assert!(file.is_err(), "a file in place of the folder is an error, not an empty list: {file:?}");
     }
 
     #[cfg(unix)]
