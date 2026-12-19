@@ -42,6 +42,13 @@ pub struct FocusRequests {
     /// The slot widget focus goes back to, when that slot is next drawn: the one a window just
     /// closed was opened from. The slot asks for focus itself, in whichever window it is drawn.
     pub back: Option<egui::Id>,
+    /// The slot `back` belongs to. Another copy of it drawn (an instrument insert also shows in
+    /// its Inserts row) takes the focus instead when a whole pass draws no `back`, so the request
+    /// can't wait for a hidden row and fire when it shows again.
+    pub back_slot: Option<Slot>,
+    /// The copy of `back_slot` seen while waiting, in each viewport that drew one: the viewport,
+    /// the widget and the pass it was drawn in. Each viewport counts its own passes.
+    pub back_stand_in: Vec<(egui::ViewportId, egui::Id, u64)>,
     /// The slot widget each open window was opened from, for `back`.
     pub openers: Vec<(Slot, egui::Id)>,
     /// The slot whose menu was open last, so a window opened from that menu returns focus there.
@@ -51,6 +58,15 @@ pub struct FocusRequests {
     pub announce: Option<(Slot, String)>,
     /// The window keyboard focus was in when the windows were last drawn.
     pub holder: Option<Slot>,
+}
+
+impl FocusRequests {
+    /// Send focus back to `at`'s widget `.1` when it is next drawn, or nowhere.
+    fn set_back(&mut self, at: Option<(Slot, egui::Id)>) {
+        self.back = at.map(|(_, id)| id);
+        self.back_slot = at.map(|(slot, _)| slot);
+        self.back_stand_in.clear();
+    }
 }
 
 /// The egui id of a slot's plugin window. It stays with the slot, whatever the window's role.
@@ -78,7 +94,7 @@ impl SoundApp {
         let reusable = self.reusable_plugin_window();
         let focus = &mut self.ui.plugin_window_focus;
         focus.into = Some(at);
-        focus.back = None;
+        focus.set_back(None);
         // An announcement spoke of the roles before this change.
         focus.announce = None;
         if let Some((slot, id)) = focus.menu_slot.take()
@@ -134,7 +150,9 @@ impl SoundApp {
         if open {
             let focus = &mut self.ui.plugin_window_focus;
             focus.announce = None;
-            focus.back = focus.openers.iter().find(|(s, _)| *s == at).map(|(_, id)| *id).or(focus.back);
+            if let Some(&(slot, id)) = focus.openers.iter().find(|(s, _)| *s == at) {
+                focus.set_back(Some((slot, id)));
+            }
             if focus.into == Some(at) {
                 focus.into = None;
             }
@@ -149,7 +167,9 @@ impl SoundApp {
         let windows = std::mem::take(&mut self.ui.plugin_windows);
         let focus = &mut self.ui.plugin_window_focus;
         let had_focus = focus.into.or(focus.holder).or(self.ui.reusable_plugin_window);
-        focus.back = had_focus.and_then(|w| focus.openers.iter().find(|(s, _)| *s == w)).map(|(_, id)| *id).or(focus.back);
+        if let Some(&(slot, id)) = had_focus.and_then(|w| focus.openers.iter().find(|(s, _)| *s == w)) {
+            focus.set_back(Some((slot, id)));
+        }
         focus.into = None;
         focus.replaced = None;
         focus.announce = None;
@@ -227,10 +247,36 @@ pub(crate) fn slot_click(app: &mut SoundApp, at: Slot, keep: bool, opener: egui:
     }
 }
 
-/// Every frame a used slot is drawn: takes focus back when its window just closed.
-pub(crate) fn slot_drawn(app: &mut SoundApp, resp: &egui::Response) {
-    if app.ui.plugin_window_focus.back == Some(resp.id) {
-        app.ui.plugin_window_focus.back = None;
+/// Every frame a used slot `at` is drawn: takes focus back when its window just closed. When the
+/// widget the window was opened from isn't drawn for a whole pass (its row was hidden), the first
+/// other copy of `at` drawn in that pass takes it in the next.
+pub(crate) fn slot_drawn(app: &mut SoundApp, at: Slot, resp: &egui::Response) {
+    let focus = &mut app.ui.plugin_window_focus;
+    if focus.back.is_none() {
+        return;
+    }
+    let take = if focus.back == Some(resp.id) {
+        true
+    } else if focus.back_slot == Some(at) {
+        let (viewport, pass) = (resp.ctx.viewport_id(), resp.ctx.cumulative_pass_nr());
+        match focus.back_stand_in.iter_mut().find(|(v, ..)| *v == viewport) {
+            Some(&mut (_, id, p)) if p < pass && id == resp.id => true,
+            // Another copy already stands in for this pass.
+            Some(&mut (_, _, p)) if p == pass => false,
+            Some(seen) => {
+                *seen = (viewport, resp.id, pass);
+                false
+            }
+            None => {
+                focus.back_stand_in.push((viewport, resp.id, pass));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if take {
+        focus.set_back(None);
         resp.request_focus();
     }
 }

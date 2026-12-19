@@ -3,7 +3,7 @@
 //! `plugins.json` in the settings folder, never in the session.
 use serde::{Deserialize, Serialize};
 use soundcraft_dsp::Category;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The file the marks are kept in, inside the settings folder.
@@ -103,12 +103,14 @@ pub struct PluginEntry {
 /// come from the hosts' last scan; with `scan` a host that hasn't scanned yet scans (the first scan loads every
 /// plugin binary, so it can take a while), and one that has keeps its list.
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
-    entries_with(scan, |_| true)
+    entries_with(scan, true, |_| true)
 }
 
-/// [`entries`], scanning only the formats `on` lets scan (a format switched off is never scanned; what an earlier
-/// scan found is still listed, for the caller to leave out).
-pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
+/// [`entries`], scanning only the formats `on` lets scan (a CLAP or VST3 format switched off is never scanned, and
+/// what an earlier scan found is still listed, for the caller to leave out). Audio Units are listed while `on` lets
+/// them, or with `every` (a list of switched-off formats too) even when it doesn't: listing them reads the system's
+/// list and loads no plugin.
+pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
     let scan_clap = scan && on(Format::Clap);
     let scan_vst3 = scan && on(Format::Vst3);
     let kind = |instrument: bool| if instrument { Kind::Instrument } else { Kind::Effect };
@@ -150,8 +152,10 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
         version: d.version,
         path: Some(d.path.display().to_string()),
     }));
-    // Listing Audio Units only reads the system's component list; no plugin code is loaded.
-    out.extend(soundcraft_au_host::scan().into_iter().map(|d| PluginEntry {
+    // Listing Audio Units only reads the system's component list; no plugin code is loaded. Not read while the format
+    // is switched off, unless the caller lists switched-off formats too.
+    let au = if every || on(Format::Au) { soundcraft_au_host::scan() } else { Vec::new() };
+    out.extend(au.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
         vendor: d.vendor,
@@ -282,13 +286,26 @@ fn advance_revisions(marks: &mut SavedMarks, changed_keys: &[String]) {
     }
     marks.revision_seq += 1;
     let sequence = marks.revision_seq;
-    if marks.mark_revisions.len().saturating_add(changed_keys.len()) > MAX_MARK_REVISIONS {
+    // Updating a tracked key stamps its new revision without using another ledger entry.
+    let new_keys = changed_keys.iter().filter(|key| !marks.mark_revisions.contains_key(*key)).count();
+    if marks.mark_revisions.len().saturating_add(new_keys) > MAX_MARK_REVISIONS {
         marks.revision_floor = sequence;
         marks.mark_revisions.clear();
     }
     if changed_keys.len() <= MAX_MARK_REVISIONS {
         for key in changed_keys {
             marks.mark_revisions.insert(key.clone(), sequence);
+        }
+    }
+}
+
+fn rotate_lineage(marks: &mut SavedMarks, changed_keys: &[String]) {
+    marks.lineage = Some(PluginMarks::next_lineage());
+    marks.revision_floor = marks.revision_seq;
+    marks.mark_revisions.clear();
+    if changed_keys.len() <= MAX_MARK_REVISIONS {
+        for key in changed_keys {
+            marks.mark_revisions.insert(key.clone(), marks.revision_seq);
         }
     }
 }
@@ -324,9 +341,15 @@ pub struct PluginMarks {
     content: Option<u64>,
     /// Could the last call read the settings folder? Its marks show only when it could.
     readable: bool,
+    /// This run moved an unusable file aside: until a file is there again, its absence is that move, not a reset, and
+    /// the settings last read stay in force.
+    moved_aside: bool,
     /// True only after observing that plugins.json is absent, distinct from unreadable/legacy data.
     known_missing: bool,
     save_observed: bool,
+    /// Changes when damage or the end of a known absence invalidates a retry baseline,
+    /// including pending marks temporarily removed to decide a newer write to the same key.
+    retry_generation: u64,
     /// A versioned readable snapshot was available before waiting for the save lock.
     lock_snapshot: bool,
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
@@ -358,7 +381,7 @@ struct PendingMark {
     lineage: Option<String>,
     revision_floor: u64,
     key_revision: Option<u64>,
-    missing_baseline: bool,
+    missing_generation: Option<u64>,
 }
 
 impl PluginMarks {
@@ -366,8 +389,8 @@ impl PluginMarks {
         if !pending.retryable || pending.revision_floor != marks.revision_floor {
             return false;
         }
-        if pending.missing_baseline {
-            return self.known_missing && marks.lineage.is_none();
+        if let Some(generation) = pending.missing_generation {
+            return self.known_missing && generation == self.retry_generation && marks.lineage.is_none();
         }
         if self.known_missing || pending.lineage.is_none() || pending.lineage != marks.lineage {
             return false;
@@ -405,7 +428,7 @@ impl PluginMarks {
             lineage: self.disk.lineage.clone(),
             revision_floor: self.disk.revision_floor,
             key_revision: self.disk.mark_revisions.get(&key).copied(),
-            missing_baseline: self.known_missing,
+            missing_generation: self.known_missing.then_some(self.retry_generation),
         }
     }
 
@@ -423,43 +446,73 @@ impl PluginMarks {
     /// since they were last read (always, with `force`). A missing file has no marks. A file that
     /// can't be used (too large, not JSON) is moved aside as `plugins.json.unreadable` (or the next
     /// free name), unread when too large, so the next save doesn't lose what the user had; the
-    /// reason comes back to tell them.
-    pub fn refresh(&mut self, force: bool) -> Option<String> {
+    /// reason comes back to tell them. While another save holds the lock it is left in place, for a later read. A
+    /// file that can't be read keeps the settings last read in force ([`Self::in_force`]), and so does its absence
+    /// after this run moved it aside, until a file is there again.
+    ///
+    /// Also returns whether this call could read the folder. A call the automation roots keep out
+    /// of it reads nothing and changes nothing here: the marks last read stay in force for
+    /// everyone else (the open window), and only that call is told it could not read them.
+    pub fn refresh(&mut self, force: bool) -> (Option<String>, bool) {
         // Counted when what this engine shows changed, whatever the cause: another window's save, a file that went
         // away, or a file the caller can (or no longer can) read.
         let before = self.current();
-        let note = self.read(force, false);
+        let read = self.read(force, false);
         if self.current() != before {
             self.changes += 1;
         }
-        note
+        read
+    }
+
+    fn end_known_absence(&mut self) {
+        if std::mem::take(&mut self.known_missing) {
+            self.retry_generation = self.retry_generation.wrapping_add(1);
+        }
     }
 
     /// `held` says the caller holds the save lock.
-    fn read(&mut self, force: bool, held: bool) -> Option<String> {
-        self.readable = false;
-        self.known_missing = false;
-        let dir = self.dir.clone()?;
+    fn read(&mut self, force: bool, held: bool) -> (Option<String>, bool) {
+        let (note, readable) = self.read_inner(force, held);
+        (note, readable && self.readable)
+    }
+
+    fn read_inner(&mut self, force: bool, held: bool) -> (Option<String>, bool) {
+        let Some(dir) = self.dir.clone() else {
+            self.readable = false;
+            return (None, false);
+        };
         let path = dir.join(PREFS_FILE);
         let stamp = match crate::io::file_stamp(&path) {
             Ok(s) => s,
-            // Outside the automation roots (or not a plain file): not read, nothing shown.
-            Err(_) if crate::file_access::check_read(&path).is_err() => return None,
-            Err(e) => return Some(format!("plugin favorites not read: {e}")),
+            // Outside the automation roots: not read, nothing shown. Any other path that can't be checked (one that
+            // isn't a plain file) is reported.
+            Err(_) if crate::file_access::check_read(&path).is_err() => return (None, false),
+            Err(e) => {
+                self.readable = false;
+                self.end_known_absence();
+                return (Some(format!("plugin favorites not read: {e}")), false);
+            }
         };
         let Some((len, _)) = stamp else {
-            (self.disk, self.content, self.readable, self.known_missing) = (SavedMarks::default(), None, true, true);
+            // Gone because this run moved it aside: the settings last read stay (the next save writes them back).
+            // Otherwise the file was taken away, and with it its settings.
+            self.known_missing = !self.moved_aside;
+            if !self.moved_aside {
+                self.disk = SavedMarks::default();
+            }
+            (self.content, self.readable) = (None, true);
             if held {
                 self.save_observed = true;
             }
-            return None;
+            return (None, true);
         };
+        self.end_known_absence();
         // The size skips a file already known to be too large; the bounded read catches one that grew.
         let bytes = if len > MAX_PREFS_BYTES { Err(too_large()) } else { read_capped(&path) };
         let content = bytes.as_ref().ok().map(|b| hash(b));
         if !force && content.is_some() && self.content == content {
             self.readable = true;
-            return None;
+            return (None, true);
         }
         // Whether the file itself is the problem (too large, not the marks' JSON), as against a read that failed now
         // (a permission or sharing error): that one keeps the marks last read, as a file that can't be opened does.
@@ -472,18 +525,35 @@ impl PluginMarks {
         };
         match parsed {
             Ok(marks) => {
-                (self.disk, self.content, self.readable, self.known_missing) = (marks, content, true, false);
+                (self.disk, self.content, self.readable, self.moved_aside) = (marks, content, true, false);
                 if held {
                     self.save_observed = true;
                 }
-                None
+                (None, true)
             }
+            // A read that failed now (a permission or sharing error): the file stays where it is, and the settings last
+            // read stay in force.
             Err((e, false)) => {
-                self.content = None;
-                Some(format!("plugin favorites not read: {}: {e}", path.display()))
+                (self.content, self.readable) = (None, false);
+                (Some(format!("plugin favorites not read: {}: {e}", path.display())), false)
             }
+            // The file itself is unusable. The settings last read stay in force (the formats switched off, the folders
+            // added): a file that can't be used now is no reason to scan what the user switched off. Nothing of it is
+            // shown.
             Err((e, true)) => {
-                (self.disk, self.content) = (SavedMarks::default(), None);
+                (self.content, self.readable) = (None, false);
+                self.save_observed = false;
+                self.lock_snapshot = false;
+                self.retry_generation = self.retry_generation.wrapping_add(1);
+                // The observed file may contain a newer generation than the cached snapshot. Its
+                // cached lineage cannot authorize replay after this damaged generation, even when
+                // quarantine itself is temporarily unavailable.
+                let pending = std::mem::take(&mut self.unsaved);
+                for change in pending {
+                    if !self.run_only.iter().any(|shown| shown.mark == change.mark && shown.id == change.id) {
+                        self.run_only.push(PendingMark { retryable: false, ..change });
+                    }
+                }
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 // Never waiting for it: while another save holds the lock the file is left, and read again next time.
@@ -491,20 +561,28 @@ impl PluginMarks {
                 let aside = if held || lock.is_some() { free_aside_name(&dir) } else { None };
                 let kept = match aside {
                     Some(aside) if unusable(&path) => match crate::io::rename_path(&path, &aside) {
-                        Ok(()) => format!("; kept as {}", aside.display()),
+                        Ok(()) => {
+                            self.moved_aside = true;
+                            format!("; kept as {}", aside.display())
+                        }
                         Err(_) => String::new(),
                     },
                     _ => String::new(),
                 };
                 drop(lock);
-                Some(format!("plugin favorites not read: {}: {e}{kept}", path.display()))
+                (Some(format!("plugin favorites not read: {}: {e}{kept}", path.display())), false)
             }
         }
     }
 
     /// The marks in force: the file's when it could be read, then this run's unsaved changes.
     pub fn current(&self) -> SavedMarks {
-        let mut marks = if self.readable { self.disk.clone() } else { SavedMarks::default() };
+        self.current_as(true)
+    }
+
+    /// The marks in force for a call that could (`readable`) or could not read the folder.
+    pub fn current_as(&self, readable: bool) -> SavedMarks {
+        let mut marks = if readable && self.readable { self.disk.clone() } else { SavedMarks::default() };
         for change in &self.unsaved {
             marks.apply(&(change.mark, change.id.clone(), change.value));
         }
@@ -574,7 +652,13 @@ impl PluginMarks {
 
     /// Are the marks in force all in the file?
     pub fn saved(&self) -> bool {
+        self.saved_as(true)
+    }
+
+    /// [`Self::saved`], for a call that could (`readable`) or could not read the folder.
+    pub fn saved_as(&self, readable: bool) -> bool {
         self.dir.is_some()
+            && readable
             && self.readable
             && self.unsaved.is_empty()
             && self.run_only.is_empty()
@@ -584,7 +668,8 @@ impl PluginMarks {
 
     /// Puts a plugin first in the recent list and saves it, holding the lock file but never waiting for it (an
     /// insert doesn't wait on another window's save); when the file can't be written now the insert still holds for
-    /// this run, is saved with the next one, and the reason comes back.
+    /// this run, is saved with the next save, and the reason comes back. An insert by a call that may not write the
+    /// file is listed for the run but never saved on its behalf.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
         self.changes += 1;
         // A call that may not write the file: its insert is never saved later on its behalf.
@@ -598,10 +683,11 @@ impl PluginMarks {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let temp = Self::temp_path(&dir);
             let _lock = SaveLock::try_take(&dir)?;
-            if let Some(note) = self.read(true, true) {
+            let (note, readable) = self.read(true, true);
+            if let Some(note) = note {
                 return Err(note);
             }
-            if !self.readable {
+            if !readable {
                 return Err(format!("{} is outside the folders this session may use", dir.display()));
             }
             let mut next = self.disk.clone();
@@ -628,13 +714,14 @@ impl PluginMarks {
     }
 
     /// Sets one mark (`None` toggles it), then, holding the lock file, writes the file as it is
-    /// now plus this change, beside its final name and moved over it. A toggle is decided from
-    /// the file as read under the lock, so two toggles at once cancel out. Without `may_mark` the
+    /// now plus this change, beside its final name and moved over it. A toggle of a mark this run
+    /// couldn't save flips that mark; any other toggle is decided from the file as read under the
+    /// lock, so two toggles at once cancel out. Without `may_mark` the
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
-        let pending: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
-        let run_only: Vec<_> = self.run_only.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
+        let mut pending: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
+        let mut run_only: Vec<_> = self.run_only.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
         // Resolve only an in-run override here. Without one, leave the toggle undecided until
         // `write_through` has reread the file while holding SaveLock.
         let in_run = run_only.last().or_else(|| pending.last()).map(|p| !p.value);
@@ -643,7 +730,17 @@ impl PluginMarks {
         self.run_only.retain(|p| !(p.mark == mark && p.id == id));
         let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
         let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
-        let (value, saved) = match self.write_through(mark, id, value, may_mark, temp.as_deref()) {
+        let retry_generation = self.retry_generation;
+        let result = self.write_through(mark, id, value, may_mark, temp.as_deref());
+        if retry_generation != self.retry_generation {
+            // The locked read invalidated this intent along with the pending marks still in the store.
+            // A refused toggle can restore its previous display value, but never its retry authority.
+            if run_only.is_empty() {
+                run_only.extend(pending.drain(..).map(|change| PendingMark { retryable: false, ..change }));
+            }
+            pending.clear();
+        }
+        let (value, saved) = match result {
             Ok(v) => (v, Ok(())),
             Err(Refusal::Refused) => {
                 self.unsaved.extend(pending);
@@ -651,8 +748,9 @@ impl PluginMarks {
                 return SetOutcome::Refused;
             }
             Err(Refusal::NotSaved(why)) => {
-                // Decided from the marks in force this run: the file's, if read, and this run's.
-                let now = self.current().has(mark, id);
+                // Decided from the marks in force for this call: the file's, if it may read them, and this run's.
+                let readable = self.dir.as_ref().is_some_and(|d| crate::file_access::check_read(d.join(PREFS_FILE)).is_ok());
+                let now = self.current_as(readable).has(mark, id);
                 let value = value.unwrap_or(!now);
                 if value && !may_mark {
                     self.unsaved.extend(pending);
@@ -699,10 +797,11 @@ impl PluginMarks {
             }
             Err(why) => return Err(Refusal::NotSaved(why)),
         };
-        if let Some(note) = self.read(true, true) {
+        let (note, readable) = self.read(true, true);
+        if let Some(note) = note {
             return Err(Refusal::NotSaved(note));
         }
-        if !self.readable {
+        if !readable {
             return Err(Refusal::NotSaved(format!("{} is outside the folders this session may use", dir.display())));
         }
         let value = value.unwrap_or(!self.disk.has(mark, id));
@@ -745,6 +844,7 @@ impl PluginMarks {
         let previous: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && ids.contains(p.id.as_str())).cloned().collect();
         self.unsaved.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
         self.run_only.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
+        let retry_generation = self.retry_generation;
         let saved = (|| -> Result<(), Refusal> {
             self.save_observed = false;
             self.lock_snapshot = self.readable && self.disk.lineage.is_some();
@@ -756,10 +856,12 @@ impl PluginMarks {
                 }
                 Err(why) => return Err(Refusal::NotSaved(why)),
             };
-            if let Some(note) = self.read(true, true) {
+            // A write-only call cannot replace newer settings from an earlier cached read.
+            let (note, readable) = self.read(true, true);
+            if let Some(note) = note {
                 return Err(Refusal::NotSaved(note));
             }
-            if !self.readable {
+            if !readable {
                 return Err(Refusal::NotSaved(format!("{} is outside the folders this session may use", dir.display())));
             }
             let mut next = self.disk.clone();
@@ -779,7 +881,9 @@ impl PluginMarks {
                 if pending.retryable {
                     self.unsaved.push(pending);
                 } else {
-                    self.unsaved.extend(previous.iter().filter(|p| p.id == *id).cloned());
+                    if retry_generation == self.retry_generation {
+                        self.unsaved.extend(previous.iter().filter(|p| p.id == *id).cloned());
+                    }
                     self.run_only.push(pending);
                 }
             }
@@ -810,6 +914,9 @@ impl PluginMarks {
         changed_keys.sort();
         changed_keys.dedup();
         advance_revisions(&mut with_pending, &changed_keys);
+        if self.moved_aside {
+            rotate_lineage(&mut with_pending, &changed_keys);
+        }
         let serialize = |candidate: &SavedMarks| -> Result<String, Refusal> {
             let text = serde_json::to_string(candidate).map_err(|e| Refusal::NotSaved(e.to_string()))?;
             if text.len() as u64 > MAX_PREFS_BYTES {
@@ -830,6 +937,9 @@ impl PluginMarks {
                     return Err(Refusal::TooLarge(format!(
                         "plugin favorites would be larger than {MAX_PREFS_BYTES} bytes while preserving pending marks"
                     )));
+                }
+                if self.moved_aside {
+                    rotate_lineage(&mut current_only, &current_keys);
                 }
                 let text = match serialize(&current_only) {
                     Ok(text) => text,
@@ -871,10 +981,12 @@ impl PluginMarks {
             Err(other) => return Err(other),
         };
         let path = dir.join(PREFS_FILE);
+        // A name of this save's own: two saves never write the same part file.
         crate::io::replace_file(tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
-        self.disk = next;
+        sweep_part_files(dir);
+        (self.disk, self.moved_aside) = (next, false);
         self.content = Some(hash(text.as_bytes()));
-        self.known_missing = false;
+        self.end_known_absence();
         let mut retained = Vec::new();
         for pending in std::mem::take(&mut self.unsaved) {
             let written = included_pending && included.iter().any(|item| item.mark == pending.mark && item.id == pending.id);
@@ -946,7 +1058,7 @@ mod retry_order_tests {
 
     fn save(mark_store: &mut PluginMarks, dir: &Path, changes: &[(Mark, &str, bool)]) {
         let _lock = SaveLock::take(dir).unwrap();
-        assert!(mark_store.read(true, true).is_none());
+        assert_eq!(mark_store.read(true, true), (None, true));
         let mut next = mark_store.disk.clone();
         let changed: Vec<_> = changes
             .iter()
@@ -959,24 +1071,28 @@ mod retry_order_tests {
         assert!(mark_store.write(dir, &temp, next, &changed).is_ok(), "fixture write should succeed");
     }
 
-    fn defer_favorite(mark_store: &mut PluginMarks, dir: &Path) {
+    fn defer_mark(mark_store: &mut PluginMarks, dir: &Path, mark: Mark, id: &str, value: bool, blocked_temp_name: &str) {
         let _lock = SaveLock::take(dir).unwrap();
-        assert!(mark_store.read(true, true).is_none());
+        assert_eq!(mark_store.read(true, true), (None, true));
         assert!(!mark_store.known_missing && mark_store.disk.lineage.is_some(), "fixture must have a positively observed versioned baseline");
         let mut next = mark_store.disk.clone();
-        next.apply(&(Mark::Favorite, "compressor".into(), true));
-        let blocked_temp = dir.join("plugins.json.test-blocked-temp");
+        next.apply(&(mark, id.to_string(), value));
+        let blocked_temp = dir.join(blocked_temp_name);
         std::fs::create_dir(&blocked_temp).unwrap();
-        assert!(mark_store.write(dir, &blocked_temp, next, &[(Mark::Favorite, "compressor".into())]).is_err());
+        assert!(mark_store.write(dir, &blocked_temp, next, &[(mark, id.to_string())]).is_err());
         std::fs::remove_dir(&blocked_temp).unwrap();
-        let pending = mark_store.pending(Mark::Favorite, "compressor", true, true);
+        let pending = mark_store.pending(mark, id, value, true);
         assert!(pending.retryable);
         mark_store.unsaved.push(pending);
     }
 
+    fn defer_favorite(mark_store: &mut PluginMarks, dir: &Path) {
+        defer_mark(mark_store, dir, Mark::Favorite, "compressor", true, "plugins.json.test-blocked-temp");
+    }
+
     fn defer_favorite_on_missing_file(mark_store: &mut PluginMarks, dir: &Path) {
         let _lock = SaveLock::take(dir).unwrap();
-        assert!(mark_store.read(true, true).is_none());
+        assert_eq!(mark_store.read(true, true), (None, true));
         assert!(mark_store.known_missing && mark_store.disk.lineage.is_none());
         let mut next = mark_store.disk.clone();
         next.apply(&(Mark::Favorite, "compressor".into(), true));
@@ -985,7 +1101,7 @@ mod retry_order_tests {
         assert!(mark_store.write(dir, &blocked_temp, next, &[(Mark::Favorite, "compressor".into())]).is_err());
         std::fs::remove_dir(&blocked_temp).unwrap();
         let pending = mark_store.pending(Mark::Favorite, "compressor", true, true);
-        assert!(pending.retryable && pending.missing_baseline);
+        assert!(pending.retryable && pending.missing_generation == Some(mark_store.retry_generation));
         mark_store.unsaved.push(pending);
     }
 
@@ -994,8 +1110,8 @@ mod retry_order_tests {
         let dir = settings_dir("stale-same-key");
         std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
         let (mut retrying, mut other) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
-        assert!(retrying.read(true, false).is_none());
-        assert!(other.read(true, false).is_none());
+        assert_eq!(retrying.read(true, false), (None, true));
+        assert_eq!(other.read(true, false), (None, true));
         defer_favorite(&mut retrying, &dir);
 
         // The second engine explicitly writes false, the value already on disk. Comparing
@@ -1003,7 +1119,7 @@ mod retry_order_tests {
         save(&mut other, &dir, &[(Mark::Favorite, "compressor", false)]);
         save(&mut retrying, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(!fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
         assert!(retrying.current().is_favorite("compressor"), "the stale value remains a run-only view for its origin");
@@ -1015,12 +1131,12 @@ mod retry_order_tests {
         let dir = settings_dir("serialized-toggles");
         std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
         let (mut first, mut second) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
-        assert!(first.read(true, false).is_none());
-        assert!(second.read(true, false).is_none());
+        assert_eq!(first.read(true, false), (None, true));
+        assert_eq!(second.read(true, false), (None, true));
         assert!(matches!(first.set(Mark::Favorite, "compressor", None, true), SetOutcome::Done { value: true, saved: Ok(()) }));
         assert!(matches!(second.set(Mark::Favorite, "compressor", None, true), SetOutcome::Done { value: false, saved: Ok(()) }));
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(!fresh.current().is_favorite("compressor"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1030,14 +1146,14 @@ mod retry_order_tests {
         let dir = settings_dir("unrelated-write");
         std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
         let (mut retrying, mut other) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
-        assert!(retrying.read(true, false).is_none());
-        assert!(other.read(true, false).is_none());
+        assert_eq!(retrying.read(true, false), (None, true));
+        assert_eq!(other.read(true, false), (None, true));
         defer_favorite(&mut retrying, &dir);
 
         save(&mut other, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         save(&mut retrying, &dir, &[(Mark::Seen, "vendor:plugin", true)]);
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
         assert!(fresh.current().is_seen("vendor:plugin"));
@@ -1049,7 +1165,7 @@ mod retry_order_tests {
         let dir = settings_dir("lock-timeout-retry");
         std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
         let mut retrying = PluginMarks::new(&dir);
-        assert!(retrying.read(true, false).is_none());
+        assert_eq!(retrying.read(true, false), (None, true));
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let lock_dir = dir.clone();
@@ -1068,11 +1184,11 @@ mod retry_order_tests {
         holder.join().unwrap();
 
         let mut other = PluginMarks::new(&dir);
-        assert!(other.read(true, false).is_none());
+        assert_eq!(other.read(true, false), (None, true));
         save(&mut other, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         assert!(matches!(retrying.set(Mark::Seen, "vendor:plugin", Some(true), true), SetOutcome::Done { saved: Ok(()), .. }));
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
         assert!(fresh.current().is_seen("vendor:plugin"));
@@ -1084,7 +1200,7 @@ mod retry_order_tests {
         let dir = settings_dir("legacy-reset");
         std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
         let mut retrying = PluginMarks::new(&dir);
-        assert!(retrying.read(true, false).is_none());
+        assert_eq!(retrying.read(true, false), (None, true));
         defer_favorite(&mut retrying, &dir);
 
         // An older writer drops fields it does not know, even when the visible mark stays false.
@@ -1096,17 +1212,91 @@ mod retry_order_tests {
         let mut legacy_reader = PluginMarks::new(&dir);
         {
             let _lock = SaveLock::take(&dir).unwrap();
-            assert!(legacy_reader.read(true, true).is_none());
+            assert_eq!(legacy_reader.read(true, true), (None, true));
             assert!(!legacy_reader.pending(Mark::Favorite, "compressor", true, true).retryable, "legacy baseline is unknown");
         }
         save(&mut retrying, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(!fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
         assert!(retrying.unsaved.is_empty(), "metadata loss invalidates stale retry authority");
         assert_ne!(retrying.disk.lineage.as_deref(), Some("test-lineage"), "the new writer creates a new lineage after legacy reset");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantined_generation_keeps_cached_settings_but_invalidates_retries() {
+        let dir = settings_dir("quarantine-invalidates-retry");
+        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
+        let mut writer = PluginMarks::new(&dir);
+        assert_eq!(writer.read(true, false), (None, true));
+        assert!(matches!(writer.set(Mark::Hidden, "room_reverb", Some(true), true), SetOutcome::Done { saved: Ok(()), .. }));
+
+        let (mut retrying, mut remote) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
+        assert_eq!(retrying.read(true, false), (None, true));
+        assert_eq!(remote.read(true, false), (None, true));
+        defer_favorite(&mut retrying, &dir);
+        defer_mark(&mut remote, &dir, Mark::Seen, "vendor:plugin", true, "plugins.json.test-blocked-remote-temp");
+        let old_lineage = retrying.disk.lineage.clone().unwrap();
+        std::fs::write(dir.join(PREFS_FILE), b"{damaged generation").unwrap();
+        let warning = retrying.refresh(true).0.expect("the damaged file is reported");
+        assert!(warning.contains("kept as"), "{warning}");
+        assert!(!dir.join(PREFS_FILE).exists(), "the unusable generation was quarantined");
+        assert!(retrying.in_force().is_hidden("room_reverb"), "cached settings remain in force");
+        assert!(retrying.unsaved.is_empty(), "cached lineage no longer authorizes stale retry");
+        assert!(retrying.run_only.iter().any(|p| p.mark == Mark::Favorite && p.id == "compressor" && p.value));
+
+        assert_eq!(retrying.refresh(true), (None, true), "absence after quarantine is not a missing-file reset");
+        assert!(retrying.current().is_hidden("room_reverb"), "quarantined settings return to the current view");
+        assert!(retrying.current().is_favorite("compressor"), "the old intent remains visible for this run");
+        assert!(matches!(retrying.set(Mark::Seen, "local:plugin", Some(true), true), SetOutcome::Done { saved: Ok(()), .. }));
+        assert!(!retrying.saved(), "the quarantined retry remains explicitly unsaved");
+        assert_ne!(retrying.disk.lineage.as_deref(), Some(old_lineage.as_str()), "recovery writes a new lineage");
+
+        assert!(matches!(remote.set(Mark::Favorite, "chorus", Some(true), true), SetOutcome::Done { saved: Ok(()), .. }));
+        assert!(remote.unsaved.is_empty(), "the remote engine rejects its stale old-lineage retry");
+        assert!(remote.run_only.iter().any(|p| p.mark == Mark::Seen && p.id == "vendor:plugin" && p.value));
+
+        let mut fresh = PluginMarks::new(&dir);
+        assert_eq!(fresh.read(true, false), (None, true));
+        assert!(fresh.current().is_hidden("room_reverb"), "cached user settings survive the quarantine write");
+        assert!(fresh.current().is_seen("local:plugin"), "the recovery writer's new authorized write survives");
+        assert!(fresh.current().is_favorite("chorus"), "the other engine's fresh authorized write survives");
+        assert!(!fresh.current().is_favorite("compressor"), "stale pending intent never reaches disk");
+        assert!(!fresh.current().is_seen("vendor:plugin"), "the remote stale retry never reaches disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_same_key_save_during_quarantine_cannot_restore_an_older_retry() {
+        for (name, batch) in [("quarantine-same-key-single", false), ("quarantine-same-key-batch", true)] {
+            let dir = settings_dir(name);
+            let path = dir.join(PREFS_FILE);
+            let mut baseline = versioned_settings();
+            baseline.apply(&(Mark::Hidden, "room_reverb".into(), true));
+            std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+            let mut retrying = PluginMarks::new(&dir);
+            defer_favorite(&mut retrying, &dir);
+            std::fs::write(&path, b"{interrupted settings write").unwrap();
+
+            if batch {
+                assert!(retrying.set_changes(Mark::Favorite, &[("compressor".into(), false)]).is_err());
+            } else {
+                assert!(matches!(retrying.set(Mark::Favorite, "compressor", Some(false), true), SetOutcome::Done { value: false, saved: Err(_) }));
+            }
+            assert!(!path.exists(), "the failed same-key write observed and quarantined the damaged file");
+            assert!(!retrying.current().is_favorite("compressor"), "the latest choice remains in effect during this run");
+
+            assert!(matches!(retrying.set(Mark::Seen, "local:plugin", Some(true), true), SetOutcome::Done { saved: Ok(()), .. }));
+            let mut fresh = PluginMarks::new(&dir);
+            assert_eq!(fresh.read(true, false), (None, true));
+            assert!(fresh.current().is_hidden("room_reverb"), "recovery keeps cached settings");
+            assert!(fresh.current().is_seen("local:plugin"), "the later save persists its own change");
+            assert!(!fresh.current().is_favorite("compressor"), "recovery must not persist the earlier failed favorite");
+            assert!(retrying.unsaved.is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -1116,9 +1306,34 @@ mod retry_order_tests {
         defer_favorite_on_missing_file(&mut marks, &dir);
         save(&mut marks, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observed_replacement_retires_a_pending_mark_from_an_earlier_missing_file() {
+        let dir = settings_dir("observed-replacement-after-missing");
+        let prefs = dir.join(PREFS_FILE);
+        let (mut waiting, mut other) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
+        defer_favorite_on_missing_file(&mut waiting, &dir);
+        assert!(!prefs.exists());
+        assert!(waiting.current().is_favorite("compressor"));
+
+        save(&mut other, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+        assert_eq!(waiting.refresh(true), (None, true));
+        assert!(waiting.current().is_hidden("room_reverb"), "the waiting engine observed the replacement file");
+        std::fs::remove_file(&prefs).unwrap();
+        assert_eq!(waiting.refresh(true), (None, true));
+        assert!(!waiting.current().is_hidden("room_reverb"), "removal starts a fresh baseline");
+        save(&mut waiting, &dir, &[(Mark::Hidden, "effect", true)]);
+
+        let mut fresh = PluginMarks::new(&dir);
+        assert_eq!(fresh.read(true, false), (None, true));
+        assert!(fresh.current().is_hidden("effect"));
+        assert!(!fresh.current().is_favorite("compressor"), "the old retry must not cross an observed replacement");
+        assert!(waiting.current().is_favorite("compressor"), "the deferred choice remains visible for this run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1139,11 +1354,41 @@ mod retry_order_tests {
         let mut store = PluginMarks::new(&dir);
         save(&mut store, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
         assert_eq!(fresh.disk.revision_floor, 2);
         assert_eq!(fresh.disk.mark_revisions.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updating_a_tracked_key_at_the_revision_cap_preserves_unrelated_retries() {
+        let dir = settings_dir("revision-cap-existing");
+        let folder = "clap:unconfigured";
+        let folder_key = PluginMarks::revision_key(Mark::Folder, folder);
+        let unrelated_key = PluginMarks::revision_key(Mark::Hidden, "room_reverb");
+        let mut baseline = versioned_settings();
+        baseline.mark_revisions.insert(folder_key.clone(), 1);
+        baseline.mark_revisions.insert(unrelated_key, 1);
+        let remaining = MAX_MARK_REVISIONS - baseline.mark_revisions.len();
+        baseline.mark_revisions.extend((0..remaining).map(|n| (format!("seen:plugin-{n}"), 1)));
+        let bytes = serde_json::to_vec(&baseline).unwrap();
+        assert_eq!(baseline.mark_revisions.len(), MAX_MARK_REVISIONS);
+        assert!((bytes.len() as u64) < MAX_PREFS_BYTES);
+        std::fs::write(dir.join(PREFS_FILE), bytes).unwrap();
+
+        let (mut retrying, mut other) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
+        defer_favorite(&mut retrying, &dir);
+        assert!(matches!(other.set(Mark::Folder, folder, Some(false), true), SetOutcome::Done { value: false, saved: Ok(()) }));
+        save(&mut retrying, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+        let mut fresh = PluginMarks::new(&dir);
+        assert_eq!(fresh.read(true, false), (None, true));
+        assert!(fresh.current().is_favorite("compressor"), "the existing folder key must not invalidate the unrelated pending favorite");
+        assert!(fresh.current().is_hidden("room_reverb"));
+        assert!(fresh.current().folders(Format::Clap).is_empty());
+        assert_eq!(fresh.disk.mark_revisions[&folder_key], 2, "the explicit clear still advances the folder revision");
+        assert_eq!(fresh.disk.revision_floor, baseline.revision_floor);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1175,7 +1420,7 @@ mod retry_order_tests {
         let original = serde_json::to_vec(&baseline).unwrap();
         std::fs::write(dir.join(PREFS_FILE), &original).unwrap();
         let mut marks = PluginMarks::new(&dir);
-        assert!(marks.read(true, false).is_none());
+        assert_eq!(marks.read(true, false), (None, true));
         defer_favorite(&mut marks, &dir);
         assert!(matches!(marks.set(Mark::Hidden, "room_reverb", Some(true), true), SetOutcome::Done { saved: Err(_), .. }));
         assert_eq!(std::fs::read(dir.join(PREFS_FILE)).unwrap(), original, "failed fallback leaves the file unchanged");
@@ -1186,7 +1431,7 @@ mod retry_order_tests {
         assert!(marks.note_recent("delay").is_ok(), "the new recent evicts the huge oldest entry and allows retry");
         assert!(marks.unsaved.is_empty());
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"));
         assert!(!fresh.current().is_hidden("room_reverb"), "the refused current-only value was not saved");
         assert_eq!(fresh.current().recent().first().map(String::as_str), Some("delay"));
@@ -1201,7 +1446,7 @@ mod retry_order_tests {
         let roots = crate::file_access::AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
         let read_only = crate::file_access::AutomationRoots::denying_writes_in(&roots, &dir);
         let mut marks = PluginMarks::new(&dir);
-        assert!(marks.read(true, false).is_none());
+        assert_eq!(marks.read(true, false), (None, true));
         defer_favorite(&mut marks, &dir);
         crate::file_access::confine(Some(&read_only), || {
             assert!(matches!(marks.set(Mark::Favorite, "compressor", Some(false), true), SetOutcome::Done { saved: Err(_), .. }));
@@ -1210,7 +1455,7 @@ mod retry_order_tests {
         save(&mut marks, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         assert!(!marks.current().is_favorite("compressor"));
         let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
+        assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"), "the original authorized retry was retained");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1222,7 +1467,7 @@ mod retry_order_tests {
         let roots = crate::file_access::AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
         let read_only = crate::file_access::AutomationRoots::denying_writes_in(&roots, &dir);
         let mut marks = PluginMarks::new(&dir);
-        assert!(marks.read(true, false).is_none());
+        assert_eq!(marks.read(true, false), (None, true));
         defer_favorite(&mut marks, &dir);
         crate::file_access::confine(Some(&read_only), || {
             assert!(marks.set_changes(Mark::Favorite, &[("compressor".into(), false), ("compressor".into(), true)]).is_err());
@@ -1240,6 +1485,17 @@ mod retry_order_tests {
 fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = crate::io::read_file_capped(path, MAX_PREFS_BYTES).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_PREFS_BYTES { Err(too_large()) } else { Ok(bytes) }
+}
+
+/// Removes the part files (`plugins.json.<process>.<number>.tmp`) that saves left when their run stopped between writing
+/// one and moving it over the file. The caller holds the save lock and has just saved, so no save is writing one now;
+/// what can't be removed is left for the next save.
+fn sweep_part_files(dir: &Path) {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    crate::io::remove_files_named(dir, |name| {
+        let middle = name.strip_prefix(PREFS_FILE).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp"));
+        middle.and_then(|m| m.split_once('.')).is_some_and(|(process, number)| digits(process) && digits(number))
+    });
 }
 
 /// Tells one file's contents from another's within this run.
@@ -1362,26 +1618,51 @@ pub enum Known {
 }
 
 /// What the catalog knows of `id`, from the built-in plugins and the hosts' last scans only:
-/// nothing is scanned or loaded to answer.
+/// nothing is scanned or loaded to answer. A command checking many ids takes one [`KnownIds`] instead.
 pub fn known(id: &str) -> Known {
-    let clap = soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| d.id).collect::<Vec<_>>());
-    let vst3 = soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| d.id).collect::<Vec<_>>());
-    known_in(id, clap.as_deref(), vst3.as_deref())
+    KnownIds::now().of(id)
+}
+
+/// The hosts' last scans, taken once, for checking many ids in one command.
+pub struct KnownIds {
+    clap: Option<HashSet<String>>,
+    vst3: Option<HashSet<String>>,
+}
+
+impl KnownIds {
+    /// The CLAP and VST3 ids the hosts' last scans listed (`None`: not scanned yet).
+    pub fn now() -> Self {
+        Self {
+            clap: soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
+            vst3: soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
+        }
+    }
+
+    /// What the catalog knows of `id`: [`known`], from this snapshot.
+    pub fn of(&self, id: &str) -> Known {
+        classify(id, self.clap.as_ref().map(|s| s.contains(id)), self.vst3.as_ref().map(|s| s.contains(id)))
+    }
 }
 
 /// [`known`], with the CLAP and VST3 scans given (`None`: not scanned yet).
 pub fn known_in(id: &str, clap: Option<&[String]>, vst3: Option<&[String]>) -> Known {
-    let in_scan = |scan: Option<&[String]>| match scan {
+    let listed = |scan: Option<&[String]>| scan.map(|ids| ids.iter().any(|i| i == id));
+    classify(id, listed(clap), listed(vst3))
+}
+
+/// `in_clap` and `in_vst3`: whether that host's last scan listed `id` (`None`: not scanned yet).
+fn classify(id: &str, in_clap: Option<bool>, in_vst3: Option<bool>) -> Known {
+    let in_scan = |listed: Option<bool>| match listed {
         None => Known::Unchecked,
-        Some(ids) if ids.iter().any(|i| i == id) => Known::Listed,
-        Some(_) => Known::Unknown,
+        Some(true) => Known::Listed,
+        Some(false) => Known::Unknown,
     };
     if soundcraft_dsp::plugin_info(id).is_some() {
         Known::Listed
     } else if id.starts_with("clap:") {
-        in_scan(clap)
+        in_scan(in_clap)
     } else if id.starts_with("vst3:") {
-        in_scan(vst3)
+        in_scan(in_vst3)
     } else if id.starts_with("au:") {
         Known::Unchecked
     } else {

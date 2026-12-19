@@ -18,6 +18,7 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
+pub(crate) use plugins::LinkEchoes;
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -69,6 +70,9 @@ impl SoundApp {
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
+            plugin_manager: crate::plugin_manager::PluginManager::default(),
+            plugin_browser: crate::plugin_browser::PluginBrowser::default(),
+            plugin_slot: crate::plugin_slot::SlotPanel::default(),
             aaf_import: aaf_import::ImportState::default(),
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
@@ -118,7 +122,9 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            drag_origin: None,
             last_rev: 0,
+            last_gen_count: 0,
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -136,9 +142,12 @@ impl SoundApp {
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
+            linked_echoes: LinkEchoes::default(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            editor_corrections: None,
             frame_ms: 0.0,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
@@ -274,10 +283,12 @@ impl SoundApp {
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
-        if self.engine.revision != self.last_rev {
+        // A state given again unchanged moves only the generations, which the player must have too.
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.last_rev = self.engine.revision;
+            self.last_gen_count = self.engine.state_generation_count();
             if let Some(p) = &self.player {
-                p.update_session(self.engine.session_arc());
+                p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
         self.open_inserted();
