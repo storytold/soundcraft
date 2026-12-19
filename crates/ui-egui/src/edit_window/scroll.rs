@@ -28,8 +28,8 @@ fn is_alt_zoom_mods(m: egui::Modifiers) -> bool {
 
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let zoom_speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-    let (delta, zoom, pointer, scrolling, wheel_start_alt, wheel_has_alt) = ui.input(|i| {
-        let (mut start_alt, mut has_alt) = (None, false);
+    let (mut delta, zoom, pointer, scrolling, wheel_start_alt, wheel_has_alt, wheel_has_shift, wheel_has_other_mod) = ui.input(|i| {
+        let (mut start_alt, mut has_alt, mut has_shift, mut has_other_mod) = (None, false, false, false);
         for e in &i.events {
             if let egui::Event::MouseWheel { phase, modifiers, .. } = e {
                 let alt = is_alt_zoom_mods(*modifiers);
@@ -37,18 +37,28 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
                     start_alt = Some(alt);
                 }
                 has_alt |= alt;
+                has_shift |= modifiers.shift && !modifiers.command && !modifiers.ctrl;
+                has_other_mod |= modifiers.command || modifiers.ctrl || modifiers.shift;
             }
         }
-        (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling(), start_alt, has_alt)
+        (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling(), start_alt, has_alt, has_shift, has_other_mod)
     });
     // Latch Option/Alt-zoom for the active scroll gesture so releasing Option before lifting fingers
-    // cannot leak vertical deltas into track scrolling; a new Start event or gesture end resets it.
-    let alt_zoom = match wheel_start_alt {
-        Some(v) => v,
-        None if scrolling => app.edit_layout.alt_zoom || wheel_has_alt,
-        None => wheel_has_alt,
+    // cannot leak vertical deltas into track scrolling; explicit Command/Ctrl or Shift overrides the
+    // latch, and a new Start event or gesture end resets it.
+    let alt_zoom = if wheel_has_other_mod || zoom != 1.0 {
+        false
+    } else {
+        match wheel_start_alt {
+            Some(v) => v,
+            None if scrolling => app.edit_layout.alt_zoom || wheel_has_alt,
+            None => wheel_has_alt,
+        }
     };
     app.edit_layout.alt_zoom = alt_zoom;
+    if !alt_zoom && wheel_has_shift && delta.x == 0.0 && delta.y != 0.0 {
+        delta = egui::vec2(delta.y, 0.0);
+    }
     let mut swipe = if scrolling && !alt_zoom { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if !alt_zoom && swipe.max_elem() < 6.0 {
         swipe += delta.abs();

@@ -156,6 +156,29 @@ fn alt_scroll_zooms_around_the_centred_playhead_without_scrolling_tracks() {
     r.frame(vec![wheel(egui::TouchPhase::Move, 40.0, Modifiers::NONE)]);
     r.frame(vec![wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
     assert!(r.app.edit_layout.scroll_y < scroll_y, "a new plain-scroll gesture should scroll tracks again");
+
+    // Pressing Shift or Command mid-gesture overrides the Alt latch and runs the normal pan/zoom path.
+    r.frame(vec![Event::ModifiersChanged(Modifiers::ALT), wheel(egui::TouchPhase::Start, 0.0, Modifiers::ALT)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 10.0, Modifiers::ALT)]);
+    let scroll_before = r.view().1;
+    let scroll_y_before = r.app.edit_layout.scroll_y;
+    r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), wheel(egui::TouchPhase::Move, -80.0, Modifiers::SHIFT)]);
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert!(
+        r.view().1 > scroll_before,
+        "Shift mid-gesture should pan horizontally: scroll {} -> {}, scroll_y {} -> {}",
+        scroll_before,
+        r.view().1,
+        scroll_y_before,
+        r.app.edit_layout.scroll_y
+    );
+
+    r.frame(vec![Event::ModifiersChanged(Modifiers::ALT), wheel(egui::TouchPhase::Start, 0.0, Modifiers::ALT)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 10.0, Modifiers::ALT)]);
+    let spp_before_cmd = r.view().0;
+    r.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), wheel(egui::TouchPhase::Move, 80.0, Modifiers::COMMAND)]);
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert!(r.view().0 < spp_before_cmd, "Command mid-gesture should zoom in: {} -> {}", spp_before_cmd, r.view().0);
 }
 
 /// SoundCraft unbinds the runtime's pane keys, so F6 reaches its own shortcuts.
