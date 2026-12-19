@@ -14,10 +14,12 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 
 /// The status of a loop recording that placed no audio clip. A take file that could not be read
 /// or decoded is reported as such, with its error; only a take that was read and stopped before
-/// the middle of its first pass is reported as discarded.
-fn loop_take_not_placed(load_errors: &[String]) -> String {
+/// the middle of its first pass is reported as discarded, as stopped before the loop start when
+/// it stopped in the pre-roll (`in_pre_roll`).
+fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     match load_errors.first() {
         Some(err) => format!("{} ({err})", crate::localization::text("Loop take not placed: its recorded file could not be read")),
+        None if in_pre_roll => crate::localization::text("Loop take discarded: recording stopped before the loop start").into(),
         None => crate::localization::text("Loop take discarded: recording stopped before the middle of the first pass").into(),
     }
 }
@@ -360,7 +362,12 @@ impl SoundApp {
         soundcraft_engine::io::add_loop_playlists(&mut self.engine, &mut placed);
         let ids = &placed.clips;
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
-            if ids.is_empty() && loop_audio { loop_take_not_placed(&placed.load_errors) } else { loop_takes_placed(&placed) }
+            if ids.is_empty() && loop_audio {
+                // Every position after the pre-roll is inside the loop.
+                loop_take_not_placed(&placed.load_errors, plan.punch.is_some_and(|p| stopped_at < p.start))
+            } else {
+                loop_takes_placed(&placed)
+            }
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
@@ -851,7 +858,8 @@ mod tests {
 
     /// A loop recording that placed no clip says why: a take file that could not be read is
     /// reported as a load failure, even when recording went past the middle of the first pass;
-    /// only a take that was read and stopped before that middle is reported as discarded.
+    /// only a take that was read and stopped before that middle is reported as discarded, as
+    /// stopped before the loop start when it stopped in the pre-roll.
     #[test]
     fn a_loop_take_that_fails_to_load_is_not_reported_as_an_early_stop() {
         let dir = std::env::temp_dir().join(format!("soundcraft-loop-status-{}", std::process::id()));
@@ -861,7 +869,7 @@ mod tests {
             let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]] };
             std::fs::write(path, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
         };
-        let finish = |path: std::path::PathBuf| {
+        let finish = |path: std::path::PathBuf, stopped_at: i64| {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
@@ -877,26 +885,32 @@ mod tests {
                 new_playlists: false,
             });
             app.engine.transport.recording = true;
+            app.engine.transport.position = stopped_at;
             app.finish_recording();
             assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "no clip is placed");
             assert_eq!(app.engine.undo_label().map(str::to_string), undo_before, "nothing to undo");
             app.ui.status.clone()
         };
         let discarded = "Loop take discarded: recording stopped before the middle of the first pass";
+        let in_pre_roll = "Loop take discarded: recording stopped before the loop start";
         let not_loaded = "Loop take not placed: its recorded file could not be read";
-        // Stopped a quarter of the way into the first pass: discarded.
+        // Stopped halfway through the pre-roll: discarded, before the loop start.
+        let pre_roll = dir.join("pre-roll.wav");
+        wav(&pre_roll, 24_000);
+        assert_eq!(finish(pre_roll, 24_000), in_pre_roll);
+        // Stopped a quarter of the way into the first pass: discarded, before its middle.
         let early = dir.join("early.wav");
         wav(&early, 60_000);
-        assert_eq!(finish(early), discarded);
+        assert_eq!(finish(early, 60_000), discarded);
         // Stopped past the middle of the first pass, but the file is missing or is not audio.
-        let status = finish(dir.join("missing.wav"));
+        let status = finish(dir.join("missing.wav"), 80_000);
         assert!(status.starts_with(not_loaded), "{status}");
         assert!(status.contains("missing.wav"), "the error names the file: {status}");
         let garbage = dir.join("garbage.wav");
         std::fs::write(&garbage, vec![0x5a_u8; 4_096]).unwrap();
-        let status = finish(garbage);
+        let status = finish(garbage, 80_000);
         assert!(status.starts_with(not_loaded), "{status}");
-        assert!(!status.contains(discarded), "{status}");
+        assert!(!status.contains("discarded"), "{status}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
