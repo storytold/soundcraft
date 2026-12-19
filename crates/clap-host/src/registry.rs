@@ -876,7 +876,10 @@ fn build_info(d: &ClapDescriptor, inst: &Instance) -> &'static PluginInfo {
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapError> {
     let plugin_id = parse_id(id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
     let desc = {
-        let r = ensure_scanned(lock());
+        let mut r = lock();
+        if copy_for(&r, id).is_none() {
+            r = ensure_scanned(r);
+        }
         let desc = copy_for(&r, id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(ClapError::Instantiate(plugin_id.to_string(), "failed before".into()));
@@ -951,11 +954,26 @@ mod tests {
         assert!(!r.scanning, "and no longer scanning after it");
     }
 
-    /// The interactive insert path asks `plugin_info` for a plugin already running (whose info is
-    /// cached). That question is answered while a scan owns the scanning state: only scanning a
-    /// plugin not yet known may wait for the scan.
+    /// Whether `work` answers while the scan state around it stays busy. A probe that times out is
+    /// released when the scan state ends, rather than joined here.
+    fn probe_answered(work: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            work();
+            let _ = tx.send(true);
+        });
+        let answered = rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+        if answered {
+            let _ = probe.join();
+        }
+        answered
+    }
+
+    /// Interactive insertion asks `plugin_info`, then the live insert is made through `instantiate`.
+    /// For a plugin already running (whose copy and info are cached), both answer while a scan owns
+    /// the scanning state: only a plugin not yet known may wait for the scan.
     #[test]
-    fn plugin_info_for_a_running_insert_answers_while_a_scan_is_busy() {
+    fn interactive_insertion_answers_while_a_scan_is_busy() {
         const ID: &str = "clap:scan-during-insert";
         let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
             id: ID,
@@ -967,20 +985,19 @@ mod tests {
             audiosuite: false,
         }));
         lock().infos.insert(ID.into(), (desc(ID, Path::new("Scanning.clap")), info));
-        let (r, answered) = unlocked(wait_idle(lock()), false, || {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let probe = std::thread::spawn(move || {
-                let found = plugin_info(ID).is_some_and(|i| std::ptr::eq(i, info));
-                let _ = tx.send(found);
-            });
-            let answered = rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
-            if answered {
-                let _ = probe.join();
-            }
-            answered
+        let (r, (info_answered, instantiate_answered)) = unlocked(wait_idle(lock()), false, || {
+            (
+                probe_answered(move || {
+                    assert!(plugin_info(ID).is_some_and(|i| std::ptr::eq(i, info)));
+                }),
+                probe_answered(move || {
+                    drop(instantiate(ID));
+                }),
+            )
         });
         drop(r);
-        assert!(answered, "a running insert's cached plugin info does not wait for the scan");
+        assert!(info_answered, "a running insert's cached plugin info does not wait for the scan");
+        assert!(instantiate_answered, "making another instance of a running insert does not wait for the scan");
     }
 
     #[test]
