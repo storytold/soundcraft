@@ -304,7 +304,9 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
             cut_track(s, *t, range, sh, follow);
         }
         retain_existing_clip_selection(s);
-        s.edit.selection = soundcraft_time::Range::point(range.start);
+        if s.edit.scrolling != "center" {
+            s.edit.selection = soundcraft_time::Range::point(range.start);
+        }
         cb.cut_from = Some(range.start);
     }
     let n: usize = cb.tracks.iter().map(Vec::len).sum();

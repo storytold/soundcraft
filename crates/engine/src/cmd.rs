@@ -353,7 +353,24 @@ pub fn range_param(e: &Engine, cmd: &str, p: &Value) -> Result<Range> {
         (Some(a), Some(b), _) => Ok(Range::new(a, b)),
         (Some(a), None, Some(l)) => Ok(Range::new(a, a.saturating_add(l))),
         (Some(a), None, None) => Ok(Range::point(a)),
-        _ => Ok(e.session().edit.selection),
+        _ => {
+            let s = e.session();
+            // In Center Playhead mode, clip selection preserves the stopped playhead (`selection`
+            // remains an insertion point), so fall back to the selected clips' bounds for range
+            // commands such as Copy, Cut, Clear, and Duplicate.
+            if s.edit.selection.is_empty() && !s.edit.selected_clips.is_empty() {
+                let mut bounds: Option<Range> = None;
+                for id in &s.edit.selected_clips {
+                    if let Some((_, clip)) = s.find_clip(*id) {
+                        bounds = Some(bounds.map_or(clip.range(), |r| Range::new(r.start.min(clip.start), r.end.max(clip.end()))));
+                    }
+                }
+                if let Some(r) = bounds {
+                    return Ok(r);
+                }
+            }
+            Ok(s.edit.selection)
+        }
     }
 }
 

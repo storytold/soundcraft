@@ -424,6 +424,16 @@ fn center_playhead_selecting_clips_preserves_stopped_playhead_and_scroll() {
     assert_eq!(h.state().engine.session().edit.selected_clips, vec![clip_id]);
     assert_eq!(h.state().position(), 480_000, "clip double-click must not move playhead in Center Playhead mode");
     assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll_before);
+
+    // Copy and Cut still operate on the selected clip's bounds while keeping the Center Playhead parked.
+    h.state_mut().run("edit.copy", json!({})).unwrap();
+    assert_eq!(h.state().engine.clipboard.tracks.len(), 1, "Copy should capture the selected clip");
+    assert_eq!(h.state().engine.clipboard.length, 20_000);
+    assert_eq!(h.state().position(), 480_000, "Copy must not move the stopped Center Playhead");
+
+    h.state_mut().run("edit.cut", json!({})).unwrap();
+    assert!(h.state().engine.session().track(track_id).and_then(|t| t.playlist()).unwrap().clips.is_empty(), "Cut should remove the selected clip");
+    assert_eq!(h.state().position(), 480_000, "Cut must not move the stopped Center Playhead");
 }
 
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.
