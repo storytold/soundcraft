@@ -338,7 +338,7 @@ impl SoundApp {
             && let Some(wait) = punch_tail(
                 self.player.as_ref().and_then(|p| p.output_latency()),
                 self.recorder.as_ref().and_then(|r| r.input_latency()),
-                self.player.as_ref().map(|p| p.compensation(self.engine.session().sample_rate.as_f64())).unwrap_or_default(),
+                self.player.as_ref().map(|p| p.punch_compensation(self.record_start, self.engine.session().sample_rate.as_f64())).unwrap_or_default(),
                 self.ui.record_offset,
                 self.engine.session().sample_rate.as_f64(),
             )
