@@ -1881,6 +1881,24 @@ mod tests {
         assert_eq!(e.session().edit.selected_tracks, ids);
     }
 
+    fn assert_copied_audio_metadata(s: &Session, originals: &[soundcraft_model::ClipId], copies: &[soundcraft_model::ClipId]) {
+        assert_eq!(copies.len(), originals.len());
+        for (idx, (old, new)) in originals.iter().zip(copies).enumerate() {
+            assert_ne!(old, new);
+            for (key, value) in [
+                (format!("clip_fx.{}.gain", new.0), -6.0 - idx as f64),
+                (format!("elastic.{}.test", new.0), 2.0),
+                (format!("elastic.{}.literal.{{id}}", new.0), 3.0),
+                (format!("clip.bpm.{}", new.0), 120.0),
+            ] {
+                assert_eq!(s.edit.values.get(&key), Some(&value), "{key}");
+            }
+            assert_eq!(s.edit.flag(&format!("clip_fx.bypass.{}", new.0)), idx == 1);
+            assert_eq!(s.edit.values.get(&format!("clip_fx.0{}.legacy", old.0)), Some(&17.0));
+            assert!(!s.edit.values.contains_key(&format!("clip_fx.{}.legacy", new.0)));
+        }
+    }
+
     #[test]
     fn duplicate_playlists_keep_clip_settings_and_midi_restore_data_on_fresh_ids() {
         let mut e = crate::demo::demo_engine();
@@ -1914,21 +1932,7 @@ mod tests {
         let copied_audio: Vec<_> = pad_copy.playlists.iter().map(|playlist| playlist.clips[0].id).collect();
         assert_ne!(midi_copy, old_midi);
         assert_eq!(s.midi_originals.get(&old_midi.0), Some(&original));
-        assert_eq!(copied_audio.len(), old_audio.len());
-        for (idx, (old, new)) in old_audio.iter().zip(&copied_audio).enumerate() {
-            assert_ne!(old, new);
-            for (key, value) in [
-                (format!("clip_fx.{}.gain", new.0), -6.0 - idx as f64),
-                (format!("elastic.{}.test", new.0), 2.0),
-                (format!("elastic.{}.literal.{{id}}", new.0), 3.0),
-                (format!("clip.bpm.{}", new.0), 120.0),
-            ] {
-                assert_eq!(s.edit.values.get(&key), Some(&value), "{key}");
-            }
-            assert_eq!(s.edit.flag(&format!("clip_fx.bypass.{}", new.0)), idx == 1);
-            assert_eq!(s.edit.values.get(&format!("clip_fx.0{}.legacy", old.0)), Some(&17.0));
-            assert!(!s.edit.values.contains_key(&format!("clip_fx.{}.legacy", new.0)));
-        }
+        assert_copied_audio_metadata(s, &old_audio, &copied_audio);
         assert_eq!(e.undo_history().len(), undo + 1);
         assert!(e.undo());
         assert_eq!(e.session().edit.values, before.edit.values);
