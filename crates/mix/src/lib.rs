@@ -90,8 +90,8 @@ pub use offline::{
 };
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
-pub use routing::solo_mutes;
 use routing::{any_solo, processing_order, structure_fingerprint};
+pub use routing::{reads_bus, solo_mutes};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
 pub use stream::{
