@@ -245,7 +245,7 @@ serializes more, because it needs hands-on testing.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-18 | trivial | Recording row: loop record puts the last take on the track's playlist among its other material and keeps every take, numbered, in the Clip List; Create New Playlists when Loop Recording (off by default) also copies each take to a new playlist (Pro Tools p.800–801); percentages unchanged |
+| 2026-12-18 | trivial | Recording row: loop record puts the last take on the track's playlist among its other material and keeps every take, numbered, in the Clip List; Create New Playlists when Loop Recording (off by default) also copies each take to a new playlist, as in the target; percentages unchanged |
 | 2026-12-18 | trivial | Recording row: loop record plays pre-roll once before the first pass, keeps a final pass only past halfway, and discards a take stopped before the middle of the first pass, as in the target; percentages unchanged |
 | 2026-12-15 | trivial | Recording and monitoring: dropped "monitoring opt-out (#42)" from Missing; record-enable no longer turns on input monitoring, only I does, or Options > Monitor Input on Record-Enabled Tracks. Percentages unchanged |
 | 2026-11-15 | minor | Historical ROADMAP sync over 27 October–15 November: releases v0.14.0–v0.20.1, clip drawing and edit-mode colours, Edit-window I/O volume and pan, Grid/Nudge time scales, a new-tracks workflow, device/buffer application (#1077), sample-accurate volume automation (#1355), session and format hardening (#892, #890, #995, #993), VST3 multi-out and offline-render support, BWF timecode, about a 20 % faster mix bounce in the #1144 demo benchmark and craft-libs cutovers; no new measurement of menu breadth, readiness or effort |
