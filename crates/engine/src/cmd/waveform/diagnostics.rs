@@ -33,6 +33,9 @@ fn stats_at(x: &[f32], rate: u32, context: &[f32], base: usize) -> Value {
         let step = std::f64::consts::TAU * f / rate as f64;
         let (mut a, mut b) = (0.0, 0.0);
         let n = x.len().min(rate as usize * 4);
+        // Complete 100 ms periods separate 50 and 60 Hz.
+        let period = (rate as usize / 10).max(1);
+        let n = n / period * period;
         let mean = x[..n].iter().map(|v| *v as f64).sum::<f64>() / n.max(1) as f64;
         for (i, &v) in x[..n].iter().enumerate() {
             let (s, c) = (i as f64 * step).sin_cos();
@@ -50,9 +53,10 @@ pub(super) fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn declick(x: &mut [f32]) {
+    let original = x.to_vec();
     for i in 2..x.len().saturating_sub(2) {
-        if click(x, i) {
-            x[i] = (x[i - 1] + x[i + 1]) * 0.5;
+        if click(&original, i) {
+            x[i] = (original[i - 1] + original[i + 1]) * 0.5;
         }
     }
 }
@@ -83,12 +87,17 @@ pub(super) fn declip(x: &mut [f32]) {
         let n = (i - start + 1) as f32;
         let da = ((a - x[start - 2]) * n).clamp(-0.75, 0.75);
         let db = ((x[i + 1] - b) * n).clamp(-0.75, 0.75);
-        for (j, v) in x[start..i].iter_mut().enumerate() {
+        let mut bridge = x[start..i].to_vec();
+        for (j, v) in bridge.iter_mut().enumerate() {
             let t = (j + 1) as f32 / n;
             let u = 1.0 - t;
             let y = a * u * u * (1.0 + 2.0 * t) + b * t * t * (1.0 + 2.0 * u) + t * u * (da * u - db * t);
-            let excess = (y.abs() - 0.92).max(0.0);
-            *v = y.signum() * (y.abs().min(0.92) + 0.079 * (excess / 0.079).tanh());
+            let knee = 0.92_f32.max(a.abs()).max(b.abs());
+            let room = (0.999 - knee).max(f32::EPSILON);
+            *v = y.signum() * (y.abs().min(knee) + room * ((y.abs() - knee).max(0.) / room).tanh());
+        }
+        if bridge.iter().all(|v| v * sign >= 0.) {
+            x[start..i].copy_from_slice(&bridge);
         }
     }
 }

@@ -228,7 +228,8 @@ System to Dark, or on Linux to the desktop's portal setting when one is availabl
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
-Scroll Into View in the track name menu. A window not on screen catches up when it is next shown.
+Scroll Into View in the track name menu. A window not on screen catches up when it is next shown. With `"reveal":true`, a hidden track, or one in a closed folder, is
+shown first (`track.reveal`), as the Groups list's Tracks submenu does.
 
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
@@ -307,3 +308,7 @@ Open-window agents cannot open or close the waveform editor or start local audio
 Personal clients should include the inspected revision for deferred edits and exports.
 After admission, the server can report an unknown outcome if the second reply interval expires.
 Check the session and destination before retrying.
+
+Offline desktop commands use a longer reply interval. Allow a 90-second reply interval and one further interval after admission for clip.wave_stems and clip.wave_analyze or clip.wave_process. Check the session after an unknown outcome before retrying an edit.
+
+For synchronous stem separation through desktop control, select at most 30 seconds and supply both endpoints. Use the editor queue for longer recordings.

@@ -28,6 +28,7 @@ impl Ready {
 pub fn prepare(s: &Session, p: &Value) -> Result<Ready> {
     let slots = match p.get("rack") {
         None => Vec::new(),
+        Some(v) if v.as_array().is_some_and(Vec::is_empty) => Vec::new(),
         Some(v) => rack::parse(v)?,
     };
     let target = p["target_lufs"].as_f64().filter(|v| (-36.0..=-8.0).contains(v)).ok_or_else(|| bad(EDIT, "Invalid target"))? as f32;
@@ -42,6 +43,9 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
     let mut name = crate::io::sanitize_name(&clip.name);
     name.truncate(name.floor_char_boundary(220));
     let path = if let Some(dir) = p.get("dir") {
+        if !dir.is_string() {
+            return Err(bad(EDIT, "Expected a folder name"));
+        }
         let folder = if cfg!(target_arch = "wasm32") {
             ""
         } else {
@@ -58,11 +62,19 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
     let mut data = files::interval(s, &json!({"clip":id.0}))?;
     let clipped = data.channels.iter().flatten().filter(|v| v.abs() >= 0.999).count();
     rack::run(&mut data.channels, data.sample_rate, slots)?;
+    let maximum = data.channels.iter().flatten().fold(0f32, |a, b| a.max(b.abs()));
+    let attenuation = maximum.max(1.).log10() * 20.;
+    if maximum > 1. {
+        for v in data.channels.iter_mut().flatten() {
+            *v /= maximum;
+        }
+    }
     let (lufs, peak) = measure(&data);
+    let (lufs, peak) = (lufs + attenuation, peak + attenuation);
     let valid = lufs >= -70.0;
     let gain = if valid { (target - lufs).min(24.0) } else { 0.0 }.min(-1.0 - peak);
     for v in data.channels.iter_mut().flatten() {
-        *v *= 10.0_f32.powf(gain / 20.);
+        *v *= 10.0_f32.powf((gain + attenuation) / 20.);
     }
     let (output, tp) = measure(&data);
     let mut result = json!({"clip":id.0,"name":clip.name,"input_clipped":clipped,"gain_db":gain,"lufs":if output>=-70.{Some(output)}else{None},"true_peak_db":tp,"target_met":output>=-70.&&(output-target).abs()<0.5,"peak_ok":tp<=-0.99});
@@ -91,6 +103,7 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
         && ids
             .iter()
             .filter_map(|v| e.session().find_clip(ClipId(v.as_u64()?)))
+            .filter(|(_, c)| c.is_audio() && c.stretch == 1. && c.source().is_some_and(|id| e.session().pool.get(id).is_some()))
             .map(|(_, c)| c.length)
             .filter(|n| (1..=files::PAGE as i64).contains(n))
             .sum::<i64>()
@@ -100,6 +113,7 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let slots = match p.get("rack") {
         None => Vec::new(),
+        Some(v) if v.as_array().is_some_and(Vec::is_empty) => Vec::new(),
         Some(v) => rack::parse(v)?,
     };
     let target =

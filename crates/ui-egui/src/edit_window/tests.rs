@@ -1019,6 +1019,9 @@ fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release
     assert!(h.state().gesture.is_none());
     assert_eq!(clip_starts(&h, clips), baseline);
     assert_eq!(h.state().engine.undo_history().len(), history, "no partial Move Clips step");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("cancelled"), "the status says the drop was cancelled ({status})");
+    assert!(announced(&h, &status), "and the live region speaks it");
 }
 
 #[test]
@@ -2435,7 +2438,8 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
 
     let folder_row = |h: &Harness<SoundApp>, id: TrackId| rect(h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap().1);
     let toggle = |h: &mut Harness<SoundApp>, id| {
-        let point = folder_row(h, id).min + vec2(7.0, 7.0);
+        let name = h.state().engine.session().track(id).unwrap().name.clone();
+        let point = folder_button(h, &name).rect().center();
         click(h, point);
         h.run_steps(2);
     };
@@ -3706,6 +3710,352 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
 
+/// The Edit window's open/close button for `folder`: named for what it does, described by the
+/// folder's name, and the one of those that reports whether the folder is expanded.
+fn folder_button<'h>(h: &'h Harness<'_, SoundApp>, folder: &str) -> egui_kittest::Node<'h> {
+    use egui_kittest::kittest::NodeT;
+    ["Open folder", "Close folder"]
+        .into_iter()
+        .flat_map(|label| h.query_all_by_label(label))
+        .find(|n| n.accesskit_node().description().as_deref() == Some(folder) && n.accesskit_node().data().is_expanded().is_some())
+        .unwrap_or_else(|| panic!("no folder button for {folder}"))
+}
+
+#[test]
+fn a_folder_opens_and_closes_from_its_own_button_by_keyboard_and_its_round_button_offers_track_options() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let folder =
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0, ids[1].0], "name": "Drums"})).unwrap()["folder"]
+            .as_u64()
+            .map(TrackId)
+            .unwrap();
+    h.run_steps(2);
+    let open = |h: &Harness<SoundApp>| h.state().engine.session().track(folder).unwrap().folder_open;
+    let expanded = |h: &Harness<SoundApp>| folder_button(h, "Drums").accesskit_node().data().is_expanded();
+    assert!(open(&h));
+    assert_eq!(expanded(&h), Some(true), "the open folder's button reads as expanded");
+    assert_eq!(folder_button(&h, "Drums").accesskit_node().role(), Role::Button);
+
+    folder_button(&h, "Drums").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!open(&h), "Enter on the focused button closed the folder");
+    assert_eq!(expanded(&h), Some(false), "and it now reads as collapsed");
+    assert_eq!(row_ids(&h), vec![folder, ids[2]], "the members left the Edit window");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(open(&h), "Space opened it again");
+
+    // The round button at the top of the folder's colour strip opens the track options, as on any
+    // track, and is a named button that takes focus.
+    let options = |h: &Harness<SoundApp>| {
+        let node = h.get_by_role_and_label(Role::Button, "Track options for Drums").accesskit_node();
+        (node.data().has_popup(), node.data().is_expanded())
+    };
+    assert_eq!(options(&h), (Some(egui::accesskit::HasPopup::Menu), Some(false)), "it says it opens a menu, shut for now");
+    h.get_by_role_and_label(Role::Button, "Track options for Drums").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(open(&h), "the round button leaves the folder open");
+    assert!(h.query_by_label("Move to New Folder...").is_some(), "Enter on it opened the track options");
+    assert_eq!(options(&h).1, Some(true), "and it reads as expanded");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Move to New Folder...").is_none(), "Escape closed the menu");
+    assert_eq!(options(&h).1, Some(false), "and it reads as collapsed again");
+    h.get_by_role_and_label(Role::Button, "Track options for Drums").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(options(&h).1, Some(true));
+    let below = timeline(&h).max - vec2(20.0, 20.0);
+    click(&mut h, below);
+    h.run_steps(3);
+    assert!(h.query_by_label("Move to New Folder...").is_none(), "a click outside closed the menu");
+    assert_eq!(options(&h).1, Some(false), "and it reads as collapsed again");
+}
+
+#[test]
+fn an_open_folders_inner_edges_read_on_its_own_fills_for_any_track_colour_in_both_themes() {
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
+        let colours =
+            [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        // Each colour as drawn, and lifted as it is under the pointer or focus.
+        for fill in greys.chain(colours).flat_map(|c| [c, crate::widgets::shade(c, 0.25)]) {
+            let inner = super::header::outline_on(&[fill], &t);
+            let back = super::header::open_folder_back(fill, inner);
+            for (part, under) in [("front", fill), ("back", back)] {
+                let ratio = super::header::contrast(inner, under);
+                assert!(ratio >= 3.0, "{name}: the inner edge {inner:?} is only {ratio:.2}:1 on the {part} {under:?} of a {fill:?} folder");
+            }
+        }
+    }
+}
+
+#[test]
+fn folders_get_wider_gutters_above_and_below_that_do_not_double_up() {
+    let mut h = harness(5);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let a = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0, ids[2].0]})).unwrap()["folder"].as_u64().unwrap());
+    let b = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[3].0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    let order = row_ids(&h);
+    assert_eq!(order, vec![ids[0], a, ids[1], ids[2], b, ids[3], ids[4]], "the folders sit where their members were");
+    // The gutter below the row holding `id`.
+    let below = |id: TrackId| {
+        let i = order.iter().position(|o| *o == id).unwrap();
+        row(&h, i + 1).min.y - row(&h, i).max.y
+    };
+    let plain = below(ids[1]);
+    assert!(below(ids[0]) > plain, "above a folder: {} vs {plain}", below(ids[0]));
+    assert!(below(ids[3]) > plain, "below a folder's last member: {} vs {plain}", below(ids[3]));
+    assert_eq!(below(ids[2]), below(ids[0]), "one folder ending where the next starts keeps a single wide gutter");
+    assert_eq!(below(a), plain, "inside a folder the gutters stay plain");
+    assert_eq!(row(&h, 0).min.y, timeline(&h).min.y, "a first track outside folders starts flush at the top");
+}
+
+#[test]
+fn the_members_of_a_hidden_folder_get_wide_gutters_on_both_sides() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let folder = e.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0]})).unwrap()["folder"].clone();
+    e.execute("track.hide", &json!({"tracks": [folder], "hidden": true})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), ids, "the folder's own row is hidden, its member still shows");
+    let below = |i: usize| row(&h, i + 1).min.y - row(&h, i).max.y;
+    let plain = below(2);
+    assert!(below(0) > plain, "above the hidden folder's member: {} vs {plain}", below(0));
+    assert_eq!(below(0), below(1), "the gutter above the member matches the one below it");
+}
+
+#[test]
+fn a_folder_at_the_top_or_bottom_still_gets_its_wide_gutters() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let top = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0]})).unwrap()["folder"].as_u64().unwrap());
+    let bottom = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[2].0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), vec![top, ids[0], ids[1], bottom, ids[2]]);
+    let plain = row(&h, 1).min.y - row(&h, 0).max.y;
+    let wide = row(&h, 2).min.y - row(&h, 1).max.y;
+    assert!(wide > plain, "below the first folder's member: {wide} vs {plain}");
+    let above = row(&h, 0).min.y - timeline(&h).min.y;
+    assert_eq!(above, wide, "a folder in the first row gets the wide gutter above it");
+    let end = timeline(&h).min.y + h.state().edit_layout.content_h;
+    assert_eq!(end - row(&h, 4).max.y, wide, "a folder's member in the last row gets the wide gutter below it");
+    // Zoom Toggle on the first-row folder brings that folder to the top of the track area, past its gutter.
+    h.state_mut().engine.session_mut().edit.selected_tracks = [top].into_iter().collect();
+    let tl = timeline(&h);
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": tl.height()})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row_ids(&h)[0], top);
+    assert_eq!(row(&h, 0).min.y, timeline(&h).min.y, "the fitted folder starts at the top of the track area");
+}
+
+#[test]
+fn zoom_toggle_fits_selected_folders_with_their_wide_gutters_inside_the_track_area() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    assert_eq!(rows.len(), 8, "four folders, each with its member");
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    super::zoom_toggle(h.state_mut());
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted row starts at the top of the track area");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the track area: {} vs {}", last.max.y, tl.max.y);
+    // Fitted heights are whole points, so each row may give up to a point.
+    let slack = rows.len() as f32 + 1.0;
+    assert!(last.max.y >= tl.max.y - slack, "and the fitted rows fill it: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_through_the_control_channel_also_leaves_room_for_folder_gutters() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    let tl = timeline(&h);
+    let (req, reply) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "view.zoom_toggle", "params": {"width_px": tl.width(), "height_px": tl.height()}}),
+    );
+    let ctx = h.ctx.clone();
+    crate::control::run_request(h.state_mut(), &ctx, &req);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    h.run_steps(3);
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the height asked for: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_leaves_room_for_an_unselected_folder_between_the_selected_tracks() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let made = h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0]})).unwrap();
+    h.state_mut().engine.execute("track.folder_toggle", &json!({"track": made["folder"], "open": false})).unwrap();
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    assert_eq!(rows.len(), 3, "a track, the closed folder, a track");
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[0], ids[2]];
+    let tl = timeline(&h);
+    let height = 300.0;
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": height})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted track starts at the top of the track area");
+    let last = row(&h, 2);
+    assert!(
+        last.max.y <= tl.min.y + height + 0.5,
+        "the second fitted track ends inside the height asked for: {} vs {}",
+        last.max.y,
+        tl.min.y + height
+    );
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_fits_folders_inside_the_track_area() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    crate::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "View > Zoom Toggle");
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert!(h.state().engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the track area: {} vs {}", last.max.y, tl.max.y);
+    // Sized to the track area, not a default height: fitted heights are whole points, so each row may give up to a point.
+    let slack = rows.len() as f32 + 1.0;
+    assert!(last.max.y >= tl.max.y - slack, "and the fitted rows fill it: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_before_the_edit_window_is_laid_out_uses_the_engines_default_size() {
+    // Starting on another window, the Edit window has no track area yet: the menu item must not fit to a zero size.
+    let selected = || {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 3})).unwrap();
+        let s = engine.session_mut();
+        s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
+        // A time selection too, so the fit also sets the zoom and a wrong width would show.
+        s.edit.selection = Range::new(0, 48_000);
+        engine
+    };
+    // The fitted heights and the zoom the fit set.
+    let fit = |e: &soundcraft_engine::Engine| {
+        let s = e.session();
+        (s.tracks.iter().map(|t| e.shown_height(t).points()).collect::<Vec<_>>(), s.edit.zoom.samples_per_px)
+    };
+    let mut direct = selected();
+    direct.execute("view.zoom_toggle", &json!({})).unwrap();
+    let mut app = SoundApp::new(selected(), None, crate::Services::default());
+    crate::menus::invoke_menu(&mut app, "view.zoom_toggle", "View > Zoom Toggle");
+    assert!(app.engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    assert_eq!(fit(&app.engine), fit(&direct), "the menu fits the tracks as the engine does with no size given");
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_fits_rulers_added_in_the_same_frame() {
+    let mut h = harness(4);
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    let before = timeline(&h);
+    let ctx = h.ctx.clone();
+    // Both requests land before the next layout: the menu item must size to the track area under the new rulers.
+    for (method, params) in [
+        ("engine.execute", json!({"command": "view.ruler_all", "params": {}})),
+        ("ui.menu.invoke", json!({"id": "view.zoom_toggle", "path": "View > Zoom Toggle"})),
+    ] {
+        let (req, reply) = crate::control::ControlRequest::new(method, params);
+        crate::control::run_request(h.state_mut(), &ctx, &req);
+        assert_eq!(reply.try_recv().unwrap()["ok"], true, "{method}");
+    }
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert!(tl.min.y > before.min.y, "the rulers took room from the track area");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the smaller track area: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_leaves_room_for_the_alternate_lanes_of_a_selected_track() {
+    let mut h = harness(2);
+    let s = h.state_mut().engine.session_mut();
+    let track = s.tracks.first_mut().unwrap();
+    (track.view, track.active_playlist) = ("playlists".into(), 0);
+    track.playlists.push(soundcraft_model::Playlist::new("alt"));
+    s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let height = 300.0;
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": height})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted track starts at the top of the track area");
+    let last = row(&h, 1);
+    assert!(
+        last.max.y <= tl.min.y + height + 0.5,
+        "the second fitted track ends inside the height asked for: {} vs {}",
+        last.max.y,
+        tl.min.y + height
+    );
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_turns_off_even_with_alt_held() {
+    let mut h = harness(2);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[0]];
+    let before = h.state().engine.session().tracks[0].height;
+    crate::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "View > Zoom Toggle");
+    h.run_steps(3);
+    assert!(h.state().engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.run_steps(1);
+    crate::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "View > Zoom Toggle");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    assert!(s.edit.zoom_toggle.is_none(), "the menu turned Zoom Toggle off");
+    assert_eq!(s.tracks[0].height, before, "and put the track's height back, rather than keeping the zoomed view");
+}
+
+#[test]
+fn zoom_toggle_lands_its_track_at_the_top_when_a_ruler_arrives_in_the_same_frame() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[1]];
+    let tl = timeline(&h);
+    // Both before the next layout: a new ruler moves the track area down, then Zoom Toggle.
+    h.state_mut().run("view.ruler", json!({"ruler": "timecode", "visible": true})).unwrap();
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": tl.height()})).unwrap();
+    h.run_steps(3);
+    assert!(timeline(&h).min.y > tl.min.y, "the ruler moved the track area down");
+    let i = row_ids(&h).iter().position(|id| *id == ids[1]).unwrap();
+    assert_eq!(row(&h, i).min.y, timeline(&h).min.y, "the fitted track starts at the top of the track area");
+}
+
 #[test]
 fn only_ruler_markers_draw_full_height_marker_lines() {
     let mut h = harness(3);
@@ -3921,6 +4271,29 @@ fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
             kind.edit.grid = kind_values(grid).into_iter().rev().find(|g| step(*g) <= widest).unwrap_or(grid);
             for &at in &lines {
                 assert_eq!(kind.grid_lines(at, at + 1, 1), [at], "{grid:?} at {rate:?}, {spp} samples/pt: {at} is not a {:?} line", kind.edit.grid);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_themes() {
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
+        let colours =
+            [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected, t.accent]) {
+            // A folder button's icon and ring cross the header and the lighter tab painted on it.
+            let tab = crate::widgets::shade(bg, super::tracks::FOLDER_TAB_LIGHTEN);
+            let outline = super::header::outline_on(&[bg, tab], &t);
+            for under in [bg, tab] {
+                let ratio = super::header::contrast(outline, under);
+                assert!(ratio >= 3.0, "{name}: the outline {outline:?} is only {ratio:.2}:1 on {under:?} (header {bg:?})");
+            }
+            let ring = super::header::focus_ring_on(&[bg, tab], &t);
+            for under in [bg, tab] {
+                let ratio = super::header::contrast(ring, under);
+                assert!(ratio >= 3.0, "{name}: the focus ring {ring:?} is only {ratio:.2}:1 on {under:?} (header {bg:?})");
             }
         }
     }
@@ -4963,7 +5336,7 @@ fn bodies_in_row(h: &Harness<SoundApp>, i: usize, x0: f32) -> Vec<(Rect, Color32
 /// Where the current clip drag will leave `clip`: its track and start.
 fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
     let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
-    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta).into_iter().find(|l| l.0 == clip).expect("the clip moves");
+    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
     (t, start)
 }
 
@@ -5186,13 +5559,339 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-        .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick), app);
+        .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
     h.run();
     h.get_by_role_and_label(Role::Button, "Delete").click();
     h.run();
     assert_eq!(h.state().dialogs.open_name(), Some("delete_tracks"));
     assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
+}
+
+/// The held clip drag's copy flag.
+fn drag_copies(h: &Harness<SoundApp>) -> bool {
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    drag.copy
+}
+
+/// Whether the drop outline of the held clip drag carries the copy plus.
+fn has_copy_badge(h: &Harness<SoundApp>) -> bool {
+    let badge = Tokens::current().accent_dark;
+    let shapes = &h.output().shapes;
+    let outlines: Vec<Rect> = shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(r) if r.stroke == Stroke::new(2.0, Color32::WHITE) => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    // A mark filled with the badge colour, inside a drop outline and smaller than it.
+    shapes.iter().any(|c| {
+        matches!(&c.shape, Shape::Rect(r) if r.fill == badge
+            && outlines.iter().any(|o| o.contains_rect(r.rect) && r.rect.area() < o.area()))
+    })
+}
+
+/// The status bar's live region says `text`.
+fn announced(h: &Harness<SoundApp>, text: &str) -> bool {
+    h.query_by_role_and_label(Role::Status, text).is_some()
+}
+
+#[test]
+fn an_alt_drag_drops_copies_and_a_plain_drag_moves() {
+    for mode in ["slip", "grid", "shuffle"] {
+        for alt in [true, false] {
+            let (mut h, a, b) = move_harness(mode);
+            let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+            let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+            let to = pos2(from.x + 230.0, row(&h, 1).center().y);
+            if alt {
+                h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+            }
+            hold_drag(&mut h, from, to);
+            assert_eq!(drag_copies(&h), alt, "{mode}");
+            assert_eq!(has_copy_badge(&h), alt, "{mode}: the ghost shows a copy, by more than colour");
+            assert_eq!(h.output().platform_output.cursor_icon == egui::CursorIcon::Copy, alt, "{mode}: the copy pointer");
+            let (t, start) = move_landing(&h, a);
+            assert_ne!(t, TrackId(h.state().edit_layout.rows[0].0), "{mode}: dropped on the other track");
+            let steps = h.state().engine.undo_history().len();
+            h.drop_at(to);
+            h.step();
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.step();
+            let s = h.state().engine.session();
+            assert_eq!(h.state().engine.undo_history().len(), steps + 1, "{mode}: one undo step");
+            let landed: Vec<&Clip> = s.track(t).unwrap().clips().iter().filter(|c| c.start == start).collect();
+            assert_eq!(landed.len(), 1, "{mode}: a clip lands where the ghost was drawn");
+            assert_eq!((landed[0].source_offset(), landed[0].length), (old_a.source_offset(), old_a.length), "{mode}: the same audio");
+            if alt {
+                assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "{mode}: the original stays");
+                assert_ne!(landed[0].id, a, "{mode}: the copy is a new clip");
+                assert_eq!(s.edit.selected_clips, vec![landed[0].id], "{mode}: the copy is selected");
+                assert!(announced(&h, "Copied 1 clip"), "{mode}");
+            } else {
+                assert_eq!(landed[0].id, a, "{mode}: the clip itself moved");
+                assert!(announced(&h, "Moved 1 clip"), "{mode}");
+            }
+            assert!(s.find_clip(b).is_some(), "{mode}");
+        }
+    }
+}
+
+/// An Alt-drag brought back onto the clip it started from would copy nothing: the ghost draws no
+/// outline, plus or see-through clip there, so it doesn't promise a copy the drop won't make.
+#[test]
+fn an_alt_drag_back_onto_its_own_clip_draws_no_copy() {
+    let (mut h, a, _) = move_harness("slip");
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, from + vec2(150.0, 0.0));
+    assert!(has_copy_badge(&h), "away from its clip, the copy is drawn");
+    h.hover_at(from);
+    h.step();
+    h.hover_at(from);
+    h.step();
+    assert!(drag_copies(&h), "still a copy");
+    assert_eq!(move_landing(&h, a), (TrackId(h.state().edit_layout.rows[0].0), old_a.start), "it lands on its own clip");
+    let outlines = h.output().shapes.iter().filter(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == Stroke::new(2.0, Color32::WHITE))).count();
+    assert_eq!(outlines, 0, "no landing outline");
+    assert!(!has_copy_badge(&h), "no copy plus");
+    let s = h.state().engine.session_arc();
+    let ghosts = super::drag::move_lane_preview(h.state(), &s, s.tracks[0].id, Range::new(0, Samples::MAX));
+    assert!(ghosts.is_empty(), "no see-through copy: {ghosts:?}");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+}
+
+#[test]
+fn alt_pressed_or_released_mid_drag_switches_between_copy_and_move() {
+    let (mut h, a, _) = move_harness("slip");
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = from + vec2(150.0, 0.0);
+    hold_drag(&mut h, from, to);
+    assert!(!drag_copies(&h) && !has_copy_badge(&h));
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.hover_at(to);
+    h.step();
+    assert!(drag_copies(&h) && has_copy_badge(&h), "pressing Alt turns the drag into a copy");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.hover_at(to);
+    h.step();
+    assert!(!drag_copies(&h) && !has_copy_badge(&h), "releasing it turns it back into a move");
+    let (_, start) = move_landing(&h, a);
+    let clips = h.state().engine.session().tracks[0].clips().len();
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!((s.tracks[0].clips().len(), s.find_clip(a).unwrap().1.start), (clips, start), "what Alt is at the release decides: a move");
+}
+
+#[test]
+fn alt_changed_in_the_same_input_as_the_release_decides_the_drop() {
+    for (held, at_release) in [(false, true), (true, false)] {
+        let (mut h, a, _) = move_harness("slip");
+        let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+        let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 230.0, row(&h, 1).center().y);
+        if held {
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        }
+        hold_drag(&mut h, from, to);
+        assert_eq!(drag_copies(&h), held);
+        // The harness feeds queued events one frame at a time, so play the release frame by hand:
+        // the button already up and Alt already changed, in one input.
+        let modifiers = if at_release { egui::Modifiers::ALT } else { egui::Modifiers::NONE };
+        let release = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers };
+        let raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers), release], ..Default::default() };
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        let _ = ctx.run_ui(raw, |ui| drive_drag(app, ui.ctx()));
+        assert!(h.state().gesture.is_none(), "the release ends the drag");
+        let s = h.state().engine.session();
+        let original = s.find_clip(a).map(|(_, c)| c.start);
+        if at_release {
+            assert_eq!(original, Some(old_a.start), "Alt pressed with the release copies: the original stays");
+            assert_eq!(h.state().ui.announcement, "Copied 1 clip");
+        } else {
+            assert_ne!(original, Some(old_a.start), "Alt let go with the release moves the clip");
+            assert_eq!(h.state().ui.announcement, "Moved 1 clip");
+        }
+    }
+}
+
+#[test]
+fn a_move_alt_and_release_in_one_input_land_the_copy_on_the_track_released_over() {
+    let (mut h, a, _) = move_harness("slip");
+    h.state_mut().run("track.new", json!({"count": 1})).unwrap();
+    h.run_steps(2);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let held = pos2(from.x + 230.0, row(&h, 1).center().y);
+    let released = pos2(held.x + 60.0, row(&h, 2).center().y);
+    let (held_track, released_track) = {
+        let rows = &h.state().edit_layout.rows;
+        (TrackId(rows[1].0), TrackId(rows[2].0))
+    };
+    hold_drag(&mut h, from, held);
+    let (ghost_track, held_start) = move_landing(&h, a);
+    assert_eq!(ghost_track, held_track, "the ghost is over the held track");
+    let before_held = h.state().engine.session().track(held_track).unwrap().clips().len();
+    // The harness feeds queued events one frame at a time, so play the release frame by hand.
+    let release = egui::Event::PointerButton { pos: released, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::ALT };
+    let events = vec![egui::Event::PointerMoved(released), egui::Event::ModifiersChanged(egui::Modifiers::ALT), release];
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| drive_drag(app, ui.ctx()));
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "a copy: the original stays");
+    assert_eq!(s.track(held_track).unwrap().clips().len(), before_held, "nothing lands on the track the drag was held over");
+    let copies: Vec<&Clip> =
+        s.track(released_track).unwrap().clips().iter().filter(|c| c.source_offset() == old_a.source_offset() && c.length == old_a.length).collect();
+    assert_eq!(copies.len(), 1, "the copy lands on the track it was released over");
+    assert!(copies[0].start > held_start, "at the release time, past where the drag was held");
+}
+
+#[test]
+fn a_shuffle_copy_whose_slot_moved_before_the_release_is_cancelled_not_misplaced() {
+    let (mut h, a, b) = move_harness("shuffle");
+    let s = h.state().engine.session();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, old_b.end()) + 40.0, from.y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    assert_eq!(move_landing(&h, a).1, old_b.end(), "the ghost sits after B");
+    // B gets shorter between the last held frame and the release, so its end slot moves.
+    let shorter = old_b.end() - old_b.length / 2;
+    h.state_mut().run("edit.trim_clip", json!({"clip": b.0, "end": shorter})).unwrap();
+    let (clips, steps) = (h.state().engine.session().tracks[0].clips().len(), h.state().engine.undo_history().len());
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!((s.tracks[0].clips().len(), h.state().engine.undo_history().len()), (clips, steps), "no copy lands away from where it was drawn");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("cancelled"), "the status says why ({status})");
+    assert!(announced(&h, &status), "and the live region speaks it");
+}
+
+#[test]
+fn an_alt_let_go_with_the_release_after_the_session_changed_cancels_rather_than_landing_off_the_ghost() {
+    let (mut h, a, b) = move_harness("shuffle");
+    let s = h.state().engine.session();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, old_b.end()) + 40.0, from.y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    assert!(drag_copies(&h));
+    assert_eq!(move_landing(&h, a).1, old_b.end(), "the ghost shows the copy after B");
+    // The session changes without touching any clip, so the drawn plan goes stale but stays valid.
+    let track = h.state().edit_layout.rows[0].0;
+    h.state_mut().run("track.rename", json!({"track": track, "name": "Renamed"})).unwrap();
+    let (clips, steps) = (h.state().engine.session().tracks[0].clips().to_vec(), h.state().engine.undo_history().len());
+    // Alt let go in the release frame itself: a move would land A where no ghost was drawn.
+    let release = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), release], ..Default::default() };
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let _ = ctx.run_ui(raw, |ui| drive_drag(app, ui.ctx()));
+    assert!(h.state().gesture.is_none(), "the release ends the drag");
+    let s = h.state().engine.session();
+    assert_eq!((s.tracks[0].clips().to_vec(), h.state().engine.undo_history().len()), (clips, steps), "nothing moves or copies");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("cancelled"), "the status says why ({status})");
+    assert_eq!(h.state().ui.announcement, status, "and screen readers hear it");
+}
+
+#[test]
+fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
+    let (mut h, a, _) = move_harness("slip");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    h.run_steps(2);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let midi = h.state().edit_layout.rows.len() - 1;
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(from.x + 230.0, row(&h, midi).center().y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    let steps = h.state().engine.undo_history().len();
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+    assert_eq!(h.state().engine.undo_history().len(), steps, "nothing is copied");
+    assert_eq!(h.state().engine.session().find_clip(a).map(|(_, c)| c), Some(&old_a));
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("can't land there"), "the status says why ({status})");
+    assert!(announced(&h, &status), "and the live region speaks it");
+}
+
+#[test]
+fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
+    let (mut h, a, _) = move_harness("spot");
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    // Past the clip's end, so the copy does not overwrite part of it.
+    let to = from + vec2(260.0, 0.0);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    let Some(crate::dialogs::Dialog::Spot(spot)) = &h.state().dialogs.open else { panic!("the Spot dialog opens") };
+    let (id, p) = spot.command(h.state().engine.session()).expect("the dropped position differs");
+    assert_eq!((id.as_str(), &p["copy"]), ("edit.move_clips", &json!(true)), "OK copies");
+    h.step();
+    assert!(h.query_by_label("Spot Copy").is_some(), "the dialog says it copies");
+    h.state_mut().run(&id, p).unwrap();
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "the original stays");
+    let copies = s.tracks[0].clips().iter().filter(|c| c.id != a && c.source_offset() == old_a.source_offset() && c.length == old_a.length).count();
+    assert_eq!(copies, 1, "and a copy of it lands where the dialog says");
+}
+
+#[test]
+fn a_second_identical_drop_is_announced_again() {
+    let (mut h, a, _) = move_harness("slip");
+    for k in 1..=2 {
+        let start = h.state().engine.session().find_clip(a).unwrap().1.start;
+        let from = pos2(clip_x(&h, start) + 40.0, row(&h, 0).center().y);
+        let to = from + vec2(30.0, 0.0);
+        hold_drag(&mut h, from, to);
+        let made = h.state().ui.announcements;
+        h.drop_at(to);
+        h.step();
+        // Each announcement is a live-region node of its own, so the same words are heard again.
+        assert!(h.state().ui.announcements > made, "drag {k}: a new announcement");
+        assert!(announced(&h, "Moved 1 clip"), "drag {k}: the drop is announced");
+    }
+}
+
+#[test]
+fn a_same_track_shuffle_alt_drag_lands_the_copy_on_a_boundary_of_the_track_as_it_is() {
+    let (mut h, a, b) = move_harness("shuffle");
+    let s = h.state().engine.session();
+    let old_a = s.find_clip(a).unwrap().1.clone();
+    let old_b = s.find_clip(b).unwrap().1.clone();
+    let edges: Vec<Samples> = s.tracks[0].clips().iter().flat_map(|c| [c.start, c.end()]).collect();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, old_b.end()) + 40.0, from.y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    let (t, start) = move_landing(&h, a);
+    assert_eq!(t, TrackId(h.state().edit_layout.rows[0].0));
+    assert!(edges.contains(&start), "the ghost sits on an edge the track has now ({start}, {edges:?})");
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "the original stays");
+    let copy = s.tracks[0].clips().iter().find(|c| c.id != a && c.id != b).expect("a copy");
+    assert_eq!(copy.start, start, "the copy lands where the ghost was");
+    assert_eq!(s.find_clip(b).unwrap().1.start, old_b.start, "a copy after B leaves it in place");
 }
 
 /// A harness with two new tracks, a marker ruler, Track Lane on and sample counters.
