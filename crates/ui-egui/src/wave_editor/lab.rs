@@ -1,0 +1,169 @@
+use super::{Editor, SoundApp, Ui, Value, json, text};
+use soundcraft_engine::cmd::waveform::suite::{Render, prepare};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+struct Job {
+    flag: Arc<AtomicBool>,
+    result: mpsc::Receiver<Result<Render, String>>,
+    action: Action,
+    params: Value,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Preview,
+    Apply,
+    Analyze,
+}
+#[derive(Default)]
+pub(super) struct Lab {
+    job: Option<Job>,
+    pub order: String,
+    pub subtitle_path: String,
+    pub config: Value,
+    pub reports: Value,
+}
+
+pub(super) fn slider(ui: &mut Ui, p: &mut Value, key: &str, label: &str, default: f64, min: f64, max: f64) {
+    let mut v = p[key].as_f64().unwrap_or(default);
+    ui.add(egui::Slider::new(&mut v, min..=max).text(text(label)));
+    p[key] = json!(v);
+}
+pub(super) fn check(ui: &mut Ui, p: &mut Value, key: &str, label: &str, default: bool) {
+    let mut v = p[key].as_bool().unwrap_or(default);
+    ui.checkbox(&mut v, text(label));
+    p[key] = json!(v);
+}
+
+impl Lab {
+    pub(super) fn reset_results(&mut self) {
+        let mut config = std::mem::take(&mut self.config);
+        if let Some(words) = config.get_mut("word_cuts").and_then(Value::as_object_mut) {
+            words.remove("words");
+        }
+        *self = Self { config, ..Default::default() };
+    }
+    pub(super) fn running(&self) -> bool {
+        self.job.is_some()
+    }
+}
+impl Editor {
+    pub(super) fn studio_voice(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        let p = &mut self.studio.lab.config["studio_voice"];
+        check(ui, p, "ai", "Isolate speech with Hybrid Demucs", true);
+        for (key, label, v) in
+            [("amount", "Wet mix", 0.8), ("room", "Reduce room tail", 0.45), ("wind", "Wind filter", 0.5), ("breaths", "Soften breaths", 0.6)]
+        {
+            slider(ui, p, key, label, v, 0., 1.);
+        }
+        self.process_buttons(ui, app, "studio_voice");
+    }
+    pub(super) fn process_buttons(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(text("Original")).clicked() {
+                if self.studio.lab.job.as_ref().is_some_and(|job| matches!(job.action, Action::Preview)) {
+                    self.studio.lab.job = None;
+                }
+                let mut original = self.params(tool);
+                original["channel"] = json!("both");
+                self.listen(app, &original, "before");
+            }
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Preview"))).clicked() {
+                self.launch(ui, app, tool, Action::Preview);
+            }
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Apply"))).clicked() {
+                self.launch(ui, app, tool, Action::Apply);
+            }
+        });
+    }
+    pub(super) fn launch(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str, action: Action) {
+        if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local())
+            || (crate::control::gesture_pending(app) && std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1"))
+        {
+            self.message = text("Start offline processing locally").to_string();
+            return;
+        }
+        if self.studio.lab.job.is_some() {
+            return;
+        }
+        let mut params = self.params(tool);
+        if let Some(extra) = self.studio.lab.config[tool].as_object()
+            && let Some(map) = params.as_object_mut()
+        {
+            map.extend(extra.clone());
+        }
+        params["tool"] = json!(tool);
+        let source = app.engine.session_arc();
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = flag.clone();
+        let mut p = params.clone();
+        if tool == "arrange" && matches!(&action, Action::Analyze) {
+            p["plan_only"] = json!(true);
+        }
+        let (tx, result) = mpsc::channel();
+        match std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(prepare(source, p, || cancel.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
+        }) {
+            Ok(_) => {
+                self.message.clear();
+                self.studio.lab.job = Some(Job { flag, result, action, params });
+                ui.ctx().request_repaint();
+            }
+            Err(e) => self.message = e.to_string(),
+        }
+    }
+    pub(super) fn poll_lab(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        let Some(job) = self.studio.lab.job.take() else { return };
+        if ui.button(text("Cancel processing")).clicked() {
+            return;
+        }
+        ui.spinner();
+        let render = match job.result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                self.studio.lab.job = Some(job);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(_) => {
+                self.message = text("Processor interrupted").to_string();
+                return;
+            }
+            Ok(Err(e)) => {
+                self.message = e;
+                return;
+            }
+            Ok(Ok(v)) => v,
+        };
+        let p = &job.params;
+        if self.band.is_some()
+            || self.tools.mode != super::Mode::Rectangle
+            || !render.current(&app.engine)
+            || p["page"] != self.page
+            || p["start"] != self.selection.start
+            || p["end"] != self.selection.end
+            || p["clip"] != self.clip.0
+        {
+            self.message = text("Selection or session changed").to_string();
+            return;
+        }
+        let tool = p["tool"].as_str().unwrap_or_default();
+        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v))) {
+            self.message = text("Processor settings changed").to_owned();
+            return;
+        }
+        self.studio.lab.reports[tool] = render.report.clone();
+        self.message = match job.action {
+            Action::Analyze => String::new(),
+            Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
+            Action::Apply => render.install(&mut app.engine).map_or_else(|e| e.to_string(), |_| text("Applied").to_string()),
+        };
+    }
+}

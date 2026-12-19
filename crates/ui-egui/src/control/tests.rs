@@ -1119,3 +1119,43 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
 }
+
+#[test]
+fn waveform_control_refuses_stale_and_expired_edits() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    for stale in [true, false] {
+        publish_revision(&a, &ctx);
+        let (mut req, rx) = ControlRequest::new("command", json!({"id":"clip.waveform_edit"}));
+        let queued = req.bind_waveform(&ctx).unwrap();
+        if stale {
+            a.engine.replace_session(Default::default());
+        } else {
+            assert!(queued.swap(false, std::sync::atomic::Ordering::AcqRel));
+        }
+        let before = a.engine.revision;
+        run_request(&mut a, &ctx, &req);
+        let result = rx.try_recv().unwrap();
+        assert!(result["error"].as_str().unwrap().contains("expired"));
+        assert_eq!(a.engine.revision, before);
+    }
+}
+
+#[test]
+fn waveform_agent_requests_require_the_inspected_revision() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let inspect = ControlRequest::for_agent("session.inspect".into(), json!({}), tx, scope.clone());
+    run_request(&mut a, &ctx, &inspect);
+    let revision = rx.try_recv().unwrap()["result"]["waveform_revision"].as_u64().unwrap();
+    assert_eq!(revision, a.engine.revision);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let edit = ControlRequest::for_agent("command".into(), json!({"id":"clip.waveform_edit","params":{"waveform_revision":revision}}), tx, scope);
+    a.engine.replace_session(Default::default());
+    let before = a.engine.revision;
+    run_request(&mut a, &ctx, &edit);
+    assert!(rx.try_recv().unwrap()["error"].as_str().unwrap().contains("waveform_revision"));
+    assert_eq!(a.engine.revision, before);
+}
