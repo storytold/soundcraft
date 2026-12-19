@@ -408,4 +408,46 @@ fn macos_ctrl_click_snaps_clip_start_and_ctrl_cmd_click_snaps_clip_end_to_insert
     assert_eq!(c.end(), 6 * SEC, "Ctrl+Cmd+click should snap clip end to insertion");
     assert_eq!(c.start, 4 * SEC);
     assert!(!egui::Popup::is_any_open(&ctx));
+
+    // Releasing Control before releasing the mouse button still snaps clip start and suppresses context menu.
+    app.engine.execute("edit.select", &json!({"tracks": [track_id.0], "start": 2 * SEC, "end": 2 * SEC})).unwrap();
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let pos_early = pos2(edit_window::x_of(app.engine.session(), tl, 5 * SEC), bot_y);
+    step(&ctx, &mut app, vec![Event::PointerMoved(pos_early)], ctrl);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_early, button: PointerButton::Secondary, pressed: true, modifiers: ctrl }], ctrl);
+    step(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: pos_early, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert_eq!(app.engine.session().find_clip(ids[0]).unwrap().1.start, 2 * SEC, "early Control release should still snap clip start");
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    // In Shuffle mode, snapping a lone clip places it at the insertion point instead of shuffling to 0.
+    app.engine.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    app.engine.execute("edit.select", &json!({"tracks": [track_id.0], "start": 5 * SEC, "end": 5 * SEC})).unwrap();
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let pos_shuffle = pos2(edit_window::x_of(app.engine.session(), tl, 3 * SEC), bot_y);
+    step(&ctx, &mut app, vec![Event::PointerMoved(pos_shuffle)], ctrl);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_shuffle, button: PointerButton::Secondary, pressed: true, modifiers: ctrl }], ctrl);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_shuffle, button: PointerButton::Secondary, pressed: false, modifiers: ctrl }], ctrl);
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert_eq!(app.engine.session().find_clip(ids[0]).unwrap().1.start, 5 * SEC, "Shuffle-mode snap should align clip start to insertion");
+
+    // With the Clip Gain view and line shown, Control + Command + click snaps clip end instead of adding a gain breakpoint.
+    app.engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    app.engine.session_mut().edit.flags.insert("view.clip.gain_line".into());
+    app.engine.session_mut().track_mut(track_id).unwrap().view = "clip_gain".into();
+    app.engine.execute("edit.select", &json!({"tracks": [track_id.0], "start": 3 * SEC, "end": 3 * SEC})).unwrap();
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let pos_gain = pos2(edit_window::x_of(app.engine.session(), tl, 6 * SEC), bot_y);
+    step(&ctx, &mut app, vec![Event::PointerMoved(pos_gain)], ctrl_cmd);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_gain, button: PointerButton::Primary, pressed: true, modifiers: ctrl_cmd }], ctrl_cmd);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_gain, button: PointerButton::Primary, pressed: false, modifiers: ctrl_cmd }], ctrl_cmd);
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let c = app.engine.session().find_clip(ids[0]).unwrap().1;
+    assert_eq!(c.end(), 3 * SEC, "Ctrl+Cmd+click with Clip Gain line visible should snap clip end");
+    assert!(c.gain_env.is_empty(), "Ctrl+Cmd+click must not insert a clip gain breakpoint");
 }

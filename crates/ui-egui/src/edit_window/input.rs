@@ -124,10 +124,14 @@ struct LaneCtx<'a> {
     command_point: bool,
     /// What the press grabs on the clip gain line, in the Clip Gain view.
     gain: Option<GainHit>,
+    /// True when this frame completed a macOS Control+click remapped to Secondary (even if Control
+    /// was released before the mouse button).
+    mac_ctrl_secondary_click: bool,
 }
 
-/// The lane's response, with its clip context menu and the drops it accepts.
-fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> egui::Response {
+/// The lane's response (plus whether a macOS Control+click completed as Secondary), with its clip
+/// context menu and the drops it accepts.
+fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> (egui::Response, bool) {
     let id = ui.scope_id().with(("lane", track.id.0));
     let resp = ui.interact(lane, id, Sense::click_and_drag());
     // The clip menu is attached before the early return below: once the menu is open the pointer
@@ -143,7 +147,8 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         ui.ctx().data_mut(|d| d.insert_temp(suppress_ctx_id, mac_ctrl));
     }
     let suppressed = ui.ctx().data(|d| d.get_temp::<bool>(suppress_ctx_id).unwrap_or(false));
-    let menu_open = resp.secondary_clicked() && !mac_ctrl && !suppressed;
+    let mac_ctrl_secondary_click = resp.secondary_clicked() && (mac_ctrl || suppressed);
+    let menu_open = resp.secondary_clicked() && !mac_ctrl_secondary_click;
     if menu_open {
         let clip = resp.interact_pointer_pos().and_then(|p| {
             let s = app.engine.session();
@@ -179,7 +184,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     if track.kind == soundcraft_model::TrackKind::Instrument {
         crate::sampler_window::drop_target(app, ui.ctx(), lane, track.id);
     }
-    resp
+    (resp, mac_ctrl_secondary_click)
 }
 
 /// Hit-test the press point against breakpoints, fade handles and clip bodies.
@@ -380,7 +385,7 @@ fn snap_clip_to_insertion(app: &mut SoundApp, s: &Session, clip: &Clip, end: boo
     let target_start = if end { insert_at.saturating_sub(clip.length).max(0) } else { insert_at.max(0) };
     let by = target_start.saturating_sub(clip.start);
     if by != 0 {
-        let _ = app.run("edit.move_clips", json!({"clips": [clip.id.0], "by": by}));
+        let _ = app.run("edit.move_clips", json!({"clips": [clip.id.0], "by": by, "exact": true}));
     }
 }
 
@@ -389,19 +394,15 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     let (track, lane, s) = (c.inp.track, c.inp.lane, c.inp.s);
     let (point_hit, curve_handle, hit) = (&c.hits.point_hit, c.hits.curve_handle, &c.hits.hit);
     let (mods, p, at, eff, selector_press) = (c.mods, c.p, c.at, c.eff, c.selector_press);
-    let mac_ctrl_snap = ui.ctx().os().is_mac()
-        && mods.ctrl
-        && !mods.alt
-        && !mods.shift
-        && c.inp.auto_view.is_none()
-        && eff == Tool::Grabber
-        && curve_handle.is_none()
-        && point_hit.is_none();
-    if mac_ctrl_snap
-        && (resp.clicked() || (!mods.command && resp.secondary_clicked()))
+    let snap_eligible =
+        !mods.alt && !mods.shift && c.inp.auto_view.is_none() && eff == Tool::Grabber && curve_handle.is_none() && point_hit.is_none();
+    let secondary_snap = c.mac_ctrl_secondary_click && !mods.command;
+    let primary_snap = ui.ctx().os().is_mac() && mods.ctrl && resp.clicked();
+    if snap_eligible
+        && (secondary_snap || primary_snap)
         && let Some(clip) = &hit
     {
-        snap_clip_to_insertion(app, s, clip, mods.command);
+        snap_clip_to_insertion(app, s, clip, primary_snap && mods.command);
         return;
     }
     let command_view = if c.command_point { shown_automation(track) } else { None };
@@ -489,7 +490,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// Handle one track lane: clip context menus, drag-and-drop sources, sampler drops, and the active tool's selection,
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
-    let resp = lane_menu_and_drops(app, ui, track, lane, tl);
+    let (resp, mac_ctrl_secondary_click) = lane_menu_and_drops(app, ui, track, lane, tl);
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let mods = ui.input(|i| i.modifiers);
@@ -508,8 +509,10 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         clip_gain_icon(&s, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
     };
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
+    // On macOS, Control-modified clicks snap clips rather than editing the clip gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
-    let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
+    let mac_ctrl = ui.ctx().os().is_mac() && mods.ctrl;
+    let gain_blocked = mac_ctrl || fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
     if resp.hovered() {
@@ -554,7 +557,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         place_insertion(app, ui, &s, track.id, at, mods.shift);
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
-    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press, command_point, gain };
+    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press, command_point, gain, mac_ctrl_secondary_click };
     match gain.filter(|_| resp.drag_started() && gain_drag.is_none()) {
         Some(h) => gain_line::start_drag(app, &gain_lane, h, origin),
         None => start_gesture(app, ui, &cx, &resp, gain_drag),

@@ -175,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance}",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, exact?: bool to bypass Shuffle slot search}",
             has_selection,
             move_clips
         ),
@@ -1018,6 +1018,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => 0,
     };
     let mode = s.edit.edit_mode;
+    let exact = bool_or(p, "exact", false);
     let delta = match first {
         Some(_) if mode.is_grid() && p.get("to").is_some() && delta == 0 && dest.iter().all(|(from, to)| from == to) => 0,
         Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, &ids),
@@ -1025,7 +1026,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let effective_delta = first.map_or(delta, |clip| delta.max(clip.start.saturating_neg()));
     let s = e.session_mut();
-    let n = if mode == EditMode::Shuffle {
+    let n = if mode == EditMode::Shuffle && !exact {
         ops::shuffle_clips(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
     } else if effective_delta == 0 && dest.iter().all(|(from, to)| from == to) {
         0
@@ -1033,7 +1034,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         ops::move_clips(s, &ids, effective_delta, &dest)
     };
     s.edit.selected_clips = ids;
-    Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle { delta } else { effective_delta }}))
+    Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle && !exact { delta } else { effective_delta }}))
 }
 
 fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
