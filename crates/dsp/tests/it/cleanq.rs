@@ -502,6 +502,35 @@ fn an_empty_block_does_not_use_up_the_first_block() {
 }
 
 #[test]
+fn an_empty_callback_between_stereo_blocks_keeps_the_filter_tail() {
+    // The same two stereo blocks, straight through and with an empty callback between them (mono
+    // or stereo, no frames or no samples): the second block, mostly the high cut's tail, matches.
+    let a = vec![tone(300.0, 0.5, 512), tone(700.0, 0.5, 512)];
+    let b = impulse(256);
+    let through = |empty: &mut dyn FnMut(&mut dyn Plugin)| {
+        let mut p = cleanq(&HIGH_CUT_1K);
+        p.process(&mut a.clone(), 512);
+        empty(p.as_mut());
+        let mut out = b.clone();
+        p.process(&mut out, 256);
+        out
+    };
+    let want = through(&mut |_| {});
+    assert!(want[0][128..].iter().any(|v| v.abs() > 1e-6), "block B carries no tail to compare");
+    let cases: [(&str, fn(&mut dyn Plugin)); 4] = [
+        ("mono, no frames", |p| p.process(&mut [vec![0.0f32; 8]], 0)),
+        ("mono, no samples", |p| p.process(&mut [Vec::new()], 8)),
+        ("stereo, no frames", |p| p.process(&mut [vec![0.0f32; 8], vec![0.0f32; 8]], 0)),
+        ("none at all", |p| p.process(&mut [], 0)),
+    ];
+    for (name, empty) in cases {
+        let got = through(&mut |p| empty(p));
+        let worst = worst_difference(&want, &got);
+        assert!(worst < 1e-7, "{name}: an empty callback changed the next block by {worst}");
+    }
+}
+
+#[test]
 fn after_the_first_block_changes_glide_and_resets_start_at_the_settings() {
     // After the first block, a change still takes effect at the next control step and glides, as
     // before: Invert switched on mid-stream leaves the next block's first sample positive.
