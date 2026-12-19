@@ -208,6 +208,9 @@ struct HistoryEntry {
     doc: Arc<Session>,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
+    /// Tracks whose height edit separates this snapshot from its neighbor.
+    /// A cancelled fit can make the heights equal without removing the edit.
+    height_boundaries: Vec<TrackId>,
 }
 
 /// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
@@ -229,6 +232,8 @@ struct MergeStart {
     redo: Vec<HistoryEntry>,
     /// The oldest Undo entries the step pushed out at the history limit.
     evicted: Vec<HistoryEntry>,
+    /// Undo snapshots before a merged Zoom Toggle Cancel rewrote their saved heights.
+    undo_before_zoom_cancel: Option<Vec<HistoryEntry>>,
 }
 
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
@@ -542,7 +547,8 @@ impl Engine {
             true
         };
         let clean = Arc::ptr_eq(&self.saved, &self.doc);
-        let displaced = self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted));
+        let displaced =
+            self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
         for entry in self.undo.iter_mut().chain(&mut self.redo).chain(displaced) {
             update(&mut entry.doc);
         }
@@ -631,6 +637,34 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
+    /// Rebase a cancelled Zoom Toggle height over nearby history that didn't change that track's
+    /// document height, stopping at the first height edit so Undo still restores it.
+    pub(crate) fn preserve_track_heights_in_history(&mut self, heights: &[(TrackId, TrackHeight, TrackHeight)]) {
+        fn rebase(entries: &mut [HistoryEntry], id: TrackId, before: TrackHeight, after: TrackHeight) {
+            if before == after {
+                return;
+            }
+            for entry in entries.iter_mut().rev() {
+                if entry.height_boundaries.contains(&id) {
+                    break;
+                }
+                let Some(height) = entry.doc.track(id).map(|track| track.height) else { break };
+                if height != before {
+                    entry.height_boundaries.push(id);
+                    break;
+                }
+                if let Some(track) = Arc::make_mut(&mut entry.doc).track_mut(id) {
+                    track.height = after;
+                }
+            }
+        }
+
+        for (id, before, after) in heights {
+            rebase(&mut self.undo, *id, *before, *after);
+            rebase(&mut self.redo, *id, *before, *after);
+        }
+    }
+
     /// Which plugin state each slot's live instance should hold. A captured state stored back on
     /// its insert keeps the slot's generation; a state given to a slot on purpose (a copied or
     /// moved insert, a new plugin, a state stored by a caller) gets a new one, and Undo and Redo
@@ -672,7 +706,7 @@ impl Engine {
     /// (with those a gesture's step displaced, which cancelling it puts back), and the session as
     /// last saved, which reopening it brings back.
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
-        let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted));
+        let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
         self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
     }
 
@@ -702,7 +736,7 @@ impl Engine {
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -719,7 +753,7 @@ impl Engine {
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -809,14 +843,14 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens });
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, height_boundaries: Vec::new() });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.
             let evicted = self.undo.drain(..excess).collect();
             if let Some(at) = self.undo.len().checked_sub(1) {
                 let redo = std::mem::take(&mut self.redo);
-                self.merge_start = Some(MergeStart { key, ticks: Default::default(), at, redo, evicted });
+                self.merge_start = Some(MergeStart { key, ticks: Default::default(), at, redo, evicted, undo_before_zoom_cancel: None });
             } else {
                 // A history limit of 0 keeps not even this step, so there is nothing to cancel.
                 self.redo.clear();
@@ -946,12 +980,20 @@ impl Engine {
         // tick that pushes none leaves nothing to cancel. A call that fails changes nothing (the
         // document stays as it was), so the gesture going on, if any, keeps its key and saved start.
         let (key_was, start_was) = (self.merge_key.clone(), if continuing { None } else { self.merge_start.take() });
-        let start = if continuing {
+        let mut start = if continuing {
             self.merge_start.take()
         } else {
             self.merge_capture = Some(key.clone());
             None
         };
+        if id == "view.zoom_toggle_cancel"
+            && self.doc.edit.zoom_toggle.is_some()
+            && let Some(start) = &mut start
+        {
+            // Cancel writes through the live Undo snapshots. Rollback must restore their
+            // saved heights along with the gesture's other document changes.
+            start.undo_before_zoom_cancel.get_or_insert_with(|| self.undo.clone());
+        }
         let journaled = self.journaled;
         let r = self.execute(id, params);
         self.history_limit = limit;
@@ -1017,7 +1059,11 @@ impl Engine {
         if !ours || !self.merge_start.as_ref().is_some_and(|m| m.key == key && m.at + 1 == self.undo.len()) {
             return false;
         }
-        let (Some(start), Some(h)) = (self.merge_start.take(), self.undo.pop()) else { return false };
+        let Some(start) = self.merge_start.take() else { return false };
+        if let Some(undo) = start.undo_before_zoom_cancel {
+            self.undo = undo;
+        }
+        let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.state_gens = h.gens;
         self.zoom_fit.forget_gone(&cur, &self.doc);

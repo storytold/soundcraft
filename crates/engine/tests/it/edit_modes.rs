@@ -752,6 +752,109 @@ fn undo_into_a_cancelled_zoom_toggle_round_keeps_the_round_that_is_on() {
 }
 
 #[test]
+fn cancelled_zoom_toggle_height_survives_undo_of_an_earlier_edit_and_save() {
+    let (mut e, t, _) = engine("slip");
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, t).unwrap();
+    let original_name = e.session().track(t).unwrap().name.clone();
+    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+
+    assert!(e.undo());
+    assert_eq!(e.session().track(t).unwrap().name, original_name);
+    assert_eq!(e.session().track(t).unwrap().height, fitted);
+    assert_eq!(shown(&e, t), Some(fitted));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancelled-after-undo.scraft");
+    soundcraft_engine::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+    let mut reopened = Engine::default();
+    soundcraft_engine::io::open_session(&mut reopened, &path).unwrap();
+    assert_eq!(reopened.session().track(t).unwrap().height, fitted);
+    assert_eq!(shown(&reopened, t), Some(fitted));
+}
+
+#[test]
+fn undo_after_cancel_still_restores_a_manual_height_change() {
+    let (mut e, t, _) = engine("slip");
+    let original = e.session().track(t).unwrap().height;
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, t).unwrap();
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+
+    assert!(e.undo());
+    assert_eq!(e.session().track(t).unwrap().height, original);
+    assert_eq!(shown(&e, t), Some(fitted), "Undo changes document height but keeps the current view");
+}
+
+#[test]
+fn repeated_zoom_cancels_preserve_manual_height_boundaries_through_undo_and_redo() {
+    let (mut e, track, _) = engine("slip");
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 4000}));
+    let document_height = |e: &Engine| e.session().track(track).unwrap().height;
+    let keep_fit = |e: &mut Engine, height_px| {
+        run(e, "view.zoom_toggle", json!({"height_px": height_px}));
+        let fitted = shown(e, track).unwrap();
+        run(e, "view.zoom_toggle_cancel", json!({}));
+        assert_eq!(document_height(e), fitted);
+        fitted
+    };
+
+    let original_fit = keep_fit(&mut e, 400.0);
+    run(&mut e, "track.height", json!({"tracks": [track.0], "height": "large"}));
+    assert_ne!(document_height(&e), original_fit);
+    assert_eq!(keep_fit(&mut e, 400.0), original_fit, "the two sides of the edit now have the same height");
+
+    assert!(e.undo());
+    assert_eq!(document_height(&e), original_fit);
+    let before_edit = keep_fit(&mut e, 200.0);
+
+    assert!(e.redo());
+    assert_eq!(document_height(&e), original_fit, "Cancel on the older side cannot rewrite Redo");
+    assert_eq!(keep_fit(&mut e, 200.0), before_edit);
+    let after_edit = keep_fit(&mut e, 300.0);
+
+    assert!(e.undo());
+    assert_eq!(document_height(&e), before_edit, "Cancel on the newer side cannot rewrite Undo");
+    assert!(e.redo());
+    assert_eq!(document_height(&e), after_edit);
+}
+
+#[test]
+fn undoing_a_merged_zoom_cancel_restores_document_heights_and_keeps_the_view() {
+    let (mut e, track, _) = engine("slip");
+    let state = |e: &Engine| {
+        let track = e.session().track(track).unwrap();
+        (track.height, track.mixer.volume_db)
+    };
+    let original = state(&e);
+    run(&mut e, "mix.volume", json!({"track": track.0, "db": -5.0}));
+    assert!(e.undo());
+    assert!(e.redo_label().is_some());
+
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, track).unwrap();
+    assert_ne!(fitted, original.0);
+    let before_gesture = e.journal.clone();
+    e.execute_merged("mix.volume", &json!({"track": track.0, "db": -2.0}), "fader").unwrap();
+    assert!(e.redo_label().is_none());
+    e.execute_merged("view.zoom_toggle_cancel", &json!({}), "fader").unwrap();
+    assert_eq!(state(&e), (fitted, -2.0));
+
+    assert!(e.cancel_merge("fader"));
+    assert_eq!(state(&e), original);
+    assert_eq!(shown(&e, track), Some(fitted));
+    assert_eq!(e.journal, before_gesture);
+    assert!(e.redo());
+    assert_eq!(state(&e), (original.0, -5.0));
+    assert_eq!(shown(&e, track), Some(fitted));
+}
+
+#[test]
 fn zoom_toggle_off_after_undo_and_redo_of_a_new_track_shows_its_own_height() {
     let (mut e, ..) = engine("slip");
     let made = new_track(&mut e);
