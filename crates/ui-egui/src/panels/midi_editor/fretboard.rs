@@ -231,7 +231,13 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), BODY_H), Sense::hover());
-            draw_body(app, ui, area, base, &marks)
+            let (chosen, bottom) = draw_body(app, ui, area, base, &marks);
+            // A status line wrapped onto more lines in a narrow editor makes the body taller.
+            let extra = bottom + GAP - area.max.y;
+            if extra > 0.0 {
+                ui.allocate_space(vec2(area.width(), extra));
+            }
+            chosen
         })
         .inner;
     if let Some(at) = chosen {
@@ -246,8 +252,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
     }
 }
 
-/// Draw the neck, the keyboard and the status line in `body`; returns the fret clicked, if any.
-fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -> Option<FretCursor> {
+/// Draw the neck, the keyboard and the status line in `body`; returns the fret clicked, if any,
+/// and the status line's bottom edge.
+fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -> (Option<FretCursor>, f32) {
     let t = Tokens::current();
     let cursor = app.midi.fret;
     let view = Rect::from_min_size(pos2(body.min.x + LABEL_W, body.min.y + GAP), vec2((body.width() - LABEL_W - 2.0 * GAP).max(1.0), NECK_VIEW_H));
@@ -304,8 +311,9 @@ fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -
     let shown = hovered.unwrap_or(cursor);
     let keys = Rect::from_min_size(pos2(view.min.x, view.max.y + GAP), vec2(view.width(), KEYS_H));
     draw_keyboard(ui, keys, shown.pitch(), &marks.pitches);
-    status_line(app, ui, pos2(view.min.x, keys.max.y + GAP), shown, marks.frets.get(&shown).copied());
-    chosen
+    let status = Rect::from_min_size(pos2(view.min.x, keys.max.y + GAP), vec2(view.width(), STATUS_H));
+    let bottom = status_line(app, ui, status, shown, marks.frets.get(&shown).copied());
+    (chosen, bottom)
 }
 
 /// Arrow keys, Home and End on the focused cursor cell move the cursor and the focus with it.
@@ -499,8 +507,9 @@ fn draw_keyboard(ui: &mut Ui, keys: Rect, lit: u8, written: &BTreeMap<u8, Writte
 }
 
 /// The line under the keyboard: the fret shown, where it writes, and the keys. It is a label to
-/// screen readers too.
-fn status_line(app: &SoundApp, ui: &Ui, at: Pos2, shown: FretCursor, written: Option<Written>) {
+/// screen readers too. It wraps at the width of `at` rather than run past a narrow editor's edge,
+/// where nothing scrolls it into view; returns its bottom edge.
+fn status_line(app: &SoundApp, ui: &Ui, at: Rect, shown: FretCursor, written: Option<Written>) -> f32 {
     let t = Tokens::current();
     let s = app.engine.session();
     let bb = s.tempo.bar_beat_at(s.edit.selection.start, s.sample_rate);
@@ -511,12 +520,15 @@ fn status_line(app: &SoundApp, ui: &Ui, at: Pos2, shown: FretCursor, written: Op
         beat = bb.beat,
         tick = format!("{:03}", bb.tick)
     );
-    let painted = ui.painter().text(at, Align2::LEFT_TOP, &words, regular(11.0), t.text_dim);
+    let galley = ui.painter().layout(words.clone(), regular(11.0), t.text_dim, at.width());
+    let painted = Rect::from_min_size(at.min, galley.size());
+    ui.painter().galley(at.min, galley, t.text_dim);
     let id = ui.scope_id().with("midi_fret_status");
     let resp = ui.interact(painted.expand2(vec2(0.0, (STATUS_H - painted.height()).max(0.0) / 2.0)), id, Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
     // A label's text goes in as its value; the name, as the keyboard has, is what's read first.
     ui.ctx().accesskit_node_builder(id, |node| node.set_label(words.as_str()));
+    painted.max.y
 }
 
 #[cfg(test)]
