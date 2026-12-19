@@ -125,7 +125,8 @@ impl SoundApp {
             .library_theme(crate::theme::shared_theme())
             .mode(mode)
             .scale(Scale::new(self.extra.applied_scale()))
-            .ctrl_wheel_pinch(false);
+            .ctrl_wheel_pinch(false)
+            .direction(self.effective_language().direction());
         let mut commands = CommandInput::new().overrides(command_overrides());
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
