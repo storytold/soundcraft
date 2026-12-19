@@ -511,7 +511,10 @@ fn select_clip_ids(s: &Session, ed: &mut soundcraft_model::EditState, c: Vec<Cli
         }
     }
     if let Some(r) = range {
-        ed.selection = r;
+        // In tape-style Center Playhead mode, selecting clips keeps the stopped playhead in place.
+        if ed.scrolling != "center" {
+            ed.selection = r;
+        }
         ed.selected_tracks = trs;
     }
     ed.selected_clips = c;

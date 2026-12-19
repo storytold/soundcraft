@@ -367,6 +367,65 @@ fn center_playhead_locks_view_blocks_click_navigation_and_draws_heavier_line() {
     assert_eq!(heavy_lines, 1, "Center Playhead should draw a heavier 3.0 pt vertical playhead line");
 }
 
+#[test]
+fn center_playhead_selecting_clips_preserves_stopped_playhead_and_scroll() {
+    let mut h = harness(1);
+    let track_id = h.state().engine.session().tracks[0].id;
+    let clip_id = {
+        let s = h.state_mut().engine.session_mut();
+        s.sources.push(soundcraft_model::Source {
+            id: soundcraft_model::SourceId(99),
+            name: "s".into(),
+            path: "s.wav".into(),
+            channels: 1,
+            frames: 480_000,
+            sample_rate: 48_000,
+            format: soundcraft_model::FileFormat::Wav,
+            media_identity: None,
+            original_media_identity: None,
+            reference: Default::default(),
+            time_reference: 0,
+            unsaved: false,
+        });
+        let id = s.new_clip_id();
+        s.track_mut(track_id).and_then(|t| t.playlist_mut()).unwrap().clips.push(soundcraft_model::Clip::audio(
+            id,
+            "clip",
+            soundcraft_model::SourceId(99),
+            0,
+            440_000,
+            20_000,
+        ));
+        id
+    };
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "center"})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at": 480_000})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(3);
+
+    let tl = timeline(&h);
+    let scroll_before = h.state().engine.session().edit.zoom.scroll;
+    let clip_pos = pos2(x_of(h.state().engine.session(), tl, 450_000), row(&h, 0).center().y);
+
+    // Clicking a clip with Grabber selects the clip without moving the stopped Center Playhead.
+    click(&mut h, clip_pos);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().edit.selected_clips, vec![clip_id]);
+    assert_eq!(h.state().position(), 480_000, "Grabber clip click must not move playhead in Center Playhead mode");
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll_before);
+
+    // Double-clicking a clip also preserves the stopped Center Playhead.
+    h.state_mut().run("edit.tool", json!({"tool": "smart"})).unwrap();
+    h.run_steps(1);
+    click(&mut h, clip_pos);
+    click(&mut h, clip_pos);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().edit.selected_clips, vec![clip_id]);
+    assert_eq!(h.state().position(), 480_000, "clip double-click must not move playhead in Center Playhead mode");
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll_before);
+}
+
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.
 #[test]
 fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
