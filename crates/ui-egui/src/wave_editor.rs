@@ -348,7 +348,9 @@ impl Editor {
             }
             self.tools.params(&mut p);
             self.attempts = self.attempts.wrapping_add(1);
-            self.message = app.run("clip.waveform_edit", p).err().unwrap_or_default();
+            self.message = app
+                .run("clip.waveform_edit", p)
+                .map_or_else(|e| e, |v| if v["unchanged"] == true { text("No change").to_string() } else { text("Applied").to_string() });
             ui.ctx().request_repaint();
         }
         let note = if busy || soundcraft_engine::edit::locked(c) {
@@ -399,8 +401,7 @@ impl Editor {
         self.message = soundcraft_engine::cmd::waveform::monitor(app.engine.session(), p, mode)
             .map_err(|e| e.to_string())
             .and_then(|(session, r)| app.monitor_wave(session, r))
-            .err()
-            .unwrap_or_default();
+            .map_or_else(|e| e, |_| text("Audition started").to_owned());
     }
 
     // Build the texture in strips, keeping work per frame independent of the clip duration.

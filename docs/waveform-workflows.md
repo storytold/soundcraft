@@ -12,4 +12,4 @@ render IDs disagree and the current source is available, Remove Warp can clear t
 the audible render and keeps the previous source available in the source list.
 Use the pre-downgrade copy to restore the earlier warp and its exact trim handles.
 
-Page sample positions are relative to the displayed page. Editing part of a long recording may split it into clips. After an edit, inspect the current clip ID, page and selection again. Trim changes every channel together.
+Positions are clip-relative. Load the whole clip within 16,777,216 samples across channels. After editing, inspect the clip ID and selection again. Trim changes every channel together.
