@@ -208,6 +208,19 @@ impl SoundApp {
         }
     }
 
+    /// While a pass records, its plan follows the record offset, which places the take at the
+    /// punch-out, and is autosaved again: a take recovered after a crash is placed by the same
+    /// offset as on finishing. A take in its punch tail keeps the offset of its punch-out.
+    pub(crate) fn follow_record_offset(&mut self) {
+        let offset = Samples::default().saturating_sub(self.ui.record_offset);
+        let recording = self.engine.transport.recording;
+        let Some(plan) = self.take_plan.as_mut().filter(|p| recording && p.placement_offset != offset) else { return };
+        plan.placement_offset = offset;
+        if let Some(root) = self.autosave_dir.clone() {
+            self.queue_autosave(root);
+        }
+    }
+
     /// Arm the input for the record-enabled tracks; a session never saved records into its
     /// autosave folder. Returns the takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
@@ -970,6 +983,36 @@ mod tests {
         let saved = app.take_plan.as_ref().map(|p| p.placement_offset);
         assert_eq!(saved, Some(128));
         assert_eq!(saved, Some(app.placement_offset(app.record_start, None, app.ui.record_offset)));
+    }
+
+    /// A record offset changed while the pass records reaches the autosaved plan, which recovery
+    /// places the take by, as the Stop places it by the offset at the punch-out; one changed in
+    /// the punch tail does not.
+    #[test]
+    fn the_autosaved_take_plan_follows_a_record_offset_changed_while_recording() {
+        let root = std::env::temp_dir().join(format!("soundcraft-offset-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = app_punching(0);
+        app.autosave_dir = Some(root.clone());
+        app.ui.record_offset = -480;
+        app.follow_record_offset();
+        assert_eq!(app.take_plan.as_ref().map(|p| p.placement_offset), Some(480));
+        let _ = app.autosaver.as_ref().map(soundcraft_engine::autosave::Autosaver::flush);
+        let saved: Vec<i64> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|d| std::fs::read_to_string(d.path().join("recording.json")).ok())
+            .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok()?["placement_offset"].as_i64())
+            .collect();
+        assert_eq!(saved, [480], "the autosaved plan");
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        app.ui.record_offset = 0;
+        app.follow_record_offset();
+        assert_eq!(app.take_plan.as_ref().map(|p| p.placement_offset), Some(480), "frozen at the punch-out");
+        app.end_take_tail();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
