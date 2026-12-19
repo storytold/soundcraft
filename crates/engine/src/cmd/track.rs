@@ -258,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Promote to Main Playlist",
             [],
             None,
-            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one)",
+            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one; gaps between its clips clear the active one)",
             has_tracks,
             |e, p| {
                 let t = track_param(e, "track.playlist_promote", p, "track")?.ok_or_else(|| bad("track.playlist_promote", "`track` required"))?;
@@ -268,14 +268,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 if r.is_empty() {
                     return Err(bad("track.playlist_promote", "give `start` and `end`"));
                 }
-                let s = e.session_mut();
-                let (src, active) = {
-                    let tr = s.track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
-                    (tr.playlists.get(idx).cloned().ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?, tr.active_playlist)
+                let (has_clips, active) = {
+                    let tr = e.session().track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
+                    let src = tr.playlists.get(idx).ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?;
+                    (src.clips.iter().any(|c| c.range().overlaps(&r)), tr.active_playlist)
                 };
                 if idx == active {
                     return Err(bad("track.playlist_promote", "that playlist is already active"));
                 }
+                // Empty space on its own copies nothing and changes nothing.
+                if !has_clips {
+                    return Ok(json!({"clips": []}));
+                }
+                let s = e.session_mut();
                 // Copy the clips of the source playlist inside the range (via a temporary active switch).
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = idx;
@@ -284,7 +289,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
-                let _ = src;
+                // From the first clip copied to the last, the main playlist takes what the source holds,
+                // its gaps included. The empty edges of the range, before the first clip and after the
+                // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 Ok(json!({"clips": ids}))
             }
@@ -1780,6 +1790,61 @@ mod tests {
         e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 0, "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
         assert!(!gap(&e));
         assert!(e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 1, "start": 0, "end": 10})).is_err());
+    }
+
+    /// Copying a range of an alternate playlist to the main one: between the first and the last clip
+    /// copied, the main playlist takes exactly what the alternate holds, its gaps included; the empty
+    /// space at the range's edges, before the first clip and after the last, leaves the main playlist
+    /// as it was. A range with no clip changes nothing and makes no undo step.
+    #[test]
+    fn promote_clears_the_gaps_between_copied_clips_but_not_the_empty_edges() {
+        use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+        let at = |secs: f64| (secs * 48_000.0) as i64;
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A1"));
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "main", SourceId(1), 0, 0, at(10.0)));
+        let mut e = Engine::new(s);
+        e.execute("track.playlist_new", &json!({"track": t.0})).unwrap();
+        for start in [2.0, 5.0] {
+            let s = e.session_mut();
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "alt", SourceId(2), 0, at(start), at(1.0)));
+        }
+        e.execute("track.playlist_select", &json!({"track": t.0, "index": 0})).unwrap();
+        let main = |e: &Engine| {
+            e.session()
+                .track(t)
+                .unwrap()
+                .clips()
+                .iter()
+                .map(|c| {
+                    (
+                        c.start,
+                        c.end(),
+                        match c.content {
+                            soundcraft_model::ClipContent::Audio { source, .. } => Some(source.0),
+                            _ => None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = main(&e);
+        let history = e.undo_history();
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(3.2), "end": at(4.8)})).unwrap();
+        assert_eq!(main(&e), before, "a range of empty space changes nothing");
+        assert_eq!(e.undo_history(), history, "and makes no undo step");
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(1.5), "end": at(6.5)})).unwrap();
+        assert_eq!(
+            main(&e),
+            [(0, at(2.0), Some(1)), (at(2.0), at(3.0), Some(2)), (at(5.0), at(6.0), Some(2)), (at(6.0), at(10.0), Some(1))],
+            "1.5-2 and 6-6.5 keep the main audio; 3-5 is cleared"
+        );
+        assert!(e.undo());
+        assert_eq!(main(&e), before, "one undo restores the main playlist");
     }
 
     #[test]
