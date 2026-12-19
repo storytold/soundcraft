@@ -199,13 +199,47 @@ fn hit_test<'a>(inp: &LaneInput<'a>, command: bool) -> LaneHits<'a> {
 fn near_edge(inp: &LaneInput<'_>, c: &Clip) -> Option<bool> {
     let xs = x_of(inp.s, inp.tl, c.start);
     let xe = x_of(inp.s, inp.tl, c.end());
-    if (inp.origin.x - xs).abs() < 6.0 {
-        Some(true)
-    } else if (inp.origin.x - xe).abs() < 6.0 {
-        Some(false)
-    } else {
-        None
-    }
+    let from_start = (inp.origin.x - xs).abs();
+    let from_end = (inp.origin.x - xe).abs();
+    (from_start.min(from_end) < 6.0).then_some(from_start < from_end)
+}
+
+fn trim_at_start(inp: &LaneInput<'_>, clip: &Clip) -> bool {
+    near_edge(inp, clip).unwrap_or_else(|| inp.at_origin - clip.start < clip.end() - inp.at_origin)
+}
+
+pub(super) fn trim_feedback(s: &Session, clip: &Clip, at_start: bool) -> Option<(egui::CursorIcon, &'static str)> {
+    use egui::CursorIcon;
+
+    let (start, end) = ops::trim_extension_bounds(s, clip.id, s.edit.edit_mode == EditMode::Shuffle)?;
+    // Both trims keep at least one sample. Even in Shuffle, the pointer stops at sample zero.
+    let shorten = clip.length > 1;
+    let extend = if at_start { clip.start > start.max(0) } else { clip.end() < end };
+    Some(match (at_start, shorten, extend) {
+        (true, true, true) => (CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
+        (true, true, false) => (CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (true, false, true) => (CursorIcon::ResizeWest, "Trim the start to the left only"),
+        (true, false, false) => (CursorIcon::NotAllowed, "Cannot trim the start"),
+        (false, true, true) => (CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+        (false, true, false) => (CursorIcon::ResizeWest, "Trim the end to the left only"),
+        (false, false, true) => (CursorIcon::ResizeEast, "Trim the end to the right only"),
+        (false, false, false) => (CursorIcon::NotAllowed, "Cannot trim the end"),
+    })
+}
+
+fn paint_windows_trim_direction(ui: &Ui, pointer: Pos2) {
+    let direction = match ui.ctx().output(|output| output.cursor_icon) {
+        egui::CursorIcon::ResizeEast => 1.0,
+        egui::CursorIcon::ResizeWest => -1.0,
+        _ => return,
+    };
+    // Windows maps both one-way resize cursors to the same double arrow.
+    let center = pointer + egui::vec2(0.0, -10.0);
+    let start = center - egui::vec2(direction * 6.0, 0.0);
+    let arrow = egui::vec2(direction * 12.0, 0.0);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("trim_direction")));
+    painter.arrow(start, arrow, egui::Stroke::new(3.0, ui.visuals().window_fill()));
+    painter.arrow(start, arrow, egui::Stroke::new(1.5, ui.visuals().text_color()));
 }
 
 /// Effective tool under the Smart tool; on a breakpoint every tool that edits one grabs it.
@@ -318,10 +352,12 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
                 Some(select_gesture(&live, track.id, snap(&live, at_origin), mods.shift))
             }
             Tool::Grabber => hit.as_ref().map(|c| Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))),
-            Tool::Trim => hit.as_ref().map(|c| match near_edge(inp, c) {
-                Some(false) => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
-                _ if at_origin - c.start < c.end() - at_origin => Gesture::TrimStart { clip: c.id, track: track.id, to: c.start },
-                _ => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
+            Tool::Trim => hit.as_ref().map(|c| {
+                if trim_at_start(inp, c) {
+                    Gesture::TrimStart { clip: c.id, track: track.id, to: c.start }
+                } else {
+                    Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() }
+                }
             }),
             Tool::Scrubber => Some(Gesture::Scrub { last: at }),
             Tool::Pencil if auto_view.is_none() && track.kind.is_midi() => {
@@ -389,9 +425,9 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                 }
             }
             Tool::Trim if s.edit.edit_mode == EditMode::Spot && hit.is_some() => {
-                if let Some(c) = &hit {
-                    let start = at - c.start < c.end() - at;
-                    match Spot::trim(s, c.id, start, if start { c.start } else { c.end() }) {
+                if let Some(clip) = &hit {
+                    let start = trim_at_start(&c.inp, clip);
+                    match Spot::trim(s, clip.id, start, if start { clip.start } else { clip.end() }) {
                         Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
                         None => app.dialogs.open = None,
                     }
@@ -469,9 +505,14 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
+    let trim = if resp.hovered() && !resp.dragged() && eff == Tool::Trim {
+        hits.hit.as_ref().and_then(|clip| trim_feedback(&s, clip, trim_at_start(&inp, clip)))
+    } else {
+        None
+    };
     if resp.hovered() {
         let icon = match eff {
-            Tool::Trim => egui::CursorIcon::ResizeHorizontal,
+            Tool::Trim => trim.map_or(egui::CursorIcon::ResizeHorizontal, |(icon, _)| icon),
             Tool::Grabber => egui::CursorIcon::Grab,
             Tool::Selector => egui::CursorIcon::Text,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
@@ -518,12 +559,28 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         lane_click(app, ui, &cx, &resp);
     }
     let add_hint = if command_point { Some("Click to add an automation point") } else { gain_add.then_some("Click to add a clip gain breakpoint") };
-    if let Some(hint) = add_hint
+    if resp.dragged() && matches!(app.gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })) {
+        // The pointer can cross the opposite edge while the original edge is still being dragged.
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if let Some(hint) = add_hint
         && resp.hovered()
         && !resp.dragged()
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
+    } else if let Some((icon, hint)) = trim
+        && ui.ctx().output(|output| output.cursor_icon) == icon
+    {
+        let id = resp.id.with("trim_direction");
+        ui.ctx().register_accesskit_parent(id, ui.unique_id());
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(crate::localization::text(hint).to_string());
+        });
+        if cfg!(target_os = "windows") {
+            paint_windows_trim_direction(ui, p);
+        }
     }
 }
 

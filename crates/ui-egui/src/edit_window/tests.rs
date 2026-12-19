@@ -798,6 +798,166 @@ fn trim_tool_keeps_the_selected_clip_and_range_together() {
 }
 
 #[test]
+fn trim_cursor_distinguishes_full_source_edges_from_trimmed_edges() {
+    use craft_audio::AudioBuffer;
+    use egui::CursorIcon;
+    use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
+
+    let mut engine = soundcraft_engine::Engine::default();
+    let s = engine.session_mut();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.0; 96_000]] };
+    let source = soundcraft_engine::io::add_source(s, "Source", audio, None, FileFormat::Wav);
+    let id = s.new_clip_id();
+    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Source", source, 0, 48_000, 96_000));
+    s.edit.zoom.samples_per_px = 480.0;
+    engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    let mut h = harness_with(engine);
+
+    // Check the overlay before egui drains the layer at the end of the frame.
+    h.ctx.on_end_pass(
+        "trim direction",
+        std::sync::Arc::new(|ui| {
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("trim_direction"));
+            let drawn = ui.ctx().graphics(|g| g.get(layer).is_some_and(|shapes| !shapes.is_empty()));
+            let one_way = ui.ctx().output(|o| matches!(o.cursor_icon, CursorIcon::ResizeEast | CursorIcon::ResizeWest));
+            assert_eq!(drawn, cfg!(target_os = "windows") && one_way);
+        }),
+    );
+
+    let cursors = |h: &mut Harness<SoundApp>| {
+        let s = h.state().engine.session();
+        let tl = timeline(h);
+        let (track, clip) = s.find_clip(id).unwrap();
+        let lane = lane_rect(s, s.track(track).unwrap(), row(h, 0), tl);
+        let y = lane.min.y + lane.height() * 0.75;
+        let edges = [pos2(x_of(s, tl, clip.start) + 2.0, y), pos2(x_of(s, tl, clip.end()) - 2.0, y)];
+        edges.map(|edge| {
+            h.hover_at(edge);
+            h.step();
+            h.output().platform_output.cursor_icon
+        })
+    };
+    assert_eq!(cursors(&mut h), [CursorIcon::ResizeEast, CursorIcon::ResizeWest]);
+
+    // The explicit Trim tool uses the nearer edge even outside the six-point hit areas.
+    let lane = row(&h, 0);
+    let y = lane.min.y + lane.height() * 0.75;
+    for (x, cursor, label) in [
+        (clip_x(&h, 48000) + 20.0, CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (clip_x(&h, 144000) - 20.0, CursorIcon::ResizeWest, "Trim the end to the left only"),
+    ] {
+        h.hover_at(pos2(x, y));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor);
+        assert!(h.query_by_label(label).is_some());
+    }
+
+    // On a six-point-wide clip the two edge hit areas overlap.
+    h.state_mut().engine.session_mut().edit.zoom.samples_per_px = 16_000.0;
+    h.run_steps(2);
+    assert_eq!(cursors(&mut h), [CursorIcon::ResizeEast, CursorIcon::ResizeWest]);
+
+    h.state_mut().engine.session_mut().edit.zoom.samples_per_px = 480.0;
+    h.state_mut().engine.execute("edit.trim_clip", &json!({"clip": id.0, "start": 72000, "end": 120000})).unwrap();
+    h.run_steps(2);
+    assert_eq!(cursors(&mut h), [CursorIcon::ResizeHorizontal; 2]);
+}
+
+#[test]
+fn shuffle_trim_feedback_respects_the_pointer_limit_at_sample_zero() {
+    use egui::CursorIcon;
+
+    let (mut h, a, _) = trim_harness("shuffle", 96_000);
+    let y = row(&h, 0).center().y;
+    h.hover_at(pos2(clip_x(&h, 48_000) + 2.0, y));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeHorizontal);
+    assert!(h.query_by_label("Trim the start in either direction").is_some());
+
+    // There is still a second of audio before the clip, but the pointer cannot reach it.
+    h.state_mut().engine.session_mut().find_clip_mut(a).unwrap().start = 0;
+    h.run_steps(2);
+    let from = pos2(clip_x(&h, 0) + 2.0, y);
+    h.hover_at(from);
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeEast);
+    assert!(h.query_by_label("Trim the start to the right only").is_some());
+    hold_drag(&mut h, from, from - vec2(20.0, 0.0));
+    assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { clip, to: 0, .. }) if clip == a));
+}
+
+#[test]
+fn trim_feedback_does_not_offer_to_shorten_a_one_sample_clip() {
+    use egui::CursorIcon;
+
+    let (mut h, a, _) = trim_harness("slip", 1);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.zoom.samples_per_px = 0.25;
+    s.edit.zoom.scroll = 48_000 - 32;
+    for (offset, length, cursor, label) in [
+        (0, 1, CursorIcon::NotAllowed, "Cannot trim the start"),
+        (1, 1, CursorIcon::ResizeWest, "Trim the start to the left only"),
+        (0, 2, CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (1, 2, CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
+    ] {
+        *h.state_mut().engine.session_mut().find_clip_mut(a).unwrap() = Clip::audio(a, "A", soundcraft_model::SourceId(900), offset, 48_000, length);
+        h.run_steps(2);
+        h.hover_at(pos2(clip_x(&h, 48_000) + 1.0, row(&h, 0).center().y));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor, "{label}");
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+}
+
+#[test]
+fn trim_feedback_at_the_minimum_length_respects_the_next_clip() {
+    use egui::CursorIcon;
+
+    let (mut h, a, b) = trim_harness("slip", 1);
+    let s = h.state_mut().engine.session_mut();
+    let end = s.find_clip(a).unwrap().1.end();
+    let feedback = |s: &Session| super::input::trim_feedback(s, s.find_clip(a).unwrap().1, false);
+    assert_eq!(ops::trimmed_clip(s, a, None, Some(end - 1), false).unwrap().end(), end);
+    assert_eq!(feedback(s), Some((CursorIcon::ResizeEast, "Trim the end to the right only")));
+
+    s.find_clip_mut(b).unwrap().start = end;
+    assert_eq!(ops::trimmed_clip(s, a, None, Some(end + 1), false).unwrap().end(), end);
+    assert_eq!(feedback(s), Some((CursorIcon::NotAllowed, "Cannot trim the end")));
+}
+
+#[test]
+fn trim_feedback_follows_neighbour_limits_and_the_active_drag() {
+    use egui::CursorIcon;
+    use egui_kittest::kittest::NodeT;
+
+    for (mode, cursor, label) in [
+        ("slip", CursorIcon::ResizeWest, "Trim the end to the left only"),
+        ("shuffle", CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+    ] {
+        let (mut h, a, _) = trim_harness(mode, 96_000);
+        let clip = h.state().engine.session().find_clip(a).unwrap().1.clone();
+        let y = row(&h, 0).center().y;
+        let from = pos2(clip_x(&h, clip.end()) - 2.0, y);
+        let to = pos2(clip_x(&h, clip.start) + 2.0, y);
+        h.hover_at(from);
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor, "{mode}");
+        {
+            let hint = h.get_by_label(label);
+            assert_eq!(hint.accesskit_node().role(), Role::Status);
+            assert_eq!(hint.accesskit_node().live(), egui::accesskit::Live::Polite);
+        }
+        hold_drag(&mut h, from, to);
+        assert!(matches!(h.state().gesture, Some(Gesture::TrimEnd { clip, .. }) if clip == a));
+        assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeHorizontal);
+        assert!(h.query_by_label(label).is_none());
+        assert!(h.query_by_label_contains("Trim the start").is_none());
+    }
+}
+
+#[test]
 fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     let mut h = smart_demo();
     let tl = timeline(&h);
