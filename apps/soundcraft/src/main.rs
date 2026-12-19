@@ -471,11 +471,6 @@ fn main() -> eframe::Result {
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
             app.extra.ui_scale = prefs.ui_scale;
             app.ui = prefs;
-            // The Nightly window has no control server: no inherited port, no stable token file.
-            if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
-                let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
-                app = app.with_control(rx);
-            }
             // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
             // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
             // window serves agents and publishes where. Not in a Nightly
@@ -497,6 +492,12 @@ fn main() -> eframe::Result {
             }
             for f in &files {
                 dialogs::open_path(&mut app, f);
+            }
+            // The Nightly window has no control server: no inherited port, no stable token file.
+            if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
+                soundcraft_ui_egui::control::publish_revision(&app, &cc.egui_ctx);
+                let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
+                app = app.with_control(rx);
             }
             // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
             #[cfg(target_os = "macos")]

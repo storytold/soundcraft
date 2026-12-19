@@ -10,6 +10,9 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        crate::wave_editor::stop_batch(self);
+        self.wave_editor = None;
+        self.wave_origin = None;
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
@@ -138,6 +141,7 @@ impl SoundApp {
         self.close_autosave();
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
+                let prior = self.ui.announcements;
                 self.document_replaced();
                 if self.write_autosave() {
                     soundcraft_engine::autosave::discard(left);
@@ -150,6 +154,11 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if prior != self.ui.announcements {
+                    self.ui.status.push(' ');
+                    self.ui.status.push_str(&self.ui.announcement);
+                    self.ui.announcement.clone_from(&self.ui.status);
+                }
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
         }
