@@ -70,7 +70,12 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.instrument = Some(ins);
     }
-    Ok(json!({"track": t, "plugin": info.id}))
+    // The plugin windows' Recent list; a save that fails keeps it for this run and says so.
+    let mut reply = json!({"track": t, "plugin": info.id});
+    if let Some(warning) = super::plugins::note_recent(e, info.id) {
+        reply["warnings"] = json!([warning]);
+    }
+    Ok(reply)
 }
 
 fn set_instrument_param(e: &mut Engine, p: &Value) -> Result<Value> {

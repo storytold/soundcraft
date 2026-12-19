@@ -68,13 +68,19 @@ pub fn is_clap_path(p: &Path) -> bool {
 /// Recursively collects `.clap` files and bundles under `dirs` (missing directories are skipped).
 /// A `.clap` directory is a bundle and is not descended into. The result is sorted and deduplicated.
 pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    find_bundles_within(dirs, |_| true)
+}
+
+/// [`find_bundles`], not following a link to a folder that `keep` refuses (one outside an agent's roots): nothing
+/// there is walked, so it neither reaches the caller nor uses up the walk's budget.
+pub fn find_bundles_within(dirs: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut budget = MAX_ENTRIES;
     for d in dirs {
         if is_clap_path(d) && d.exists() {
             out.push(d.clone());
         } else {
-            walk(d, 0, &mut out, &mut budget);
+            walk(d, 0, &mut out, &mut budget, &keep);
         }
     }
     out.sort();
@@ -83,7 +89,7 @@ pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
     if depth > MAX_DEPTH || out.len() >= MAX_BUNDLES {
         return;
     }
@@ -98,8 +104,8 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
         let Ok(md) = std::fs::metadata(&p) else { continue };
         if is_clap_path(&p) {
             out.push(p);
-        } else if md.is_dir() {
-            walk(&p, depth + 1, out, budget);
+        } else if md.is_dir() && !(entry.file_type().is_ok_and(|t| t.is_symlink()) && !keep(&p)) {
+            walk(&p, depth + 1, out, budget, keep);
         }
     }
 }
@@ -156,6 +162,30 @@ pub fn is_instrument<S: AsRef<str>>(features: &[S]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A link in a folder to a folder `keep` refuses (outside an agent's roots) isn't walked; a link it accepts is.
+    #[test]
+    fn a_linked_folder_refused_by_the_check_is_not_walked() {
+        let dir = std::env::temp_dir().join(format!("sc-clap-walk-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep").join("Far.clap"), b"x").unwrap();
+        let link = inside.join("linked");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        // A junction needs no privilege on Windows, and std reads it as a link too.
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&outside).output().is_ok_and(|o| o.status.success());
+        if made {
+            let far = std::fs::canonicalize(&outside).unwrap();
+            let found = find_bundles_within(std::slice::from_ref(&inside), |p| std::fs::canonicalize(p).map_or(true, |c| !c.starts_with(&far)));
+            assert!(found.is_empty(), "the link out isn't followed: {found:?}");
+            assert_eq!(find_bundles(std::slice::from_ref(&inside)).len(), 1, "without a check it is (plugins are often linked in)");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
