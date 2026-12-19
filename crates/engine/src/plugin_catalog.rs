@@ -311,7 +311,7 @@ fn rotate_lineage(marks: &mut SavedMarks, changed_keys: &[String]) {
 }
 
 /// One kind of mark a plugin can carry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mark {
     Favorite,
     Hidden,
@@ -384,7 +384,26 @@ struct PendingMark {
     missing_generation: Option<u64>,
 }
 
+impl PendingMark {
+    fn key(&self) -> (Mark, &str) {
+        (self.mark, self.id.as_str())
+    }
+}
+
 impl PluginMarks {
+    fn demote_retries(&mut self, pending: Vec<PendingMark>) {
+        if pending.is_empty() {
+            return;
+        }
+        // A newer display value already in run_only takes precedence over a demoted retry.
+        let mut shown: HashSet<_> = self.run_only.iter().map(|change| (change.mark, change.id.clone())).collect();
+        self.run_only.extend(
+            pending
+                .into_iter()
+                .filter_map(|change| shown.insert((change.mark, change.id.clone())).then_some(PendingMark { retryable: false, ..change })),
+        );
+    }
+
     fn pending_matches(&self, pending: &PendingMark, marks: &SavedMarks) -> bool {
         if !pending.retryable || pending.revision_floor != marks.revision_floor {
             return false;
@@ -417,14 +436,17 @@ impl PluginMarks {
         format!("{mark}:{id}")
     }
 
+    fn has_retry_baseline(&self) -> bool {
+        (self.save_observed || self.lock_snapshot) && (self.known_missing || self.disk.lineage.is_some())
+    }
+
     fn pending(&self, mark: Mark, id: &str, value: bool, retryable: bool) -> PendingMark {
         let key = Self::revision_key(mark, id);
-        let known_baseline = (self.save_observed || self.lock_snapshot) && (self.known_missing || self.disk.lineage.is_some());
         PendingMark {
             mark,
             id: id.to_string(),
             value,
-            retryable: retryable && known_baseline,
+            retryable: retryable && self.has_retry_baseline(),
             lineage: self.disk.lineage.clone(),
             revision_floor: self.disk.revision_floor,
             key_revision: self.disk.mark_revisions.get(&key).copied(),
@@ -549,11 +571,7 @@ impl PluginMarks {
                 // cached lineage cannot authorize replay after this damaged generation, even when
                 // quarantine itself is temporarily unavailable.
                 let pending = std::mem::take(&mut self.unsaved);
-                for change in pending {
-                    if !self.run_only.iter().any(|shown| shown.mark == change.mark && shown.id == change.id) {
-                        self.run_only.push(PendingMark { retryable: false, ..change });
-                    }
-                }
+                self.demote_retries(pending);
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 // Never waiting for it: while another save holds the lock the file is left, and read again next time.
@@ -873,19 +891,17 @@ impl PluginMarks {
             self.write(&dir, temp, next, &changed)
         })();
         if let Err(ref why) = saved {
-            let can_retry = retryable && !matches!(why, Refusal::TooLarge(_));
-            // Failed calls still affect this run. Keep retry authority separate from this newer
-            // display value when this call could not write.
-            for (id, value) in changes {
-                let pending = self.pending(mark, id, *value, can_retry);
-                if pending.retryable {
-                    self.unsaved.push(pending);
-                } else {
-                    if retry_generation == self.retry_generation {
-                        self.unsaved.extend(previous.iter().filter(|p| p.id == *id).cloned());
-                    }
-                    self.run_only.push(pending);
+            // Every key in this failed batch shares the same retry authority. Keep older
+            // authorized values when this batch can change only the display.
+            let can_retry = retryable && !matches!(why, Refusal::TooLarge(_)) && self.has_retry_baseline();
+            let pending: Vec<_> = changes.iter().map(|(id, value)| self.pending(mark, id, *value, can_retry)).collect();
+            if can_retry {
+                self.unsaved.extend(pending);
+            } else {
+                if retry_generation == self.retry_generation {
+                    self.unsaved.extend(previous);
                 }
+                self.run_only.extend(pending);
             }
         }
         saved.map_err(|why| match why {
@@ -987,10 +1003,13 @@ impl PluginMarks {
         (self.disk, self.moved_aside) = (next, false);
         self.content = Some(hash(text.as_bytes()));
         self.end_known_absence();
+        let mut written = HashSet::new();
+        if included_pending {
+            written.extend(included.iter().map(PendingMark::key));
+        }
         let mut retained = Vec::new();
         for pending in std::mem::take(&mut self.unsaved) {
-            let written = included_pending && included.iter().any(|item| item.mark == pending.mark && item.id == pending.id);
-            if written {
+            if written.contains(&pending.key()) {
                 continue;
             }
             if self.pending_matches(&pending, &self.disk) {
@@ -1000,11 +1019,7 @@ impl PluginMarks {
             }
         }
         self.unsaved = retained;
-        for pending in stale {
-            if !self.run_only.iter().any(|shown| shown.mark == pending.mark && shown.id == pending.id) {
-                self.run_only.push(PendingMark { retryable: false, ..pending });
-            }
-        }
+        self.demote_retries(stale);
         // A permitted insert now saved settles one of the same plugin that a call's roots kept out of the file.
         let written = std::mem::take(&mut self.unsaved_recent);
         self.denied_recent.retain(|r| !written.contains(r));
@@ -1457,6 +1472,36 @@ mod retry_order_tests {
         let mut fresh = PluginMarks::new(&dir);
         assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"), "the original authorized retry was retained");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_batch_preserves_retry_and_display_precedence_across_mark_kinds() {
+        let dir = settings_dir("batch-retry-mark-kinds");
+        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
+        let mut marks = PluginMarks::new(&dir);
+        defer_favorite(&mut marks, &dir);
+        defer_mark(&mut marks, &dir, Mark::Hidden, "compressor", true, "plugins.json.test-blocked-hide");
+
+        let roots = crate::file_access::AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let read_only = crate::file_access::AutomationRoots::denying_writes_in(&roots, &dir);
+        crate::file_access::confine(Some(&read_only), || {
+            assert!(marks.set_changes(Mark::Hidden, &[("compressor".into(), false), ("room_reverb".into(), true)]).is_err());
+            assert_eq!(marks.unsaved.len(), 2, "the denied batch retains both earlier retry proofs");
+            assert!(!marks.current().is_hidden("compressor"), "the newer display value wins");
+        });
+        let mut other = PluginMarks::new(&dir);
+        save(&mut other, &dir, &[(Mark::Hidden, "compressor", false)]);
+        save(&mut marks, &dir, &[(Mark::Seen, "local:plugin", true)]);
+
+        let mut fresh = PluginMarks::new(&dir);
+        assert_eq!(fresh.read(true, false), (None, true));
+        assert!(fresh.current().is_favorite("compressor"), "the other mark kind's valid retry is saved");
+        assert!(!fresh.current().is_hidden("compressor"), "a stale hidden retry cannot reach disk");
+        assert!(!fresh.current().is_hidden("room_reverb"), "the denied batch cannot reach disk");
+        assert!(marks.current().is_hidden("room_reverb"));
+        assert!(!marks.current().is_hidden("compressor"), "demotion cannot replace the newer display value");
+        assert!(marks.unsaved.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
