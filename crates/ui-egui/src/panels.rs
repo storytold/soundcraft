@@ -29,6 +29,7 @@ pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 
 pub mod extra_windows;
+pub(crate) mod look_window;
 pub mod midi_editor;
 pub mod sampler_window;
 pub mod score_editor;
