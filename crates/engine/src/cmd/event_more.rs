@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Identify Beat...",
             ["Event"],
             Some("Cmd+I"),
-            "{start?, end?, bars?: 1, beats?: 0} — sets the tempo so the selection lasts that many bars; with only a cursor, so the time from the previous tempo change (or sample 0) to the cursor does",
+            "{start?, end?, bars?: 1, beats?: 0} — sets the tempo so the selection lasts that many bars; with only a cursor, so the time from the previous tempo change (or sample 0) to the cursor does; a span that would cross a later tempo change is rejected",
             always,
             identify_beat
         ),
@@ -761,6 +761,11 @@ fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "`bars`/`beats` must describe a positive length"));
     }
     let quarters = total_beats * 4.0 / f64::from(m.denominator.max(1));
+    let span_ticks = quarters * (TICKS_PER_QUARTER as f64);
+    let end_tick = t0 as f64 + span_ticks;
+    if s.tempo.tempos().iter().any(|x| x.tick > t0 && (x.tick as f64) < end_tick) {
+        return Err(bad(id, "the identified span would cross a later tempo change"));
+    }
     let secs = s.sample_rate.seconds(r.len());
     let bpm = quarters * 60.0 / secs;
     let s = e.session_mut();
@@ -1002,6 +1007,26 @@ mod tests {
         let t = &e.session().tempo;
         assert!((t.tempo_at_tick(0) - 120.0).abs() < 1e-9);
         assert!((t.tempo_at_tick(bar2) - 90.0).abs() < 1e-9);
+    }
+
+    /// A single new tempo cannot measure across a later tempo change: speeding up the first segment
+    /// would pull that change into the span and change the answer. Reject both selection and cursor forms.
+    #[test]
+    fn identify_beat_rejects_a_span_that_would_cross_a_later_tempo_change() {
+        for selection in [true, false] {
+            let mut e = Engine::default();
+            let beat3 = 2 * TICKS_PER_QUARTER;
+            let s = e.session_mut();
+            let sample_rate = s.sample_rate;
+            s.tempo.set_tempo(0, 60.0).unwrap();
+            s.tempo.set_tempo(beat3, 120.0).unwrap();
+            let cursor = sample_rate.samples(1.0);
+            let params = if selection { json!({"start": 0, "end": cursor, "bars": 1}) } else { json!({"start": cursor, "bars": 1}) };
+            assert!(e.execute("event.identify_beat", &params).is_err(), "selection={selection}");
+            let t = &e.session().tempo;
+            assert!((t.tempo_at_tick(0) - 60.0).abs() < 1e-9);
+            assert!((t.tempo_at_tick(beat3) - 120.0).abs() < 1e-9);
+        }
     }
 
     #[test]
