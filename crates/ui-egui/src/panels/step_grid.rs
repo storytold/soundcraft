@@ -217,10 +217,8 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     if want == Some(id) {
                         resp.request_focus();
                         resp.scroll_to_me(None);
-                        // A first step out of view (Home) brings the row names back with it; one already in view
-                        // (a click) stays put.
-                        let names_too = i == 0 && !ui.clip_rect().contains_rect(rect);
-                        reveal = Some(if names_too { rect.with_min_x(area.min.x) } else { rect });
+                        // A keyboard move to the first step (Home) brings the row names back into view with it.
+                        reveal = Some(if i == 0 { rect.with_min_x(area.min.x) } else { rect });
                         want = None;
                     }
                     if resp.has_focus() {
@@ -231,7 +229,8 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     }
                     if resp.clicked() {
                         cursor = here;
-                        want = Some(id);
+                        // Focus only: a clicked cell is under the pointer already, so the grid must not scroll.
+                        resp.request_focus();
                         toggle = Some((here, velocity.is_some()));
                     }
                     paint_cell(ui, rect, velocity, now == Some(step), (step / 4) % 2 == 1, &t);

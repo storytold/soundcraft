@@ -290,6 +290,7 @@ fn in_a_narrow_editor_end_and_home_scroll_the_focused_step_into_view() {
 fn in_a_narrow_editor_a_click_on_a_visible_first_step_does_not_scroll() {
     let mut h = harness_sized(96_000, true, 500.0);
     let step_1 = format!("{KICK}, step 1");
+    let start = h.get_by_role_and_label(Role::Cell, &step_1).rect().min.x;
     h.hover_at(h.get_by_role_and_label(Role::Cell, &step_1).rect().center());
     h.run_steps(2);
     h.event(egui::Event::MouseWheel {
@@ -301,9 +302,14 @@ fn in_a_narrow_editor_a_click_on_a_visible_first_step_does_not_scroll() {
     });
     h.run();
     let scrolled = h.get_by_role_and_label(Role::Cell, &step_1).rect().min.x;
+    assert!(scrolled < start - 50.0, "the wheel scrolled the grid: step 1 at {scrolled}, was {start}");
+    let was = h.get_by_role_and_label(Role::Cell, &step_1).accesskit_node().toggled();
     h.get_by_role_and_label(Role::Cell, &step_1).click();
     h.run();
-    let after = h.get_by_role_and_label(Role::Cell, &step_1).rect().min.x;
+    let cell = h.get_by_role_and_label(Role::Cell, &step_1);
+    assert_ne!(cell.accesskit_node().toggled(), was, "the click reached the cell");
+    assert!(cell.is_focused(), "and focused it");
+    let after = cell.rect().min.x;
     assert!((after - scrolled).abs() < 1.0, "the clicked cell stays under the pointer: at {after}, was {scrolled}");
 }
 
