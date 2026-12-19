@@ -2,6 +2,7 @@
 //! desktop, by bytes in the browser), and built-in instruments show their parameters.
 
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
+use egui::accesskit::Role;
 use egui::{DroppedFile, Event, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
@@ -86,7 +87,8 @@ fn drop_on_window(h: &mut Harness<'_, SoundApp>, keys: TrackId, file: Dropped) {
 fn built_in_instruments_show_their_parameters() {
     let (h, keys) = harness();
     assert_eq!(instrument(&h, keys).plugin, "subtractive_synth");
-    let _ = h.get_by_label("Cutoff");
+    // The slider, not the value field beside it, which has the same name.
+    let _ = h.get_by_role_and_label(Role::Slider, "Cutoff");
 }
 
 #[test]
@@ -106,7 +108,7 @@ fn dropping_audio_with_a_path_loads_the_sampler() {
     assert!(h.state().ui.status.contains("loaded into the sampler"), "{}", h.state().ui.status);
     // The window now shows the sample strip and the sampler's own parameters.
     let _ = h.get_by_label("Load Sample…");
-    let _ = h.get_by_label("Root Note");
+    let _ = h.get_by_role_and_label(Role::Slider, "Root Note");
     let _ = std::fs::remove_dir_all(dir);
 }
 
