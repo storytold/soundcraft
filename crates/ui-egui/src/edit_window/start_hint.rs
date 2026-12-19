@@ -12,6 +12,9 @@ use serde_json::json;
 /// How many recent sessions the hint offers; File › Open Recent lists them all.
 const RECENT: usize = 3;
 
+/// The widest the hint gets, in points: about a long recent session's name.
+const NOTICE_WIDTH: f32 = 420.0;
+
 /// What an action of the hint does.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Start {
@@ -61,12 +64,17 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
     for action in &actions {
         notice = notice.action(NoticeAction::new(label(action)));
     }
-    // Its own layer over the timeline: the timeline's click and drag catchers cover the same room.
-    let shown =
-        egui::Area::new(ui.scope_id().with("start_hint")).order(egui::Order::Middle).fixed_pos(room.min).constrain_to(room).show(ui.ctx(), |ui| {
-            ui.set_width(room.width());
+    // Its own layer over the timeline: the timeline's click and drag catchers cover the same room. The layer is only
+    // as wide as the notice, centred at the top of the room, so beside it a double-click still opens New Tracks.
+    let shown = egui::Area::new(ui.scope_id().with("start_hint"))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::CENTER_TOP)
+        .fixed_pos(egui::pos2(room.center().x, room.min.y))
+        .constrain_to(room)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(room.width().min(NOTICE_WIDTH));
             // A short pane scrolls the actions (three recent sessions make six) instead of clipping them.
-            egui::ScrollArea::vertical().max_height(room.height()).auto_shrink([false, true]).show(ui, |ui| notice.show(ui).action).inner
+            egui::ScrollArea::vertical().max_height(room.height()).auto_shrink([true, true]).show(ui, |ui| notice.show(ui).action).inner
         });
     let taken = shown.inner.and_then(|i| actions.get(i).cloned());
     if let Some(action) = taken {
@@ -92,13 +100,23 @@ fn run(app: &mut SoundApp, action: Start) {
     }
 }
 
-/// A mono audio track, record-enabled, then Record: each step is the command its own control runs.
+/// A mono audio track, record-enabled, then Record: each step is what its own control does. Recording starts here
+/// rather than through the transport queue, so a pass that can't start (no input device, or none ready) is known at
+/// once: the new track is then undone (record-enable is no undo step), the session is as it was, the hint stays and
+/// the status keeps the reason.
 fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
     let made = app.run("track.new", json!({}))?;
     let tracks = made.get("tracks").cloned().unwrap_or_else(|| json!([]));
-    app.run("mix.record_arm", json!({"tracks": tracks, "value": true}))?;
-    app.run("transport.record", json!({}))?;
-    Ok(())
+    let started = app.run("mix.record_arm", json!({"tracks": tracks, "value": true})).map(|_| {
+        app.start_recording();
+        app.engine.transport.recording
+    });
+    if started == Ok(true) {
+        return Ok(());
+    }
+    let why = started.err().unwrap_or_else(|| app.ui.status.clone());
+    let _ = app.run("edit.undo", json!({}));
+    Err(why)
 }
 
 #[cfg(test)]
