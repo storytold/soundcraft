@@ -83,6 +83,22 @@ try {
     throw 'Policy regression: new packages must default to the per-user dual-scope context.'
   }
   if ($properties['UpgradeCode'].Trim('{}') -ne $policy.upgradeCode) { throw 'The existing upgrade identity must not change.' }
+  $locationActions = @(Read-Rows $database "SELECT ``Action``, ``Source``, ``Target``, ``Type`` FROM ``CustomAction`` WHERE ``Source`` = 'ARPINSTALLLOCATION'" 4)
+  if ($locationActions.Count -ne 1 -or [int]$locationActions[0][3] -ne 51 -or $locationActions[0][2] -ne '[INSTALLFOLDER]') {
+    throw 'InstallLocation registration needs one type-51 action that assigns the selected folder to ARPINSTALLLOCATION.'
+  }
+  $executeSequence = @{}
+  foreach ($row in (Read-Rows $database 'SELECT `Action`, `Sequence` FROM `InstallExecuteSequence`' 2)) { $executeSequence[$row[0]] = [int]$row[1] }
+  $locationAction = $locationActions[0][0]
+  if (-not ($executeSequence.ContainsKey($locationAction) -and
+      $executeSequence['CostFinalize'] -lt $executeSequence[$locationAction] -and
+      $executeSequence[$locationAction] -lt $executeSequence['RegisterProduct'])) {
+    throw 'ARPINSTALLLOCATION must be assigned after costing and before product registration.'
+  }
+  Set-SessionProperty $session 'INSTALLFOLDER' 'F:\Chosen exact app\'
+  if ($session.DoAction($locationAction) -ne 1 -or (Get-SessionProperty $session 'ARPINSTALLLOCATION') -ne 'F:\Chosen exact app\') {
+    throw 'ARPINSTALLLOCATION does not resolve to the selected installation folder.'
+  }
   $directories = @{}
   foreach ($row in (Read-Rows $database 'SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`' 3)) {
     $directories[$row[0]] = @($row[1], $row[2])
