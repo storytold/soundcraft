@@ -391,6 +391,8 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     let target = import_audio_target(e, p)?;
     let link = bool_or(p, "link", false);
     let mut out = Vec::new();
+    // Files converted on the way are kept only once every file is placed.
+    let mut converted: Vec<crate::io::Placed> = Vec::new();
     for path in &paths {
         let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
         // Audio the app decoded on a worker thread (`Engine::offer_import`) is only placed here;
@@ -404,15 +406,20 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             decoded = Some(d);
         }
-        let r = match decoded {
+        let (r, placed) = match decoded {
             Some(d) => crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?,
+            // A file too long to hold in memory is converted into the saved session's folder;
+            // a session never saved has none here, so such a file is refused as before.
             None => {
-                let bytes = crate::io::read_file(path)?;
-                crate::io::import_audio_bytes(e, &name, &bytes, Some(path.as_str()), target, at)?
+                let large = crate::io::LargeImport::for_session(e, None);
+                let d = crate::io::decode_import_into(path, e.session().sample_rate.hz(), large.as_ref())?;
+                crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?
             }
         };
         out.push(r);
+        converted.push(placed);
     }
+    converted.into_iter().for_each(crate::io::Placed::keep);
     Ok(json!({"imported": out}))
 }
 
