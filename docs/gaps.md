@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-19 · **Change:** minor (G-01: per-input offsets for inputs whose delay differs from the one the driver reports, #1782; previously minor: G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; previously minor: G-01: Core Audio places takes by the host time and the device latency; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -52,6 +52,41 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   not rounded onto the window's power-of-two list. Headless (CLI, no app) still stores the request
   and returns `applied: false`, with `buffer_size` null when unset; playback does not read those
   session values.
+- **Done (2026-11-24):** latency reporting: the Playback Engine, `ui.audio_device` and
+  `setup.playback_engine` show the input and output latency cpal reports per stream. ASIO reports
+  the driver's figures; WASAPI shared under-reports (an RME UFX reported 49 ms for a measured 79 ms
+  round trip), and its output figure counts the stream latency twice, so the output reads "not
+  reported" on WASAPI (as for recorded MIDI); Core Audio reports the buffer plus the device latency and safety offset each way (an RME
+  UFX through a cable: 622 samples measured, 623 reported at 256 frames). A zero report (a Windows
+  virtual input) reads "not reported", and a stream that failed stops showing its figures.
+- **Done (2026-11-24):** record-offset compensation: a take is placed from when its first sample
+  was captured and when the record start was heard, as the devices report them, plus a per-machine
+  record offset (Setup › Playback Engine, `record_offset`) for drivers that misreport. With delay
+  compensation on, "heard" includes the compensation the mix delays the main output by, so a take
+  lines up with what was heard whatever latent plug-ins the session has. On ASIO
+  and Core Audio both moments come from the stream clock, so a heavy mix delaying the input
+  callback does not move the take, as long as the clock and the callbacks agree within half the
+  reported round trip (the most such a delay can be); past that the callbacks place the take and a
+  warning is logged (ALSA times each stream from its own start, so the callbacks place takes
+  there). When a stamp or a latency is missing, the take is placed by the record
+  offset and the delay compensation alone; this is logged, not shown in the status line. On an RME UFX through its internal
+  loopback, ASIO takes moved from 557 samples late to the digital loopback's own 50-sample lead,
+  also with a 3 ms render load (2026-11-24); re-measured on ASIO4ALL (2026-11-29), placement needs
+  #1737's input-first open. WASAPI reports no output latency (above), so there takes are placed
+  by the record offset less the delay compensation: with compensation on a take lands where the
+  session without latent plug-ins puts it. On Core Audio (macOS 26.1, the same UFX, a cable through the converters) takes land 1
+  sample early at 64, 256 and 1024 frames.
+  cpal 0.18's Core Audio capture and playback times count the buffer and safety offset twice, so
+  there the stream clock is the callback's host time moved by the device latency alone.
+- **Done (2026-12-19):** input offsets: a driver reports one input latency for all of its inputs,
+  the one through the AD converters, so a take from a digital input (ADAT, AES, S/PDIF, MADI)
+  landed early by the converter time (#1782). Setup › I/O (`input_offsets` on `ui.audio_device`,
+  `setup.hardware` and `setup.playback_engine`) sets an offset in samples for a range of hardware
+  inputs, kept per machine; a take from an input in a range is placed that much later (earlier
+  when negative), on top of the device timing and the record offset. A take follows the offset of
+  its first input channel. On an RME UFX (Core Audio, 48 kHz, 256 and 1024 frames) an ADAT
+  take recorded in one pass with an analog one sat 42 samples ahead of it on every pulse; with
+  inputs 15–22 at +42 both land on the same sample.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close
@@ -67,7 +102,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
-  output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
+  output are still separate cpal streams), ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
   verification on Linux. The mix still runs in fixed 512-sample blocks.
 - **Evidence:** code above; Playback Engine window says "Mix block size: 512 samples"; issue #42
@@ -300,11 +335,15 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-19 | minor | G-01: per-input offsets place takes from digital inputs, whose delay differs from the reported one (#1782); estimates unchanged |
 | 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |
 | 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
+| 2026-11-25 | minor | G-01: Core Audio places takes by the host time and the device latency (cpal 0.18 counts the buffer and safety offset twice); 1 sample early on an RME UFX at 64–1024 frames; estimates unchanged |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
+| 2026-11-24 | minor | G-01: record-offset compensation from device timing, with a per-machine record offset; estimates unchanged |
+| 2026-11-24 | minor | G-01: latency reporting (Playback Engine, `ui.audio_device`, `setup.playback_engine`); record-offset compensation remains; estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |
 | 2026-11-14 | minor | G-03: strict external-WAV AAF import with bounded property caching; AAF/OMF export, OMF import and `.ptx` remain; estimates unchanged |
 | 2026-11-13 | trivial | G-09: the pt-BR catalog now covers tooltips localized inside buttons and toggles, the Edit-window status bar, the remove-session question, the send help text and engine errors shown in the status line; estimates unchanged |

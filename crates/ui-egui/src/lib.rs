@@ -28,6 +28,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod input_offsets;
 pub mod localization;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
@@ -87,6 +88,9 @@ pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
+
+/// The record offset's range in session samples, either way: two seconds at 48 kHz.
+pub(crate) const RECORD_OFFSET_LIMIT: i64 = 96_000;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -201,6 +205,13 @@ pub struct UiState {
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
+    /// is placed, for a driver whose reported latency is off. Positive places takes later.
+    /// Within ±[`RECORD_OFFSET_LIMIT`].
+    pub record_offset: i64,
+    /// Offsets for ranges of hardware inputs (Setup › I/O), added to where a take recorded from
+    /// one of them is placed: for inputs whose delay differs from the one the driver reports.
+    pub input_offsets: Vec<input_offsets::InputOffset>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -301,6 +312,8 @@ impl Default for UiState {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            record_offset: 0,
+            input_offsets: Vec::new(),
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -471,6 +484,18 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// A punch whose transport stopped while its input still takes in what the output played up to the
+/// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
+struct TakeTail {
+    until: web_time::Instant,
+    /// The MIDI pass the stop ended, and the loop the transport was playing round.
+    midi_pass: Option<u64>,
+    play_loop: Option<Range>,
+    /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
+    /// record offset changed during the tail cannot place the take earlier than its input covers.
+    record_offset: Samples,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -512,6 +537,8 @@ pub struct SoundApp {
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
+    take_tail: Option<TakeTail>,
     pub ui: UiState,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,

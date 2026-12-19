@@ -35,6 +35,13 @@ impl SoundApp {
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
         }
+        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        // A punch still in its tail belongs to this document: it is placed before a save, which
+        // then holds it, and before the document is replaced (the control channel comes here with
+        // no `ask_to_save`), so it is neither dropped nor put into the new one.
+        if replacing || id.starts_with("session.save") {
+            self.settle_take_tail();
+        }
         // A moved or copied plugin's new instance is made from its stored state. (Matched by the
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
@@ -61,7 +68,6 @@ impl SoundApp {
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),

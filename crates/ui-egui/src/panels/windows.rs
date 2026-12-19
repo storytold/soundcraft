@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
-use crate::SoundApp;
 use crate::theme::{Tokens, mono};
+use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -422,6 +422,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The record offset and the input offsets calibrate this machine's interface, not a window
+    // layout.
+    st.record_offset = app.ui.record_offset;
+    st.input_offsets = app.ui.input_offsets.clone();
     st.sends_default = app.ui.sends_default;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
     // `ui.set` does.
@@ -716,6 +720,20 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
             }));
             ui.end_row();
+            ui.label(crate::localization::text("Latency"));
+            ui.label(latency_line(app));
+            ui.end_row();
+            ui.label(crate::localization::text("Record offset"));
+            ui.horizontal(|ui| {
+                let mut offset = app.ui.record_offset;
+                let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
+                let field = ui.add(egui::DragValue::new(&mut offset).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)).on_hover_text(hint);
+                if field.accessible_name(crate::localization::text("Record offset")).changed() {
+                    app.ui.record_offset = offset;
+                }
+                ui.label(crate::localization::text("samples"));
+            });
+            ui.end_row();
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -763,11 +781,25 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
+/// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
+/// record offset and `input_offsets?` (`[{first, last?, samples}]`, see
+/// [`crate::input_offsets::parse`]) replaces the input offsets, without reopening them. Always returns the choice, the open device (with the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at) and a `buffer_note` when the device does not run at the chosen buffer size.
+/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
+/// the `latency` the backend reports for the output and input (`{samples, ms}` each; null when
+/// nothing was reported, the report was zero, or the stream was lost), the `record_offset` and
+/// the `input_offsets`.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
+    let record_offset = match p.get("record_offset") {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| (-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT).contains(n))
+                .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
+        ),
+    };
+    let input_offsets = p.get("input_offsets").map(crate::input_offsets::parse).transpose()?;
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -792,11 +824,52 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
         json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
     });
-    let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
+    if let Some(offset) = record_offset {
+        app.ui.record_offset = offset;
+    }
+    if let Some(offsets) = input_offsets {
+        app.ui.input_offsets = offsets;
+    }
+    let mut out = json!({
+        "config": app.ui.audio,
+        "device": device,
+        "buffer_note": buffer_note(app).map(|n| n.english()),
+        "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
+        "input_offsets": app.ui.input_offsets,
+    });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }
     Ok(out)
+}
+
+/// The latency the backend reports for the open output and input, each as (frames at that
+/// device's rate, milliseconds). `None` where nothing is open, nothing was reported yet, the
+/// report was zero (the backend did not know) or the stream was lost.
+fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) {
+    let measure = |latency: Option<std::time::Duration>, rate: u32| {
+        soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
+    };
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.output_latency(), p.device_rate));
+    let input = app.recorder.as_ref().and_then(|r| measure(r.input_latency(), r.sample_rate));
+    (output, input)
+}
+
+/// The Playback Engine's latency row: output and input as the audio backend reports them.
+fn latency_line(app: &SoundApp) -> String {
+    let show = |m: Option<(u64, f64)>| {
+        m.map_or(crate::localization::text("not reported").to_string(), |(frames, ms)| crate::localized_format!("{:.1} ms ({} samples)", ms, frames))
+    };
+    let (output, input) = reported_latency(app);
+    crate::localized_format!("output {} · input {}", show(output), show(input))
+}
+
+/// The reported latencies for `ui.audio_device` and `setup.playback_engine`.
+fn latency_json(app: &SoundApp) -> serde_json::Value {
+    let (output, input) = reported_latency(app);
+    let part = |m: Option<(u64, f64)>| m.map_or(serde_json::Value::Null, |(frames, ms)| json!({"samples": frames, "ms": ms}));
+    json!({"output": part(output), "input": part(input)})
 }
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
@@ -831,15 +904,17 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
     }
 }
 
-/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name and
-/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
-/// both go through [`audio_device_command`]. Delay compensation still goes through the engine
-/// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
-/// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
-/// output is open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the chosen size, its
-/// sample rate, and delay compensation.
-/// `applied` is true only when an audio device is open.
+/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name,
+/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list)
+/// and `record_offset` is whole samples within ±96000 and `input_offsets` replaces the input
+/// offsets (no reopen); all go through
+/// [`audio_device_command`]. Delay compensation still goes through the engine command, and only
+/// after the device change has been accepted. The result is the open device: its name, the buffer
+/// actually in use (`buffer_size`: the chosen size, or on the device default the size the open
+/// stream runs at, null when it reports none), `buffer_default` (true when the output is open in
+/// Device default mode, with no fixed size chosen), a `buffer_note` when that is not the chosen
+/// size, its sample rate, the reported output and input `latency`, the `record_offset`, the
+/// `input_offsets`, and delay compensation. `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -851,6 +926,11 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     }
     if let Some(buffer) = p.get("buffer_size") {
         audio.insert("buffer_size".to_string(), buffer.clone());
+    }
+    for key in ["record_offset", "input_offsets"] {
+        if let Some(value) = p.get(key) {
+            audio.insert(key.to_string(), value.clone());
+        }
     }
     if !audio.is_empty() {
         audio_device_command(app, &Value::Object(audio))?;
@@ -878,6 +958,9 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
+        "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
+        "input_offsets": app.ui.input_offsets,
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
@@ -929,8 +1012,62 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         for o in app.engine.session().outputs.clone() {
             ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
         }
+        ui.separator();
+        input_offsets(app, ui);
     });
     app.ui.show_io_setup = open;
+}
+
+/// I/O Setup's input offsets: ranges of hardware inputs whose takes are placed later (earlier when
+/// negative) by a number of samples, kept with this machine's preferences. An edit that would make
+/// two ranges overlap is not taken.
+fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use crate::input_offsets::{InputOffset, MAX_INPUT, MAX_RANGES, next_free_input, validate};
+    ui.label(egui::RichText::new(crate::localization::text("Input offsets")).strong());
+    ui.label(
+        egui::RichText::new(crate::localization::text(
+            "Moves takes recorded from these inputs by this many samples, on top of the record offset: positive places them later. For inputs whose delay differs from the one the driver reports, such as digital inputs.",
+        ))
+        .small(),
+    );
+    let mut rows = app.ui.input_offsets.clone();
+    let mut remove = None;
+    let mut add = false;
+    // Up to 64 ranges: the list scrolls rather than pushing Add past the window's edge.
+    egui::ScrollArea::vertical().id_salt("input_offsets_scroll").max_height(240.0).show(ui, |ui| {
+        egui::Grid::new("input_offsets").num_columns(4).show(ui, |ui| {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let first = ui.add(egui::DragValue::new(&mut row.first).range(1..=MAX_INPUT).prefix(crate::localization::text("In ")));
+                first.accessible_name(crate::localized_format!("Input offset {}: first input", i + 1));
+                let last = ui.add(egui::DragValue::new(&mut row.last).range(row.first..=MAX_INPUT).prefix(crate::localization::text("to In ")));
+                last.accessible_name(crate::localized_format!("Input offset {}: last input", i + 1));
+                ui.horizontal(|ui| {
+                    let samples = ui.add(egui::DragValue::new(&mut row.samples).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT));
+                    samples.accessible_name(crate::localized_format!("Input offset {}: samples", i + 1));
+                    ui.label(crate::localization::text("samples"));
+                });
+                if ui.small_button(crate::localization::text("Remove")).clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if rows.len() < MAX_RANGES && next_free_input(&rows).is_some() {
+            add = ui.button(crate::localization::text("Add Input Offset")).clicked();
+        }
+    });
+    if let Some(i) = remove {
+        rows.remove(i);
+    }
+    if let Some(next) = next_free_input(&rows).filter(|_| add && rows.len() < MAX_RANGES) {
+        rows.push(InputOffset { first: next, last: next, samples: 0 });
+    }
+    for row in &mut rows {
+        row.last = row.last.max(row.first);
+    }
+    if rows != app.ui.input_offsets && validate(&rows).is_ok() {
+        app.ui.input_offsets = rows;
+    }
 }
 
 /// Setup › Keyboard Shortcuts.

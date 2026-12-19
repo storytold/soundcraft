@@ -29,6 +29,7 @@ pub fn loops(range: Range) -> bool {
 }
 
 pub mod devices;
+pub mod latency;
 pub mod midi;
 pub mod record;
 
@@ -39,7 +40,7 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -162,53 +163,11 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
-    /// What the output stream's callbacks report (see [`OutputLatency`]).
-    output_latency: OutputLatency,
-}
-
-/// The output latency the stream's callbacks report: from a callback to when its first frame is
-/// heard (cpal's playback instant less its callback instant: Core Audio the I/O buffer plus the
-/// safety offset and device latency, ASIO the driver's output latency). WASAPI's is not taken (see
-/// [`OutputLatency::report_of`]). Written by the audio callback, read by it and the UI.
-#[derive(Debug, Default)]
-struct OutputLatency(
-    /// Nanoseconds + 1; 0 before the first plausible report (and for the silent clock and
-    /// WASAPI), so a zero report stays a report.
-    AtomicU64,
-);
-
-impl OutputLatency {
-    /// A report longer than this is treated as missing: it would come from a mismatched clock.
-    const PLAUSIBLE: std::time::Duration = std::time::Duration::from_secs(1);
-
-    /// The report of one callback of a stream of the audio system `host` (cpal's host name), as it
-    /// is taken: `None` (not reported) on WASAPI and where the system is not known.
-    ///
-    /// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position,
-    /// plus the stream latency. The device position is already the sample playing at the
-    /// speakers (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum
-    /// was not the same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a
-    /// TASCAM Model 12, whose shared-mode period is 480). Taking nothing leaves the recorded
-    /// position where the engine rendered it, as before.
-    fn report_of(host: Option<&str>, report: Option<std::time::Duration>) -> Option<std::time::Duration> {
-        host.filter(|h| *h != "WASAPI").and(report)
-    }
-
-    /// Record one callback's report. A missing or implausible one keeps the last valid report.
-    fn observe(&self, report: Option<std::time::Duration>) {
-        if let Some(l) = report.filter(|l| *l <= Self::PLAUSIBLE) {
-            let nanos = u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1);
-            self.0.store(nanos + 1, Ordering::Relaxed);
-        }
-    }
-
-    /// The last plausible report, `None` before the first.
-    fn get(&self) -> Option<std::time::Duration> {
-        match self.0.load(Ordering::Relaxed) {
-            0 => None,
-            v => Some(std::time::Duration::from_nanos(v - 1)),
-        }
-    }
+    /// What the output stream's callbacks report (see [`Player::output_latency`] and
+    /// [`latency::report_of`]).
+    output_latency: latency::ReportedLatency,
+    /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
+    heard: latency::HeardStamps,
 }
 
 /// What stopped the audio output.
@@ -310,7 +269,8 @@ impl Player {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
-            output_latency: Default::default(),
+            output_latency: latency::ReportedLatency::default(),
+            heard: latency::HeardStamps::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -618,7 +578,12 @@ impl Player {
         let _ = self.tx.send(Cmd::Midi(feed));
     }
 
+    /// Switch recording on or off. A record pass begun here gets its record stamp from the first
+    /// output callback that plays after it (see [`Player::record_start_heard`]).
     pub fn set_recording(&self, on: bool) {
+        if on {
+            self.shared.heard.begin_record();
+        }
         let _ = self.tx.send(Cmd::Recording(on, 0));
     }
 
@@ -649,7 +614,9 @@ impl Player {
 
     pub fn set_speed(&self, speed: f32) {
         let v = if speed.is_finite() { (speed.clamp(0.1, 4.0) * 1000.0) as u32 } else { 1000 };
-        self.shared.speed.store(v, Ordering::Relaxed);
+        // Release: the callback that renders at this speed also sees what was sent before it,
+        // so a Stop sent first stops that callback before it publishes a stamp at this speed.
+        self.shared.speed.store(v, Ordering::Release);
     }
 
     /// Playback rate last requested, 1.0 at full speed.
@@ -663,6 +630,62 @@ impl Player {
 
     pub fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    /// The output latency the audio backend reports: from an output callback to when its first
+    /// frame is heard. `None` for the silent clock and WASAPI (see [`latency::report_of`]), before
+    /// the stream reported one, or after the stream was lost.
+    pub fn output_latency(&self) -> Option<std::time::Duration> {
+        self.shared.output_latency.get()
+    }
+
+    /// How much later than the output latency alone a sample rendered now is heard: the main
+    /// mix's delay compensation (zero with compensation off), at the session's `rate` and the
+    /// transport speed, as the latest output callback included it in its stamp (see
+    /// [`Player::heard_at`]).
+    pub fn compensation(&self, rate: f64) -> std::time::Duration {
+        let seconds = self.shared.heard.compensation() as f64 / (rate * f64::from(self.speed())).max(1.0);
+        std::time::Duration::try_from_secs_f64(seconds).unwrap_or_default()
+    }
+
+    /// When the session sample `sample` was (or will be) heard at the output, at the session's
+    /// `rate`: exact for the first sample of the latest Play, projected from the latest output
+    /// callback otherwise. With it, the transport speed of the stamp it comes from, read in the
+    /// same look (stamps are published only while playing, so a Stop that puts the speed back
+    /// leaves the speed a pass played). `None` until an output callback with a device has run.
+    pub fn heard_at(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.heard_at(sample as f64, rate)
+    }
+
+    /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
+    /// in the round of the loop played then that pass began in, and the speed then: from the
+    /// moment latched as the pass began, not from a later callback. `None` until that moment is
+    /// published.
+    pub fn record_start_heard(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.record_start_heard(sample as f64, rate)
+    }
+
+    /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
+    /// to place the take whose first sample was `captured`: the moment latched as the pass began
+    /// ([`Player::record_start_heard`], in the round it began in), which a PlayFrom, a Locate or
+    /// a loop round since does not move; projected only while there is none yet, then in the
+    /// round of `looped` nearest `captured` (see [`latency::HeardStamps::take_start_heard`]).
+    /// With it, the output latency that moment includes (`None`: the stream had reported none).
+    pub fn take_start_heard(
+        &self,
+        sample: Samples,
+        rate: f64,
+        looped: Option<Range>,
+        captured: Option<latency::Moment>,
+    ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
+        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
+    }
+
+    /// The main mix's delay compensation, in session samples, that the stamp of the record start
+    /// `sample` included (see [`latency::HeardStamps::take_start_compensation`]): what is heard
+    /// is that much later than rendered, whether or not the devices report their latency.
+    pub fn take_start_compensation(&self, sample: Samples, rate: f64) -> Samples {
+        Samples::try_from(self.shared.heard.take_start_compensation(sample as f64, rate)).unwrap_or(0)
     }
 
     /// How far behind the audio engine's playhead the player hears, in session frames at

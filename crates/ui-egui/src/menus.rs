@@ -1080,6 +1080,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
+                        if !(-crate::RECORD_OFFSET_LIMIT..=crate::RECORD_OFFSET_LIMIT).contains(&ns.record_offset) {
+                            let limit = crate::RECORD_OFFSET_LIMIT;
+                            return Some(Err(format!("`record_offset` must be a whole number of samples within ±{limit}")));
+                        }
+                        if let Err(error) = crate::input_offsets::validate(&ns.input_offsets) {
+                            return Some(Err(error));
+                        }
                         #[cfg(any(unix, windows))]
                         if ns.media_catalog != app.engine.media_catalog {
                             if let Err(error) = ns.media_catalog.validate() {
