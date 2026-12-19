@@ -62,6 +62,7 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     pieces.push(center);
     pieces.sort_by_key(|v| v.start);
     pl.clips.splice(index..=index, pieces);
+    pl.sort();
     Ok(out)
 }
 
@@ -148,6 +149,9 @@ pub(super) fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
     if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(EDIT, "Copy waveform samples locally"));
     }
+    if p["start"].as_u64().is_none() || p["end"].as_u64().is_none() {
+        return Err(bad(EDIT, "Select both endpoints"));
+    }
     let data = interval(e.session(), p)?;
     let frames = data.channels[0].len();
     e.wave_copy = Some(std::sync::Arc::new(data));
@@ -164,6 +168,9 @@ pub(super) fn save(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if !cfg!(target_arch = "wasm32") {
         crate::io::preflight_wave(dest)?;
+    }
+    if p["start"].as_u64().is_none() || p["end"].as_u64().is_none() {
+        return Err(bad(EDIT, "Select both endpoints"));
     }
     let data = interval(e.session(), p)?;
     let warning = write_new(std::path::Path::new(path), &data)?;
