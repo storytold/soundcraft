@@ -1371,6 +1371,130 @@ fn a_transfer_leaves_no_lane_on_show_for_a_parameter_the_new_plugin_lacks() {
     assert_ne!(view(&e), "plugin:b:ratio", "a chorus has none");
 }
 
+/// Vox sends to Reverb (bus "Verb", read by the Verb aux) at -6 dB, panned left, pre-fader, muted,
+/// with a level lane; Gtr has no sends.
+fn send_session() -> (Engine, TrackId, TrackId, TrackId) {
+    use soundcraft_model::Route;
+    let mut s = Session::default();
+    let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let gtr = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Gtr"));
+    let verb = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(verb).unwrap().mixer.input = Route::Bus(bus);
+    let tr = s.track_mut(vox).unwrap();
+    tr.mixer.sends[0] = Some(SendSlot { level_db: -6.0, pan: -0.5, pre_fader: true, mute: true, ..SendSlot::new(Route::Bus(bus)) });
+    tr.lane_mut(&AutoParam::SendLevel(0)).set_point(100, -12.0);
+    tr.view = "send_a_level".into();
+    (Engine::new(s), vox, gtr, verb)
+}
+
+#[test]
+fn moving_a_send_to_another_track_takes_its_settings_and_lane_in_one_undo_step() {
+    let (mut e, vox, gtr, _) = send_session();
+    let before = e.session().track(vox).unwrap().mixer.sends[0].clone();
+    let steps = e.undo_history().len();
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "c"})).unwrap();
+    let (v, g) = (e.session().track(vox).unwrap(), e.session().track(gtr).unwrap());
+    assert_eq!(g.mixer.sends[2], before, "bus, level, pan, pre/post and mute go with it");
+    assert!(v.mixer.sends[0].is_none());
+    assert!(g.automation.iter().any(|l| l.param == AutoParam::SendLevel(2) && !l.points.is_empty()));
+    assert!(!v.automation.iter().any(|l| l.param == AutoParam::SendLevel(0)));
+    assert_eq!((v.view.as_str(), g.view.as_str()), ("volume", "send_c_level"), "the shown lane follows the send");
+    assert_eq!(e.undo_history().len(), steps + 1);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(e.session().track(vox).unwrap().mixer.sends[0], before);
+    assert!(e.session().track(gtr).unwrap().mixer.sends[2].is_none());
+}
+
+#[test]
+fn copying_a_send_keeps_the_original_and_replaces_what_the_slot_held() {
+    let (mut e, vox, _, _) = send_session();
+    let before = e.session().track(vox).unwrap().mixer.sends[0].clone();
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": vox.0, "to_slot": "b", "copy": true})).unwrap();
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "b", "to_slot": "a", "copy": true})).unwrap();
+    let v = e.session().track(vox).unwrap();
+    assert_eq!((v.mixer.sends[0].clone(), v.mixer.sends[1].clone()), (before.clone(), before));
+    assert_eq!(v.automation.iter().filter(|l| matches!(l.param, AutoParam::SendLevel(_))).count(), 2, "each copy has its own lane");
+    assert_eq!(v.view, "send_a_level", "a copy leaves the shown lane where it is");
+}
+
+#[test]
+fn a_send_that_would_feed_its_track_back_into_itself_is_refused() {
+    use soundcraft_model::Route;
+    let (mut e, vox, _, verb) = send_session();
+    let bus = e.session().bus_by_name("Verb").unwrap().id;
+    // The Verb aux reads the Verb bus: a send to it from Verb would loop.
+    let err = e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": verb.0, "to_slot": "a", "copy": true})).unwrap_err();
+    assert!(err.to_string().contains("back into itself"), "{err}");
+    // Through another aux too: Verb sends on to a Delay bus whose aux Vox would now feed...
+    let delay_bus = e.session_mut().add_bus("Delay", ChannelFormat::Stereo);
+    let delay = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Delay"));
+    e.session_mut().track_mut(delay).unwrap().mixer.input = Route::Bus(delay_bus);
+    e.session_mut().track_mut(verb).unwrap().mixer.output = Route::Bus(delay_bus);
+    assert!(e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": delay.0, "to_slot": "b"})).is_err());
+    let s = e.session();
+    assert!(s.track(vox).unwrap().mixer.sends[0].as_ref().is_some_and(|x| x.target == Route::Bus(bus)), "a refused move changes nothing");
+    assert!(s.track(delay).unwrap().mixer.sends[1].is_none());
+    // A feedback delay: Delay sends to its own bus, which the mix allows. Moving that send to
+    // another slot of Delay changes no routing, so it isn't refused; copying it would add a route.
+    e.session_mut().track_mut(delay).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Bus(delay_bus)));
+    assert!(e.execute("mix.send_transfer", &json!({"track": delay.0, "slot": "a", "to_slot": "c", "copy": true})).is_err());
+    e.execute("mix.send_transfer", &json!({"track": delay.0, "slot": "a", "to_slot": "c"})).unwrap();
+    assert!(e.session().track(delay).unwrap().mixer.sends[2].is_some());
+}
+
+/// Only aux and folder tracks read a bus: an audio track given a bus as its input doesn't, so a
+/// send to that bus on it is no loop.
+#[test]
+fn a_track_that_reads_no_bus_does_not_loop() {
+    use soundcraft_model::Route;
+    let (mut e, vox, gtr, _) = send_session();
+    let bus = e.session().bus_by_name("Verb").unwrap().id;
+    e.session_mut().track_mut(gtr).unwrap().mixer.input = Route::Bus(bus);
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": true})).unwrap();
+    assert!(e.session().track(gtr).unwrap().mixer.sends[1].is_some());
+}
+
+/// Across tracks onto a slot that holds a send: a copy flag that isn't true or false is refused
+/// before anything changes (both sends, their lanes, the undo history), and `true` copies.
+#[test]
+fn a_malformed_copy_flag_leaves_both_sends_and_true_copies() {
+    use soundcraft_model::Route;
+    let (mut e, vox, gtr, _) = send_session();
+    let bus = e.session().bus_by_name("Verb").unwrap().id;
+    let g = e.session_mut().track_mut(gtr).unwrap();
+    g.mixer.sends[1] = Some(SendSlot { level_db: -20.0, ..SendSlot::new(Route::Bus(bus)) });
+    g.lane_mut(&AutoParam::SendLevel(1)).set_point(50, -30.0);
+    let state = |e: &Engine| {
+        let (v, g) = (e.session().track(vox).unwrap(), e.session().track(gtr).unwrap());
+        let lanes = serde_json::to_value((&v.automation, &g.automation)).unwrap();
+        (v.mixer.sends[0].clone(), g.mixer.sends[1].clone(), lanes, e.undo_history())
+    };
+    let before = state(&e);
+    for flag in [json!("true"), json!("false"), json!(1), Value::Null] {
+        let p = json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": flag});
+        assert!(e.execute("mix.send_transfer", &p).is_err(), "{flag} is refused");
+        assert_eq!(state(&e), before, "{flag} changes nothing");
+    }
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": true})).unwrap();
+    let (v, g) = (e.session().track(vox).unwrap(), e.session().track(gtr).unwrap());
+    assert_eq!(v.mixer.sends[0], before.0, "a copy keeps the original");
+    assert_eq!(g.mixer.sends[1], before.0, "and replaces what the destination held");
+}
+
+#[test]
+fn a_send_transfer_needs_a_send_and_another_slot() {
+    let (mut e, vox, gtr, _) = send_session();
+    for bad in [
+        json!({"track": gtr.0, "slot": "a", "to_slot": "b"}),
+        json!({"track": vox.0, "slot": "a", "to_slot": "a"}),
+        json!({"track": vox.0, "slot": "a", "to_slot": "z"}),
+        json!({"track": vox.0, "slot": "a", "to_track": 9999, "to_slot": "b"}),
+    ] {
+        assert!(e.execute("mix.send_transfer", &bad).is_err(), "{bad}");
+    }
+}
+
 /// A transfer the command would refuse for its destination names no plugin it would move, so a
 /// caller checking those first reports the real refusal.
 #[test]
