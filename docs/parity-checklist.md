@@ -19,7 +19,7 @@ UI-layer commands (windows, AudioSuite) are counted by the app's own report (`en
 | View | 92 | 112 |
 | Window | 1 | 52 |
 
-**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 397 yes, 115 no (window 67, os 9, engine-gap 39), 0 partial, 0 unknown.**
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 397 yes, 114 no (window 67, os 9, engine-gap 38), 1 partial, 0 unknown.**
 A leaf the engine implements is `headless: yes`: `soundcraft-cli` and the MCP server load that registry. The rest carry the hand mark from `HEADLESS` in `crates/engine/src/catalog.rs`, or `unknown`.
 
 ## Not yet implemented
@@ -29,7 +29,7 @@ A leaf the engine implements is `headless: yes`: `soundcraft-cli` and the MCP se
 - File > Dashboard...: headless: no, reach: window (the start dialog)
 - File > Start Collaboration...: headless: no, reach: os (online collaboration service)
 - File > Import > VENUE Channel Names as Track Names: headless: no, reach: engine-gap (the import could be a command)
-- File > Export > Selected Tracks as New AAF/OMF...: headless: no, reach: engine-gap (the export could be a command)
+- File > Export > Selected Tracks as New AAF/OMF...: headless: partial, reach: engine-gap (file.export_aaf exports AAF only. OMF export is unavailable.)
 - File > Export > Selected Tracks as New Media Composer Compatible Session...: headless: no, reach: engine-gap (the export could be a command)
 - File > Sign In: headless: no, reach: os (online account service)
 - Edit > Automation > Duplicate Dolby Atmos Plugin Automation to Pan Automation: headless: no, reach: engine-gap (automation copies could be commands)
