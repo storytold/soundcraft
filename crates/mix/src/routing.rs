@@ -156,8 +156,12 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
     depths
 }
 
-/// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
+/// Implicit solo: a folder or VCA is not muted when a soloed track feeds its input bus. An aux
+/// fed by a soloed track is muted by the solo unless it is Solo Safe.
 pub(crate) fn receives_solo(s: &Session, t: &Track) -> bool {
+    if !matches!(t.kind, TrackKind::Folder | TrackKind::Vca) {
+        return false;
+    }
     let Route::Bus(b) = &t.mixer.input else { return false };
     s.tracks
         .iter()
@@ -179,8 +183,9 @@ pub(crate) fn any_solo(s: &Session) -> bool {
     s.tracks.iter().any(|t| solo_source(s, t))
 }
 
-/// The solo mutes `t`: it is on (`any_solo`, see [`any_solo`]) and `t` is neither soloed, Solo Safe nor fed by a
-/// soloed track. A VCA passes no audio, so the solo never mutes it: its fader still drives the members that sound.
+/// The solo mutes `t`: it is on (`any_solo`, see [`any_solo`]) and `t` is neither soloed, Solo Safe nor a Folder or
+/// VCA fed by a soloed track (see [`receives_solo`]). A VCA passes no audio, so the solo never mutes it: its fader
+/// still drives the members that sound.
 pub(crate) fn solo_muted(s: &Session, t: &Track, any_solo: bool) -> bool {
     any_solo && t.kind != TrackKind::Vca && !t.mixer.solo_safe && !soloed(s, t) && !receives_solo(s, t)
 }
