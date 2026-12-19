@@ -4,6 +4,8 @@
 mod es;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/ka/mod.rs"]
+mod ka;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/zh-Hans/mod.rs"]
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "ka")]
+    Georgian,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Georgian];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Georgian => "ka",
         }
     }
 
@@ -54,6 +59,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Georgian => "Georgian",
         }
     }
 
@@ -65,7 +71,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Georgian => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -78,6 +84,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Georgian => ka::translate(source).unwrap_or(source),
         }
     }
 }
@@ -114,6 +121,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Georgian => ka::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -382,6 +390,7 @@ mod tests {
         assert_eq!(Language::parse(" FR "), Some(Language::French));
         assert_eq!(Language::parse("de"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::parse(" KA "), Some(Language::Georgian));
     }
 
     #[test]
@@ -390,7 +399,7 @@ mod tests {
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
-        for language in [Language::French, Language::Spanish] {
+        for language in [Language::French, Language::Spanish, Language::Georgian] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
             assert_eq!(language.text("A source string with no catalog entry"), "A source string with no catalog entry");
         }
@@ -417,7 +426,12 @@ mod tests {
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .collect();
-        for (locale, lookup) in [("zh-Hans", super::zh_hans::translate as Lookup), ("pt-BR", super::pt_br::translate), ("es", super::es::translate)] {
+        for (locale, lookup) in [
+            ("zh-Hans", super::zh_hans::translate as Lookup),
+            ("pt-BR", super::pt_br::translate),
+            ("es", super::es::translate),
+            ("ka", super::ka::translate),
+        ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
             assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
             if !missing.is_empty() {
@@ -461,6 +475,13 @@ mod tests {
         let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
         assert!(ratio.contains("12,500"), "{ratio}");
         assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+    }
+
+    #[test]
+    fn georgian_numbers_use_a_decimal_comma_only_with_a_precision() {
+        let _scope = enter(Language::Georgian);
+        assert_eq!(format_positional("{:.1} dB", &[Arg::new(&-6.04_f64)]), "-6,0 dB");
+        assert_eq!(format_positional("{}", &[Arg::new(&"v1.2")]), "v1.2");
     }
 
     #[test]
@@ -524,10 +545,11 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 3] = [
+    const CATALOGS: [(&str, &str, Lookup); 4] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("ka", include_str!("../locales/ka/mod.rs"), super::ka::translate),
     ];
 
     /// Every `"source" => "translation"` pair of a catalog, read from its source file.
@@ -630,12 +652,24 @@ mod tests {
     /// catalog lacks is reported here, not a failure.
     #[test]
     fn source_strings_without_a_translation_are_reported() {
-        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate)] {
+        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate), ("ka", super::ka::translate)] {
             let (found, missing) = scan_source_strings(lookup);
             assert!(missing.len() < found, "{locale}: the scan found {found} strings and the catalog lacks {}", missing.len());
             if !missing.is_empty() {
                 eprintln!("{locale}: {} of {found} strings have no entry and show in English:\n{}", missing.len(), missing.join("\n"));
             }
+        }
+    }
+
+    #[test]
+    fn georgian_clip_count_errors_translate_for_one_and_many() {
+        for n in ["1 clip", "2 clips"] {
+            let message = format!("`Kick` is used by {n} on the timeline; pass `with_clips: true` to remove them too");
+            let count = &n[..1];
+            assert_eq!(
+                super::error_text_in(Language::Georgian, &message, 0),
+                format!("`Kick` გამოიყენება დროის ხაზის {count} კლიპში; მათი წასაშლელადაც გადაეცით `with_clips: true`")
+            );
         }
     }
 }

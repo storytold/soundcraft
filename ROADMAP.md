@@ -95,6 +95,7 @@ Weights and evidence per row: [target-app-parity.md](docs/target-app-parity.md#f
 | Indonesian | id | none | 0 % |
 | Japanese | ja | none | 0 % |
 | German | de | none | 0 % |
+| Georgian | ka | full — every fixed UI string; tests pass | 100 % (native-speaker review pending) |
 | Korean | ko | none | 0 % |
 | Vietnamese | vi | none | 0 % |
 
@@ -197,6 +198,7 @@ mutated and truncated movies. Field reports from the first public week are track
 | 2026-11-27 | trivial | Languages table: Spanish catalog complete with native-speaker review. Estimates unchanged |
 | 2026-11-24 | trivial | Languages table: French and Spanish catalogs, partial (≈ 62 %), PR #143. Estimates unchanged |
 | 2026-11-22 | minor | Languages table: Simplified Chinese (zh-Hans) covers the fixed UI strings through the `locales/zh-Hans` catalog, with a Han system-font fallback and an OFL web subset; needs native review. Localization estimate 70–110 → 55–90 h |
+| 2026-11-17 | trivial | Languages table: Georgian (ka) complete for fixed UI strings. Estimates unchanged |
 | 2026-11-15 | minor | Historical 27 October–15 November progress recap through v0.20.1; menu breadth, readiness and effort were not re-measured |
 | 2026-11-14 | minor | Strict external-WAV AAF import with bounded property caching; remaining interchange work and readiness estimates unchanged |
 | 2026-11-12 | trivial | Progress log: room tone fill; readiness estimates unchanged |
