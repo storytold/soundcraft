@@ -145,10 +145,10 @@ pub(crate) struct AudioState {
     /// count-off's clicks and the monitored inputs sound, and nothing is recorded.
     countoff: Option<(CountOff, Samples)>,
     /// Where the transport starts after a count-off (`Samples::MIN`: no count-off, or a locate
-    /// since it ended). MIDI played before it, during the count-off, is written down just before
-    /// it, outside the take: the UI keeps a note that is still held when the transport starts,
-    /// from that point on, and drops the rest, the same way it treats notes from before a
-    /// punch-in.
+    /// since it ended, or the loop has gone round since). MIDI played before it, during the
+    /// count-off, is written down just before it, outside the take: the UI keeps a note that is
+    /// still held when the transport starts, from that point on, and drops the rest, the same way
+    /// it treats notes from before a punch-in.
     record_floor: Samples,
     /// Rendered frames waiting to be consumed (planar, main channels) and the fractional read index.
     pending: Vec<Vec<f32>>,
@@ -735,6 +735,9 @@ impl AudioState {
             self.pos = l.start;
             // From the next round on, the loop start is the first position heard.
             self.heard_from = l.start;
+            // What is heard before the loop start from now on is the end of the round before,
+            // not the count-off.
+            self.record_floor = Samples::MIN;
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
             }
@@ -1103,9 +1106,13 @@ impl TakeWriter<'_> {
     /// started after one: such an entry goes just before where the transport starts, outside
     /// the pass and in arrival order, so the take keeps only a note still held at the start.
     /// Before the loop has gone round once, nothing is heard before the start except the
-    /// count-off.
+    /// count-off (the render clears `record_floor` when it goes round).
+    ///
+    /// Only while nothing is written at or after the start yet: a callback that runs late finds
+    /// its events older than they are, and a release heard after its key would otherwise go
+    /// before it. Once the take has an entry from the start on, [`Self::at`] keeps the order.
     fn placed(&mut self, age: i64) -> Samples {
-        if self.counting || (self.wraps == 0 && self.heard_at(age) < self.record_floor) {
+        if self.counting || (self.reach < self.record_floor && self.heard_at(age) < self.record_floor) {
             return self.record_floor.saturating_sub(1);
         }
         self.at(age)

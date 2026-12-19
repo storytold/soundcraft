@@ -2537,6 +2537,76 @@ fn count_off_midi_is_not_recorded_at_the_start_with_an_output_latency() {
     assert!(got[2].1 > 48_000, "a key heard after the start is in place: {got:?}");
 }
 
+/// A callback that runs late finds its events older than they are. A key heard just after the
+/// start of a counted pass is in the take; its release, read by a late callback, may then seem
+/// heard before the start. It still goes after its key, not before the start.
+#[test]
+fn a_late_release_of_a_key_heard_after_the_count_off_does_not_come_before_its_key() {
+    let (mut st, tx, feed, s, _) = keyboard_session();
+    // 240 session frames of output latency at 48 kHz.
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(5_000)));
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.begin_pass();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(CountOff::at(&s, 48_000, 1)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    (0..94).for_each(|_| st.fill(&mut out, 2));
+    // The count-off is over: the next callback starts with the playhead 512 frames in.
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 48_512);
+    // The key went down 256 frames before that callback: heard 16 frames after the start.
+    feed.set_clock(100_000 - 5_334);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(100_000);
+    st.fill(&mut out, 2);
+    // Its release comes 0.1 ms after the key. The next callback, with the playhead 1 536 frames
+    // in, runs about 1.7 ms late, so the release seems 1 356 frames old: heard 60 frames before
+    // the start.
+    feed.set_clock(100_000 - 5_234);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(100_000 - 5_234 + 28_250);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let at = |status| rec.iter().find(|e| e.status == status).map(|e| e.at).unwrap();
+    assert_eq!(at(0x90), 48_016, "{rec:?}");
+    assert!(at(0x80) >= at(0x90), "the release follows its key: {rec:?}");
+}
+
+/// Once the loop has gone round, what is heard before its start is the end of the round before,
+/// not the count-off. In the second round of a counted Loop Record, a key read by a late callback
+/// that seems heard before the loop start is in the take, at the start of the round, as without
+/// a count-off; not just before the start, outside the take.
+#[test]
+fn a_late_key_after_a_counted_loop_record_went_round_is_in_the_take() {
+    let (mut st, tx, feed, s, _) = keyboard_session();
+    // 500 session frames of output latency at 48 kHz.
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(10_417)));
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.begin_pass();
+    let looped = Range::new(48_000, 51_000);
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: Some(looped), countoff: Some(CountOff::at(&s, 48_000, 1)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    // The count-off, then three callbacks: the last one goes round the loop.
+    (0..97).for_each(|_| st.fill(&mut out, 2));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 48_512, "in the second round");
+    // This callback already hears the second round (the playhead 512 frames in, 500 of output
+    // latency): the round is written down.
+    feed.set_clock(100_000);
+    st.fill(&mut out, 2);
+    // A key played 0.1 ms later. The next callback, with the playhead 1 536 frames in, runs
+    // about 0.4 ms late, so the key seems 1 039 frames old: heard 3 frames before the loop start.
+    feed.set_clock(100_100);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(100_100 + 21_650);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let key: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
+    assert_eq!(key.len(), 1, "{rec:?}");
+    assert!((48_000..48_100).contains(&key[0]), "at the start of the round, in the take: {rec:?}");
+}
+
 /// Once the count-off is over its start bounds nothing: after a locate back past it while
 /// recording, what is played is written where it was played, not just before the old start.
 #[test]
