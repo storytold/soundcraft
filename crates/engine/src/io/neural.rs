@@ -135,7 +135,7 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
 }
 
 pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<Parts> {
-    use soundcraft_dsp::offline::resample;
+    use soundcraft_dsp::offline::resample_cancellable;
     let frames = data.channels[0].len();
     if data.sample_rate < 8000
         || (frames as u128 * RATE as u128 + data.sample_rate as u128 / 2) / data.sample_rate as u128 > (1u128 << 23)
@@ -146,7 +146,7 @@ pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<
     if cancel() {
         return Err(fail("Separation cancelled"));
     }
-    let input = resample(&data.channels, data.sample_rate, RATE);
+    let input = resample_cancellable(&data.channels, data.sample_rate, RATE, &cancel).ok_or_else(|| fail("Separation cancelled"))?;
     if input[0].is_empty() || cancel() {
         return Err(fail("Empty or cancelled selection"));
     }
@@ -155,7 +155,7 @@ pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<
         if cancel() {
             return Err(fail("Separation cancelled"));
         }
-        *part = resample(part, RATE, data.sample_rate);
+        *part = resample_cancellable(part, RATE, data.sample_rate, &cancel).ok_or_else(|| fail("Separation cancelled"))?;
         for ch in part {
             ch.resize(frames, 0.);
         }

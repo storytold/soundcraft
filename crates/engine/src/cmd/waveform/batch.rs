@@ -12,15 +12,25 @@ fn measure(data: &craft_audio::AudioBuffer) -> (f32, f32) {
 }
 
 pub struct Ready {
+    download: Option<(std::path::PathBuf, craft_audio::AudioBuffer)>,
     row: Value,
     export: Option<(crate::io::StagedWave, std::path::PathBuf)>,
 }
 impl Ready {
     pub fn publish(mut self) -> Result<Value> {
-        if let Some((temp, path)) = self.export
-            && let Some(msg) = temp.publish(&path)?
-        {
-            self.row["export_warning"] = json!(msg);
+        if let Some((path, data)) = self.download {
+            files::write_new(&path, &data)?;
+            self.row["download_requested"] = json!(true);
+        }
+        if let Some((temp, path)) = self.export {
+            let (published, warning) = temp.publish_to(&path)?;
+            if published != path {
+                self.row["requested_path"] = json!(path.to_string_lossy());
+                self.row["path"] = json!(published.to_string_lossy());
+            }
+            if let Some(msg) = warning {
+                self.row["export_warning"] = json!(msg);
+            }
         }
         Ok(self.row)
     }
@@ -72,23 +82,39 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
     let (lufs, peak) = measure(&data);
     let (lufs, peak) = (lufs + attenuation, peak + attenuation);
     let valid = lufs >= -70.0;
-    let gain = if valid { (target - lufs).min(24.0) } else { 0.0 }.min(-1.0 - peak);
+    let mut gain = if valid { (target - lufs).min(24.0) } else { 0.0 }.min(-1.0 - peak);
     for v in data.channels.iter_mut().flatten() {
         *v *= 10.0_f32.powf((gain + attenuation) / 20.);
     }
-    let (output, tp) = measure(&data);
+    let (mut output, mut tp) = measure(&data);
+    // Gain can bring quiet sections through the absolute loudness gate.
+    for _ in 0..3 {
+        if !valid || output < -70. || (output - target).abs() < 0.1 {
+            break;
+        }
+        let delta = (target - output).min(24. - gain).min(-1. - tp);
+        if delta.abs() < 0.01 {
+            break;
+        }
+        gain += delta;
+        let scale = 10f32.powf(delta / 20.);
+        for v in data.channels.iter_mut().flatten() {
+            *v *= scale;
+        }
+        (output, tp) = measure(&data);
+    }
     let mut result = json!({"clip":id.0,"name":clip.name,"input_clipped":clipped,"gain_db":gain,"lufs":if output>=-70.{Some(output)}else{None},"true_peak_db":tp,"target_met":output>=-70.&&(output-target).abs()<0.5,"peak_ok":tp<=-0.99});
     let mut export = None;
+    let mut download = None;
     if let Some(path) = path {
         if cfg!(target_arch = "wasm32") {
-            files::write_new(&path, &data)?;
-            result["download_requested"] = json!(true);
+            download = Some((path, data));
         } else {
             result["path"] = json!(path.to_string_lossy());
             export = Some((crate::io::StagedWave::create(&path, &data)?, path));
         }
     }
-    Ok(Ready { row: result, export })
+    Ok(Ready { row: result, export, download })
 }
 
 pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -107,6 +133,16 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
                 c.is_audio()
                     && c.stretch == 1.
                     && c.source().and_then(|id| e.session().pool.get(id)).is_some_and(|audio| {
+                        let soundcraft_model::ClipContent::Audio { offset, .. } = c.content else { return false };
+                        if audio.buffer.sample_rate != e.session().sample_rate.hz()
+                            || usize::try_from(offset)
+                                .ok()
+                                .and_then(|at| at.checked_add(c.length as usize))
+                                .is_none_or(|end| end > soundcraft_mix::source_frames(audio))
+                            || soundcraft_mix::streamed(audio).is_some_and(|st| super::authorize_stream(&st).is_err())
+                        {
+                            return false;
+                        }
                         (1..=2).contains(&soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels()))
                     })
             })

@@ -31,9 +31,14 @@ impl Editor {
             .add_enabled((1..=soundcraft_model::INSERT_SLOTS).contains(&self.studio.rack.slots.len()), egui::Button::new(text("Live preview")))
             .clicked()
         {
-            self.studio.rack.follow = false;
-            self.studio.rack.dirty = false;
-            self.message = self.start_live(app, p).err().unwrap_or_default();
+            match self.start_live(app, p) {
+                Ok(()) => {
+                    self.studio.rack.follow = false;
+                    self.studio.rack.dirty = false;
+                    self.message.clear();
+                }
+                Err(e) => self.message = e,
+            }
         }
     }
     fn start_live(&self, app: &mut SoundApp, p: &Value) -> Result<(), String> {
@@ -81,9 +86,13 @@ impl Editor {
             let Some(info) = soundcraft_dsp::plugin_info(&slot.id) else { continue };
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut slot.bypass, text("Bypass"));
+                    let name = |label: &str| format!("{} · {} {}", text(label), i + 1, info.name);
+                    let check = ui.checkbox(&mut slot.bypass, text("Bypass"));
+                    ui.ctx().accesskit_node_builder(check.id, |node| node.set_label(name("Bypass")));
                     for (n, label) in [(-1, "Up"), (1, "Down"), (0, "Remove")] {
-                        if ui.button(text(label)).clicked() {
+                        let button = ui.button(text(label));
+                        ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(name(label)));
+                        if button.clicked() {
                             action = Some((i, n));
                         }
                     }
@@ -135,10 +144,10 @@ impl Editor {
         let mut p = self.params("rack");
         p["rack"] = slots;
         self.live_controls(ui, app, changed, &p);
-        if refresh && self.studio.rack.slots.is_empty() && app.wave_origin.is_some() {
+        if self.studio.rack.slots.is_empty() && app.rack_audition && app.wave_origin.is_some() {
             app.stop_play();
         }
-        if refresh && !self.studio.rack.slots.is_empty() {
+        if refresh && self.studio.rack.follow && !self.studio.rack.slots.is_empty() {
             self.listen(app, &p, "after");
         }
         ui.add_enabled_ui(!self.studio.rack.slots.is_empty(), |ui| self.actions(ui, app, &p));
