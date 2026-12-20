@@ -13,6 +13,7 @@ use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDial
 use craft_ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
 use soundcraft_model::SESSION_EXTENSION;
+use std::sync::{Arc, OnceLock};
 
 /// New Session's choice of starting point: `blank`, `demo` or a template's path. Picking one sets the Template and demo
 /// fields ([`start_picked`]); editing those sets it back ([`start_follows`]).
@@ -158,10 +159,15 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
             let mut rows = vec![Param::new("name", text("Name"), ParamKind::text(name.clone()))];
             // The user's templates folder: its templates as starting points beside Blank and Demo, and what the chosen one
             // starts. The Template row below stays for any other file.
-            if let Some((listed, failed)) = templates {
+            if let Some(slot) = templates {
+                let reading = Listed::default();
+                let (listed, failed) = slot.get().unwrap_or(&reading);
                 rows.push(start_row(listed, &start_of(template, *demo)));
-                // A folder that could not be read says why, not that it is empty.
-                if let Some(why) = failed {
+                // Still reading the folder: Blank and Demo are there at once, the templates follow. A folder that could
+                // not be read says why, not that it is empty.
+                if slot.get().is_none() {
+                    rows.push(Param::read_only_text("templates_hint", "", text("Reading the templates folder…")).full_width());
+                } else if let Some(why) = failed {
                     rows.push(Param::read_only_text("templates_hint", "", crate::localization::error_text(why)).full_width());
                 } else if listed.is_empty() {
                     rows.push(
@@ -169,7 +175,9 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
                             .full_width(),
                     );
                 }
-                rows.push(template_preview_row(listed.clone()));
+                if slot.get().is_some() {
+                    rows.push(template_preview_row(listed.clone()));
+                }
             }
             rows.extend([
                 Param::new("template", text("Template"), ParamKind::text(template.clone()))
@@ -275,6 +283,8 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
     let key = command(d);
     let title = crate::localization::text(title).to_owned();
     let params = params(d, can_pick, templates);
+    // New Session's rows again once its templates are read, with the list in them; built once.
+    let (templates, listed_rows, opened) = (templates.clone(), OnceLock::new(), d.clone());
     // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
@@ -293,7 +303,10 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
             let v = v.lock().ok()?;
             v.1.clone().filter(|_| v.0 == super::memory_location::snapshot(values))
         });
-        let mut rows = params.clone();
+        let mut rows = match templates.as_ref().and_then(|slot| slot.get()) {
+            Some(_) => listed_rows.get_or_init(|| self::params(&opened, can_pick, &templates)).clone(),
+            None => params.clone(),
+        };
         if example {
             rows.push(rename_forms::example(values));
         }
@@ -362,17 +375,34 @@ fn new_session_status(error: Option<&str>, from_template: bool, demo: bool) -> S
     }
 }
 
-/// New Session's templates, as `session.templates` lists the user's templates folder, read once as the form opens;
-/// `None` without a folder (the web build); else the templates and, when the folder could not be read, why.
-type Templates = Option<(std::sync::Arc<Vec<Value>>, Option<String>)>;
+/// New Session's templates: `None` without a folder (the web build); else a slot that a background read of the folder
+/// fills once, so the form opens at once. Each form has its own slot: a late read reaches only the form it was for.
+type Templates = Option<Arc<OnceLock<Listed>>>;
+/// The templates `session.templates` lists and, when the folder could not be read, why.
+type Listed = (Arc<Vec<Value>>, Option<String>);
 
-/// The templates in [`Dialogs::template_dir`](super::Dialogs::template_dir), for New Session's list.
-fn template_list(app: &mut SoundApp) -> Templates {
+/// Starts reading the templates in [`Dialogs::template_dir`](super::Dialogs::template_dir) for New Session's list, off
+/// the UI thread ([`Services::list_templates`](crate::Services::list_templates) stands in for the engine in tests).
+fn template_list(app: &SoundApp, ctx: &egui::Context) -> Templates {
     let folder = app.dialogs.template_dir.as_deref()?.to_str()?.to_owned();
-    Some(match app.engine.execute("session.templates", &json!({"folder": folder})) {
-        Ok(r) => (std::sync::Arc::new(r["templates"].as_array().cloned().unwrap_or_default()), None),
-        Err(err) => (std::sync::Arc::default(), Some(err.to_string())),
-    })
+    let slot = Arc::new(OnceLock::new());
+    let (filled, ctx, list, roots) = (slot.clone(), ctx.clone(), app.services.list_templates.clone(), soundcraft_engine::file_access::current());
+    let read = move || {
+        let listed = match list {
+            Some(list) => list(&folder),
+            None => soundcraft_engine::file_access::confine(roots.as_ref(), || {
+                let r = soundcraft_engine::Engine::default().execute("session.templates", &json!({"folder": folder}));
+                r.map(|r| r["templates"].as_array().cloned().unwrap_or_default()).map_err(|err| err.to_string())
+            }),
+        };
+        let _ = filled.set(listed.map_or_else(|err| (Arc::default(), Some(err)), |t| (Arc::new(t), None)));
+        ctx.request_repaint();
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(read);
+    #[cfg(target_arch = "wasm32")]
+    read();
+    Some(slot)
 }
 
 /// What the template New Session has chosen starts: its tempo and rate, tracks and busses. Nothing for Blank, Demo or a
@@ -452,7 +482,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
             }
             app.dialogs.hosted_closed = Closed::default();
             let can_pick = app.services.pick_open.is_some();
-            let templates = if matches!(d, Dialog::NewSession { .. }) { template_list(app) } else { Templates::default() };
+            let templates = if matches!(d, Dialog::NewSession { .. }) { template_list(app, ctx) } else { Templates::default() };
             let form = hosted(ctx, d, title, can_pick, &templates, app.dialogs.hosted_closed.clone(), ids_epoch);
             app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(form), key, instance(d, ids_epoch)));
         }

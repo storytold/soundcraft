@@ -27,6 +27,21 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     h
 }
 
+/// Runs the app until New Session has read its templates folder, which it does off the UI thread.
+fn until_templates_read(h: &mut Harness<'_, SoundApp>) {
+    for _ in 0..1000 {
+        if h.query_by_label_contains(READING).is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+    panic!("New Session did not read its templates folder");
+}
+
+/// New Session's hint while it reads its templates folder.
+const READING: &str = "Reading the templates folder";
+
 /// Gives the button the keyboard focus, then presses Enter.
 fn enter_on(h: &mut Harness<'_, SoundApp>, button: &str) {
     enter_on_widget(h, Role::Button, button);
@@ -394,6 +409,7 @@ fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_a
     app.dialogs.template_dir = Some(dir.clone());
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
+    until_templates_read(&mut h);
     // Blank, Demo, then the folder's template: the arrows move two down from Blank, Enter picks.
     assert!(h.query_by_label_contains("150  Hard Techno").is_some(), "the template is listed, tempo first");
     h.get_by_role_and_label(Role::RadioButton, "Blank session").focus();
@@ -422,9 +438,63 @@ fn file_new_says_why_the_templates_folder_cannot_be_read_instead_of_calling_it_e
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.dialogs.template_dir = Some(not_a_folder.clone());
     menus::invoke_menu(&mut app, "session.new", "File > New...");
-    let h = harness(app);
+    let mut h = harness(app);
+    until_templates_read(&mut h);
     assert!(h.query_by_label_contains("are listed here").is_none(), "not the empty-library hint");
     assert!(h.query_by_label_contains(&not_a_folder.to_string_lossy()).is_some(), "the failure is shown");
+}
+
+#[test]
+fn file_new_opens_at_once_and_a_late_template_list_reaches_only_its_own_form() {
+    // Each listing waits until the test lets it go, as a large library or a slow drive would.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let read = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = read.clone();
+    let list = std::sync::Arc::new(move |_: &str| {
+        let _ = wait.lock().unwrap().recv();
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![json!({"path": "Late.scraft", "name": "Late", "bpm": 99.0, "meter": "4/4", "sample_rate": 48_000, "tracks": [], "busses": []})])
+    });
+    // Lets the next listing go and runs the app until that listing has returned.
+    let release = |h: &mut Harness<'_, SoundApp>, n: usize| {
+        go.send(()).unwrap();
+        while read.load(Ordering::SeqCst) < n {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run_steps(5);
+    };
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services { list_templates: Some(list), ..Services::default() });
+    app.dialogs.template_dir = Some(PathBuf::from("Templates"));
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    let late = |h: &Harness<'_, SoundApp>| h.query_by_label_contains("99  Late").is_some();
+
+    // The form is up while the folder is still being read, and Blank creates a session at once.
+    assert!(h.query_by_label_contains(READING).is_some(), "it says the folder is being read");
+    assert!(h.query_by_label("Blank session").is_some() && !late(&h));
+    enter_on(&mut h, "Create");
+    assert_eq!(h.state().dialogs.open_name(), None, "Create did not wait for the list");
+    release(&mut h, 1);
+    assert_eq!(h.state().dialogs.open_name(), None, "the late list opened nothing");
+
+    // A form replaced while its list is read: the late list does not show in the one in its place.
+    menus::invoke_menu(h.state_mut(), "session.new", "File > New...");
+    h.run_steps(3);
+    menus::invoke_menu(h.state_mut(), "setup.session", "Setup > Session");
+    h.run_steps(3);
+    release(&mut h, 2);
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::Session { .. })));
+    assert!(!late(&h) && h.query_by_label_contains(READING).is_none(), "Session Setup shows no templates");
+
+    // A New Session of its own gets its list once it is read.
+    menus::invoke_menu(h.state_mut(), "session.new", "File > New...");
+    h.run_steps(3);
+    assert!(h.query_by_label_contains(READING).is_some() && !late(&h));
+    release(&mut h, 3);
+    until_templates_read(&mut h);
+    assert!(late(&h), "the list comes in once read");
 }
 
 #[test]
