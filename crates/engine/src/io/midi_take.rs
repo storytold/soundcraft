@@ -330,13 +330,26 @@ pub fn add_midi_recording_from(
 pub const MAX_RETRO_EVENTS: usize = 16_384;
 
 /// Event › Retrospective Record from MIDI played outside a record pass: `events` (timeline
-/// positions) over `range` become a clip on each track of `inputs` whose input took any of them,
-/// as a take of a pass over `range` would, in one undo step. The notes as played are kept for
-/// Restore Performance, and Input Quantize applies when it is on.
-pub fn add_retro_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], inputs: &[(TrackId, Route)]) -> MidiTake {
+/// positions, oldest first) over `range` become a clip on each track of `inputs` whose input took
+/// any of them, as a take of a pass over `range` would, in one undo step. Only the last
+/// [`MAX_RETRO_EVENTS`] events count. A key still down at the end (let go after Stop, which is not
+/// seen) is the shortest note. Round a loop (`looped`), a release earlier on the timeline than its
+/// press says the loop went round between them. The notes as played are kept for Restore
+/// Performance, and Input Quantize applies when it is on.
+pub fn add_retro_recording(
+    e: &mut Engine,
+    range: Range,
+    looped: bool,
+    events: &[MidiTakeEvent],
+    devices: &[String],
+    inputs: &[(TrackId, Route)],
+) -> MidiTake {
     let before = e.session_arc();
-    let events = &events[events.len().saturating_sub(MAX_RETRO_EVENTS)..];
-    let take = add_midi_recording_from(e, range, MidiPass::Linear, events, devices, inputs, true);
+    // The cap first: the releases added below must not push out what was played.
+    let mut events = events[events.len().saturating_sub(MAX_RETRO_EVENTS)..].to_vec();
+    release_keys_still_down(&mut events);
+    let pass = if looped { MidiPass::Loop { stopped: None, marked: false } } else { MidiPass::Linear };
+    let take = add_midi_recording_from(e, range, pass, &events, devices, inputs, true);
     for cid in &take.clips {
         crate::cmd::event_more::quantize_retro_clip(e.session_mut(), *cid);
     }
@@ -344,6 +357,32 @@ pub fn add_retro_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent
         e.push_undo("Retrospective Record", before);
     }
     take
+}
+
+/// A key pressed and not released later in `events` gets a release where it was pressed: the
+/// shortest note.
+fn release_keys_still_down(events: &mut Vec<MidiTakeEvent>) {
+    let key = |e: &MidiTakeEvent| (e.device, e.status & 0x0F, e.data1 & 0x7F);
+    let is_on = |e: &MidiTakeEvent| e.status & 0xF0 == 0x90 && e.data2 & 0x7F != 0;
+    let is_note = |e: &MidiTakeEvent| matches!(e.status & 0xF0, 0x80 | 0x90);
+    // From the end: whether a later note message of the same key follows (a release, or a
+    // press that ends this one).
+    let mut later = std::collections::HashSet::new();
+    let mut unreleased = Vec::new();
+    for (i, e) in events.iter().enumerate().rev() {
+        if !is_note(e) {
+            continue;
+        }
+        if is_on(e) && !later.contains(&key(e)) {
+            unreleased.push(i);
+        }
+        later.insert(key(e));
+    }
+    // `unreleased` runs from the end, so each insertion leaves the earlier indices in place.
+    for i in unreleased {
+        let on = events[i];
+        events.insert(i + 1, MidiTakeEvent { status: 0x80 | (on.status & 0x0F), data2: 0, ..on });
+    }
 }
 
 #[cfg(test)]
@@ -422,7 +461,7 @@ mod tests {
         let events = [ev(49_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
         let range = Range::new(48_000, 60_001);
         let inputs = midi_record_inputs(&e);
-        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs);
+        let take = add_retro_recording(&mut e, range, false, &events, &["Keys".to_string()], &inputs);
         assert_eq!(take.clips.len(), 1);
         assert_eq!(sequence(&e, keys, range).notes[0].start, 0, "quantized to the beat");
         assert_eq!(e.session().midi_originals.get(&take.clips[0].0).map(|s| s.notes[0].start), Some(40), "as played: 1000 samples late");

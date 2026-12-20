@@ -34,6 +34,9 @@ impl SoundApp {
         if !self.engine.transport.playing && !self.engine.transport.recording {
             self.collect_retro();
             self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
+        } else {
+            self.collect_retro();
+            self.retro.relocate(looped.filter(|l| soundcraft_playback::loops(*l)));
         }
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
@@ -67,10 +70,10 @@ impl SoundApp {
         }
         // Stopped before the takes are placed: a long take then plays from its file, which the
         // engine opens only once the transport no longer runs.
-        self.engine.transport.playing = false;
+        let was_playing = std::mem::replace(&mut self.engine.transport.playing, false);
         if self.engine.transport.recording {
             self.finish_recording();
-        } else if self.engine.transport.playing {
+        } else if was_playing {
             self.collect_retro();
             self.retro.end(self.engine.transport.position);
         }
@@ -461,6 +464,8 @@ impl SoundApp {
                     self.sim = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
+                    self.collect_retro();
+                    self.retro.clear();
                     self.recorder_failed = false;
                     self.punch = None;
                     self.gesture = None;
@@ -479,6 +484,8 @@ impl SoundApp {
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
                         // Playing on from `at` drops the end and loop of the earlier selection.
+                        self.collect_retro();
+                        self.retro.relocate(None);
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
                             p.play(at, None, None);
