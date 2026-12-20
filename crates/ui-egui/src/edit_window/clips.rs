@@ -1010,6 +1010,5 @@ fn crossfade_partner<'a>(clips: &[&'a Clip], clip: &Clip, sorted: bool) -> Optio
         return clips.iter().copied().filter(|c| c.start < clip.start && c.end() > clip.start).max_by_key(|c| c.start);
     }
     let i = clips.partition_point(|c| c.start < clip.start);
-    clips.get(i).filter(|c| c.id == clip.id)?;
-    clips.get(i.checked_sub(1)?).copied().filter(|c| c.end() > clip.start)
+    clips[..i].iter().rev().copied().find(|c| c.end() > clip.start)
 }

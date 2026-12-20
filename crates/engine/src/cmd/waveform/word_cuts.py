@@ -7,8 +7,8 @@ def transcribe(x, rate, p):
     mix = x.mean(axis=0)
     # Only replace an effectively silent downmix. Quiet speech can
     # survive stereo cancellation even when the louder channel lacks it.
-    if np.max(np.abs(mix)) <= np.finfo(np.float32).eps:
-        mix = x[np.argmax(np.mean(x**2,axis=1))]
+    if np.max(np.abs(mix - mix.mean(dtype=np.float64))) <= np.finfo(np.float32).eps:
+        mix = x[np.argmax(np.var(x,axis=1,dtype=np.float64))]
     mono = convert(mix, rate, 16000)
     result = model.transcribe(mono, fp16=False, word_timestamps=True, temperature=0,
                               condition_on_previous_text=False, language=p.get("language") or None, verbose=None)
