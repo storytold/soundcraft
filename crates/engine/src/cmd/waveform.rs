@@ -9,6 +9,51 @@ use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
 
 pub mod batch;
 mod diagnostics;
+
+/// Only the least-squares fit runs separately. The normal edit command still
+/// validates the clip, applies the edge blend and owns undo and journaling.
+pub(crate) struct HumFit {
+    input: Vec<Vec<f32>>,
+    output: Vec<Vec<f32>>,
+}
+
+pub struct PreparedHum {
+    params: Value,
+    serial: u64,
+    source: std::sync::Arc<Session>,
+    fit: HumFit,
+}
+
+impl PreparedHum {
+    pub fn prepare(serial: u64, source: std::sync::Arc<Session>, params: Value) -> Result<Self> {
+        let hz = match params["operation"].as_str() {
+            Some("hum50") => 50.,
+            Some("hum60") => 60.,
+            _ => return Err(bad(EDIT, "Expected a hum repair")),
+        };
+        let data = files::interval(&source, &params)?;
+        let channel = selected_channel(&params, data.channels.len())?;
+        let input = data.channels;
+        let mut output = input.clone();
+        for (i, x) in output.iter_mut().enumerate() {
+            if channel.is_none_or(|ch| ch == i) {
+                diagnostics::dehum(x, data.sample_rate, hz);
+            }
+        }
+        Ok(Self { params, serial, source, fit: HumFit { input, output } })
+    }
+
+    pub fn install(self, e: &mut Engine) -> Result<Value> {
+        if self.serial != e.session_serial() || !std::sync::Arc::ptr_eq(&self.source, &e.session_arc()) {
+            return Err(bad(EDIT, "Session changed during hum removal"));
+        }
+        e.hum_fit = Some(self.fit);
+        let result = e.execute(EDIT, &self.params);
+        e.hum_fit = None;
+        result
+    }
+}
+
 pub mod files;
 pub mod rack;
 pub mod stems;
@@ -138,10 +183,10 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
     let s = original;
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
     let id = clip_id(p, EDIT)?;
-    if mode == "before" || (unchanged_operation(p)? && matches!(mode, "after" | "difference")) {
+    if mode == "before" || (matches!(mode, "after" | "difference") && unchanged_operation(p)?) {
         let pos = |k: &str| p[k].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(EDIT, "Missing selection"));
         let range = pos("start")?..pos("end")?;
-        if mode != "before" && dry_repair(p) {
+        if mode != "before" && (dry_repair(p) || p["operation"] == "band") {
             selection_shape(p, range.clone(), original.sample_rate.hz())?;
         }
         let mut audio = files::interval(original, p)?;
@@ -165,7 +210,7 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
         return Ok((out, soundcraft_time::Range::new(start, start.saturating_add(len))));
     }
     let mut plain;
-    let input = if dry_repair(p) || mode == "before" {
+    let input = if mode == "solo" {
         plain = s.clone();
         super::clip::clear_warp(&mut plain, id);
         &plain
@@ -237,8 +282,11 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
 
 fn unchanged_operation(p: &Value) -> Result<bool> {
     Ok(dry_repair(p)
-        || (p["operation"] == "gain" && p["db"].as_f64() == Some(0.))
-        || (p["operation"] == "rack" && rack::parse(&p["rack"])?.iter().all(|slot| slot.bypass)))
+        || (matches!(p["operation"].as_str(), Some("gain" | "band")) && p["db"].as_f64() == Some(0.))
+        || (p["operation"] == "rack"
+            && rack::parse(&p["rack"])?
+                .iter()
+                .all(|slot| slot.bypass || (slot.id == "gain" && slot.params.get("gain").copied().unwrap_or_default() == 0.))))
 }
 fn dry_repair(p: &Value) -> bool {
     p["operation"] == "repair" && p["strength"].as_f64().is_some_and(|x| (0.0..=1.0).contains(&x) && x as f32 == 0.)
@@ -279,19 +327,31 @@ pub(super) fn authorize_stream(stream: &soundcraft_mix::StreamedAudio) -> Result
     }
     Ok(())
 }
-fn overlaps_fade(s: &Session, id: ClipId) -> bool {
+// Only guard fades that actually touch another clip. Shortening a clean tail
+// does not disturb an existing fade-in at the other end.
+fn touches_fade(s: &Session, id: ClipId, left: bool, right: bool) -> bool {
     let Some((tid, c)) = s.find_clip(id) else { return false };
     s.track(tid).is_some_and(|t| {
         t.clips().iter().any(|o| {
-            o.id != id
-                && o.start < c.end()
-                && c.start < o.end()
-                && ((o.start >= c.start && (c.fade_out.len > 0 || o.fade_in.len > 0))
-                    || (o.start <= c.start && (o.fade_out.len > 0 || c.fade_in.len > 0)))
+            let a = o.start.max(c.start);
+            let b = o.end().min(c.end());
+            if o.id == id || b <= a {
+                return false;
+            }
+            (left && o.start <= c.start && (a < c.start.saturating_add(c.fade_in.len) || b > o.end().saturating_sub(o.fade_out.len)))
+                || (right && o.start >= c.start && (b > c.end().saturating_sub(c.fade_out.len) || a < o.start.saturating_add(o.fade_in.len)))
         })
     })
 }
-
+fn disturbs_fade(s: &Session, id: ClipId, from: i64, trim: bool, right: bool) -> bool {
+    if touches_fade(s, id, trim && from > 0, right) {
+        return true;
+    }
+    let Some((tid, c)) = s.find_clip(id) else { return false };
+    !trim
+        && touches_fade(s, id, true, false)
+        && s.track(tid).is_some_and(|t| t.clips().iter().any(|o| o.id != id && o.start <= c.start && o.end() > c.start.saturating_add(from)))
+}
 fn preserve_warp_original(s: &mut Session, id: ClipId) {
     // Once the warp link is gone, retain its original as ordinary project media.
     if let Some(src) = s.edit.values.get(&format!("elastic.{}.src", id.0)).copied() {
@@ -331,7 +391,7 @@ fn edit_inner(e: &mut Engine, p: &Value) -> Result<Value> {
         selected_channel(p, audio.channels.len())?;
         let pos = |key: &str| p[key].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Invalid position"));
         let range = pos("start")?..pos("end")?;
-        if dry_repair(p) {
+        if dry_repair(p) || p["operation"] == "band" {
             selection_shape(p, range.clone(), session.sample_rate.hz())?;
         }
         return Ok(json!({"clip":id.0,"frames":range.len(),"unchanged":true}));
@@ -362,6 +422,7 @@ fn edit_inner(e: &mut Engine, p: &Value) -> Result<Value> {
     temporary.clipboard = e.clipboard.clone();
     temporary.wave_render = e.wave_render.take();
     temporary.wave_copy = e.wave_copy.clone();
+    temporary.hum_fit = e.hum_fit.take();
     let mut local = p.clone();
     local["page"] = json!(0);
     let mut result = apply(&mut temporary, &local, e.session(), page)?;
@@ -375,6 +436,9 @@ fn edit_inner(e: &mut Engine, p: &Value) -> Result<Value> {
         && let Some((_, mid)) = temporary.session().find_clip(id)
     {
         let new_end = mid.end();
+        if new_end < end && touches_fade(temporary.session(), next, true, true) {
+            return Err(bad(EDIT, "Resolve overlapping crossfade before moving the continuation"));
+        }
         if new_end < end
             && let Some(tail) = temporary.session_mut().find_clip_mut(next)
         {
@@ -407,7 +471,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         if a == 0 && b == clip.length {
             return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
         }
-        if overlaps_fade(s, id) {
+        if disturbs_fade(s, id, a, true, b < clip.length) {
             return Err(bad(EDIT, "Resolve overlapping crossfade before trimming"));
         }
         super::clip::normalize_legacy(&mut staged, id, clip.length)?;
@@ -507,7 +571,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     let name = format!("{}-edit", clip.name);
     let previous = clip.length;
     let has_gain = !clip.gain_env.is_empty();
-    let crossfade = overlaps_fade(s, id);
+    let crossfade = disturbs_fade(s, id, a, false, true);
     let (track, _) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let room = s
         .track(track)
@@ -559,7 +623,18 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
                         return Err(bad(EDIT, "Select at least 100 ms"));
                     }
                     let dry = x.to_vec();
-                    diagnostics::dehum(x, rate, if op == "hum50" { 50.0 } else { 60.0 });
+                    if let Some(fit) = &e.hum_fit {
+                        // A streamed recording can change behind its open handle.
+                        let Some(wet) = fit.output.get(index).filter(|ch| ch.len() == x.len()) else {
+                            return Err(bad(EDIT, "Invalid hum repair"));
+                        };
+                        if fit.input.get(index) != Some(&dry) {
+                            return Err(bad(EDIT, "Audio changed during hum removal"));
+                        }
+                        x.copy_from_slice(wet);
+                    } else {
+                        diagnostics::dehum(x, rate, if op == "hum50" { 50.0 } else { 60.0 });
+                    }
                     blend_edges(x, &dry, base + range.start > 0, base + range.end < last_frame, rate);
                 }
                 "gain" => x.iter_mut().for_each(|v| *v *= gain),
@@ -627,14 +702,18 @@ fn restore_transients(
     let media = original.pool.get(source).ok_or_else(|| bad(EDIT, "Offline audio"))?;
     let start = page * files::PAGE + range.start;
     let a = start.saturating_sub(130);
-    let b = (start + range.len() + 130).min(clip.length as usize);
+    let available = soundcraft_mix::source_frames(media).saturating_sub(offset as usize);
+    let b = (start + range.len() + 130).min(clip.length as usize).min(available);
+    if b < start + range.len() {
+        return Err(bad(EDIT, "Missing repair samples"));
+    }
     let mut data = soundcraft_mix::source_span(media, offset as usize + a, b - a).map_err(|m| bad(EDIT, m))?;
     let local =
         data.get_mut(index).filter(|v| v.len() == b - a && v.iter().all(|x| x.is_finite())).ok_or_else(|| bad(EDIT, "Missing repair context"))?;
     if op == "declick" {
         diagnostics::declick(local);
     } else {
-        diagnostics::declip(local);
+        diagnostics::declip_range(local, start - a..start - a + range.len());
     }
     ch[range.clone()].copy_from_slice(&local[start - a..start - a + range.len()]);
     Ok(())
@@ -746,6 +825,8 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
                     std::sync::Arc::clone(audio),
                     Vec::new(),
                     crate::file_access::current().as_ref().map(std::sync::Arc::downgrade),
+                    crate::file_access::current().is_some_and(|r| r.is_local()),
+                    None,
                 )
             });
         }
@@ -781,6 +862,16 @@ pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_m
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+fn stream_stamp(_: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
+    None
+}
+#[cfg(any(unix, windows))]
+fn stream_stamp(audio: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
+    let st = soundcraft_mix::streamed(audio)?;
+    let meta = st.backing_file()?.metadata().ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
 fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
     if !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
@@ -792,6 +883,7 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     if let Some(roots) = crate::file_access::current()
         && !ids().any(|key| s.pool.get(key).is_some_and(|a| media.knows(a)))
         && !detached
+        && !(media.4 && roots.is_local())
         && !media
             .3
             .as_ref()
@@ -802,6 +894,11 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     }
     if let Some(audio) = ids().filter_map(|key| s.pool.get(key)).find(|a| {
         std::sync::Arc::ptr_eq(a, &media.1)
+            || media.5.as_ref().is_some_and(|known| {
+                std::ptr::eq(known.audio.as_ptr(), std::sync::Arc::as_ptr(a))
+                    && soundcraft_mix::streamed(a).is_some_and(|st| authorize_stream(&st).is_ok())
+                    && stream_stamp(a) == Some(known.stamp)
+            })
             || (media.knows(a) && soundcraft_mix::streamed(a).is_none() && soundcraft_mix::streamed(&media.1).is_none())
     }) {
         media.1 = audio.clone();
@@ -870,6 +967,7 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         // take again without pinning a previous document or its undo history.
         if let Some(entry) = e.clipboard.retained_audio.get_mut(&old) {
             entry.remember(id, &media.1);
+            entry.5 = stream_stamp(&media.1).map(|stamp| crate::VerifiedStream { audio: std::sync::Arc::downgrade(&media.1), stamp });
         }
         remap.insert(old, id);
         cb.retained_audio.insert(id, media);
@@ -929,6 +1027,20 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    #[test]
+    fn tail_trim_preserves_an_unrelated_fade_in() {
+        let (mut e, first, second) = fixture();
+        let a = e.session_mut().find_clip_mut(first).unwrap();
+        a.fade_out.len = 1;
+        let b = e.session_mut().find_clip_mut(second).unwrap();
+        b.start = 103;
+        b.fade_in.len = 1;
+        let trim = |a, b| json!({"clip":second.0,"operation":"trim","start":a,"end":b});
+        assert!(e.execute(EDIT, &trim(1, 4)).is_err());
+        e.execute(EDIT, &trim(0, 3)).unwrap();
+        let (_, b) = e.session().find_clip(second).unwrap();
+        assert_eq!((b.start, b.length, b.fade_in.len), (103, 3, 1));
+    }
     #[test]
     fn failed_cut_preserves_sample_clipboard() {
         let (mut e, id, _) = fixture();

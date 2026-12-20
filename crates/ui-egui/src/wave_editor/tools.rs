@@ -91,14 +91,7 @@ impl Tools {
             let x = spec.left() + col as f32;
             let left = sample(x);
             let right = sample(x + 1.);
-            let mut bands = shape.spans(left);
-            if self.mode == Mode::Brush && right.saturating_sub(left) > 1 {
-                for &(at, _) in &self.points {
-                    if at > left && at < right {
-                        bands.extend(shape.spans(at));
-                    }
-                }
-            }
+            let bands = if self.mode == Mode::Brush { shape.column_spans(left, right.saturating_sub(1).max(left)) } else { shape.spans(left) };
             for (lo, hi) in bands {
                 let (top, bottom) = (y(hi), y(lo));
                 paint.vline(x, top..=bottom, Stroke::new(1.0, color.linear_multiply(0.26)));
@@ -108,6 +101,10 @@ impl Tools {
                     }
                 }
             }
+        }
+        for kept in &self.more {
+            let outline = kept.iter().map(|(i, f)| pos2(time(*i), y(*f))).collect();
+            paint.add(egui::Shape::closed_line(outline, Stroke::new(1.0, color)));
         }
         let path: Vec<_> = self.points.iter().map(|(i, f)| pos2(time(*i), y(*f))).collect();
         if let Some(first) = path.first() {
@@ -178,7 +175,7 @@ impl Editor {
         let mut end = 0;
         for &(i, _) in self.tools.more.iter().flatten().chain(&self.tools.points) {
             start = start.min(i.saturating_sub(r));
-            end = end.max((i + r).min(n));
+            end = end.max(i.saturating_add(r).saturating_add(usize::from(self.tools.mode == Mode::Brush)).min(n));
         }
         if start < end {
             self.selection = start..end;

@@ -273,15 +273,8 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
 
         let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(c.start, s.sample_rate));
         let src_bpm = given.unwrap_or_else(|| s.edit.value(&bpm_key, now));
-        let recovered = !s.edit.values.contains_key(&len_key) && s.edit.values.contains_key(&format!("elastic.{}.src", cid.0));
         super::clip::normalize_legacy(s, cid, c.length)?;
-        let frames = super::clip::source_frames(s, &c)?;
-        let len0 = match s.edit.values.get(&len_key) {
-            Some(&n) if n.is_finite() && n >= 1. && (recovered || soundcraft_time::to_samples(n * c.stretch).max(1) == c.length) => n,
-            Some(_) => frames as f64,
-            None if soundcraft_time::to_samples(frames as f64 * c.stretch).max(1) == c.length => frames as f64,
-            None => (c.length as f64 / c.stretch).max(1.),
-        };
+        let len0 = super::clip::baseline(s, &c)?;
         s.edit.values.insert(bpm_key, src_bpm);
         s.edit.values.insert(len_key, len0);
         let ratio = (src_bpm / now).clamp(0.05, 20.0);

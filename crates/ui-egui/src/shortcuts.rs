@@ -237,7 +237,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // button doesn't also take it as a press. Any other Space chord, such as Alt+Space, stays the control's.
         ctx.input_mut(|i| {
             i.events
-                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if (!canvas || !(modifiers.alt || (modifiers.command && modifiers.shift))) && space_runs_a_command(*modifiers, mac)))
+                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if (!canvas || !(modifiers.alt || (modifiers.command && modifiers.shift) || (mac && modifiers.ctrl && !modifiers.mac_cmd))) && space_runs_a_command(*modifiers, mac)))
         });
     }
     let focused = floating && crate::framework::widget_has_keyboard(ctx);

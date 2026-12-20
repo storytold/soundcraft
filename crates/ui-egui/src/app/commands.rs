@@ -3,11 +3,20 @@ use soundcraft_engine::cmd::{send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 impl SoundApp {
-    fn restore_for_navigation(&mut self, id: &str) {
-        if self.wave_origin.is_some() && matches!(id, "transport.rewind" | "transport.fast_forward") {
+    fn execute_from_project(&mut self, id: &str, params: &Value) -> Result<Value, soundcraft_engine::EngineError> {
+        // Relative navigation uses the running cursor, or the selection if stopped.
+        // Leave transport running for the step but use the parked document cursor.
+        let step = self.wave_origin.filter(|_| matches!(id, "transport.rewind" | "transport.fast_forward"));
+        if let Some(position) = step {
+            self.engine.transport.position = position;
+        }
+        let result = self.engine.execute(id, params);
+        if step.is_some() {
             self.stop_play();
         }
+        result
     }
+
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -79,8 +88,7 @@ impl SoundApp {
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
         let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
-        self.restore_for_navigation(id);
-        match self.engine.execute(id, &params) {
+        match self.execute_from_project(id, &params) {
             Ok(v) => {
                 self.dialogs.session_changed(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
