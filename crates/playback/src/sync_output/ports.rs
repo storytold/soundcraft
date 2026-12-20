@@ -268,7 +268,9 @@ impl Registry {
 
 /// How the output worker opens its ports and finds out which of them are still there.
 pub(super) trait Connect<C> {
-    fn open(&mut self, label: &str) -> Result<(C, Option<String>), String>;
+    /// Open `label`, or `None` while it is still being opened elsewhere ([`Opener`]): the worker
+    /// asks again shortly.
+    fn open(&mut self, label: &str) -> Option<Result<(C, Option<String>), String>>;
     /// Whether [`Connect::listed`] can tell: the worker then wakes once a second to check.
     fn lists(&self) -> bool {
         false
@@ -282,21 +284,86 @@ pub(super) trait Connect<C> {
 }
 
 impl<C, F: FnMut(&str) -> Result<(C, Option<String>), String>> Connect<C> for F {
-    fn open(&mut self, label: &str) -> Result<(C, Option<String>), String> {
-        self(label)
+    fn open(&mut self, label: &str) -> Option<Result<(C, Option<String>), String>> {
+        Some(self(label))
     }
 }
 
-/// The native ports: opened through the [`Registry`] and listed with one scanner kept for the
-/// worker's life, as the MIDI inputs are.
+type Opened<C> = Result<(C, Option<String>), String>;
+
+/// Opens ports on threads of their own, one per port being opened. Opening makes a MIDI client
+/// and lists the ports, which can keep the MIDI system busy for a while; the worker that times
+/// every port's messages only asks, and takes the connection on a later turn. A port that is
+/// slow to open holds up neither the worker nor the opening of another port.
+pub(super) struct Opener<C> {
+    open: std::sync::Arc<dyn Fn(&str) -> Opened<C> + Send + Sync>,
+    done: std::sync::mpsc::Sender<(String, Opened<C>)>,
+    answers: std::sync::mpsc::Receiver<(String, Opened<C>)>,
+    /// Labels being opened.
+    asked: BTreeSet<String>,
+    /// Answers not yet taken, with when they came: one the worker no longer asks for (its
+    /// route went away) is dropped after a second, closing its connection.
+    ready: Vec<(String, Opened<C>, std::time::Instant)>,
+}
+
+impl<C: Send + 'static> Opener<C> {
+    pub(super) fn new(open: impl Fn(&str) -> Opened<C> + Send + Sync + 'static) -> Self {
+        let (done, answers) = std::sync::mpsc::channel();
+        Self { open: std::sync::Arc::new(open), done, answers, asked: BTreeSet::new(), ready: Vec::new() }
+    }
+
+    /// The outcome of opening `label`, or `None` while it is being opened.
+    pub(super) fn poll(&mut self, label: &str) -> Option<Opened<C>> {
+        let now = std::time::Instant::now();
+        while let Ok((answered, opened)) = self.answers.try_recv() {
+            self.asked.remove(&answered);
+            self.ready.push((answered, opened, now));
+        }
+        self.ready.retain(|(_, _, at)| now.duration_since(*at) < std::time::Duration::from_secs(1));
+        if let Some(i) = self.ready.iter().position(|(answered, _, _)| answered == label) {
+            return Some(self.ready.swap_remove(i).1);
+        }
+        if self.asked.contains(label) {
+            return None;
+        }
+        let (open, done, owned) = (self.open.clone(), self.done.clone(), label.to_owned());
+        let spawned = std::thread::Builder::new().name("MIDI output open".into()).spawn(move || {
+            let opened = open(&owned);
+            // The worker has gone: the connection closes here.
+            let _ = done.send((owned, opened));
+        });
+        if let Err(e) = spawned {
+            return Some(Err(format!("MIDI output {label}: {e}")));
+        }
+        self.asked.insert(label.to_owned());
+        None
+    }
+}
+
+impl<C: Send + 'static> Connect<C> for Opener<C> {
+    fn open(&mut self, label: &str) -> Option<Opened<C>> {
+        self.poll(label)
+    }
+}
+
+/// The native ports: opened through the [`Registry`] on the [`Opener`]'s thread, and listed
+/// with one scanner kept for the worker's life, as the MIDI inputs are.
 pub(super) struct Native {
-    pub(super) registry: std::sync::Arc<Registry>,
-    pub(super) scanner: Option<MidiOutput>,
+    registry: std::sync::Arc<Registry>,
+    opener: Opener<MidiOutputConnection>,
+    scanner: Option<MidiOutput>,
+}
+
+impl Native {
+    pub(super) fn new(registry: std::sync::Arc<Registry>) -> Self {
+        let opening = registry.clone();
+        Self { registry, opener: Opener::new(move |label| opening.connect(label)), scanner: None }
+    }
 }
 
 impl Connect<MidiOutputConnection> for Native {
-    fn open(&mut self, label: &str) -> Result<(MidiOutputConnection, Option<String>), String> {
-        self.registry.connect(label)
+    fn open(&mut self, label: &str) -> Option<Result<(MidiOutputConnection, Option<String>), String>> {
+        self.opener.poll(label)
     }
 
     fn lists(&self) -> bool {
