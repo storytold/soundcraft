@@ -71,23 +71,37 @@ mod offline;
 mod pan;
 mod routing;
 mod send_automation;
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
+#[cfg(target_arch = "wasm32")]
+#[path = "stream_wasm.rs"]
+mod stream;
 mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
-pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
+pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};
 pub use meter::StripMeter;
 use midi::sync_sample;
+pub use midi::{delayed_tick, rtp_delay};
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
 };
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
-pub use routing::solo_mutes;
 use routing::{any_solo, processing_order, structure_fingerprint};
+pub use routing::{reads_bus, solo_mutes};
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
+pub use stream::{
+    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, open_streamed_until, read_failures,
+    read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
+    whole,
+};
 use strip::{
-    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels, strip_format,
+    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
+    strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -108,6 +122,12 @@ pub const MAX_CHANNELS: usize = 16;
 /// Number of channels of a session's main mix.
 pub fn main_channels(s: &Session) -> usize {
     s.main_format().channels().clamp(MAIN_CHANNELS, MAX_CHANNELS)
+}
+
+/// The channel format a track's strip, and every insert on it, processes, given the main mix's
+/// width ([`main_channels`]): a mono instrument renders in stereo, the master at the main width.
+pub fn strip_processing_format(t: &Track, main_ch: usize) -> ChannelFormat {
+    strip::strip_format(t, strip::strip_channels(t, main_ch))
 }
 
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
@@ -150,8 +170,18 @@ pub struct MixEngine {
     pub midi_lost: u64,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
-    /// Recording: record-armed tracks hear their input (auto input).
+    /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
+    /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
+    /// silent where they record with it off (see `punch`).
     pub recording: bool,
+    /// Recording into this range (a punch with pre/post-roll). Record-armed tracks play their clips
+    /// before and after it and never the take it replaces inside it: with Options > Monitor Input
+    /// on Record-Enabled Tracks on they hear their input there, to the sample; with it off their
+    /// source is silent there and their input is only captured. Either way only the source is
+    /// replaced: their inserts keep running, so reverb and delay tails from the pre-roll decay
+    /// naturally into the punch. `None`: they hear their input for the whole
+    /// recording with the option on, and are silent with it off (input captured, never the old take).
+    pub punch: Option<Range>,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
@@ -161,6 +191,9 @@ pub struct MixEngine {
     offline: bool,
     /// Instances handed over by the host, waiting for `sync` to place them.
     adopt: HashMap<(TrackId, usize), PreparedInstance>,
+    /// Slots whose instance the host could not make again: `sync` takes the one they hold out of
+    /// service instead of keeping it under a state it no longer has.
+    unload: Vec<(TrackId, usize)>,
     /// Instances `sync` took out of service, for the host to drop (see [`MixEngine::take_retired`]).
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
@@ -193,10 +226,12 @@ impl MixEngine {
             midi_lost: 0,
             monitor_only: false,
             recording: false,
+            punch: None,
             metronome: false,
             external: false,
             offline: false,
             adopt: HashMap::new(),
+            unload: Vec::new(),
             retired: Vec::new(),
             work: Vec::new(),
         }
@@ -222,6 +257,24 @@ impl MixEngine {
             }
         }
         // Force a re-sync so waiting slots pick their instance up.
+        self.synced = (usize::MAX, usize::MAX, usize::MAX);
+    }
+
+    /// Slots the host was to give a new instance (a state given to them on purpose) but could not
+    /// make one for: the next render's `sync` takes their current instance out of service, so the
+    /// slot doesn't go on playing settings the session no longer holds. An instance still waiting
+    /// for one of those slots (made for an earlier state the session no longer holds either) is
+    /// retired with it; one adopted later takes the slot as usual.
+    pub fn unload(&mut self, slots: Vec<(TrackId, usize)>) {
+        if slots.is_empty() {
+            return;
+        }
+        for k in &slots {
+            if let Some(p) = self.adopt.remove(k) {
+                self.retired.push(p.plugin);
+            }
+        }
+        self.unload.extend_from_slice(&slots);
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
@@ -279,6 +332,7 @@ impl MixEngine {
             }
             s.held.clear();
             s.chase = true;
+            s.fader_db = None;
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
@@ -293,6 +347,47 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
+    /// compensation of the tracks that were hearing it, so monitoring that starts again does not
+    /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.
+    pub fn forget_live_input(&mut self) {
+        for s in self.strips.values_mut().filter(|s| s.listening) {
+            s.forget_delay();
+            s.listening = false;
+        }
+    }
+
+    /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
+    /// audio (a VST3 processor that ignores leaving the processing state keeps its tail), and
+    /// activating them again clears it.
+    /// Offline only: plugins allocate when they activate.
+    pub(crate) fn reset_and_reprepare(&mut self) {
+        self.reset();
+        let (sr, mb) = (self.sample_rate, self.max_block);
+        for s in self.strips.values_mut() {
+            for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
+                if is_third_party(&p.id) {
+                    p.plugin.prepare(sr, mb, p.ch);
+                }
+            }
+        }
+    }
+
+    /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
+    /// blocks, the audio thread never does. True when an insert's or an instrument's latency
+    /// changed (both are delay-compensated).
+    pub(crate) fn idle_plugins(&mut self) -> bool {
+        let mut changed = false;
+        for s in self.strips.values_mut() {
+            for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
+                let before = p.plugin.latency();
+                p.plugin.idle();
+                changed |= p.plugin.latency() != before;
+            }
+        }
+        changed
+    }
+
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
@@ -302,8 +397,15 @@ impl MixEngine {
         if self.main.len() != main_ch {
             self.main = vec![vec![0.0; mb]; main_ch];
         }
-        let mut cx =
-            SlotCtx { sr: self.sample_rate, mb, external: self.external, offline: self.offline, adopt: &mut self.adopt, retired: &mut self.retired };
+        let mut cx = SlotCtx {
+            sr: self.sample_rate,
+            mb,
+            external: self.external,
+            offline: self.offline,
+            adopt: &mut self.adopt,
+            unload: &self.unload,
+            retired: &mut self.retired,
+        };
         let gone: Vec<TrackId> = self.strips.keys().filter(|id| s.track(**id).is_none()).copied().collect();
         for id in gone {
             self.meters.remove(&id);
@@ -348,6 +450,10 @@ impl MixEngine {
                 cx.retire(old);
                 strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
+                // The notes sounding went with the old instance: the new one is struck with the
+                // clip notes held where it starts, and given their controllers, as after a seek.
+                strip.held.clear();
+                strip.chase = true;
             }
             sync_sample(strip, want, s);
         }
@@ -358,6 +464,7 @@ impl MixEngine {
                 cx.retired.push(p.plugin);
             }
         }
+        self.unload.clear();
         if !self.external {
             self.retired.clear();
         }
@@ -384,11 +491,18 @@ impl MixEngine {
         }
     }
 
+    /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
+    fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
+        ArmedInput::of_block(self.recording, self.punch, pos, frames)
+    }
+
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
+        stream::next_render_round();
         let blk = Block { pos, frames, any_solo: any_solo(s) };
+        let armed_input = self.armed_input(pos, frames);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
@@ -405,7 +519,7 @@ impl MixEngine {
             }
         }
         let busses = std::mem::take(&mut self.busses);
-        let live_in = self.live_input();
+        let live_in = self.live_input(armed_input);
         run_strips(&mut work, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
                 process_strip(s, t, st, &busses, &live_in, blk);
@@ -424,7 +538,7 @@ impl MixEngine {
     }
 
     /// The live audio and MIDI input of the block.
-    fn live_input(&self) -> LiveInput<'_> {
+    fn live_input(&self, armed_input: ArmedInput) -> LiveInput<'_> {
         LiveInput {
             input: &self.input,
             midi: &self.midi,
@@ -432,6 +546,7 @@ impl MixEngine {
             midi_lost: self.midi_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            armed_input,
         }
     }
 
@@ -441,7 +556,8 @@ impl MixEngine {
         // notes played live keep sounding.
         if !self.monitor_only {
             if pos != self.last_end {
-                // Seek: silence held notes and ringing plugins.
+                // Seek: silence held notes and ringing plugins. A fader moved before the jump
+                // starts at its new level rather than ramping from the old position.
                 for st in self.strips.values_mut() {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
@@ -449,6 +565,7 @@ impl MixEngine {
                     st.held.clear();
                     st.chase = true;
                     st.live.clear();
+                    st.fader_db = None;
                 }
             }
             self.last_end = pos.saturating_add(frames as i64);
@@ -540,12 +657,13 @@ impl MixEngine {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
+        let armed_input = self.armed_input(pos, frames);
         for t in order.iter().filter_map(|&i| s.tracks.get(i)).filter(|t| is_live(t)).filter(|t| is_aux(t)) {
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
-            let live_in = self.live_input();
+            let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
@@ -648,7 +766,9 @@ impl MixEngine {
         let law = self.pan_law;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
-            if strip.muted {
+            // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
+            // pre-fader send taps the signal before them and keeps sending.
+            if strip.muted && !snd.pre_fader {
                 continue;
             }
             let src = if snd.pre_fader { &strip.pre } else { &strip.buf };

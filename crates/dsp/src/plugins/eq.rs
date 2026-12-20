@@ -3,6 +3,7 @@
 use crate::biquad::{Biquad, Coeffs, FilterType, butterworth_qs};
 use crate::params::{Params, choice, lin, log, toggle};
 use crate::util::{Smoother, frames_in, sane_channels, sane_sr};
+use crate::view::{ChoiceIs, EqBand, EqView};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 const SLOPES: &[&str] = &["6 dB/oct", "12 dB/oct", "18 dB/oct", "24 dB/oct"];
@@ -43,6 +44,21 @@ pub static EQ7_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
+/// The bands of EQ 7-Band, low to high: each node edits its band's frequency, gain and Q; the pass
+/// filters move only across and turn on and off with their switch.
+static EQ7_BANDS: [EqBand; 7] = [
+    EqBand { label: "HPF", freq: "hpf_freq", gain: None, q: None, on: Some("hpf_on"), gain_when: None },
+    EqBand { label: "LF", freq: "low_shelf_freq", gain: Some("low_shelf_gain"), q: Some("low_shelf_q"), on: None, gain_when: None },
+    EqBand { label: "LMF", freq: "low_mid_freq", gain: Some("low_mid_gain"), q: Some("low_mid_q"), on: None, gain_when: None },
+    EqBand { label: "MF", freq: "mid_freq", gain: Some("mid_gain"), q: Some("mid_q"), on: None, gain_when: None },
+    EqBand { label: "HMF", freq: "high_mid_freq", gain: Some("high_mid_gain"), q: Some("high_mid_q"), on: None, gain_when: None },
+    EqBand { label: "HF", freq: "high_shelf_freq", gain: Some("high_shelf_gain"), q: Some("high_shelf_q"), on: None, gain_when: None },
+    EqBand { label: "LPF", freq: "lpf_freq", gain: None, q: None, on: Some("lpf_on"), gain_when: None },
+];
+
+/// EQ 7-Band's window: its response with a node per band.
+pub static EQ7_VIEW: EqView = EqView { bands: &EQ7_BANDS, response: eq7_response };
+
 const EQ1_TYPES: &[&str] = &["Peak", "Low Shelf", "High Shelf", "High Pass", "Low Pass", "Notch", "Band Pass"];
 
 static EQ1_PARAMS: [ParamInfo; 5] = [
@@ -62,6 +78,19 @@ pub static EQ1_INFO: PluginInfo = PluginInfo {
     is_instrument: false,
     audiosuite: true,
 };
+
+/// EQ 1-Band's one band: its gain applies only to the peak and shelf types.
+static EQ1_BANDS: [EqBand; 1] = [EqBand {
+    label: "Band",
+    freq: "freq",
+    gain: Some("gain"),
+    q: Some("q"),
+    on: None,
+    gain_when: Some(ChoiceIs { param: "type", any_of: &[0, 1, 2] }),
+}];
+
+/// EQ 1-Band's window: its response with one node.
+pub static EQ1_VIEW: EqView = EqView { bands: &EQ1_BANDS, response: eq1_response };
 
 #[inline]
 fn val(v: &[f32], i: usize) -> f32 {

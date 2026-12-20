@@ -118,9 +118,7 @@ impl SoundApp {
     pub(crate) fn sample_loaded(&mut self, track: TrackId, what: &str, r: Result<serde_json::Value, String>) {
         match r {
             Ok(v) => {
-                if !self.ui.plugin_windows.contains(&(track, soundcraft_mix::INSTRUMENT_SLOT)) {
-                    self.ui.plugin_windows.push((track, soundcraft_mix::INSTRUMENT_SLOT));
-                }
+                self.show_plugin_window((track, soundcraft_mix::INSTRUMENT_SLOT), false);
                 let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(what);
                 self.ui.status = crate::localized_format!("{name} loaded into the sampler", name = name);
             }
