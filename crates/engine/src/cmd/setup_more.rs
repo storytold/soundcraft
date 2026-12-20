@@ -542,16 +542,17 @@ fn midi_filter(e: &mut Engine, p: &Value) -> Result<Value> {
             );
         }
     }
-    let legacy_update = p.get("filter").is_some() || p.get("allow").is_some();
-    if legacy_update {
+    let filter = kinds(p, "filter");
+    let allow = kinds(p, "allow");
+    if !filter.is_empty() || !allow.is_empty() {
         s.edit.set_flag("midi.filter.only", false);
         s.edit.set_flag("midi.filter.all", false);
         s.edit.set_flag("midi.filter.mode.all_except", false);
     }
-    for k in kinds(p, "filter") {
+    for k in filter {
         s.edit.set_flag(&format!("midi.filter.{k}"), true);
     }
-    for k in kinds(p, "allow") {
+    for k in allow {
         s.edit.set_flag(&format!("midi.filter.{k}"), false);
     }
     let filtered: Vec<&str> = MIDI_FILTER_KINDS.iter().copied().filter(|k| s.edit.flag(&format!("midi.filter.{k}"))).collect();
@@ -837,6 +838,30 @@ mod tests {
         let mut e = Engine::default();
         let r = e.execute("setup.keyboard_shortcuts", &json!({})).unwrap();
         assert!(r["shortcuts"].as_array().unwrap().iter().any(|x| x["id"] == "edit.undo"));
+    }
+
+    #[test]
+    fn empty_legacy_midi_updates_preserve_the_explicit_filter_mode() {
+        let mut e = Engine::default();
+        let command = "setup.midi_input_filter";
+        let only = e.execute(command, &json!({"mode": "only", "kinds": ["notes"]})).unwrap();
+        let before = e.session().edit.flags.clone();
+        for params in [json!({"filter": []}), json!({"allow": ["unknown"]}), json!({"filter": [null], "allow": []})] {
+            assert_eq!(e.execute(command, &params).unwrap(), only);
+            assert_eq!(e.session().edit.flags, before);
+        }
+
+        e.execute(command, &json!({"allow": ["cc"]})).unwrap();
+        assert!(!e.session().edit.flag("midi.filter.only"));
+        assert!(!e.session().edit.flag("midi.filter.cc"));
+
+        // Recognized legacy edits still switch to the inferred mode, with allow applied last.
+        e.execute(command, &json!({"mode": "all", "filter": ["notes", "unknown"]})).unwrap();
+        assert!(!e.session().edit.flag("midi.filter.all"));
+        assert!(e.session().edit.flag("midi.filter.notes"));
+        e.execute(command, &json!({"filter": ["notes", "sysex"], "allow": ["notes"]})).unwrap();
+        assert!(!e.session().edit.flag("midi.filter.notes"));
+        assert!(e.session().edit.flag("midi.filter.sysex"));
     }
 
     #[test]

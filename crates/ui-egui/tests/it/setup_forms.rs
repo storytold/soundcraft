@@ -144,6 +144,31 @@ fn midi_input_filter_ok_applies_the_selected_kind_once() {
 }
 
 #[test]
+fn midi_input_filter_reopens_the_keyboard_confirmed_mode_after_an_empty_legacy_update() {
+    const COMMAND: &str = "setup.midi_input_filter";
+    const MENU: &str = "Setup > MIDI > MIDI Input Filter...";
+    let mut h = harness(|app| {
+        app.engine.execute(COMMAND, &json!({"mode": "all"})).unwrap();
+        menus::invoke_menu(app, COMMAND, MENU);
+    });
+    h.get_by_role_and_label(Role::RadioButton, "Only").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::CheckBox, "Notes").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").focus();
+    h.run_steps(3);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().edit.flag("midi.filter.only"));
+
+    h.state_mut().engine.execute(COMMAND, &json!({"filter": []})).unwrap();
+    menus::invoke_menu(h.state_mut(), COMMAND, MENU);
+    h.run_steps(4);
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::MidiInputFilter { mode, .. }) if mode == "only"));
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Notes").accesskit_node().toggled(), Some(Toggled::True));
+}
+
+#[test]
 fn midi_input_filter_confirmation_survives_undo_but_not_session_replacement() {
     const COMMAND: &str = "setup.midi_input_filter";
     let mut h = harness(|app| {
