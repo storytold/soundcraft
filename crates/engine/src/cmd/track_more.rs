@@ -210,6 +210,8 @@ fn convert_aux(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(tr) = s.track_mut(*t) {
             tr.kind = TrackKind::Folder;
             tr.folder_open = true;
+            // Start like a new Folder: the Aux Solo Safe default does not carry over.
+            tr.mixer.solo_safe = false;
         }
         let mut members = 0;
         if let Route::Bus(_) = input {
@@ -630,6 +632,19 @@ mod tests {
         e.execute("track.convert_aux_to_folder", &json!({})).unwrap();
         assert_eq!(e.session().track(verb).unwrap().kind, TrackKind::Folder);
         assert_eq!(e.session().track(pad).unwrap().folder, Some(verb));
+    }
+
+    /// A converted Aux starts as a Folder does: Solo Safe off, even when the Aux was Solo Safe.
+    #[test]
+    fn convert_aux_clears_solo_safe() {
+        let mut e = Engine::default();
+        let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap();
+        assert!(e.session().track(TrackId(aux)).unwrap().mixer.solo_safe, "a new Aux starts Solo Safe");
+        e.execute("edit.select", &json!({"tracks": [aux]})).unwrap();
+        e.execute("track.convert_aux_to_folder", &json!({})).unwrap();
+        let folder = e.session().track(TrackId(aux)).unwrap();
+        assert_eq!(folder.kind, TrackKind::Folder);
+        assert!(!folder.mixer.solo_safe);
     }
 
     /// A preset transfers persistent mix settings without replacing live destination states.
