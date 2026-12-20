@@ -515,6 +515,9 @@ impl SoundApp {
                         // without touching playback.
                         if self.is_playing() {
                             self.finish_recording();
+                            // What is played from here on is kept for Retrospective Record.
+                            self.collect_retro();
+                            self.retro.begin(self.engine.transport.position, self.play_loop);
                         } else {
                             self.stop_play();
                         }
