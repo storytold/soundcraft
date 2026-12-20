@@ -347,7 +347,7 @@ fn an_edited_location_survives_save_and_reopen() {
     click(&mut h, Role::RadioButton, "Selection");
     h.get_by_role_and_label(Role::ComboBox, "Ruler").click();
     h.run_steps(2);
-    h.get_by_role_and_label(Role::Button, "Markers 2").click();
+    h.get_by_role_and_label(Role::ListBoxOption, "Markers 2").click();
     h.run_steps(2);
     h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
     h.run_steps(1);
@@ -363,7 +363,7 @@ fn an_edited_location_survives_save_and_reopen() {
     let app = h.state_mut();
     assert!(app.dialogs.open_edit_marker(&app.engine, plain));
     h.run_steps(2);
-    click(&mut h, Role::Button, "No color");
+    click(&mut h, Role::RadioButton, "No color");
     click(&mut h, Role::Button, "OK");
 
     let before = markers(&h);
@@ -450,13 +450,13 @@ fn typed_start_and_end_are_checked_and_used_exactly() {
     click(&mut h, Role::RadioButton, "Selection");
 
     retype(&mut h, "Start", "soon");
-    assert!(h.query_by_label("The start is not a position.").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "The start is not a position.").is_some());
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "OK adds nothing while Start is not a position");
 
     retype(&mut h, "Start", "50000");
     retype(&mut h, "End", "20000");
-    assert!(h.query_by_label("The end is before the start.").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "The end is before the start.").is_some());
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "OK adds nothing while End is before Start");
 
@@ -493,7 +493,7 @@ fn a_start_past_the_latest_position_keeps_ok_from_adding() {
     soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let mut h = harness(app);
     retype(&mut h, "Start", &(soundcraft_time::MAX_POSITION + 1).to_string());
-    assert!(h.query_by_label("The start is later than a session can reach.").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "The start is later than a session can reach.").is_some());
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "OK adds nothing the engine would move to another position");
 }
@@ -614,4 +614,285 @@ fn choosing_marker_after_another_command_undoes_to_a_ranged_marker_makes_it_a_po
     click(&mut h, Role::Button, "OK");
     let m = named(&h, "Long");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 1000, 1000), "the point marker the dialog showed");
+}
+
+fn enter(repeat: bool) -> Event {
+    Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE }
+}
+
+#[test]
+fn an_enter_held_on_the_timeline_opens_the_dialog_and_adds_nothing() {
+    let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+    click_timeline(&mut h);
+    // The add-marker key, held: its repeats reach the dialog it opened.
+    h.event(enter(false));
+    h.run_steps(1);
+    for _ in 0..3 {
+        h.event(enter(true));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "the held Enter's repeats press no OK");
+    assert_eq!(markers(&h).len(), 1, "nothing was added");
+}
+
+#[test]
+fn a_host_clients_ok_with_a_taken_number_keeps_the_dialog_open_with_the_reason() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let mut h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.add")).expect("the dialog is on the dialog host").id;
+    let taken = named(&h, "Verse").number;
+    let ctx = h.ctx.clone();
+    // The client sets the number and presses OK between two passes, before the dialog has shown the number.
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "the dialog stays open to fix it");
+    assert_eq!(markers(&h).len(), 1, "the taken number is not added");
+    assert!(h.query_by_role_and_label(Role::Label, "Another memory location already has this number.").is_some(), "it says why");
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken + 1)).unwrap();
+    h.run_steps(2);
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK with a free number closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == taken + 1), "and adds the location");
+    h.run_steps(1);
+    let left = h.state_mut().framework_dialogs.take_by_id::<craft_ui::patterns::form_dialogs::HostedParamDialog>(id);
+    assert!(left.is_none(), "the closed form leaves no result on the dialog host");
+}
+
+#[test]
+fn the_type_options_keep_their_caption() {
+    let (h, _) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    assert!(h.query_by_role_and_label(Role::Label, "Type").is_some(), "Type shows beside its options");
+}
+
+#[test]
+fn an_edit_set_in_the_place_of_another_shows_its_own_location() {
+    let mut engine = engine();
+    engine.execute("markers.add", &json!({"name": "Chorus", "at": 200_000})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let (verse, chorus) = (app.engine.session().markers[0].id, app.engine.session().markers[1].id);
+    assert!(app.dialogs.open_edit_marker(&app.engine, verse));
+    let mut h = harness(app);
+    let app = h.state_mut();
+    assert!(app.dialogs.open_edit_marker(&app.engine, chorus));
+    h.run_steps(3);
+    let Some(soundcraft_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
+    assert_eq!(d.name, "Chorus", "the dialog holds Chorus's values, not the form Verse left");
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let names: Vec<_> = markers(&h).iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names, ["Verse", "Chorus"], "OK on the unchanged edit renames nothing");
+}
+
+/// The new-location dialog opened by its menu, on the dialog host, and its host id.
+fn hosted_new(app: SoundApp) -> (Harness<'static, SoundApp>, craft_ui::dialog::DialogId) {
+    let mut app = app;
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.add")).expect("the dialog is on the dialog host").id;
+    (h, id)
+}
+
+#[test]
+fn a_selection_a_host_client_switched_to_keeps_its_range_through_a_refused_ok() {
+    let mut engine = engine();
+    engine.session_mut().edit.selection = Range::new(10_000, 30_000);
+    let (mut h, id) = hosted_new(SoundApp::new(engine, None, Services::default()));
+    let taken = named(&h, "Verse").number;
+    let ctx = h.ctx.clone();
+    // Between two passes: Type to Selection, which takes the timeline selection, and a taken number, then OK.
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "kind", json!("selection")).unwrap();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(markers(&h).len(), 1, "the taken number is refused");
+    assert!(h.query_by_role_and_label(Role::Label, "Another memory location already has this number.").is_some(), "it says why");
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken + 1)).unwrap();
+    h.run_steps(2);
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added once the number is free");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 10_000, 30_000), "with the range the switch took");
+}
+
+#[test]
+fn a_host_clients_ok_right_after_it_fixes_the_number_is_taken() {
+    let (mut h, id) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    let taken = named(&h, "Verse").number;
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken)).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Label, "Another memory location already has this number.").is_some(), "the form shows why OK is off");
+    // The client fixes the number and presses OK before a pass has shown the fix.
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken + 1)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "the client's OK closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == taken + 1), "and adds the location");
+}
+
+#[test]
+fn a_color_out_of_range_from_a_host_client_is_refused_and_keeps_the_color() {
+    let mut engine = engine();
+    engine.execute("markers.edit", &json!({"number": 1, "color": [200, 40, 40]})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let verse = app.engine.session().markers[0].id;
+    assert!(app.dialogs.open_edit_marker(&app.engine, verse));
+    let mut h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.edit")).expect("the dialog is on the dialog host").id;
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "color", json!([256, 0, 0])).unwrap();
+    h.run_steps(2);
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"), "the dialog stays open");
+    assert_eq!(named(&h, "Verse").color, Some([200, 40, 40]), "the location keeps its colour");
+    assert!(h.query_by_role_and_label(Role::Label, "The color must be three whole numbers from 0 to 255.").is_some(), "it says why");
+}
+
+#[test]
+fn no_color_replaces_a_color_out_of_range_from_a_host_client() {
+    let mut engine = engine();
+    engine.execute("markers.edit", &json!({"number": 1, "color": [200, 40, 40]})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let verse = app.engine.session().markers[0].id;
+    assert!(app.dialogs.open_edit_marker(&app.engine, verse));
+    let mut h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.edit")).expect("the dialog is on the dialog host").id;
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "color", json!([256, 0, 0])).unwrap();
+    h.run_steps(2);
+    // The value is not a colour, so No color is not shown chosen, and picking it replaces the value.
+    click(&mut h, Role::RadioButton, "No color");
+    h.run_steps(2);
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the dialog once the colour is fixed");
+    assert_eq!(named(&h, "Verse").color, None, "with no colour");
+}
+
+#[test]
+fn a_refusal_for_a_taken_number_ends_when_another_command_frees_the_number() {
+    let (mut h, id) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    let verse = named(&h, "Verse");
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(verse.number)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    let reason = "Another memory location already has this number.";
+    assert!(h.query_by_role_and_label(Role::Label, reason).is_some(), "the refused OK says why");
+    // Verse moves to another number: the form's values stay, but the number is free now.
+    h.state_mut().engine.execute("markers.edit", &json!({"id": verse.id.0, "renumber": verse.number + 7})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Label, reason).is_none(), "the refusal no longer shows");
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == verse.number && m.name != "Verse"), "and adds the location");
+}
+
+#[test]
+fn a_host_clients_ok_right_after_a_command_frees_the_number_is_taken() {
+    let (mut h, id) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    let verse = named(&h, "Verse");
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(verse.number)).unwrap();
+    h.run_steps(2);
+    let reason = "Another memory location already has this number.";
+    assert!(h.query_by_role_and_label(Role::Label, reason).is_some(), "the form shows why OK is off");
+    // A command that leaves the number taken, then OK, with no pass in between: still refused.
+    h.state_mut().run("markers.edit", json!({"id": verse.id.0, "rename": "Verse 2"})).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "a number still taken keeps the dialog open");
+    assert_eq!(markers(&h).len(), 1, "and adds nothing");
+    // The client frees the number and presses OK before a pass has seen the change.
+    h.state_mut().run("markers.edit", json!({"id": verse.id.0, "renumber": verse.number + 7})).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "the client's OK closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == verse.number && m.name != "Verse 2"), "and adds the location");
+}
+
+/// A track marker's full editor is reachable from the keyboard: the row's Edit button takes the focus and Enter
+/// opens the memory-location dialog for that marker, not the ruler's.
+#[test]
+fn enter_on_a_track_markers_edit_button_opens_its_full_editor() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    let track = app.engine.session().tracks[0].id.0;
+    app.run("markers.add", json!({"name": "Owner", "at": 48000, "track": track})).unwrap();
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let marker = app.engine.session().markers.iter().find(|m| m.name == "Owner").map(|m| (m.id, m.number)).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "nothing is open until the row's Edit is used");
+    enter_on(&mut h, Role::Button, &format!("Edit #{} Owner", marker.1));
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"), "Enter on Edit opens the full editor");
+    // The dialog edits the track marker the row names, so changing its time keeps its owner.
+    assert!(h.query_all_by_role_and_label(Role::TextInput, "Start").count() > 0, "the dialog shows the marker's start");
+    press(&mut h, Key::Escape);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let same = h.state().engine.session().markers.iter().any(|m| m.id == marker.0 && m.name == "Owner");
+    assert!(same, "Escape leaves the marker as it was");
+}
+
+/// A name typed into a Memory Locations row and then typed back is not kept: a rename made
+/// elsewhere afterwards shows in the row, and leaving the field doesn't undo it.
+#[test]
+fn a_name_typed_back_in_memory_locations_does_not_undo_a_later_rename() {
+    use egui_kittest::kittest::NodeT;
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let number = app.engine.session().markers[0].number;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let field = |h: &Harness<'_, SoundApp>, value: &str| {
+        h.query_all_by_role_and_label(Role::TextInput, "Name")
+            .find(|n| n.accesskit_node().value().as_deref() == Some(value))
+            .map(|n| n.rect().center())
+    };
+    let at = field(&h, "Verse").expect("the row's name field");
+    let click = |h: &mut Harness<'_, SoundApp>, at: Pos2| {
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    };
+    click(&mut h, at);
+    h.key_press(Key::End);
+    h.event(Event::Text("x".into()));
+    h.run_steps(1);
+    h.key_press(Key::Backspace);
+    h.run_steps(1);
+    // Leave the field with its name as it was: nothing is renamed.
+    click(&mut h, pos2(5.0, 995.0));
+    assert_eq!(h.state().engine.session().markers[0].name, "Verse");
+
+    h.state_mut().run("markers.edit", json!({"number": number, "rename": "Chorus"})).unwrap();
+    h.run_steps(2);
+    let at = field(&h, "Chorus").expect("the row shows the new name");
+    click(&mut h, at);
+    click(&mut h, pos2(5.0, 995.0));
+    assert_eq!(h.state().engine.session().markers[0].name, "Chorus");
 }

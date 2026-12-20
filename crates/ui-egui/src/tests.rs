@@ -1849,3 +1849,293 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
 }
+
+/// #2230: an edit in one member's plugin window links to the group, as one undo step per gesture.
+/// The members' windows then report the linked value back; that echo must not link again.
+#[test]
+fn plugin_window_edits_link_to_the_group_without_echoing_back() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    // A pause of the test process must not expire the echoes this test expects.
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    for t in [kick, snare] {
+        app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+    let gain =
+        |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"];
+    let undo = app.engine.undo_history().len();
+
+    // One gesture on Kick's editor: two reports, merged into one undo step, both linked to Snare.
+    app.store_editor_changes(vec![(kick, 1, "gain".into(), -3.0)], Vec::new());
+    app.store_editor_changes(vec![(kick, 1, "gain".into(), -6.0)], Vec::new());
+    assert_eq!(gain(&app, snare), -6.0, "the linked member follows the editor");
+    assert_eq!(app.engine.undo_history().len(), undo + 1, "one gesture is one undo step");
+
+    // Snare's editor echoes what the link gave it, slightly rounded by the plugin: nothing changes.
+    let revision = app.engine.revision;
+    app.store_editor_changes(vec![(snare, 1, "gain".into(), -6.000_01), (kick, 1, "gain".into(), -6.0)], Vec::new());
+    assert_eq!(app.engine.revision, revision, "an echo of a link is not a new edit");
+    assert_eq!(gain(&app, kick), -6.0);
+
+    // A real edit on Snare's editor links back to Kick.
+    app.store_editor_changes(vec![(snare, 1, "gain".into(), -2.0)], Vec::new());
+    assert_eq!(gain(&app, kick), -2.0);
+}
+
+/// Kick and Snare with a Gain plugin in insert B, grouped to link its controls, on a test clock.
+fn linked_gain_pair() -> (SoundApp, TrackId, TrackId) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    for t in [kick, snare] {
+        app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+    // Editors that show the values they are given, as VST3 editors do.
+    app.editor_corrections = Some(Vec::new());
+    (app, kick, snare)
+}
+
+fn linked_gain(app: &SoundApp, t: TrackId) -> f32 {
+    app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"]
+}
+
+/// An editor report about insert B's gain on `t`.
+fn gain_report(app: &mut SoundApp, t: TrackId, value: f32) {
+    app.store_editor_changes(vec![(t, 1, "gain".into(), value)], Vec::new());
+}
+
+/// Snare's editor reports the older of two linked values after the newer one was linked: that is
+/// a late echo, and must not undo the newer edit.
+#[test]
+fn a_late_echo_of_an_older_link_does_not_override_a_newer_edit() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    gain_report(&mut app, snare, -6.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
+/// Snare's editor reports the newer linked value first and the older one late, out of order: the
+/// late report is still an echo and must not take the pair back to the older value.
+#[test]
+fn an_out_of_order_echo_does_not_override_a_newer_edit() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    // Snare's editor is shown the value the session kept, not left at the late one.
+    assert_eq!(app.editor_corrections.as_ref().and_then(|c| c.last()), Some(&(snare, 1, "gain".to_string(), -6.0)));
+}
+
+/// An edit in one member's editor is shown in the other members' open editors too: setting a
+/// plugin's value doesn't reach a VST3 editor's controls by itself.
+#[test]
+fn a_linked_edit_is_shown_in_the_siblings_editors() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -3.0)][..]), "only Snare's editor is told");
+    // Its editor then reports the value back: an echo, which links nothing more.
+    let revision = app.engine.revision;
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!(app.engine.revision, revision);
+}
+
+/// An editor that can't be shown a value (CLAP) keeps what it reports, so a report the guard
+/// would drop as an old echo is taken as the edit instead: the plugin and the session agree.
+#[test]
+fn an_editor_that_cannot_be_corrected_keeps_plugin_and_session_in_step() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    app.editor_corrections = None;
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!(linked_gain(&app, snare), -3.0, "the session holds what Snare's plugin reports");
+    assert_eq!(linked_gain(&app, kick), -3.0, "and links it as an edit");
+}
+
+/// A plugin that rounds what it is given may echo the rounded value more than once.
+#[test]
+fn repeated_rounded_echoes_change_nothing() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    let revision = app.engine.revision;
+    for _ in 0..3 {
+        gain_report(&mut app, snare, -6.000_01);
+    }
+    assert_eq!(app.engine.revision, revision, "echoes are not edits");
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
+/// After an exact echo and an undo, moving Snare back to the value the link gave it is a real edit.
+#[test]
+fn an_edit_back_to_an_echoed_value_after_undo_is_real() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (0.0, 0.0));
+    gain_report(&mut app, snare, -6.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0), "the edit on Snare links to Kick");
+}
+
+/// With nothing pending, a small genuine move is an edit, however close to the held value.
+#[test]
+fn a_small_edit_with_nothing_pending_is_real() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, snare, -6.0);
+    app.advance_test_clock(std::time::Duration::from_secs(5));
+    gain_report(&mut app, kick, -6.000_01);
+    assert_eq!(linked_gain(&app, snare), -6.000_01);
+}
+
+/// One link to more parameters than the echo store holds forgets only the oldest, not every pending echo.
+#[test]
+fn a_full_echo_store_drops_only_the_oldest() {
+    let start = web_time::Instant::now();
+    let mut echoes = crate::app::LinkEchoes::default();
+    let key = |i: usize| (TrackId(1), i, "gain".to_string());
+    let count = 400;
+    for i in 0..count {
+        echoes.record(key(i), 1.0, start + std::time::Duration::from_micros(i as u64));
+    }
+    assert!(!echoes.is_echo(&key(0), 1.0), "the oldest parameter's echo went");
+    assert!(echoes.is_echo(&key(count - 1), 1.0), "the newest stays pending");
+    let pending = (0..count).filter(|i| echoes.is_echo(&key(*i), 1.0)).count();
+    assert!(pending > count / 2, "most echoes stay pending: {pending}");
+}
+
+/// A pending echo expires: long after the link, the same value from Snare's editor is an edit.
+#[test]
+fn a_pending_echo_expires() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    app.advance_test_clock(std::time::Duration::from_secs(5));
+    gain_report(&mut app, snare, -6.000_01);
+    assert_eq!(linked_gain(&app, kick), -6.000_01, "a report long after the link is the user's edit");
+}
+
+/// A setting changed in a plugin's own editor, not yet taken by the session's (throttled) poll,
+/// goes with the plugin when a command moves it, however the command came.
+#[test]
+fn a_moved_plugin_takes_the_edit_its_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut e = soundcraft_engine::Engine::default();
+    for name in ["Vox", "Gtr"] {
+        e.execute("track.new", &json!({"count": 1, "name": name})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let reports = Rc::new(RefCell::new(vec![(vox, 0, "threshold".to_string(), -12.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    app.run("mix.insert_transfer", json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b"})).unwrap();
+    let gtr = app.engine.session().track_by_name("Gtr").unwrap();
+    let threshold = gtr.mixer.inserts[1].as_ref().and_then(|i| i.params.get("threshold").copied());
+    assert_eq!(threshold, Some(-12.0));
+}
+
+/// A window queued to open on a slot once the player has its new plugin opens only for that
+/// plugin: an Undo, or another plugin given the slot, before it opens drops it.
+#[test]
+fn a_deferred_window_opens_only_for_the_plugin_it_was_queued_for() {
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let pick = |app: &mut SoundApp, plugin: &str| {
+        app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": plugin})).unwrap();
+        app.defer_open((vox, 0), true, false);
+    };
+    pick(&mut app, "compressor");
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_some(), "unchanged, it opens");
+    app.close_plugin_window((vox, 0));
+    pick(&mut app, "chorus");
+    app.run("edit.undo", json!({})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not after an Undo");
+    pick(&mut app, "chorus");
+    app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": "compressor"})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not for a plugin given the slot since");
+}
+
+#[test]
+fn an_idle_main_window_keeps_a_bypass_gesture_one_undo_step() {
+    // A drag in the separate Mix window: the main window's pointer is up all along.
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    let steps = app.engine.undo_history().len();
+    for slot in [0, 1] {
+        bypass_then_logic(&mut app, slot);
+    }
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "both slots are one undo step");
+}
+
+#[test]
+fn closing_the_separate_mix_window_ends_its_bypass_gestures_undo_step() {
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    bypass_then_logic(&mut app, 0);
+    // Closed (by a command) while its button was still down: that window draws no more passes.
+    app.ui.mix_separate = false;
+    let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+    assert_eq!(app.engine.merge_key(), None, "nothing later joins the gesture's undo step");
+}
+
+/// Track "One" with plugins in A and B.
+fn bypass_app() -> SoundApp {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "One"})).unwrap();
+    for slot in [0, 1] {
+        app.run("mix.insert", json!({"track": "One", "slot": slot, "plugin": "gain"})).unwrap();
+    }
+    app
+}
+
+/// Bypass a slot of "One" as a mouse gesture's step does, then run a logic pass with the main
+/// window's pointer up.
+fn bypass_then_logic(app: &mut SoundApp, slot: usize) {
+    let one = app.engine.session().track_by_name("One").unwrap().id;
+    app.engine.execute_merged("mix.insert_bypass", &json!({"track": one.0, "slot": slot}), "insert_bypass:7").unwrap();
+    let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+}
+
+#[test]
+fn a_cancelled_synthetic_release_is_no_bypass_click() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = bypass_app();
+    app.ui.window = crate::MainWindow::Mix;
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let a = h.get_by_label("Insert A for One").rect().center();
+    let mods = egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND };
+    let button = |pressed| egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed, modifiers: mods };
+    h.input_mut().events.extend([egui::Event::ModifiersChanged(mods), egui::Event::PointerMoved(a), button(true)]);
+    h.run_steps(1);
+    // The release reached this pass, and then its request ran out of time.
+    h.input_mut().events.push(button(false));
+    h.state_mut().cancel_synthetic_pointer = true;
+    h.run_steps(1);
+    let bypassed: Vec<bool> = h.state().engine.session().tracks[0].mixer.inserts[..2].iter().flatten().map(|i| i.bypass).collect();
+    assert_eq!(bypassed, [false, false], "the cancelled release did not run the slot-and-below click");
+}

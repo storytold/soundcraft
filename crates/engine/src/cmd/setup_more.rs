@@ -33,6 +33,9 @@ pub fn specs() -> Vec<CommandSpec> {
         option!("options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
         option!("options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
         option!("options.low_latency_monitoring", "Low Latency Monitoring", "options.low_latency_monitoring"),
+        // Off by default: arming a track does not feed its input to the outputs (#42). The flag is
+        // `soundcraft_mix::MONITOR_ARMED_INPUT`.
+        option!("options.monitor_record_enabled_input", "Monitor Input on Record-Enabled Tracks", "options.monitor_record_enabled_input"),
         cmd!(
             "options.prepare_dpe_tracks",
             "Prepare DPE Tracks",
@@ -67,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0}",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master",
             always,
             io_setup
         ),
@@ -323,6 +326,33 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(f) => ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?,
         None => ChannelFormat::Stereo,
     };
+    // The name a bus or output takes. Routing reads a built-in route word as that route, never
+    // as this bus or output, so such a name is refused; only the first output path, which is
+    // the main output, may take a name routing reads as the main output: by renaming it, or by
+    // creating it when the output list is empty.
+    let taken = match action {
+        "create_bus" | "create_output" => Some(name.as_str()),
+        "rename_bus" | "rename_output" => new_name.as_deref(),
+        _ => None,
+    };
+    if let Some((word, route)) = taken.and_then(|n| super::track::built_in_route(n).map(|r| (n, r))) {
+        let outputs = &e.session().outputs;
+        let main_path = match action {
+            "rename_output" => outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(&name)),
+            "create_output" => outputs.is_empty(),
+            _ => false,
+        };
+        if !(main_path && route == Route::Main) {
+            return Err(super::track::built_in_route_name_error(id, word));
+        }
+    }
+    // A rename to the name the path already has changes nothing. It returns before `session_mut`,
+    // which would record an Undo step and clear Redo.
+    if let Some(to) = new_name.as_deref()
+        && renames_to_own_name(e.session(), action, &name, to)
+    {
+        return Ok(io_state(e.session()));
+    }
     let s = e.session_mut();
     match action {
         "create_bus" => {
@@ -333,11 +363,16 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         "rename_bus" => {
             let to = new_name.ok_or_else(|| bad(id, "`new_name` required"))?;
-            if s.bus_by_name(&to).is_some() {
+            // An exact name first: a loaded session can hold buses that differ only in case.
+            let bus = s.busses.iter().find(|b| b.name == name).or_else(|| s.bus_by_name(&name));
+            let bid = bus.map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
+            // The bus itself may take its own name in another case; any other bus is a clash.
+            if s.busses.iter().any(|b| b.id != bid && b.name.eq_ignore_ascii_case(&to)) {
                 return Err(bad(id, format!("a bus named `{to}` exists")));
             }
-            let b = s.busses.iter_mut().find(|b| b.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
-            b.name = to;
+            if let Some(b) = s.busses.iter_mut().find(|b| b.id == bid) {
+                b.name = to;
+            }
         }
         "delete_bus" => {
             let bid: BusId = s.bus_by_name(&name).map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
@@ -353,10 +388,16 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         "rename_output" => {
             let to = new_name.ok_or_else(|| bad(id, "`new_name` required"))?;
-            let o = s.outputs.iter_mut().find(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
+            let at = s.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
+            // Two outputs with one name would be one path to every track naming it; a change of case alone is fine.
+            if s.outputs.iter().enumerate().any(|(i, o)| i != at && o.name.eq_ignore_ascii_case(&to)) {
+                return Err(bad(id, format!("an output named `{to}` exists")));
+            }
+            let o = s.outputs.get_mut(at).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
             let old = std::mem::replace(&mut o.name, to.clone());
+            // Tracks name their output as it was typed; the path is found without regard to case.
             for t in &mut s.tracks {
-                if t.mixer.output == Route::Hardware(old.clone()) {
+                if matches!(&t.mixer.output, Route::Hardware(h) if h.eq_ignore_ascii_case(&old)) {
                     t.mixer.output = Route::Hardware(to.clone());
                 }
             }
@@ -371,6 +412,22 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
     Ok(io_state(s))
+}
+
+/// Whether `rename_bus` or `rename_output` would give the path the name it has, with no other
+/// path holding that name in any case. The path is found as the rename finds it.
+fn renames_to_own_name(s: &Session, action: &str, name: &str, to: &str) -> bool {
+    match action {
+        "rename_bus" => {
+            let bus = s.busses.iter().find(|b| b.name == name).or_else(|| s.bus_by_name(name));
+            bus.is_some_and(|bus| bus.name == to && !s.busses.iter().any(|b| b.id != bus.id && b.name.eq_ignore_ascii_case(to)))
+        }
+        "rename_output" => {
+            let at = s.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(name));
+            at.is_some_and(|at| s.outputs[at].name == to && !s.outputs.iter().enumerate().any(|(i, o)| i != at && o.name.eq_ignore_ascii_case(to)))
+        }
+        _ => false,
+    }
 }
 
 fn current_timecode(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -599,6 +656,29 @@ mod tests {
         assert!(!e.session().edit.flag("options.midi_thru"));
     }
 
+    /// Renaming a bus or an output to the name it already has changes nothing, so it adds no
+    /// Undo step and keeps what Redo would bring back.
+    #[test]
+    fn an_unchanged_rename_leaves_undo_and_redo_alone() {
+        let mut e = Engine::default();
+        let io = |e: &mut Engine, p: Value| e.execute("setup.io", &p).unwrap();
+        io(&mut e, json!({"action": "create_bus", "name": "Drums"}));
+        io(&mut e, json!({"action": "create_output", "name": "Monitor"}));
+        io(&mut e, json!({"action": "create_bus", "name": "Spare"}));
+        assert!(e.undo());
+        assert!(e.can_redo());
+        let label = e.undo_label().map(str::to_string);
+        io(&mut e, json!({"action": "rename_bus", "name": "Drums", "new_name": "Drums"}));
+        io(&mut e, json!({"action": "rename_output", "name": "Monitor", "new_name": "Monitor"}));
+        assert!(e.can_redo(), "an unchanged rename keeps Redo");
+        assert_eq!(e.undo_label().map(str::to_string), label, "an unchanged rename adds no Undo step");
+        // A change of case is a change, and is undoable.
+        io(&mut e, json!({"action": "rename_bus", "name": "Drums", "new_name": "DRUMS"}));
+        assert!(!e.can_redo());
+        assert!(e.undo());
+        assert!(e.session().busses.iter().any(|b| b.name == "Drums"));
+    }
+
     #[test]
     fn io_bus_lifecycle() {
         let mut e = crate::demo::demo_engine();
@@ -627,6 +707,57 @@ mod tests {
         assert_eq!(e.session().outputs.len(), 2);
         assert!(e.execute("setup.io", &json!({"action": "nope", "name": "x"})).is_err());
         assert!(e.can_undo());
+    }
+
+    #[test]
+    fn io_refuses_names_routing_reads_as_built_in_routes() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Out 3-4", "first_channel": 2})).unwrap();
+        let before = serde_json::to_value(e.session()).unwrap();
+        for word in ["None", "NO INPUT", "no output", "Main", "MAIN", "out 1-2", "Master"] {
+            for p in [
+                json!({"action": "create_bus", "name": word}),
+                json!({"action": "rename_bus", "name": "Verb", "new_name": word}),
+                json!({"action": "create_output", "name": word}),
+                json!({"action": "rename_output", "name": "Out 3-4", "new_name": word}),
+            ] {
+                let err = e.execute("setup.io", &p).unwrap_err().to_string();
+                assert!(err.contains(word) && err.contains("reserved"), "{p}: {err}");
+            }
+        }
+        assert_eq!(serde_json::to_value(e.session()).unwrap(), before, "a refused name changes nothing");
+        // The main output path may take back a name routing reads as the main output.
+        let main = e.session().outputs[0].name.clone();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": main, "new_name": "Monitors"})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Monitors", "new_name": "Main"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action": "rename_output", "name": "Main", "new_name": "None"})).is_err());
+        // A name that only starts with a route word still routes to the bus or output.
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Main 2"})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Out 3-4", "new_name": "Master Out"})).unwrap();
+        let s = e.session();
+        let bus = s.bus_by_name("Main 2").unwrap().id;
+        assert_eq!(super::super::track::parse_route(s, "Main 2"), Route::Bus(bus));
+        assert_eq!(super::super::track::parse_route(s, "Master Out"), Route::Hardware("Master Out".into()));
+    }
+
+    #[test]
+    fn io_recreates_the_main_output_under_a_main_name_after_the_last_is_deleted() {
+        let mut e = crate::demo::demo_engine();
+        for o in e.session().outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>() {
+            e.execute("setup.io", &json!({"action": "delete_output", "name": o})).unwrap();
+        }
+        assert!(e.session().outputs.is_empty());
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Main"})).unwrap();
+        assert_eq!(e.session().outputs[0].name, "Main");
+        // Only that first path may: a later output still may not take a main-route name.
+        for word in ["Out 1-2", "master", "None"] {
+            let err = e.execute("setup.io", &json!({"action": "create_output", "name": word})).unwrap_err().to_string();
+            assert!(err.contains("reserved"), "{word}: {err}");
+        }
+        // An empty list does not open the no-route words to the first path.
+        e.execute("setup.io", &json!({"action": "delete_output", "name": "Main"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
+        assert!(e.session().outputs.is_empty());
     }
 
     #[test]

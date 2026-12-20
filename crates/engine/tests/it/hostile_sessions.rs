@@ -43,6 +43,8 @@ fn positions_at_the_ends_of_the_range_do_not_overflow_commands() {
         ("/markers/0/start".into(), &max, "event.insert_time"),
         ("/markers/1/end".into(), &min, "edit.copy"),
         ("/edit/selection/start".into(), &min, "edit.move_selection_left"),
+        // Start past the end reads as a point at i64::MAX, which Heal widens by one sample.
+        ("/edit/selection/start".into(), &max, "edit.heal"),
     ];
     let (demo, base) = (soundcraft_engine::demo::demo_engine(), demo_json());
     let failed: Vec<String> = cases
