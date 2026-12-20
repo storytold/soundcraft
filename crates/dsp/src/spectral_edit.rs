@@ -69,35 +69,22 @@ impl Shape {
                 if points.first().is_none_or(|first| points.iter().all(|pt| pt.1 == first.1)) {
                     return;
                 }
-                // Split the write envelope at empty lobes once per selection.
-                let mut cuts: Vec<_> = points.iter().map(|p| p.0).collect();
-                cuts.sort_unstable();
-                cuts.dedup();
-                let mut span = None;
-                for pair in cuts.windows(2) {
-                    let (l, r) = (pair[0], pair[1]);
-                    let mid = l + (r - l) / 2;
-                    if [mid, l, r - 1, l + (r - l) / 4, r - (r - l) / 4, mid.saturating_sub(1)]
-                        .into_iter()
-                        .any(|at| at >= l && at < r && !self.spans(at).is_empty())
-                    {
-                        if let Some(from) = span
-                            && l > from
-                        {
-                            let prior = self.spans(l - 1);
-                            let here = self.spans(l);
-                            if !prior.is_empty() && !here.is_empty() && !prior.iter().any(|a| here.iter().any(|b| a.0 <= b.1 && b.0 <= a.1)) {
-                                out.push((self, from, l));
-                                span = None;
-                            }
-                        }
-                        span.get_or_insert(l);
-                    } else if let Some(start) = span.take() {
-                        out.push((self, start, l));
+                // Give each probe only the samples between its own cuts.
+                // Bins shared by touching intervals are joined at synthesis.
+                let vertices = corners(points);
+                let mut cuts: Vec<_> = vertices.iter().map(|p| p.0).collect();
+                for sample in crossing_samples(&vertices) {
+                    if self.spans(sample).is_empty() {
+                        cuts.extend([sample, sample.saturating_add(1)]);
                     }
                 }
-                if let (Some(start), Some(end)) = (span, cuts.last()) {
-                    out.push((self, start, *end));
+                cuts.sort_unstable();
+                cuts.dedup();
+                for pair in cuts.windows(2) {
+                    let (l, r) = (pair[0], pair[1]);
+                    if r - l > 1 || !self.spans(l).is_empty() {
+                        out.push((self, l, r));
+                    }
                 }
             }
             Self::Brush { points, .. } => {
@@ -143,7 +130,10 @@ impl Shape {
         let mut bands = if matches!(self, Shape::Lasso(_)) { self.spans(at) } else { self.window_spans(at) };
         if let Shape::Lasso(points) = self {
             // A second lobe can begin and end between adjacent FFT centers.
-            let mut cuts: Vec<_> = points.iter().map(|p| p.0).filter(|x| *x > first && *x <= stop).collect();
+            let mut cuts = Vec::new();
+            if bands.is_empty() {
+                cuts.extend(corners(points).into_iter().map(|p| p.0).filter(|x| *x > first && *x <= stop));
+            }
             cuts.extend([first, stop.saturating_add(1)]);
             cuts.sort_unstable();
             cuts.dedup();
@@ -161,6 +151,8 @@ impl Shape {
                 }
             }
         }
+        bands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        bands.dedup();
         bands
     }
     fn window_spans(&self, at: usize) -> Vec<(f32, f32)> {
@@ -182,10 +174,16 @@ impl Shape {
 
     /// Disjoint vertical spans at a sample, shared by preview and processing.
     pub fn spans(&self, x: usize) -> Vec<(f32, f32)> {
+        self.column_spans(x, x)
+    }
+
+    /// Sweep a brush over the inclusive display column. Other shapes are
+    /// sampled at its left edge. A single-sample column is an exact slice.
+    pub fn column_spans(&self, x: usize, right: usize) -> Vec<(f32, f32)> {
         let mut spans = Vec::new();
         match self {
             Self::Union(areas) => {
-                let mut bands: Vec<_> = areas.iter().flat_map(|area| area.spans(x)).collect();
+                let mut bands: Vec<_> = areas.iter().flat_map(|area| area.column_spans(x, right)).collect();
                 bands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 let mut merged: Vec<(f32, f32)> = Vec::new();
                 for (lo, hi) in bands {
@@ -218,7 +216,7 @@ impl Shape {
                 // Sweep a rectangular tip along each segment, including a single dab.
                 for (&a, &b) in points.iter().zip(points.iter().skip(1).chain(points.last())) {
                     let lo = x.saturating_sub(*samples).max(a.0.min(b.0));
-                    let hi = x.saturating_add(*samples).min(a.0.max(b.0));
+                    let hi = right.saturating_add(*samples).min(a.0.max(b.0));
                     if lo > hi {
                         continue;
                     }
@@ -237,6 +235,65 @@ impl Shape {
         }
         spans
     }
+}
+
+// Do not split a straight line at every mouse sample. Preserve corners
+// and reversals in the same square-root coordinates used by the editor.
+fn corners(points: &[(usize, f32)]) -> Vec<(usize, f32)> {
+    let n = points.len();
+    let mut out = Vec::new();
+    for (i, &b) in points.iter().enumerate() {
+        let a = points[(i + n - 1) % n];
+        let c = points[(i + 1) % n];
+        if (a.0 < b.0 && b.0 < c.0 || c.0 < b.0 && b.0 < a.0)
+            && (b.0 as f64 - a.0 as f64) * f64::from(c.1.sqrt() - b.1.sqrt()) == (c.0 as f64 - b.0 as f64) * f64::from(b.1.sqrt() - a.1.sqrt())
+        {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+// A self-intersection can pinch the entire slice to zero between
+// vertices. Locate candidates geometrically, then check the actual
+// even-odd polygon before splitting the write envelope.
+fn crossing_samples(vertices: &[(usize, f32)]) -> Vec<usize> {
+    let edges: Vec<_> = vertices
+        .iter()
+        .zip(vertices.iter().cycle().skip(1))
+        .filter_map(|(&a, &b)| {
+            if a.0 == b.0 {
+                return None;
+            }
+            let (a, b) = if a.0 < b.0 { (a, b) } else { (b, a) };
+            let slope = f64::from(b.1.sqrt() - a.1.sqrt()) / (b.0 - a.0) as f64;
+            Some((a, b, slope))
+        })
+        .collect();
+    let mut cuts = Vec::new();
+    for (i, &(a, b, m)) in edges.iter().enumerate() {
+        for &(c, d, k) in &edges[..i] {
+            let from = a.0.max(c.0);
+            let until = b.0.min(d.0);
+            if from >= until || m == k {
+                continue;
+            }
+            let left = f64::from(a.1.sqrt()) + m * (from - a.0) as f64;
+            let right = f64::from(c.1.sqrt()) + k * (from - c.0) as f64;
+            let offset = (right - left) / (m - k);
+            if !(0.0..(until - from) as f64).contains(&offset) {
+                continue;
+            }
+            let x = from.saturating_add(offset.round() as usize);
+            if x < until && edge(a, b, x) == edge(c, d, x) {
+                cuts.push(x);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
 }
 
 fn edge(a: (usize, f32), b: (usize, f32), x: usize) -> f32 {
@@ -446,7 +503,9 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
                 if let Some(last) = joined.last_mut()
                     && last.2 == b
                     && last.3 == half_open
-                    && (l < last.1 || (!half_open && l == last.1))
+                    // A shared half-open edge is continuous. Overlapping
+                    // lassos still need the maximum of their own tapers.
+                    && (l == last.1 || (!half_open && l < last.1))
                 {
                     last.1 = last.1.max(h);
                 } else {
@@ -465,7 +524,7 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
                         continue;
                     }
                     let width = ramp.min((hi - lo) / 2).max(1);
-                    let edge = (at - lo).min(hi - at).saturating_add(1).min(width);
+                    let edge = (at - lo + 1).min(hi.saturating_sub(at).saturating_add(usize::from(!half_open))).min(width);
                     envelope = envelope.max(f32::from_bits(bits) * (edge as f32 / width as f32).min(outer));
                 }
 
@@ -488,6 +547,41 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_lasso_tab_only_changes_its_own_time_interval() {
+        let mut audio = vec![0.2; 8192];
+        let shape =
+            Shape::Lasso(vec![(2048, 6000.), (6144, 6000.), (6144, 3000.), (3640, 3000.), (3640, 0.), (3240, 0.), (3240, 3000.), (2048, 3000.)]);
+        process(&mut audio, 2048..6144, 48000, &shape, Change::Gain(0.)).unwrap();
+        assert!((audio[3072] - 0.2).abs() < 0.001);
+        assert!(audio[3440].abs() < 0.001);
+        assert!((audio[4096] - 0.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn pinched_lasso_leaves_the_empty_sample_untouched() {
+        let shape = Shape::Lasso(vec![(3000, 0.), (5000, 1875.), (5000, 0.), (3000, 1875.)]);
+        let mut audio: Vec<_> = (0..8192).map(|i| (std::f32::consts::TAU * ((i * 20) % SIZE) as f32 / SIZE as f32).cos()).collect();
+        let original = audio[4000];
+        process(&mut audio, 2048..6144, 48000, &shape, Change::Gain(0.)).unwrap();
+        assert_eq!(original, audio[4000]);
+    }
+
+    #[test]
+    fn a_common_edge_joins_but_overlap_preserves_both_tapers() {
+        let area = |a, b| Shape::Lasso(vec![(a, 0.), (b, 0.), (b, 120.), (a, 120.)]);
+        let render = |shape| {
+            let mut x = vec![0.2; 8192];
+            process(&mut x, 2048..6144, 48000, &shape, Change::Gain(0.)).unwrap();
+            x
+        };
+        let joined = render(Shape::Union(vec![area(3000, 4096), area(4096, 5200)]));
+        assert!(joined[4096].abs() < 0.001);
+        let short = render(area(3000, 3024));
+        let overlap = render(Shape::Union(vec![area(3000, 3024), area(3023, 3400)]));
+        assert!((short[3012] - overlap[3012]).abs() < 0.001);
+    }
+
     #[test]
     fn crossing_lasso_is_not_lost_between_midpoint_probes() {
         let shape =

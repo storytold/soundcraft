@@ -57,7 +57,32 @@ impl SoundApp {
         self.edit_layout.last_follow_to = None;
     }
 
+    /// Move the transport to `at`; a playing one goes on from there.
+    fn locate_transport(&mut self, at: Samples) {
+        if self.is_playing() {
+            if let Some(p) = &self.player {
+                // One round for both places, so the loop start keeps the destination's cue.
+                match self.play_loop.filter(|looped| looped.start != at) {
+                    Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                    None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                }
+                p.locate(at);
+            }
+            if let Some(sim) = &mut self.sim {
+                sim.0 = at;
+            }
+            self.last_write_at = i64::MIN;
+        }
+        self.engine.transport.position = at;
+    }
+
     pub(crate) fn monitor_wave(&mut self, session: soundcraft_model::Session, range: Range) -> Result<(), String> {
+        if self.player.is_none() {
+            return Err(crate::localization::text("Connect audio output before starting a preview").to_owned());
+        }
+        self.monitor_wave_or_simulate(session, range)
+    }
+    fn monitor_wave_or_simulate(&mut self, session: soundcraft_model::Session, range: Range) -> Result<(), String> {
         if self.engine.transport.recording {
             return Err(crate::localization::text("Stop recording first").to_owned());
         }
@@ -573,22 +598,14 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::Record => self.toggle_recording_request(),
-                TransportRequest::Locate(at) => {
-                    if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            // One round for both places, so the loop start keeps the destination's cue.
-                            match self.play_loop.filter(|looped| looped.start != at) {
-                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
-                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
-                            }
-                            p.locate(at);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            sim.0 = at;
-                        }
-                        self.last_write_at = i64::MIN;
+                TransportRequest::Locate(at) => self.locate_transport(at),
+                TransportRequest::ReturnToZero => {
+                    self.locate_transport(0);
+                    // Decided here, after the earlier requests of this pass: only a stopped Return to Zero
+                    // brings the session start into view; playback keeps its view and follow.
+                    if !self.is_playing() && self.engine.session().edit.zoom.scroll > 0 {
+                        let _ = self.engine.execute("view.scroll", &json!({"to": 0}));
                     }
-                    self.engine.transport.position = at;
                 }
                 TransportRequest::PlaySelection => {
                     // A range plays once and stops at its end; an insertion point plays on from
@@ -668,20 +685,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waveform_requires_an_audio_player() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert!(app.monitor_wave(soundcraft_model::Session::default(), Range::new(0, 1000)).is_err());
+        assert!(app.wave_origin.is_none());
+        assert!(!app.is_playing());
+    }
+    #[test]
+    fn waveform_step_uses_the_parked_position() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let start = 480000;
+        app.engine.transport.position = start;
+        app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(0, 1000)).unwrap();
+        let result = app.run("transport.fast_forward", json!({"seconds":1.0})).unwrap();
+        let target = start + app.engine.session().sample_rate.samples(1.);
+        assert_eq!(result["at"], target);
+        assert!(app.wave_origin.is_none());
+    }
+    #[test]
     fn waveform_preview_restores_transport() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.engine.transport.position = 500;
         app.engine.transport.playing = true;
         app.last_write_at = 123;
         app.touched.insert(soundcraft_model::TrackId(77));
-        app.monitor_wave(soundcraft_model::Session::default(), Range::new(0, 1)).unwrap();
+        app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(0, 1)).unwrap();
         assert!(app.play_loop.is_none());
         assert_eq!(app.last_write_at, i64::MIN);
         assert!(app.touched.is_empty());
         app.handle_transport(0.1);
         assert!(app.wave_origin.is_none());
         assert_eq!(app.engine.transport.position, 500);
-        app.monitor_wave(soundcraft_model::Session::default(), Range::new(3000, 5000)).unwrap();
+        app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(3000, 5000)).unwrap();
         app.engine.transport_requests.push(TransportRequest::PlayFrom(9100));
         app.handle_transport(0.);
         assert!(app.wave_origin.is_none());
