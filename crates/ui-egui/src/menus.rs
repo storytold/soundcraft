@@ -682,8 +682,12 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
-    // Search lists this setting: picking it opens Preferences where it is set.
+    // Search lists this setting: picking it opens Preferences where it is set, when the
+    // Preferences menu itself is enabled (not while playing or recording).
     if id == "ui.src_quality" {
+        if !preferences_menu_enabled(app) {
+            return;
+        }
         app.ui.preferences_page = crate::preferences::PreferencesPage::Processing;
         let _ = app.run("setup.preferences", json!({"value": true}));
         return;
@@ -1205,6 +1209,20 @@ mod tests {
         assert!(app.ui.show_preferences);
         assert_eq!(app.ui.preferences_page, crate::preferences::PreferencesPage::Processing);
         assert_eq!(app.ui.src_quality, before);
+    }
+
+    /// Search can't open Preferences for Sample Rate Conversion Quality while the Preferences menu
+    /// is disabled by playback or recording.
+    #[test]
+    fn search_src_quality_follows_the_preferences_transport_guard() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.engine.transport.playing = true;
+        invoke_menu(&mut app, "ui.src_quality", "");
+        assert!(!app.ui.show_preferences);
+        app.engine.transport.playing = false;
+        app.engine.transport.recording = true;
+        invoke_menu(&mut app, "ui.src_quality", "");
+        assert!(!app.ui.show_preferences);
     }
 
     /// Generic UI-state updates clamp and immediately synchronize the engine history limit.
