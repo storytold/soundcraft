@@ -2537,6 +2537,36 @@ fn count_off_midi_is_not_recorded_at_the_start_with_an_output_latency() {
     assert!(got[2].1 > 48_000, "a key heard after the start is in place: {got:?}");
 }
 
+/// A loop shorter than the output latency goes round before the player has heard the transport
+/// start: a key heard during the count-off but read after the render went round still goes just
+/// before the start, out of the take.
+#[test]
+fn count_off_midi_read_after_a_short_loop_went_round_stays_before_the_start() {
+    let (mut st, tx, feed, s, _) = keyboard_session();
+    // 960 session frames of output latency at 48 kHz.
+    st.shared.output_latency.observe(Some(std::time::Duration::from_millis(20)));
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.begin_pass();
+    let looped = Range::new(48_000, 48_300);
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: Some(looped), countoff: Some(CountOff::at(&s, 48_000, 1)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    // The 94th callback ends the count-off 768 frames in; the 95th goes round the loop.
+    (0..94).for_each(|_| st.fill(&mut out, 2));
+    feed.set_clock(100_000);
+    st.fill(&mut out, 2);
+    // 700 frames before the next callback, by when the render has gone 1 500 frames past the
+    // start and round the loop: with the output latency, the player still heard the count-off.
+    feed.set_clock(100_000 + 21_333 - 14_583);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(100_000 + 21_333);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let key: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
+    assert_eq!(key, [47_999], "just before the start, out of the take: {rec:?}");
+}
+
 /// A callback that runs late finds its events older than they are. A key heard just after the
 /// start of a counted pass is in the take; its release, read by a late callback, may then seem
 /// heard before the start. It still goes after its key, not before the start.

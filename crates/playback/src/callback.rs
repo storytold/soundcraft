@@ -145,11 +145,15 @@ pub(crate) struct AudioState {
     /// count-off's clicks and the monitored inputs sound, and nothing is recorded.
     countoff: Option<(CountOff, Samples)>,
     /// Where the transport starts after a count-off (`Samples::MIN`: no count-off, or a locate
-    /// since it ended, or the loop has gone round since). MIDI played before it, during the
-    /// count-off, is written down just before it, outside the take: the UI keeps a note that is
-    /// still held when the transport starts, from that point on, and drops the rest, the same way
-    /// it treats notes from before a punch-in.
+    /// since it ended). MIDI played before it, during the count-off, is written down just before
+    /// it, outside the take: the UI keeps a note that is still held when the transport starts,
+    /// from that point on, and drops the rest, the same way it treats notes from before a
+    /// punch-in.
     record_floor: Samples,
+    /// Frames the transport has rendered since it started after the count-off: what the player
+    /// heard longer ago than that was the count-off. Counted rather than read from the playhead,
+    /// which a loop takes back round, maybe before the player has heard the transport start.
+    rolled: Samples,
     /// Rendered frames waiting to be consumed (planar, main channels) and the fractional read index.
     pending: Vec<Vec<f32>>,
     /// Stereo fold-down gains per main channel (used when the device has fewer channels).
@@ -268,6 +272,7 @@ impl AudioState {
             looped: None,
             countoff: None,
             record_floor: Samples::MIN,
+            rolled: 0,
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
             read: 0.0,
@@ -375,6 +380,7 @@ impl AudioState {
                 Cmd::Play { from, end, looped, countoff } => {
                     self.countoff = countoff.filter(|c| c.length() > 0).map(|c| (c, 0));
                     self.record_floor = if self.countoff.is_some() { from } else { Samples::MIN };
+                    self.rolled = 0;
                     self.publish_countoff();
                     self.pos = from;
                     self.shared.position.store(from, Ordering::Relaxed);
@@ -409,6 +415,7 @@ impl AudioState {
                     // During a count-off the transport is to start at the new place; after it, the
                     // count-off's start no longer bounds what is played.
                     self.record_floor = if self.countoff.is_some() { at } else { Samples::MIN };
+                    self.rolled = 0;
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
@@ -586,6 +593,7 @@ impl AudioState {
             until: pass.until,
             stopped: pass.stopped,
             record_floor: pass.record_floor,
+            rolled: pass.rolled,
             counting: pass.counting,
         };
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
@@ -735,9 +743,6 @@ impl AudioState {
             self.pos = l.start;
             // From the next round on, the loop start is the first position heard.
             self.heard_from = l.start;
-            // What is heard before the loop start from now on is the end of the round before,
-            // not the count-off.
-            self.record_floor = Samples::MIN;
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
             }
@@ -770,6 +775,7 @@ impl AudioState {
         self.render_block(n, None);
         if self.playing {
             self.pos += n as i64;
+            self.rolled = self.rolled.saturating_add(n as i64);
             self.shared.position.store(self.pos, Ordering::Relaxed);
         }
     }
@@ -845,6 +851,7 @@ impl AudioState {
             playing: self.playing,
             counting: self.countoff.is_some(),
             record_floor: self.record_floor,
+            rolled: self.rolled,
             begun,
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
@@ -1019,6 +1026,9 @@ struct Pass {
     /// Where the transport starts after the count-off (`AudioState::record_floor`) at the start
     /// of the callback: a counted Play read in it belongs to the next pass.
     record_floor: Samples,
+    /// Frames rendered since the transport started after the count-off
+    /// (`AudioState::rolled`), at the start of the callback.
+    rolled: Samples,
     /// The playhead at the start of the callback.
     pos: Samples,
     looped: Option<Range>,
@@ -1070,6 +1080,9 @@ struct TakeWriter<'a> {
     /// Where the transport starts after a count-off (`Samples::MIN`: none): what was played
     /// before it, during the count-off, is written down just before it.
     record_floor: Samples,
+    /// Frames rendered since the transport started after the count-off, at the start of this
+    /// callback.
+    rolled: Samples,
     /// The count-off is still running.
     counting: bool,
 }
@@ -1105,17 +1118,26 @@ impl TakeWriter<'_> {
     /// [`Self::at`] for an entry played during a count-off, or heard before the transport
     /// started after one: such an entry goes just before where the transport starts, outside
     /// the pass and in arrival order, so the take keeps only a note still held at the start.
-    /// Before the loop has gone round once, nothing is heard before the start except the
-    /// count-off (the render clears `record_floor` when it goes round).
+    /// Whether it was heard before the start is told by the frames rendered since (`rolled`),
+    /// not by the playhead: once the loop has gone round, what is heard before the loop start is
+    /// the end of the round before, unless the loop went round before the player heard the
+    /// transport start at all.
     ///
     /// Only while nothing is written at or after the start yet: a callback that runs late finds
     /// its events older than they are, and a release heard after its key would otherwise go
     /// before it. Once the take has an entry from the start on, [`Self::at`] keeps the order.
     fn placed(&mut self, age: i64) -> Samples {
-        if self.counting || (self.reach < self.record_floor && self.heard_at(age) < self.record_floor) {
+        if self.counting || (self.reach < self.record_floor && self.heard_before_roll(age)) {
             return self.record_floor.saturating_sub(1);
         }
         self.at(age)
+    }
+
+    /// Whether the player, `age` session frames ago, still heard the count-off: longer ago than
+    /// the transport has rolled, less the output latency, short of the playhead itself (as
+    /// [`Self::heard_at`] counts it).
+    fn heard_before_roll(&self, age: i64) -> bool {
+        self.rolled.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.rolled.saturating_sub(1)) < 0
     }
 
     /// The position the player was hearing `age` session frames ago, before any clamping: the
