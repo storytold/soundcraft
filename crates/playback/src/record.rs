@@ -98,6 +98,9 @@ fn finite(x: f32) -> f32 {
     if x.is_finite() { x } else { 0.0 }
 }
 
+/// How often the input is armed again when the audio engine's playhead keeps moving as it is.
+const ARM_TRIES: usize = 8;
+
 struct Shared {
     armed: AtomicBool,
     ring: CaptureRing,
@@ -109,21 +112,56 @@ struct Shared {
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
     failed: Mutex<Option<String>>,
+    /// Counts up as the input callback starts and as it ends: odd while it runs.
+    inside: AtomicU64,
 }
 
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed }
+        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed, inside: AtomicU64::new(0) }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
     /// nothing more.
     fn guarded(&self, work: impl FnOnce()) {
         self.beats.fetch_add(1, Ordering::Relaxed);
+        self.inside.fetch_add(1, Ordering::AcqRel);
         if self.fault.load(Ordering::Relaxed) != BROKEN && std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
             self.fault.store(BROKEN, Ordering::Relaxed);
         }
+        self.inside.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Wait (a little while at most) for an input callback that is running to end.
+    fn await_callback(&self) {
+        let start = Instant::now();
+        while self.inside.load(Ordering::Acquire) % 2 == 1 && start.elapsed() < Duration::from_millis(20) {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Arm the input while the audio engine's playhead (`playhead`) stands still, and return
+    /// where it stood: the take's first sample is from there. When a callback of the audio
+    /// engine moved it meanwhile, the arming may have come before that callback or after it, and
+    /// the take would be placed a buffer late or early: disarm, let go of what the input took in
+    /// meanwhile, and arm again.
+    fn arm_still(&self, playhead: &dyn Fn() -> i64) -> i64 {
+        for _ in 0..ARM_TRIES {
+            let before = playhead();
+            self.ring.tail.store(self.ring.head.load(Ordering::Acquire), Ordering::Release);
+            self.armed.store(true, Ordering::Release);
+            let at = playhead();
+            if at == before {
+                return at;
+            }
+            self.armed.store(false, Ordering::Release);
+            self.await_callback();
+            log::info!("recording: the playhead moved from {before} to {at} as the input was armed; armed again");
+        }
+        self.ring.tail.store(self.ring.head.load(Ordering::Acquire), Ordering::Release);
+        self.armed.store(true, Ordering::Release);
+        playhead()
     }
 
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
@@ -283,8 +321,9 @@ impl Recorder {
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
-    /// input channels into a new file, and into further files as `files` says.
-    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
+    /// input channels into a new file, and into further files as `files` says. Returns where the
+    /// audio engine's playhead (`playhead`) stood as the input was armed: the takes start there.
+    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles, playhead: &dyn Fn() -> i64) -> Result<i64, String> {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
@@ -293,10 +332,8 @@ impl Recorder {
             .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
             .collect::<Result<Vec<_>, _>>()?;
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
-        let ring = &self.shared.ring;
-        ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.shared.armed.store(true, Ordering::Release);
+        let at = self.shared.arm_still(playhead);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
             Ok(w) => self.writer = Some((w, live)),
@@ -305,7 +342,7 @@ impl Recorder {
                 return Err(e.to_string());
             }
         }
-        Ok(())
+        Ok(at)
     }
 
     /// What the take recording onto `track` holds so far.
@@ -626,6 +663,35 @@ mod tests {
         let gone = Arc::new(Shared::new(CaptureRing::new(64)));
         gone.fault.store(GONE, Ordering::Relaxed);
         assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
+    }
+
+    /// A callback of the audio engine that moves the playhead while the input is armed leaves it
+    /// unknown whether the take starts before that callback or after it: the input is armed
+    /// again, without what it took in meanwhile, and the take starts at the playhead it was armed
+    /// at.
+    #[test]
+    fn the_input_is_armed_again_when_the_playhead_moves_as_it_is_armed() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        let reads = std::cell::Cell::new(0);
+        let sh = Arc::clone(&shared);
+        let playhead = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 {
+                // A callback of the audio engine, and an input callback beside it, as the input is armed.
+                sh.guarded(|| sh.capture(&[0.5; 256], &mut 0));
+            }
+            if reads.get() == 1 { 102_048 } else { 102_304 }
+        };
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &playhead), Ok(102_304), "the playhead it was armed at");
+        assert_eq!(reads.get(), 4, "armed twice");
+        assert!(shared.armed.load(Ordering::Acquire));
+        assert_eq!(shared.ring.tail.load(Ordering::Acquire), shared.ring.head.load(Ordering::Acquire), "nothing from the first arming");
+        // A playhead that stands still is armed at once.
+        r.finish();
+        reads.set(10);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 5_000), Ok(5_000));
+        r.finish();
     }
 
     #[test]
