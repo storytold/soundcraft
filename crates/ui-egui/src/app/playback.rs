@@ -31,6 +31,9 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        // Play Edit or Half-Speed Playback while recording start the pass again from elsewhere,
+        // like a jump. A new record pass starts afresh (`plan_recording`).
+        self.pass_moved |= self.engine.transport.recording;
         // The new pass's playback would be taken for the stopped punch's.
         self.settle_take_tail();
         if let Some(p) = &self.player {
@@ -203,6 +206,7 @@ impl SoundApp {
         let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
         let placement_offset = Samples::default().saturating_sub(self.ui.record_offset);
         self.pass_moved = false;
+        self.pass_ended = false;
         self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, placement_offset, rate, takes });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -211,7 +215,8 @@ impl SoundApp {
 
     /// While a pass records, its plan follows the record offset, which places the take at the
     /// punch-out, and is autosaved again: a take recovered after a crash is placed by the same
-    /// offset as on finishing. A take in its punch tail keeps the offset of its punch-out.
+    /// offset as on finishing. It follows once more at the punch-out, for an offset changed on
+    /// that frame; a take in its punch tail keeps the offset of its punch-out.
     pub(crate) fn follow_record_offset(&mut self) {
         let offset = Samples::default().saturating_sub(self.ui.record_offset);
         let recording = self.engine.transport.recording;
@@ -337,6 +342,7 @@ impl SoundApp {
     /// Ends recording: the input keeps taking in through a punch's tail (`poll_take_tail`), then
     /// `complete_take` clears the punch state and places the recorded takes.
     fn finish_recording(&mut self) {
+        self.follow_record_offset();
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -378,7 +384,8 @@ impl SoundApp {
     /// heard then: the take is placed by when its input was heard, and the output had rendered
     /// further by its latency and the delay compensation, which the input takes in only after
     /// the press. After a jump in the pass the position says nothing about the take, and the
-    /// range stays.
+    /// range stays; so it does when the pass played to its end and stopped by itself, as all it
+    /// rendered is heard.
     fn end_punch_at_punch_out(&mut self) {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
         let rate = self.engine.session().sample_rate.as_f64();
@@ -389,7 +396,7 @@ impl SoundApp {
             let latency = p.output_latency().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as Samples);
             latency.saturating_add(p.take_start_compensation(self.record_start, rate))
         });
-        let Some(cut) = self.punch.filter(|_| !self.pass_moved).and_then(|p| punch_cut(p, rendered, behind)) else { return };
+        let Some(cut) = self.punch.filter(|_| !self.pass_moved && !self.pass_ended).and_then(|p| punch_cut(p, rendered, behind)) else { return };
         log::info!("punch range ended at {}: rendered to {rendered}, heard {behind} behind", cut.end);
         self.punch = Some(cut);
         if let Some(plan) = self.take_plan.as_mut() {
@@ -757,6 +764,7 @@ impl SoundApp {
             }
             feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             if ended {
+                self.pass_ended |= self.engine.transport.recording;
                 self.stop_play();
             }
         } else if let Some((pos, end, looped)) = &mut self.sim {
@@ -770,6 +778,7 @@ impl SoundApp {
             let stop = end.is_some_and(|e| *pos >= e);
             self.engine.transport.position = *pos;
             if stop {
+                self.pass_ended |= self.engine.transport.recording;
                 self.stop_play();
             }
         }
@@ -1062,6 +1071,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A record offset changed on the frame of the Stop, after the plan followed it, still
+    /// reaches the plan autosaved through the punch tail: recovery places the take by the offset
+    /// its finishing does.
+    #[test]
+    fn the_take_plan_takes_the_record_offset_of_the_punch_out() {
+        let mut app = app_punching(0);
+        app.ui.record_offset = -480;
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        assert_eq!(app.take_tail.as_ref().map(|t| t.record_offset), Some(-480));
+        assert_eq!(app.take_plan.as_ref().map(|p| p.placement_offset), Some(480), "as the tail places it");
+        app.end_take_tail();
+    }
+
     #[test]
     fn the_fallback_take_folder_is_made_once_under_the_temporary_folder() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -1182,6 +1205,38 @@ mod tests {
         app.engine.transport_requests.push(TransportRequest::Locate(50_000));
         app.engine.transport_requests.push(TransportRequest::Record);
         app.handle_transport(1.0 / 60.0);
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(clips.len(), 1, "the take is placed");
+        assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_480), "trimmed to the punch range only");
+    }
+
+    /// Play Edit and Half-Speed Playback start the pass again from the selection: as after a
+    /// jump, the punch-out then keeps the punch range.
+    #[test]
+    fn a_punch_out_after_a_restart_keeps_the_punch_range() {
+        for request in [TransportRequest::PlaySelection, TransportRequest::HalfSpeed] {
+            let (mut app, track, take) = app_punched_to_60_000("punch-out-after-restart");
+            app.engine.session_mut().edit.selection = Range::point(50_000);
+            app.engine.transport_requests.push(request.clone());
+            app.engine.transport_requests.push(TransportRequest::Record);
+            app.handle_transport(1.0 / 60.0);
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            let _ = std::fs::remove_file(&take);
+            assert_eq!(clips.len(), 1, "{request:?}: the take is placed");
+            assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_480), "{request:?}: trimmed to the punch range only");
+        }
+    }
+
+    /// A pass that plays to its end stops by itself: no punch-out was heard, and the take keeps
+    /// the whole punch range, though the output stopped rendering before its end was heard.
+    #[test]
+    fn a_pass_that_ends_by_itself_keeps_the_punch_range() {
+        let (mut app, track, take) = app_punched_to_60_000("pass-ends-by-itself");
+        // The output stops rendering before the punch end: as heard, it ends a latency later.
+        app.sim = Some((50_000, Some(50_000), None));
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.is_playing(), "the pass ended");
         let clips = app.engine.session().track(track).unwrap().clips().to_vec();
         let _ = std::fs::remove_file(&take);
         assert_eq!(clips.len(), 1, "the take is placed");
