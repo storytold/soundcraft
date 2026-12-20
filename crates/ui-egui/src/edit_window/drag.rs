@@ -85,6 +85,12 @@ fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: 
     drag.delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
 }
 
+// An empty clear range erases the entire lane. The final possible point
+// can change value but has no representable one-sample range to clear.
+fn breakpoint_position(s: &Session, from: Samples, at: Samples, after: Samples, before: Samples) -> Samples {
+    if from >= soundcraft_time::MAX_POSITION { from } else { snap(s, at).clamp(after, before.max(after)) }
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -177,10 +183,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 let lane = lane_rect(&s, t, rect(*row), tl);
                 let after = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |pt| pt.at.saturating_add(1));
                 let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
-                // `automation.clear` can't name a point at the last possible position on its own: the
-                // range would be empty, and an empty range clears the whole lane. Such a point keeps
-                // its place, and only its value follows the drag.
-                let to = if from.saturating_add(1) > soundcraft_time::MAX_POSITION { *from } else { snap(&s, at).clamp(after, before.max(after)) };
+                let to = breakpoint_position(&s, *from, at, after, before);
                 let value = auto_value(lane, lane_range(t, param), p.y);
                 if to != *from || points.get(i).is_some_and(|pt| (pt.value - value).abs() > 1e-6) {
                     let (key, pid) = (format!("breakpoint:{}", track.0), automation_id(param));
