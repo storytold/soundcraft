@@ -38,7 +38,7 @@ impl SoundApp {
         // A moved or copied plugin's new instance is made from its stored state. (Matched by the
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
-        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move"));
+        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer"));
         if moves_plugins {
             // A moved plugin takes its stored parameters and state with it: store the edits made in
             // its editor that the next poll would have stored, then its state. A plugin whose
@@ -69,6 +69,9 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
+        // Undo and Redo of the same move do.
+        let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
         // The piano roll selects notes by index: an undo, a redo or a step edit (from the grid or an agent) can move them.
         let before_history =
             (matches!(id, "edit.undo" | "edit.redo" | "midi.step_set") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
@@ -78,6 +81,9 @@ impl SoundApp {
                 self.dialogs.session_changed(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
+                }
+                if let Some(before) = transfer_before {
+                    self.queue_restored_send_pre_fader(&before);
                 }
                 if let Some((result, before)) = send_history
                     && v[result] == true
