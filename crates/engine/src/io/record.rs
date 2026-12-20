@@ -704,6 +704,15 @@ mod record_tests {
         write_take(&empty, 0);
         let done = finish_recording(&mut e, &plan(1_000, &empty), vec![(vox, empty.clone())]);
         assert!(done.clips.is_empty() && !done.before_start, "a take that held nothing is not blamed on the offset");
+
+        // The take's input offset counts with the placement offset: -400 with 600 moves it all.
+        let by_input = dir.join("Vox_04.wav");
+        write_take(&by_input, 1_000);
+        let mut moved = plan(600, &by_input);
+        moved.takes[0].input_offset = -400;
+        let done = finish_recording(&mut e, &moved, vec![(vox, by_input.clone())]);
+        assert!(done.clips.is_empty() && done.before_start, "the input offset moved the whole take before the record start");
+        assert!(!by_input.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
