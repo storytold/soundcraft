@@ -1,6 +1,9 @@
 use super::*;
 use egui::accesskit::Role;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 
 /// A trim cannot snap to the clip's own old boundary in Clips/Markers mode.
 #[test]
@@ -34,6 +37,61 @@ fn track_header_selectors_have_accessible_names() {
     h.run();
     assert!(h.query_by_role_and_label(Role::ComboBox, "Track view").is_some());
     assert!(h.query_by_role_and_label(Role::ComboBox, "Automation mode").is_some());
+}
+
+/// The last Edit status message can be read again without becoming a second live announcement or Tab stop.
+#[test]
+fn edit_status_message_is_a_stable_non_live_label() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let first = "Cannot record: no MIDI input device is connected";
+    h.state_mut().ui.status = first.into();
+    h.state_mut().ui.announcement = first.into();
+    h.state_mut().ui.announcements = 1;
+    h.run_steps(2);
+
+    let first_label = h.get_by_role_and_label(Role::Label, first);
+    let first_node = first_label.accesskit_node();
+    let id = first_node.id();
+    assert_eq!(first_node.value().as_deref(), Some(first), "a Label exposes its text as its AccessKit value");
+    assert_eq!(first_node.data().live(), None, "the readable label is not another live region");
+    assert!(!first_node.data().supports_action(egui::accesskit::Action::Focus), "the label does not add a Tab stop");
+    assert_eq!(
+        h.query_all_by_label(first)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                node.role() == Role::Status && node.data().live() == Some(egui::accesskit::Live::Polite)
+            })
+            .count(),
+        1,
+        "the explicit polite announcement remains a single live region"
+    );
+
+    h.run_steps(2);
+    assert_eq!(h.get_by_role_and_label(Role::Label, first).accesskit_node().id(), id, "unchanged frames keep the same node identity");
+
+    let second = "Imported 3 audio files";
+    h.state_mut().ui.status = second.into();
+    h.state_mut().ui.announcement = second.into();
+    h.state_mut().ui.announcements = 2;
+    h.run_steps(2);
+    let second_label = h.get_by_role_and_label(Role::Label, second);
+    assert_eq!(second_label.accesskit_node().id(), id, "a changed message updates the stable label");
+    assert_eq!(
+        h.query_all_by_label(second)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                node.role() == Role::Status && node.data().live() == Some(egui::accesskit::Live::Polite)
+            })
+            .count(),
+        1,
+        "the changed message still has one polite announcement"
+    );
+
+    h.state_mut().ui.status.clear();
+    h.state_mut().ui.announcement.clear();
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Label, second).is_none(), "clearing the status removes its readable label");
+    assert!(h.query_by_role_and_label(Role::Status, second).is_none(), "clearing the status removes the old announcement node");
 }
 
 /// Repeated per-track selectors and toggles must name their track and publish their current
@@ -1957,6 +2015,81 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     let points = s.track_by_name("Kick").and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
     assert_eq!(points.len(), 1, "status: {}", h.state().ui.status);
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
+}
+
+/// A lane left behind by a replaced plug-in is still drawn. A drag the engine refuses must not
+/// delete the point it started from.
+#[test]
+fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
+    engine.execute("track.view", &json!({"track": kick.0, "view": "plugin:a:input_gain"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 200.0);
+    h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "plugin:a:input_gain", "at": at, "value": 0.5})).unwrap();
+    h.state_mut().engine.execute("mix.insert", &json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    h.run_steps(2);
+    let points =
+        |h: &Harness<SoundApp>| h.state().engine.session().track(kick).and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
+    let before = points(&h);
+    assert_eq!(before.len(), 1);
+    let s = h.state().engine.session_arc();
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &param);
+    let k = (before[0].value.clamp(lo, hi) - lo) / (hi - lo);
+    let grab = pos2(x_of(&s, tl, before[0].at), lane.max.y - 4.0 - k * (lane.height() - 8.0));
+    drag(&mut h, grab, grab + vec2(60.0, 0.0));
+    assert_eq!(points(&h), before, "the point stays where it was");
+    assert!(h.state().ui.status.contains("input_gain"), "status: {}", h.state().ui.status);
+}
+
+/// A point at the last position the timeline allows can't be cleared on its own (the range
+/// would be empty, which clears the whole lane), so dragging it must not wipe the lane.
+#[test]
+fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
+    use soundcraft_time::MAX_POSITION;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let spp = engine.session().edit.zoom.samples_per_px;
+    engine.execute("view.scroll", &json!({"to": MAX_POSITION - (400.0 * spp) as i64})).unwrap();
+    let earlier = MAX_POSITION - (200.0 * spp) as i64;
+    for at in [earlier, MAX_POSITION] {
+        engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let points = |h: &Harness<SoundApp>| {
+        h.state()
+            .engine
+            .session()
+            .track(kick)
+            .and_then(|t| t.lane(&AutoParam::Volume))
+            .map(|l| l.points.iter().map(|p| p.at).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    assert_eq!(points(&h), [earlier, MAX_POSITION]);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let grab = pos2(x_of(&s, tl, MAX_POSITION), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    assert!(tl.contains(grab), "the last point is on screen");
+    drag(&mut h, grab, grab + vec2(-60.0, -10.0));
+    let after = points(&h);
+    assert!(after.contains(&earlier), "the other point stays: {after:?}");
+    assert_eq!(after.len(), 2, "the dragged point is still there: {after:?}");
+    let (at, value) = volume_points(&h, kick)[1];
+    assert_eq!(at, MAX_POSITION, "it keeps its position");
+    assert!(value > -40.0, "dragged up, its value rises: {value}");
 }
 
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
@@ -6357,4 +6490,20 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     h.run_steps(2);
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
+}
+
+#[test]
+fn crossfade_index_preserves_nested_overlaps_and_equal_starts() {
+    let long = test_clip(1, 0, 200);
+    let short = test_clip(2, 20, 10);
+    let a = test_clip(3, 60, 30);
+    let b = test_clip(4, 60, 20);
+    let c = test_clip(5, 70, 20);
+    let d = test_clip(6, 200, 40);
+    for (sorted, clips) in [(true, [&long, &short, &a, &b, &c, &d]), (false, [&a, &short, &d, &long, &b, &c])] {
+        let partner = super::clips::crossfade_partners(&clips, sorted, true);
+        assert_eq!(partner(a.start).map(|p| p.id), Some(long.id));
+        assert_eq!(partner(c.start).map(|p| p.id), Some(b.id));
+        assert!(partner(d.start).is_none());
+    }
 }

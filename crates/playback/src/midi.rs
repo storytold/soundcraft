@@ -399,6 +399,11 @@ impl MidiFeed {
         self.incoming.pop().map(|(stamp, e)| (stamp, unpack(e)))
     }
 
+    pub(crate) fn queued_input(&self) -> usize {
+        let q = &self.incoming;
+        q.write.load(Ordering::Acquire).wrapping_sub(q.read.load(Ordering::Relaxed)).min(q.events.len())
+    }
+
     pub(crate) fn clock(&self) -> i64 {
         self.now()
     }

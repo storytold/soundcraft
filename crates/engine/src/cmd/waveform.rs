@@ -141,7 +141,9 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
         let src = crate::io::add_source(&mut out, "Preview", audio, None, FileFormat::Wav);
         let track = out.add_track(TrackKind::Audio, format, None);
         let new_id = out.new_clip_id();
-        crate::edit::place_clip(&mut out, track, Clip::audio(new_id, "Preview", src, 0, start, len));
+        let mut preview = Clip::audio(new_id, "Preview", src, 0, start, len);
+        preview.gain_db = c.gain_db;
+        crate::edit::place_clip(&mut out, track, preview);
         return Ok((out, soundcraft_time::Range::new(start, start.saturating_add(len))));
     }
     let mut plain;
@@ -211,7 +213,9 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
     let start = clip.start.saturating_add(range.start as i64);
     let len = range.len() as i64;
     let new_id = out.new_clip_id();
-    crate::edit::place_clip(&mut out, track, Clip::audio(new_id, "Preview", src, 0, start, len));
+    let mut preview = Clip::audio(new_id, "Preview", src, 0, start, len);
+    preview.gain_db = clip.gain_db;
+    crate::edit::place_clip(&mut out, track, preview);
     Ok((out, soundcraft_time::Range::new(start, start.saturating_add(len))))
 }
 
@@ -280,17 +284,26 @@ fn disturbs_fade(s: &Session, id: ClipId, from: i64, end: Option<i64>, right: bo
     }
     let Some((tid, c)) = s.find_clip(id) else { return false };
     if let Some(to) = end {
-        let shorter = to - from < c.fade_in.len.saturating_add(c.fade_out.len);
+        let remaining = to - from;
         return (right
             && touches_fade(s, id, true, false)
-            && (shorter
-                || s.track(tid)
-                    .is_some_and(|t| t.clips().iter().any(|o| o.id != id && o.start <= c.start && o.end() > c.start.saturating_add(to)))))
+            && (remaining < c.fade_in.len
+                || s.track(tid).is_some_and(|t| {
+                    t.clips().iter().any(|o| {
+                        o.id != id
+                            && o.start <= c.start
+                            && o.fade_out.len > 0
+                            && o.end().saturating_sub(o.fade_out.len) < c.end()
+                            && o.end() > c.start.saturating_add(to)
+                    })
+                })))
             || (from > 0
                 && touches_fade(s, id, false, true)
-                && (shorter
+                && (remaining < c.fade_out.len
                     || s.track(tid).is_some_and(|t| {
-                        t.clips().iter().any(|o| o.id != id && o.start >= c.start && o.start < c.start.saturating_add(from) && o.end() > o.start)
+                        t.clips().iter().any(|o| {
+                            o.id != id && o.start >= c.start && o.start < c.start.saturating_add(from) && o.fade_in.len > 0 && o.end() > o.start
+                        })
                     })));
     }
     touches_fade(s, id, true, false)
@@ -666,8 +679,7 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
     }
 }
 
-// Paths and source numbers may be reused. Compare the two already-open
-// recordings in bounded blocks, without trusting a newly opened pathname.
+// Keep plausible detached references until a paste can verify their audio.
 pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::SourceAudio) -> bool {
     for audio in [a, b] {
         if let Some(stream) = soundcraft_mix::streamed(audio)
@@ -679,49 +691,109 @@ pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_m
     if a.buffer.sample_rate != b.buffer.sample_rate {
         return false;
     }
-    match (soundcraft_mix::streamed(a), soundcraft_mix::streamed(b)) {
-        (None, None) => a.buffer.channels == b.buffer.channels,
-        (x, y) => {
-            let n = soundcraft_mix::source_frames(a);
-            let channels = x.map_or_else(|| a.buffer.channels.len(), |st| st.channels());
-            if channels != y.map_or_else(|| b.buffer.channels.len(), |st| st.channels()) || n != soundcraft_mix::source_frames(b) || n == 0 {
-                return false;
-            }
-            (0..n).step_by(65536).all(|start| {
-                let len = (n - start).min(65536);
-                matches!((soundcraft_mix::source_span(a,start,len),soundcraft_mix::source_span(b,start,len)),(Ok(left),Ok(right)) if left==right)
-            })
-        }
+    // During unrelated cleanup prefer retaining a potential match to
+    // synchronously decoding an entire detached recording.
+    if soundcraft_mix::streamed(a).is_some() || soundcraft_mix::streamed(b).is_some() {
+        return dimensions(a) == dimensions(b);
     }
+    a.buffer.channels == b.buffer.channels
+}
+fn dimensions(a: &soundcraft_model::SourceAudio) -> (u32, usize, usize) {
+    (a.buffer.sample_rate, soundcraft_mix::streamed(a).map_or_else(|| a.buffer.channels.len(), |st| st.channels()), soundcraft_mix::source_frames(a))
 }
 
 // The digest comes from decoded samples on the open handle. A file can
 // change in place without its length, timestamp or identity changing.
-pub(crate) fn audio_digest(a: &soundcraft_model::SourceAudio) -> Option<blake3::Hash> {
-    let n = soundcraft_mix::source_frames(a);
-    let channels = soundcraft_mix::streamed(a).map_or_else(|| a.buffer.channels.len(), |st| st.channels());
+// A decoder and the WAV encoder can divide identical audio into different
+// blocks. Keep channel hashes independent of those block boundaries.
+pub(crate) struct SampleDigest {
+    channels: Vec<blake3::Hasher>,
+    frames: usize,
+    rate: u32,
+}
+impl SampleDigest {
+    pub(crate) fn new(rate: u32, channels: usize) -> Self {
+        Self { channels: (0..channels).map(|_| blake3::Hasher::new()).collect(), frames: 0, rate }
+    }
+    pub(crate) fn update(&mut self, block: &[Vec<f32>]) -> Option<()> {
+        let n = block.first()?.len();
+        if block.len() != self.channels.len() || block.iter().any(|c| c.len() != n) {
+            return None;
+        }
+        self.frames = self.frames.checked_add(n)?;
+        let mut bytes = Vec::with_capacity(n.checked_mul(4)?);
+        for (hash, ch) in self.channels.iter_mut().zip(block) {
+            bytes.clear();
+            bytes.extend(ch.iter().flat_map(|x| x.to_le_bytes()));
+            hash.update(&bytes);
+        }
+        Some(())
+    }
+    pub(crate) fn finish(self, n: usize) -> Option<blake3::Hash> {
+        if self.frames != n || n == 0 || self.channels.is_empty() {
+            return None;
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(&self.rate.to_le_bytes());
+        h.update(&self.channels.len().to_le_bytes());
+        h.update(&n.to_le_bytes());
+        for ch in self.channels {
+            h.update(ch.finalize().as_bytes());
+        }
+        Some(h.finalize())
+    }
+}
+
+#[test]
+fn copy_digest_is_independent_of_decoder_packet_sizes() {
+    let mut split = SampleDigest::new(48000, 2);
+    split.update(&[vec![1.0], vec![0.0]]).unwrap();
+    split.update(&[vec![0.25, 0.5], vec![0.75, 0.5]]).unwrap();
+    let mut whole = SampleDigest::new(48000, 2);
+    whole.update(&[vec![1.0, 0.25, 0.5], vec![0.0, 0.75, 0.5]]).unwrap();
+    let digest = whole.finish(3).unwrap();
+    assert_eq!(split.finish(3), Some(digest));
+    let mut changed = SampleDigest::new(48000, 2);
+    changed.update(&[vec![1.0, 0.25, 0.5], vec![0.0, 0.75, 0.6]]).unwrap();
+    assert_ne!(changed.finish(3), Some(digest));
+}
+
+fn audio_digest(a: &soundcraft_model::SourceAudio, other: Option<&soundcraft_model::SourceAudio>) -> Option<blake3::Hash> {
+    let dims = dimensions(a);
+    if other.is_some_and(|b| dimensions(b) != dims) {
+        return None;
+    }
+    let (_, channels, n) = dims;
     if n == 0 || channels == 0 {
         return None;
     }
-    let mut h = blake3::Hasher::new();
-    h.update(&a.buffer.sample_rate.to_le_bytes());
-    h.update(&channels.to_le_bytes());
-    h.update(&n.to_le_bytes());
-    for at in (0..n).step_by(65536) {
-        let len = (n - at).min(65536);
-        let block = soundcraft_mix::source_span(a, at, len).ok()?;
-        if block.len() != channels {
-            return None;
-        }
-        for ch in block {
-            if ch.len() != len {
+    let mut digest = SampleDigest::new(a.buffer.sample_rate, channels);
+    if other.is_none()
+        && let Some(st) = soundcraft_mix::streamed(a)
+    {
+        st.for_each_block(&mut |block| digest.update(block).ok_or_else(|| "Invalid recording block".to_owned())).ok()?;
+    } else {
+        for at in (0..n).step_by(65536) {
+            let len = (n - at).min(65536);
+            let block = soundcraft_mix::source_span(a, at, len).ok()?;
+            if let Some(b) = other
+                && block != soundcraft_mix::source_span(b, at, len).ok()?
+            {
                 return None;
             }
-            let bytes: Vec<_> = ch.into_iter().flat_map(f32::to_le_bytes).collect();
-            h.update(&bytes);
+            digest.update(&block)?;
         }
     }
-    Some(h.finalize())
+    digest.finish(n)
+}
+
+// Compare against samples observed during encoding. Never trust a new
+// pathname, a size or a timestamp as proof that the WAV still matches.
+pub(crate) fn check_saved_copy(a: &std::sync::Arc<soundcraft_model::SourceAudio>, digest: blake3::Hash) -> Option<crate::VerifiedStream> {
+    if let Some(st) = soundcraft_mix::streamed(a) {
+        authorize_stream(&st).ok()?;
+    }
+    (audio_digest(a, None) == Some(digest)).then(|| crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest })
 }
 pub(crate) fn verified_copy(
     original: &soundcraft_model::SourceAudio,
@@ -739,12 +811,22 @@ pub(crate) fn verified_copy(
     if let Some(st) = soundcraft_mix::streamed(a) {
         authorize_stream(&st).ok()?;
     }
-    let digest = audio_digest(original)?;
-    (audio_digest(a) == Some(digest)).then(|| crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest })
+    let digest = audio_digest(original, Some(a))?;
+    Some(crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest })
+}
+#[cfg(not(any(unix, windows)))]
+fn stream_stamp(_: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
+    None
+}
+#[cfg(any(unix, windows))]
+fn stream_stamp(audio: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
+    let st = soundcraft_mix::streamed(audio)?;
+    let meta = st.backing_file()?.metadata().ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
-    if !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
+    if media.5.is_none() && !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
         if let Some(stream) = soundcraft_mix::streamed(&media.1) {
             authorize_stream(&stream)?;
         }
@@ -762,13 +844,28 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     {
         return Err(bad("edit.paste", "Copy the recording again in this session"));
     }
-    if let Some(audio) = ids().filter_map(|key| s.pool.get(key)).find(|a| {
+    // A proof survives reopening a saved copy. Compare only authorized
+    // candidates against that proof, including a promoted primary handle.
+    if let Some(known) = &media.5 {
+        let mut tried = std::collections::BTreeSet::new();
+        let matches = |a: &std::sync::Arc<soundcraft_model::SourceAudio>| {
+            if let Some(st) = soundcraft_mix::streamed(a)
+                && authorize_stream(&st).is_err()
+            {
+                return false;
+            }
+            dimensions(a) == dimensions(&media.1) && audio_digest(a, None) == Some(known.digest)
+        };
+        let preferred = ids().filter_map(|k| s.pool.get(k)).filter(|a| std::ptr::eq(known.audio.as_ptr(), std::sync::Arc::as_ptr(a)));
+        let candidates = preferred.chain(ids().filter_map(|k| s.pool.get(k)));
+        let found = candidates.filter(|a| tried.insert(std::sync::Arc::as_ptr(a))).find(|a| matches(a));
+        if let Some(a) = found {
+            media.1 = a.clone();
+        } else if detached || ids().filter_map(|k| s.pool.get(k)).any(|a| media.knows(a)) || !matches(&media.1) {
+            return Err(bad("edit.paste", "Clipboard recording changed or unavailable. Copy again."));
+        }
+    } else if let Some(audio) = ids().filter_map(|key| s.pool.get(key)).find(|a| {
         std::sync::Arc::ptr_eq(a, &media.1)
-            || media.5.as_ref().is_some_and(|known| {
-                std::ptr::eq(known.audio.as_ptr(), std::sync::Arc::as_ptr(a))
-                    && soundcraft_mix::streamed(a).is_some_and(|st| authorize_stream(&st).is_ok())
-                    && audio_digest(a) == Some(known.digest)
-            })
             || (media.knows(a) && soundcraft_mix::streamed(a).is_none() && soundcraft_mix::streamed(&media.1).is_none())
     }) {
         media.1 = audio.clone();
@@ -792,6 +889,79 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     Ok(())
 }
 
+pub(crate) struct CheckedRecording {
+    media: crate::ClipboardAudio,
+    stamp: Option<(u64, std::time::SystemTime)>,
+}
+pub(crate) type PasteChecks = std::collections::BTreeMap<soundcraft_model::SourceId, Result<CheckedRecording>>;
+/// A local paste may need to compare two long recordings. Resolve the
+/// handles off the UI thread, then hand the result to one command only.
+#[cfg(any(windows, unix))]
+pub struct PendingPaste {
+    source: std::sync::Arc<Session>,
+    clipboard: crate::Clipboard,
+    serial: u64,
+    revision: u64,
+    command: String,
+    params: Value,
+    checked: PasteChecks,
+}
+#[cfg(any(windows, unix))]
+impl PendingPaste {
+    pub fn start(e: &Engine, command: &str, params: &Value) -> std::result::Result<Option<std::sync::mpsc::Receiver<Self>>, String> {
+        if !matches!(command, "edit.paste" | "edit.paste_merge_midi" | "edit.paste_repeat_to_fill") || crate::file_access::current().is_some() {
+            return Ok(None);
+        }
+        let cb = &e.clipboard;
+        if !cb.retained_audio.iter().any(|(id, m)| {
+            let here = e.session().pool.get(*id);
+            let reused = here.is_some_and(|a| std::sync::Arc::ptr_eq(a, &m.1));
+            (m.5.is_some() || cb.audio_detached || !reused)
+                && (soundcraft_mix::streamed(&m.1).is_some()
+                    || here.is_some_and(|a| soundcraft_mix::streamed(a).is_some())
+                    || m.2.iter().any(|(key, _)| e.session().pool.get(*key).is_some_and(|a| soundcraft_mix::streamed(a).is_some())))
+        }) {
+            return Ok(None);
+        }
+        let mut job = Self {
+            source: e.session_arc(),
+            clipboard: cb.clone(),
+            serial: e.session_serial(),
+            revision: e.revision,
+            command: command.to_owned(),
+            params: params.clone(),
+            checked: PasteChecks::new(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                for (id, m) in &job.clipboard.retained_audio {
+                    let mut copy = m.clone();
+                    let proof = resolve_audio(&job.source, *id, &mut copy, job.clipboard.audio_detached)
+                        .map(|()| CheckedRecording { stamp: stream_stamp(&copy.1), media: copy });
+                    job.checked.insert(*id, proof);
+                }
+                let _ = tx.send(job);
+            })
+            .map_err(|err| err.to_string())?;
+        Ok(Some(rx))
+    }
+    pub fn install(self, e: &mut Engine) -> Result<Value> {
+        if e.transport.recording
+            || e.revision != self.revision
+            || e.session_serial() != self.serial
+            || !std::sync::Arc::ptr_eq(&self.source, &e.session_arc())
+            || e.clipboard != self.clipboard
+            || crate::file_access::current().is_some()
+        {
+            return Err(bad("edit.paste", "Session or clipboard changed. Paste again."));
+        }
+        e.paste_checks = Some(self.checked);
+        let result = e.execute(&self.command, &self.params);
+        e.paste_checks = None;
+        result
+    }
+}
 pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Result<()> {
     // Preflight the entire selection before registering even the first source.
     let rate = e.session().sample_rate.hz();
@@ -802,7 +972,17 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
             continue;
         }
         if let Some(media) = cb.retained_audio.get_mut(&source) {
-            resolve_audio(e.session(), source, media, cb.audio_detached)?;
+            if let Some(checked) = e.paste_checks.as_mut() {
+                let proof = checked.remove(&source).ok_or_else(|| bad("edit.paste", "Missing verified source"))??;
+                // A changed stamp can invalidate the worker's result while it waits
+                // in the queue. An unchanged stamp alone never proves equality.
+                if stream_stamp(&proof.media.1) != proof.stamp {
+                    return Err(bad("edit.paste", "Recording changed while pasting. Copy again."));
+                }
+                *media = proof.media;
+            } else {
+                resolve_audio(e.session(), source, media, cb.audio_detached)?;
+            }
         } else if cb.audio_detached
             || crate::file_access::current()
                 .is_some_and(|roots| !roots.is_local() || e.session().source(source).is_none() || e.session().pool.get(source).is_some())
@@ -907,6 +1087,19 @@ mod tests {
         assert_eq!(e.revision, revision);
     }
     #[test]
+    fn tail_trim_ignores_unfaded_overlap_and_does_not_sum_fades() {
+        for length in [2, 6] {
+            let (mut e, a, b) = fixture();
+            e.session_mut().find_clip_mut(a).unwrap().length = length;
+            let target = e.session_mut().find_clip_mut(b).unwrap();
+            target.start = 101;
+            target.fade_in.len = 3;
+            target.fade_out.len = 1;
+            e.execute(EDIT, &json!({"clip":b.0,"operation":"trim","start":0,"end":3})).unwrap();
+            assert_eq!(e.session().find_clip(b).unwrap().1.fade_in.len, 3);
+        }
+    }
+    #[test]
     fn tail_trim_preserves_an_unrelated_fade_in() {
         let (mut e, first, second) = fixture();
         let a = e.session_mut().find_clip_mut(first).unwrap();
@@ -930,6 +1123,27 @@ mod tests {
         e.session_mut().find_clip_mut(id).unwrap().gain_env.push((0, 0.));
         assert!(e.execute(EDIT, &json!({"clip":id.0,"operation":"cut","start":1,"end":3})).is_err());
         assert!(std::sync::Arc::ptr_eq(&before, e.wave_copy.as_ref().unwrap()));
+    }
+    #[test]
+    fn copying_after_cut_preserves_saved_unplaced_audio() {
+        let (mut e, id, _) = fixture();
+        let track = e.session().find_clip(id).unwrap().0;
+        e.execute(EDIT, &json!({"clip":id.0,"operation":"reverse","start":1,"end":3})).unwrap();
+        let src = e.session().find_clip(id).unwrap().1.source().unwrap();
+        e.execute("edit.cut", &json!({"tracks":[track.0],"start":100,"end":104})).unwrap();
+        assert!(e.session().clips_using(src).next().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Copy.scraft");
+        crate::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+        let audio = e.session().pool.get(src).unwrap().clone();
+        e.execute("edit.copy", &json!({"tracks":[track.0],"start":200,"end":204})).unwrap();
+        assert!(!e.is_dirty());
+        assert!(std::sync::Arc::ptr_eq(&audio, e.session().pool.get(src).unwrap()));
+        crate::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+        let mut reopened = Engine::default();
+        crate::io::open_session(&mut reopened, &path).unwrap();
+        assert!(reopened.session().source(src).is_some());
+        assert_eq!(audio.buffer.channels, reopened.session().pool.get(src).unwrap().buffer.channels);
     }
     fn fixture() -> (Engine, ClipId, ClipId) {
         let mut s = Session::default();
