@@ -48,8 +48,8 @@ const RECORDED: usize = 16_384;
 /// retrospective buffer.
 const RETRO: usize = 4096;
 /// Room in the retrospective queue that played events leave free, for the marks the audio thread
-/// puts among them ([`RetroMidi::STOP`]): a full queue loses what was played, never where a
-/// playback ended.
+/// puts among them ([`RetroMidi::PLAY`], [`RetroMidi::STOP`]): a full queue loses what was played,
+/// never where a playback began or ended.
 const RETRO_MARKS: usize = 8;
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
@@ -147,10 +147,12 @@ impl RecordedMidi {
 }
 
 /// A MIDI message played outside a record pass while the transport ran, for Retrospective Record;
-/// or, by its `status`, a mark the audio thread put among them ([`Self::STOP`]).
+/// or, by its `status`, a mark the audio thread put among them: it applied a Play ([`Self::PLAY`])
+/// or a Stop ([`Self::STOP`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetroMidi {
-    /// The timeline position the player was hearing when it arrived.
+    /// The timeline position the player was hearing when it arrived. For a mark of Play, the
+    /// number of that Play ([`crate::Player::play`]).
     pub at: i64,
     /// Index into the feed's [`MidiPorts`].
     pub port: u8,
@@ -163,10 +165,18 @@ impl RetroMidi {
     /// The `status` of a mark that says the audio thread applied a Stop (or the transport stopped
     /// at the end of what it played): everything played before it is in the queue ahead of it.
     pub const STOP: u8 = 0xFD;
+    /// The `status` of a mark that says the audio thread applied Play number `at`: what follows
+    /// was played after it, and what is ahead of it belongs to what played before.
+    pub const PLAY: u8 = 0xFC;
 
     /// Whether this entry marks a Stop the audio thread applied.
     pub fn is_stop(&self) -> bool {
         self.status == Self::STOP
+    }
+
+    /// The number of the Play this entry marks, if it is such a mark.
+    pub fn play(&self) -> Option<u64> {
+        (self.status == Self::PLAY).then(|| u64::try_from(self.at).unwrap_or(0))
     }
 }
 
@@ -602,7 +612,8 @@ impl MidiFeed {
         }
     }
 
-    /// Audio thread: a mark for Retrospective Record ([`RetroMidi::STOP`]) at `at`. It may use
+    /// Audio thread: a mark for Retrospective Record ([`RetroMidi::PLAY`] or
+    /// [`RetroMidi::STOP`]) at `at`. It may use
     /// the room events leave free.
     pub(crate) fn retro_mark(&self, at: i64, status: u8) {
         if !self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 })) {

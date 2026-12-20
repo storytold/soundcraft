@@ -31,12 +31,10 @@ impl SoundApp {
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // Retrospective Record keeps the last playback only; a relocate while playing goes on with it.
-        if !self.engine.transport.playing && !self.engine.transport.recording {
+        let fresh = !self.engine.transport.playing && !self.engine.transport.recording;
+        if fresh {
             self.collect_retro();
             self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
-            if self.player.is_some() && self.midi_inputs.is_some() {
-                self.retro.filled_by_engine();
-            }
         } else {
             self.collect_retro();
             self.retro.relocate(looped.filter(|l| soundcraft_playback::loops(*l)));
@@ -48,7 +46,11 @@ impl SoundApp {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
                 None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
             }
-            p.play(from, end, looped);
+            let play = p.play(from, end, looped);
+            // What the audio engine took in before it applied this Play is not part of it.
+            if fresh && self.midi_inputs.is_some() {
+                self.retro.filled_by_engine(Some(play));
+            }
         } else {
             self.sim = Some((from, end, looped));
         }
@@ -522,7 +524,7 @@ impl SoundApp {
                             self.collect_retro();
                             self.retro.begin(self.engine.transport.position, self.play_loop);
                             if self.player.is_some() && self.midi_inputs.is_some() {
-                                self.retro.filled_by_engine();
+                                self.retro.filled_by_engine(None);
                             }
                         } else {
                             self.stop_play();

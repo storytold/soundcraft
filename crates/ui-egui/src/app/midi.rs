@@ -15,8 +15,10 @@ use soundcraft_playback::midi::{MidiInputs, RetroMidi};
 /// document; punching out while the transport plays on starts it over from there.
 ///
 /// When the audio engine fills it ([`Self::filled_by_engine`]), the engine marks where it applied the
-/// Stop: what was played up to the Stop is ahead of that mark, and Retrospective Record waits for
-/// it ([`SoundApp::await_retro_stop`]).
+/// Play and the Stop. What arrives before the Play's mark was played before the playback began
+/// (the engine takes in what was played since its last callback before it reads a Stop and a new
+/// Play): it is let go, also after a new document. What was played up to the Stop is ahead of
+/// that mark, and Retrospective Record waits for it ([`SoundApp::await_retro_stop`]).
 #[derive(Debug, Default)]
 pub(crate) struct RetroBuffer {
     events: std::collections::VecDeque<RetroMidi>,
@@ -33,6 +35,9 @@ pub(crate) struct RetroBuffer {
     lost: u64,
     /// The audio engine fills the buffer for this playback and marks its Stop.
     engine: bool,
+    /// The number of the Play ([`soundcraft_playback::Player::play`]) whose mark has not come in
+    /// yet: until it does, what comes in was played before this playback.
+    awaiting: Option<u64>,
     /// The audio engine's mark of the Stop of this playback came in: nothing of it follows.
     stop_seen: bool,
 }
@@ -63,9 +68,10 @@ impl RetroBuffer {
     }
 
     /// The audio engine fills the buffer for the playback just begun, and marks where it applied
-    /// its Stop.
-    pub(crate) fn filled_by_engine(&mut self) {
+    /// its Stop; and, when `play` is the number of the Play that began it, where it applied that.
+    pub(crate) fn filled_by_engine(&mut self, play: Option<u64>) {
         self.engine = true;
+        self.awaiting = play;
     }
 
     /// The playback stopped, and the audio engine has not yet marked that it applied the Stop:
@@ -100,6 +106,17 @@ impl RetroBuffer {
             return;
         }
         for e in got {
+            // Before the mark of its Play: played before the playback began. Marks of a Play that
+            // goes on from elsewhere in the same playback say nothing more.
+            if let Some(play) = e.play() {
+                if self.awaiting.is_some_and(|a| play >= a) {
+                    self.awaiting = None;
+                }
+                continue;
+            }
+            if self.awaiting.is_some() {
+                continue;
+            }
             // Nothing of the playback comes after its Stop.
             if self.stop_seen {
                 return;
@@ -125,6 +142,7 @@ impl RetroBuffer {
         self.moved = false;
         self.lost = 0;
         self.engine = false;
+        self.awaiting = None;
         self.stop_seen = false;
     }
 
@@ -784,7 +802,7 @@ mod tests {
         fn what_was_played_up_to_the_engines_stop_is_in_the_clip() {
             let (mut app, keys, _) = app();
             app.retro.begin(0, None);
-            app.retro.filled_by_engine();
+            app.retro.filled_by_engine(None);
             app.retro.keep(&[ev(24_000, 0x90, 60, 100)]);
             app.retro.end(96_000);
             assert!(app.retro.stop_owed(), "the audio engine has not applied the Stop yet");
@@ -798,10 +816,30 @@ mod tests {
         }
 
         #[test]
+        fn what_the_engine_took_in_before_it_applied_the_play_is_let_go() {
+            let (mut app, keys, _) = app();
+            let play = |n: i64| RetroMidi { status: RetroMidi::PLAY, ..ev(n, 0, 0, 0) };
+            let stop = RetroMidi { status: RetroMidi::STOP, ..ev(0, 0, 0, 0) };
+            // An old playback (of the document before, say) was stopped and Play number 5 sent
+            // before the audio engine applied either: it hands on a release played in the old
+            // playback, its Stop and the mark of an earlier Play before the mark of this one.
+            app.retro.begin(0, None);
+            app.retro.filled_by_engine(Some(5));
+            app.retro.keep(&[ev(170_000, 0x80, 67, 0), stop, play(4), ev(10, 0x90, 69, 100)]);
+            app.retro.keep(&[play(5), ev(24_000, 0x90, 60, 100), ev(36_000, 0x80, 60, 0)]);
+            // Playing on from elsewhere in the same playback is a Play, too: nothing is let go.
+            app.retro.keep(&[play(6), ev(40_000, 0x90, 62, 100), ev(42_000, 0x80, 62, 0)]);
+            app.retro.end(48_000);
+            app.retro.keep(&[stop]);
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 480), (1600, 80)])]);
+        }
+
+        #[test]
         fn a_stop_the_engine_never_marks_is_waited_for_a_tenth_of_a_second_at_most() {
             let (mut app, keys, _) = app();
             app.retro.begin(0, None);
-            app.retro.filled_by_engine();
+            app.retro.filled_by_engine(None);
             app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(36_000, 0x80, 60, 0)]);
             app.retro.end(48_000);
             let start = std::time::Instant::now();
