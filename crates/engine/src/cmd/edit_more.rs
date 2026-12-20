@@ -486,6 +486,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             let ClipContent::Midi { sequence } = &mut c.content else {
                 c.id = s.new_clip_id();
                 c.start = pos;
+                super::edit::paste_span(s, &cb, source, c.id);
                 ops::place_clip(s, *t, c);
                 placed += 1;
                 continue;

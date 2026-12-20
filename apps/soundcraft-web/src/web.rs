@@ -141,9 +141,10 @@ impl WebShell {
             Some(Dialog::PathPrompt { cmd, .. }) => Purpose::for_command(cmd),
             _ => None,
         };
+        let wave = self.app.take_wave_picker();
         let Some(purpose) = purpose else { return };
         let (doc, gen_id) = self.app.file_picker_owner();
-        let owner = (doc, self.app.take_wave_picker().then_some(gen_id));
+        let owner = (doc, wave.then_some(gen_id));
         self.app.dialogs.open = None;
         let (inbox, ctx) = (self.inbox.clone(), ctx.clone());
         let (label, exts) = {
@@ -233,16 +234,14 @@ impl eframe::App for WebShell {
         for (purpose, name, bytes, owner) in pending {
             let _language = localization::enter(self.app.ui.language);
             let (doc, gen_id) = self.app.file_picker_owner();
-            if !matches!(purpose, Purpose::Session) && owner.is_some_and(|(d, g)| d != doc || g.is_some_and(|n| n != gen_id)) {
+            if !matches!(purpose, Purpose::Session) && owner.is_some_and(|(d, _)| d != doc) {
                 self.app.ui.status = localization::text("Import cancelled because the document changed").to_owned();
                 self.app.ui.announcement = self.app.ui.status.clone();
                 self.app.ui.announcements += 1;
             } else {
-                self.handle(purpose, name, bytes, owner.is_some_and(|(_, g)| g.is_some()));
+                self.handle(purpose, name, bytes, owner.is_some_and(|(_, g)| g == Some(gen_id)));
             }
-            if !matches!(purpose, Purpose::Session) {
-                outcomes.push(self.app.ui.status.clone());
-            }
+            outcomes.push(self.app.ui.status.clone());
         }
         if outcomes.len() > 1 {
             self.app.ui.status = outcomes.join(" · ");

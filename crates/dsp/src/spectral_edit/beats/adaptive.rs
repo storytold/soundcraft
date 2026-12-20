@@ -161,5 +161,5 @@ pub(super) fn follow(x: &[f32], rate: u32, hop: usize) -> Option<Grid> {
     if confidence < 0.72 || high < 1.025 * low {
         return None;
     }
-    Some(Grid { bpm, confidence, beats, meter: accent(&strength), tempo })
+    Some(Grid { inferred_end: false, bpm, confidence, beats, meter: accent(&strength), tempo })
 }
