@@ -631,6 +631,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Main output" => "Sortie principale",
         "Main Output Format" => "Format de la sortie principale",
         "Main output: {}" => "Sortie principale : {}",
+        "Make Active" => "Rendre active",
         "Make Inactive" => "Rendre inactive",
         "Makeup" => "Gain de compensation",
         "Manual" => "Manuel",

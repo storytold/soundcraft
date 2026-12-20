@@ -49,16 +49,16 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
         let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
-        let (dv, dp, dur, delay) = if s.edit.values.is_empty() {
-            (0i64, 0i64, 1.0f64, 0i64)
+        let (dv, dp, dur) = if s.edit.values.is_empty() {
+            (0i64, 0i64, 1.0f64)
         } else {
             (
                 rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64,
                 rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
                 rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
-                rtp("delay", 0.0).clamp(-1e7, 1e7) as i64,
             )
         };
+        let delay = rtp_delay(s, t.id);
         // The window in clip ticks, one tick wider on each side so rounding never drops an event.
         let near = s.tempo.samples_to_ticks(from, sr).saturating_sub(base).saturating_sub(1)
             ..=s.tempo.samples_to_ticks(to, sr).saturating_sub(base).saturating_add(1);
@@ -67,7 +67,7 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
             n.velocity = (i64::from(n.velocity) + dv).clamp(1, 127) as u8;
             n.pitch = (i64::from(n.pitch) + dp).clamp(0, 127) as u8;
             n.length = ((n.length as f64 * dur) as i64).max(1);
-            n.start = n.start.saturating_add(delay).max(0);
+            n.start = delayed_tick(n.start, delay);
             // A note whose on and off both fall outside the window sends nothing: skip it before
             // converting its positions, so a long sequence costs a comparison per note per block.
             if n.start > *near.end() || n.start.saturating_add(n.length) < *near.start() {
@@ -86,7 +86,7 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
         }
         // Events before tick 0 are what a start trim hid: they don't play.
         for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
-            let tick = c.tick.saturating_add(delay).max(0);
+            let tick = delayed_tick(c.tick, delay);
             if !near.contains(&tick) {
                 continue;
             }
@@ -96,6 +96,20 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
             }
         }
     }
+}
+
+/// The track's MIDI Real-Time Properties delay (`rtp.<id>.delay` in the edit values), in ticks.
+pub fn rtp_delay(s: &Session, track: super::TrackId) -> i64 {
+    if s.edit.values.is_empty() {
+        return 0;
+    }
+    Key::new(format_args!("rtp.{}.delay", track.0)).map_or(0.0, |k| s.edit.value(k.as_str(), 0.0)).clamp(-1e7, 1e7) as i64
+}
+
+/// Where an event at `tick` of a MIDI clip plays after the track's `delay` ([`rtp_delay`]), in
+/// ticks from the clip's start: never before the clip's own start.
+pub fn delayed_tick(tick: i64, delay: i64) -> i64 {
+    tick.saturating_add(delay).max(0)
 }
 
 /// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
@@ -172,11 +186,7 @@ pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8;
     const PROGRAM: usize = 130;
     // MIDI Real-Time Properties: the delay moves the track's controllers as it does when they
     // are played (`clip_events`), so a value is in the past here when it was already sent.
-    let delay = if s.edit.values.is_empty() {
-        0i64
-    } else {
-        Key::new(format_args!("rtp.{}.delay", t.id.0)).map_or(0.0, |k| s.edit.value(k.as_str(), 0.0)).clamp(-1e7, 1e7) as i64
-    };
+    let delay = rtp_delay(s, t.id);
     let mut last = [(i64::MIN, 0i32); 131];
     let mut sent = 0u128;
     let sr = s.sample_rate;
@@ -195,7 +205,7 @@ pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8;
                 CtrlKind::Program => PROGRAM,
                 CtrlKind::PolyPressure(_) => continue,
             };
-            let at = s.tempo.tick_to_samples(base.saturating_add(c.tick.saturating_add(delay).max(0)), sr);
+            let at = s.tempo.tick_to_samples(base.saturating_add(delayed_tick(c.tick, delay)), sr);
             if at < until
                 && let Some(l) = last.get_mut(slot)
                 && at >= l.0
