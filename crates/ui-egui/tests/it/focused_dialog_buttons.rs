@@ -457,15 +457,19 @@ fn file_new_opens_at_once_and_a_late_template_list_reaches_only_its_own_form() {
         counted.fetch_add(1, Ordering::SeqCst);
         Ok(vec![json!({"path": "Late.scraft", "name": "Late", "bpm": 99.0, "meter": "4/4", "sample_rate": 48_000, "tracks": [], "busses": []})])
     });
-    // Lets the next listing go and runs the app until that listing has returned.
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services { list_templates: Some(list.clone()), ..Services::default() });
+    // Each reading thread holds a clone of `list` until it has published its result: back at this count, none runs.
+    let idle = std::sync::Arc::strong_count(&list);
+    // Lets the next listing go and runs the app once that listing is published, or fails after a deadline.
     let release = |h: &mut Harness<'_, SoundApp>, n: usize| {
         go.send(()).unwrap();
-        while read.load(Ordering::SeqCst) < n {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while read.load(Ordering::SeqCst) < n || std::sync::Arc::strong_count(&list) > idle {
+            assert!(std::time::Instant::now() < deadline, "template listing {n} was not published in time");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         h.run_steps(5);
     };
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services { list_templates: Some(list), ..Services::default() });
     app.dialogs.template_dir = Some(PathBuf::from("Templates"));
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
