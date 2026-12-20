@@ -127,6 +127,7 @@ fn environment() -> Option<std::path::PathBuf> {
 pub fn models() -> [bool; 3] {
     #[cfg(any(windows, unix))]
     if let Some(dir) = environment() {
+        let dir = crate::io::neural::active_pack(dir);
         return ["hdemucs.pt", "six.th", "tiny.pt"].map(|n| crate::io::file_found(dir.join(n)));
     }
     [false; 3]

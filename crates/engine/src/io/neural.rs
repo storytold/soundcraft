@@ -38,6 +38,16 @@ fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
     Ok(parts)
 }
 
+pub(crate) fn active_pack(base: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Ok(bytes) = super::read_file_capped(base.join("active-pack"), 37)
+        && let Ok(name) = std::str::from_utf8(&bytes)
+        && name.strip_prefix("pack-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return base.join(name);
+    }
+    base
+}
 fn worker(needs_model: bool) -> Result<Command> {
     if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(fail("Start the local processor outside automation"));
@@ -48,6 +58,7 @@ fn worker(needs_model: bool) -> Result<Command> {
         .filter(|p| p.is_absolute())
         .ok_or_else(unavailable)?;
     let dir = root.join(if cfg!(windows) { "SoundCraft/demucs" } else { ".local/share/soundcraft/demucs" });
+    let dir = active_pack(dir);
     let python = dir.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
     if !super::file_found(&python) || (needs_model && !super::file_found(dir.join("hdemucs.pt"))) {
         return Err(unavailable());

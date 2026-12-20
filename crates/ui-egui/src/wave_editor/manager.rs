@@ -176,6 +176,7 @@ impl Editor {
                 // install in one turn, with no intervening edit or recording start.
                 Ok(result) => result.and_then(|data| data.install_with_export(&mut app.engine, active.output.as_deref()).map_err(|e| e.to_string())),
             };
+            self.attempts = self.attempts.wrapping_add(1);
             match result {
                 Err(e) => {
                     m.queue.clear();

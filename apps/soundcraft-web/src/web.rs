@@ -232,6 +232,7 @@ impl eframe::App for WebShell {
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
         let mut outcomes = Vec::new();
         for (purpose, name, bytes, owner) in pending {
+            let is_session = matches!(purpose, Purpose::Session);
             let _language = localization::enter(self.app.ui.language);
             let (doc, gen_id) = self.app.file_picker_owner();
             if !matches!(purpose, Purpose::Session) && owner.is_some_and(|(d, _)| d != doc) {
@@ -241,7 +242,9 @@ impl eframe::App for WebShell {
             } else {
                 self.handle(purpose, name, bytes, owner.is_some_and(|(_, g)| g == Some(gen_id)));
             }
-            outcomes.push(self.app.ui.status.clone());
+            if !is_session {
+                outcomes.push(self.app.ui.status.clone());
+            }
         }
         if outcomes.len() > 1 {
             self.app.ui.status = outcomes.join(" · ");
