@@ -105,7 +105,8 @@ on the first selected MIDI or instrument track). The notes go where you heard th
 as a record pass would have put them, and the clip spans the playback, from where it started to
 where it stopped. Round a loop, the clip is the loop, and a key held over the loop end goes on from
 the loop start. Playing on from somewhere else leaves the loop: the clip then spans everything
-played, and a key held over the loop end before that still goes on from the loop start.
+played, and a key held over the loop end before that still goes on from the loop start, as long as
+it is let go before you play on (one still held then is read in a line, from where it was pressed).
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
 Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
