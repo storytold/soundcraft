@@ -1092,6 +1092,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
+                        // The same qualities `ui.src_quality` takes. Only a quality the patch sets: a
+                        // stored one this build doesn't know falls back to the default instead.
+                        if p.get("src_quality").is_some() && soundcraft_dsp::offline::SrcQuality::parse(&ns.src_quality).is_none() {
+                            return Some(Err("`src_quality` is low, medium, good, better or best".into()));
+                        }
                         #[cfg(any(unix, windows))]
                         if ns.media_catalog != app.engine.media_catalog {
                             if let Err(error) = ns.media_catalog.validate() {
@@ -1239,6 +1244,22 @@ mod tests {
             assert!(app.run("ui.set", json!({"sends_default": bad})).is_err(), "{bad} accepted");
             assert_eq!(app.ui.sends_default, SendsDefault::Unity, "{bad} changed the setting");
         }
+    }
+
+    /// `ui.set` takes the same qualities as `ui.src_quality`, and an unknown one changes nothing.
+    #[test]
+    fn ui_set_rejects_an_unknown_src_quality() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.src_quality = "best".into();
+        for bad in ["fastest", "", "Best"] {
+            let err = app.run("ui.set", json!({"src_quality": bad, "undo_levels": 7})).unwrap_err();
+            assert!(err.contains("low, medium, good, better or best"), "{bad}: {err}");
+            assert_eq!((app.ui.src_quality.as_str(), app.ui.undo_levels), ("best", 64), "{bad} changed the settings");
+        }
+        // A stored quality this build doesn't know does not block other changes.
+        app.ui.src_quality = "ultra".into();
+        app.run("ui.set", json!({"undo_levels": 7})).unwrap();
+        assert_eq!((app.ui.src_quality.as_str(), app.ui.undo_levels), ("ultra", 7));
     }
 
     fn recent_paths(count: usize) -> Vec<String> {
