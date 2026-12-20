@@ -83,6 +83,19 @@ impl Headless {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
                 }
                 let p = params.get("params").cloned().unwrap_or(json!({}));
+                if id == "file.wave_batch"
+                    && let Some(ids) = p["clips"].as_array()
+                {
+                    if ids.len() > 128 {
+                        return Err("Select 1 to 128 clips".into());
+                    }
+                    if ids.len() > 1 && p.get("dir").is_some() {
+                        return Err("Submit one batch clip at a time through automation".into());
+                    }
+                    if soundcraft_engine::cmd::waveform::batch::exceeds_budget(self.engine.session(), ids) {
+                        return Err("Submit smaller groups of clips for analysis".into());
+                    }
+                }
                 let r = self.engine.execute(id, &p).map_err(|e| e.to_string());
                 // Headless has no audio engine: drop transport requests but keep the playhead.
                 self.engine.transport_requests.clear();
