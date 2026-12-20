@@ -181,7 +181,10 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             {
                 let lane = lane_rect(&s, t, rect(*row), tl);
                 let after = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |pt| pt.at.saturating_add(1));
-                let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
+                // The last point stops one sample short of the end of the timeline: past it the engine
+                // would clamp the point and the drag would lose track of it, and at the very end it
+                // could no longer move (see below).
+                let before = points.get(i + 1).map_or(soundcraft_time::MAX_POSITION - 1, |pt| pt.at.saturating_sub(1));
                 // `automation.clear` can't name a point at the last possible position on its own: the
                 // range would be empty, and an empty range clears the whole lane. Such a point keeps
                 // its place, and only its value follows the drag.

@@ -2135,6 +2135,54 @@ fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
     assert!(value > -40.0, "dragged up, its value rises: {value}");
 }
 
+/// Dragging the last breakpoint past the end of the timeline stops it at the end, and the rest of
+/// the drag still moves it: up and down, and back to the left.
+#[test]
+fn a_breakpoint_dragged_past_the_end_keeps_following_the_drag() {
+    use soundcraft_time::MAX_POSITION;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let spp = engine.session().edit.zoom.samples_per_px;
+    engine.execute("view.scroll", &json!({"to": MAX_POSITION - (400.0 * spp) as i64})).unwrap();
+    let (earlier, last) = (MAX_POSITION - (300.0 * spp) as i64, MAX_POSITION - (100.0 * spp) as i64);
+    for at in [earlier, last] {
+        engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let grab = pos2(x_of(&s, tl, last), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    let past_end = pos2(x_of(&s, tl, MAX_POSITION) + 60.0, grab.y);
+    assert!(tl.contains(grab) && tl.contains(past_end), "the last point and the space past the end are on screen");
+    h.hover_at(grab);
+    h.drag_at(grab);
+    h.hover_at(grab + vec2(10.0, 0.0));
+    h.step();
+    h.hover_at(past_end);
+    h.step();
+    let (at, crossed) = volume_points(&h, kick)[1];
+    assert!(at <= MAX_POSITION && at > last, "it stops at the end: {at}");
+    h.hover_at(past_end + vec2(0.0, -10.0));
+    h.step();
+    let (_, raised) = volume_points(&h, kick)[1];
+    assert!(raised > crossed, "past the end, its value still follows: {crossed} -> {raised}");
+    let back = pos2(x_of(&s, tl, last), past_end.y - 10.0);
+    h.hover_at(back);
+    h.step();
+    h.drop_at(back);
+    h.step();
+    let points = volume_points(&h, kick);
+    assert_eq!(points.len(), 2, "no point lost or added: {points:?}");
+    assert!(points[1].0 < MAX_POSITION - (50.0 * spp) as i64, "it comes back to the left: {points:?}");
+}
+
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
 /// the clip there: the screen position of each, and the clips as they were.
 fn breakpoints_over_a_clip(tool: &str) -> (Harness<'static, SoundApp>, TrackId, [Pos2; 2], Vec<Clip>) {
