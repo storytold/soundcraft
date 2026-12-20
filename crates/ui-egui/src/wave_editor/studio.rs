@@ -13,7 +13,7 @@ pub(super) struct Studio {
     pub lab: super::lab::Lab,
     repair: usize,
     #[cfg(not(target_arch = "wasm32"))]
-    hum: Option<HumJob>,
+    pub(super) hum: Option<HumJob>,
 }
 
 impl Editor {
@@ -92,6 +92,12 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             for (mode, label) in [("before", "Original"), ("after", "Preview"), ("difference", "Hear difference")] {
                 if ui.button(text(label)).clicked() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if mode != "before" && matches!(p["operation"].as_str(), Some("hum50" | "hum60")) && self.selection.len() > 32_768 {
+                        self.attempts = self.attempts.wrapping_add(1);
+                        self.start_hum(app, ui.ctx(), p, Some(mode));
+                        return;
+                    }
                     self.listen(app, p, mode);
                 }
             }
@@ -99,7 +105,7 @@ impl Editor {
                 self.attempts = self.attempts.wrapping_add(1);
                 #[cfg(not(target_arch = "wasm32"))]
                 if matches!(p["operation"].as_str(), Some("hum50" | "hum60")) && self.selection.len() > 32_768 {
-                    self.start_hum(app, ui.ctx(), p);
+                    self.start_hum(app, ui.ctx(), p, None);
                     return;
                 }
                 self.message = match self.edit(app, p.clone()) {
@@ -170,15 +176,23 @@ impl Editor {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct HumJob {
+enum HumResult {
+    Edit(soundcraft_engine::cmd::waveform::PreparedHum),
+    Listen(Box<(soundcraft_model::Session, soundcraft_time::Range)>),
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct HumJob {
+    source: std::sync::Arc<soundcraft_model::Session>,
+    serial: u64,
+    transport: u64,
     params: Value,
     roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
-    result: std::sync::mpsc::Receiver<Result<soundcraft_engine::cmd::waveform::PreparedHum, String>>,
+    result: std::sync::mpsc::Receiver<Result<HumResult, String>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Editor {
-    fn start_hum(&mut self, app: &SoundApp, ctx: &egui::Context, p: &Value) {
+    fn start_hum(&mut self, app: &SoundApp, ctx: &egui::Context, p: &Value, mode: Option<&'static str>) {
         if self.studio.hum.is_some() {
             self.message = text("Hum removal is already running").to_owned();
             return;
@@ -189,14 +203,19 @@ impl Editor {
         let (tx, result) = std::sync::mpsc::channel();
         let roots = soundcraft_engine::file_access::current();
         let scope = roots.clone();
+        let snapshot = source.clone();
         match std::thread::Builder::new().spawn(move || {
             soundcraft_engine::file_access::confine(scope.as_ref(), || {
-                let repair = soundcraft_engine::cmd::waveform::PreparedHum::prepare(serial, source, params);
+                let repair = if let Some(mode) = mode {
+                    soundcraft_engine::cmd::waveform::monitor(&source, &params, mode).map(|p| HumResult::Listen(Box::new(p)))
+                } else {
+                    soundcraft_engine::cmd::waveform::PreparedHum::prepare(serial, source, params).map(HumResult::Edit)
+                };
                 let _ = tx.send(repair.map_err(|e| e.to_string()));
             })
         }) {
             Ok(_) => {
-                self.studio.hum = Some(HumJob { params: p.clone(), roots, result });
+                self.studio.hum = Some(HumJob { source: snapshot, serial, transport: app.wave_transport, params: p.clone(), roots, result });
                 self.message = text("Removing hum…").to_owned();
                 ctx.request_repaint();
             }
@@ -220,26 +239,40 @@ impl Editor {
             3 => "hum60",
             _ => "",
         };
-        self.message = if !self.studio.visible
-            || self.band.is_some()
-            || self.tools.mode != Mode::Rectangle
-            || self.params(op) != job.params
-            || app.engine.transport.recording
+        self.attempts = self.attempts.wrapping_add(1);
+        self.message = if self.band.is_some() || self.tools.mode != Mode::Rectangle || self.params(op) != job.params || app.engine.transport.recording
         {
             text("Selection changed. Hum removal cancelled.").to_owned()
         } else {
-            match result.and_then(|worker| {
-                soundcraft_engine::file_access::confine(job.roots.as_ref(), || worker.install(&mut app.engine)).map_err(|e| e.to_string())
-            }) {
-                Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
-                Ok(_) => {
-                    self.remember_edit(app);
-                    text("Applied").to_owned()
+            match result {
+                Ok(HumResult::Edit(worker)) => {
+                    match soundcraft_engine::file_access::confine(job.roots.as_ref(), || worker.install(&mut app.engine)) {
+                        Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
+                        Ok(_) => {
+                            self.remember_edit(app);
+                            text("Applied").to_owned()
+                        }
+                        Err(e) => e.to_string(),
+                    }
+                }
+                Ok(HumResult::Listen(data)) => {
+                    let now = app.engine.session();
+                    let same = job.source.find_clip(self.clip).zip(now.find_clip(self.clip)).is_some_and(|(a, b)| a == b);
+                    if job.serial != app.engine.session_serial()
+                        || job.transport != app.wave_transport
+                        || !app.engine.transport_requests.is_empty()
+                        || !same
+                        || !self.matches_audio(app)
+                        || job.source.sample_rate != now.sample_rate
+                    {
+                        text("Selection or session changed").to_owned()
+                    } else {
+                        let (session, r) = *data;
+                        app.monitor_wave(session, r).map_or_else(|e| e, |_| text("Audition started").to_owned())
+                    }
                 }
                 Err(e) => e,
             }
         };
-        app.ui.status = self.message.clone();
-        app.ui.announce_status();
     }
 }

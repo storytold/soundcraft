@@ -149,6 +149,10 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         editor.studio.batch = std::mem::take(&mut old.studio.batch);
         editor.studio.unmix = std::mem::take(&mut old.studio.unmix);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(old) = app.wave_editor.as_mut() {
+        editor.studio.hum = old.studio.hum.take();
+    }
     let n = editor.view.end;
     app.wave_generation = app.wave_generation.wrapping_add(1);
     app.wave_editor = Some(editor);
@@ -293,8 +297,11 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
             ed.message.clear();
         }
         if (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
-            app.ui.status = if app.ui.announcements != prior_status { format!("{} · {}", app.ui.status, ed.message) } else { ed.message.clone() };
-            app.ui.announce_status();
+            if app.ui.announcements == prior_status || app.ui.status != ed.message {
+                app.ui.status =
+                    if app.ui.announcements != prior_status { format!("{} · {}", app.ui.status, ed.message) } else { ed.message.clone() };
+                app.ui.announce_status();
+            }
         } else if app.ui.announcements != prior_status { /* Preserve batch completion. */
         } else if prior_page != ed.page
             || before.0 != ed.selection

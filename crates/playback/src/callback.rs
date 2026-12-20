@@ -416,6 +416,9 @@ impl AudioState {
                             rate: self.session.sample_rate.as_f64(),
                         });
                     }
+                    if r && !self.playing {
+                        self.deferred_take = true;
+                    }
                     self.recording = r;
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
@@ -984,6 +987,10 @@ impl AudioState {
             } else if !pass.playing || self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire) {
                 // A producer is still writing. Do not consume with a stale pass.
                 self.deferred_take = true;
+            } else if !self.deferred_take {
+                let pending = feed.begin_pending();
+                let pass = Pass { record: pass.record || pending, begun: pending || pass.begun, ..pass };
+                let _ = self.capture_midi(callback, age_speed, pass);
             }
         }
         let (owed, reach) = (self.midi_wraps, self.midi_reach);

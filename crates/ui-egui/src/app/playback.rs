@@ -95,6 +95,7 @@ impl SoundApp {
         }
         // Finish a running document pass at its own position before audition owns transport.
         if self.wave_origin.is_none() {
+            self.wave_was_running = self.engine.transport.playing;
             self.engine.transport.playing = false;
             self.write_automation();
             if (self.engine.revision != self.last_rev || self.last_gen_count != self.engine.state_generation_count())
@@ -704,10 +705,19 @@ mod tests {
         assert!(!app.is_playing());
     }
     #[test]
+    fn waveform_step_uses_stopped_selection() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.session_mut().edit.selection = Range::point(480000);
+        app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(0, 1000)).unwrap();
+        let v = app.run("transport.fast_forward", json!({"seconds":1.0})).unwrap();
+        assert_eq!(v["at"], 480000 + app.engine.session().sample_rate.samples(1.));
+    }
+    #[test]
     fn waveform_step_uses_the_parked_position() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         let start = 480000;
         app.engine.transport.position = start;
+        app.engine.transport.playing = true;
         app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(0, 1000)).unwrap();
         let result = app.run("transport.fast_forward", json!({"seconds":1.0})).unwrap();
         let target = start + app.engine.session().sample_rate.samples(1.);
