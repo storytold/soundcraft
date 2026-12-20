@@ -450,9 +450,14 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     if !app.gesture_acks.iter().any(|ack| now >= ack.deadline) {
         return;
     }
-    ctx.data_mut(|d| {
+    // The click's UI pass already ran. Only the deferred Spot dialog
+    // is cancelled here. Do not invite a retry of an applied selection.
+    let mut spot_applied = ctx.data_mut(|d| {
         if d.remove_temp::<usize>(egui::Id::unique("audio_spot_delivery")).is_some() {
             d.remove::<(f64, u64, u64)>(egui::Id::unique("audio_spot"));
+            true
+        } else {
+            false
         }
     });
     // A batch that the hook already appended to a pass may still be sitting in that pass's
@@ -487,10 +492,29 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
         app.gesture = None;
     }
     for mut ack in std::mem::take(&mut app.gesture_acks) {
+        let message = if std::mem::take(&mut spot_applied) {
+            "Spot click was delivered but the dialog timed out. Inspect the selection before retrying."
+        } else {
+            "synthetic input was not delivered"
+        };
         if let Some(tx) = ack.reply.take() {
-            let _ = tx.send(err("synthetic input was not delivered"));
+            let _ = tx.send(err(message));
         }
     }
+}
+
+fn inspect_for_control(app: &SoundApp, ctx: &egui::Context, scoped: bool) -> Value {
+    let mut v = app.inspect(ctx);
+    if scoped && !app.local_batch_status.is_empty() {
+        for path in ["/status", "/ui/status", "/ui/announcement"] {
+            if let Some(field) = v.pointer_mut(path)
+                && field.as_str().is_some_and(|s| s.contains(&app.local_batch_status))
+            {
+                *field = json!("");
+            }
+        }
+    }
+    v
 }
 
 fn ok(v: Value) -> Value {
@@ -673,6 +697,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if id == "window.waveform_editor" && req.agent.is_some() {
+                return Some(err("Open the waveform editor locally"));
+            }
             if id == "file.wave_batch" && params["clips"].as_array().is_some_and(|ids| ids.len() > 128) {
                 return Some(err("Select 1 to 128 clips"));
             }
@@ -731,7 +758,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             None => err("no audio output"),
         },
         "ui.inspect" => {
-            let mut v = app.inspect(ctx);
+            let mut v = inspect_for_control(app, ctx, req.agent.is_some());
             v["edit_layout"] = json!(app.edit_layout);
             ok(v)
         }
@@ -751,6 +778,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             match id {
                 Some(id) if id == "clip.wave_stems" => err("Use a bounded clip.wave_stems command or start separation locally"),
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
+                Some(id) if id == "window.waveform_editor" && req.agent.is_some() => err("Open the waveform editor locally"),
                 Some(id) if id == "window.waveform_editor" => {
                     if let Err(msg) = app.run(&id, json!({})) {
                         return Some(err(msg));
@@ -758,7 +786,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 Some(id) => {
-                    crate::menus::invoke_menu(app, &id, path);
+                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                        if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
+                            return Some(err(message));
+                        }
+                    } else {
+                        crate::menus::invoke_menu(app, &id, path);
+                    }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 None => err(format!("menu item `{path}` is not implemented yet")),

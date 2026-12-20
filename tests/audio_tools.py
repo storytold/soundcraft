@@ -3,9 +3,13 @@ import threading
 import json
 from pathlib import Path
 import struct
+import runpy
+import shutil
+import tempfile
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -39,6 +43,49 @@ def render(tool, x, **settings):
         p.wait()
         p.stdin.close()
         p.stdout.close()
+
+
+class PackSetupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.active = self.base / ("pack-" + "a" * 32)
+        self.active.mkdir()
+        self.marker = self.base / "active-pack"
+        self.marker.write_bytes(self.active.name.encode("ascii"))
+        (self.active / "hdemucs.pt").write_bytes(b"first model")
+        (self.active / "tiny.pt").write_bytes(b"second model")
+
+    def install(self):
+        script = ROOT / "cmd/waveform/install_pack.py"
+        with mock.patch.object(sys, "argv", [str(script), str(self.base), "base"]), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("Unexpected download")):
+            runpy.run_path(str(script))
+
+    def test_partial_weight_copy_is_removed_without_changing_active_pack(self):
+        copy = shutil.copyfile
+
+        def fail_second(src, dst):
+            if src.name == "tiny.pt":
+                self.assertEqual((dst.parent / "hdemucs.pt").read_bytes(), b"first model")
+                dst.write_bytes(b"partial")
+                raise OSError("disk full")
+            return copy(src, dst)
+
+        with mock.patch("shutil.copyfile", side_effect=fail_second), self.assertRaisesRegex(OSError, "disk full"):
+            self.install()
+        self.assertEqual(set(self.base.iterdir()), {self.active, self.marker})
+        self.assertEqual(self.marker.read_bytes(), self.active.name.encode("ascii"))
+        self.assertEqual((self.active / "hdemucs.pt").read_bytes(), b"first model")
+        self.assertEqual((self.active / "tiny.pt").read_bytes(), b"second model")
+
+    def test_candidate_creation_cannot_remove_an_existing_pack(self):
+        with mock.patch("uuid.uuid4") as generate, self.assertRaises(FileExistsError):
+            generate.return_value.hex = "a" * 32
+            self.install()
+        self.assertEqual((self.active / "hdemucs.pt").read_bytes(), b"first model")
+        self.assertEqual(self.marker.read_bytes(), self.active.name.encode("ascii"))
 
 
 class AudioTests(unittest.TestCase):

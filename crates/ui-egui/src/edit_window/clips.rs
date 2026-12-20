@@ -447,7 +447,7 @@ fn midi_pitch_span(clip: &Clip) -> (u8, u8) {
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
-pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
+pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool, prev: Option<&Clip>) {
     let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
@@ -476,7 +476,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
-    let prev = crossfade_partner(cl.clips, clip, cl.sorted);
+
     let pitches = midi_pitch_span(clip);
     let (body, wave) = paint(selected);
     let mut g =
@@ -1004,11 +1004,28 @@ pub(super) fn clip_cuts<C: Borrow<Clip>>(clips: &[C]) -> impl Fn(&Clip) -> ClipC
     }
 }
 
-/// Find the preceding overlap in time without rearranging the drawing layers.
-fn crossfade_partner<'a>(clips: &[&'a Clip], clip: &Clip, sorted: bool) -> Option<&'a Clip> {
-    if !sorted {
-        return clips.iter().copied().filter(|c| c.start < clip.start && c.end() > clip.start).max_by_key(|c| c.start);
+/// Index each shared start once. Expired clips leave the stack at most once.
+/// Equal starts do not partner each other. A stable time order preserves
+/// the last eligible layer on ties, including during a trim preview.
+pub(super) fn crossfade_partners<'a>(clips: &[&'a Clip], sorted: bool, overlay: bool) -> impl Fn(Samples) -> Option<&'a Clip> + use<'a> {
+    let mut partners = Vec::new();
+    // The partner also paints its outgoing curve when the waveform overlay is off.
+    if (overlay || clips.iter().any(|c| c.fade_out.len > 0)) && (!sorted || clips.windows(2).any(|p| p[0].end() > p[1].start)) {
+        let mut ordered = std::borrow::Cow::Borrowed(clips);
+        if !sorted {
+            ordered.to_mut().sort_by_key(|c| c.start);
+        }
+        let mut active: Vec<&Clip> = Vec::new();
+        for group in ordered.chunk_by(|a, b| a.start == b.start) {
+            let start = group[0].start;
+            while active.last().is_some_and(|c| c.end() <= start) {
+                active.pop();
+            }
+            if let Some(&partner) = active.last() {
+                partners.push((start, partner));
+            }
+            active.extend_from_slice(group);
+        }
     }
-    let i = clips.partition_point(|c| c.start < clip.start);
-    clips[..i].iter().rev().copied().find(|c| c.end() > clip.start)
+    move |start| partners.binary_search_by_key(&start, |&(at, _)| at).ok().map(|index| partners[index].1)
 }

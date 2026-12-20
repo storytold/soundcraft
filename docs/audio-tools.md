@@ -1,11 +1,50 @@
 # Offline waveform tools
 
-Start with the [local Python environment and base weights](neural-stems.md).
-Use Python 3.12. Install the extra packages in that environment, once, from PowerShell.
+On Windows, install the base model with [Stem Manager](#stem-manager) or use
+the [manual Python 3.12 setup](neural-stems.md) for a fresh installation.
+Stem Manager includes SciPy and WORLD in its base pack.
+
+### Find the active Windows environment
+
+Close SoundCraft before changing packages manually. Run this PowerShell
+block again after each **Install** or **Check setup**. A successful setup
+switches the worker to a new pack. Use `$python` for extra packages and
+`$dir` for model weights, including `tiny.pt`. A missing dependency in an
+active pack never makes the worker search the old environment.
 
 ```powershell
-$python = Join-Path $env:LOCALAPPDATA 'SoundCraft\demucs\Scripts\python.exe'
-& $python -m pip install scipy==1.15.3
+$ErrorActionPreference = 'Stop'
+$base = Join-Path $env:LOCALAPPDATA 'SoundCraft\demucs'
+$marker = Join-Path $base 'active-pack'
+$dir = $base
+if (Test-Path -LiteralPath $marker) {
+    if ((Get-Item -LiteralPath $marker).Length -ne 37) {
+        throw 'Invalid active-pack marker'
+    }
+    $pack = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($marker))
+    if ($pack -cnotmatch '\Apack-[0-9a-fA-F]{32}\z') {
+        throw 'Invalid active-pack marker'
+    }
+    $dir = Join-Path $base $pack
+}
+$python = Join-Path $dir 'Scripts\python.exe'
+if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw 'Install the base environment first'
+}
+& $python -I -c "import sys; print(sys.executable)"
+if ($LASTEXITCODE) { throw 'Cannot run the active interpreter' }
+```
+
+Without a marker the worker uses the original environment directly under
+`SoundCraft\demucs`. The worker also falls back there if it cannot resolve
+the marker. The snippet stops on an invalid marker so you can check the
+installation before changing packages.
+
+For a manual installation, add SciPy with the interpreter selected above.
+
+```powershell
+& $python -I -m pip install scipy==1.15.3
+if ($LASTEXITCODE) { throw 'Package installation failed' }
 ```
 
 On Unix, run `~/.local/share/soundcraft/demucs/bin/python -m pip install scipy==1.15.3` in the base environment.
@@ -61,7 +100,8 @@ Review the terms for TorchAudio, OpenAI Whisper and Meta Demucs before installin
   [checkpoint](https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th).
   The serialized checkpoint is loaded only after verification of the full digest.
   Piano quality depends on the material. Prefer CUDA requires a compatible
-  GPU build of torch and torchaudio installed separately. Otherwise CPU runs.
+  GPU build of torch and torchaudio installed separately in the active pack.
+  Running base setup again can replace those builds with CPU versions.
 
 Use Whole song to go beyond the editor page. Processing reads overlapping source
 windows, then creates aligned muted tracks. Stem PCM is limited to 1 GiB per clip.

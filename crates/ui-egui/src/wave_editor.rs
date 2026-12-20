@@ -16,6 +16,7 @@ mod arrange;
 mod batch;
 mod essential;
 mod lab;
+pub(crate) use lab::MasterDelivery;
 #[cfg(any(windows, unix))]
 mod manager;
 mod master;
@@ -144,6 +145,9 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     {
         return Ok(json!({"value":true,"clip":id.0,"frames":ed.audio[0].len()}));
     }
+    if app.wave_editor.as_ref().is_some_and(|ed| ed.studio.job.is_some() || ed.studio.manager_running()) {
+        return Err(text("Finish or cancel separation before switching clips").to_owned());
+    }
     let mut editor = Editor::new(app, id)?;
     if app.wave_origin.is_some() {
         app.stop_play();
@@ -179,31 +183,22 @@ fn show_wave(app: &mut SoundApp, ctx: &egui::Context) {
     }
     #[cfg(any(windows, unix))]
     manager::poll_setup(app, ctx);
-    if let Some((owner, rx)) = app.master_delivery.take() {
-        let msg = match rx.try_recv() {
-            Ok(Ok(r)) => Some(crate::localized_format!(
-                "Verified WAV, {} LUFS and {} dBTP",
-                format!("{:.2}", r["lufs"].as_f64().unwrap_or_default()),
-                format!("{:.2}", r["true_peak"].as_f64().unwrap_or_default())
-            )),
-            Ok(Err(e)) => Some(e),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(text("Check the output before retrying").to_string()),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                app.master_delivery = Some((owner, rx));
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                None
-            }
-        };
+    if soundcraft_engine::file_access::current().is_none_or(|roots| roots.is_local())
+        && let Some((owner, delivery)) = app.master_delivery.take()
+    {
+        let (next, msg) = delivery.poll(ctx);
+        app.master_delivery = next.map(|delivery| (owner, delivery));
         if let Some(msg) = msg {
             if let Some(ed) = app.wave_editor.as_mut() {
-                ed.studio.lab.export = None;
+                if app.master_delivery.is_none() {
+                    ed.studio.lab.export = None;
+                }
                 if owner == app.wave_generation {
                     ed.message = msg.clone();
                 }
             }
-            app.ui.status = msg.clone();
-            app.ui.announcement = msg;
-            app.ui.announcements += 1;
+            app.ui.status = msg;
+            app.ui.announce_status();
         }
     }
     show_editor(app, ctx);

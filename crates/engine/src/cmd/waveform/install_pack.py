@@ -24,10 +24,6 @@ source = base / previous
 # for running processors, and publish by replacing one small pointer file.
 root = base / ("pack-" + uuid.uuid4().hex)
 py = root / "Scripts/python.exe"
-root.mkdir()
-for name in ("hdemucs.pt","tiny.pt","six.th"):
-    if (source / name).is_file():
-        shutil.copyfile(source / name,root / name)
 
 
 def pip(*args):
@@ -82,7 +78,13 @@ def prepare():
     imports = {"base":"torch,torchaudio,numpy,scipy,pyworld","six":"demucs","speech":"whisper"}
     subprocess.run([py,"-I","-c","import " + imports[pack]],check=True)
 
+created = False
 try:
+    root.mkdir()
+    created = True
+    for name in ("hdemucs.pt", "tiny.pt", "six.th"):
+        if (source / name).is_file():
+            shutil.copyfile(source / name, root / name)
     prepare()
     with tempfile.NamedTemporaryFile(dir=base,delete=False) as pointer:
         pointer.write(root.name.encode("ascii"))
@@ -90,5 +92,7 @@ try:
         os.fsync(pointer.fileno())
     os.replace(pointer.name,marker)
 except Exception:
-    shutil.rmtree(root,ignore_errors=True)
+    # A failed mkdir may indicate an existing pack. Only remove our own.
+    if created:
+        shutil.rmtree(root, ignore_errors=True)
     raise

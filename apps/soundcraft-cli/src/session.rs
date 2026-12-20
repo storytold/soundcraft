@@ -7,14 +7,29 @@ use std::io::Write;
 
 /// Runs one command. A command of the desktop window (`window.plugin`, say) says it needs the
 /// open window, which runs it, rather than that it is unknown.
-fn execute(e: &mut Engine, id: &str, params: &Value) -> Result<Value, EngineError> {
+fn execute(e: &mut Engine, id: &str, params: &Value, out: &mut dyn Write) -> Result<Value, EngineError> {
     if soundcraft_engine::cmd::needs_window(id) {
         return Err(EngineError::Disabled(
             id.to_owned(),
             "it needs the open SoundCraft window: run it through `soundcraft-cli mcp` while SoundCraft is open".into(),
         ));
     }
-    e.execute(id, params)
+    if id != "file.wave_batch" {
+        return e.execute(id, params);
+    }
+    soundcraft_automation::check_wave_batch(e, params).map_err(|why| EngineError::BadParams(id.to_owned(), why.to_owned()))?;
+    let result = e.execute(id, params)?;
+    // The engine reports independent failures per item. Keep the report
+    // on stdout, but fail the command when the requested export is missing.
+    if params.get("dir").is_some()
+        && !result["items"].as_array().is_some_and(|items| {
+            items.len() == 1 && items[0].get("error").is_none() && items[0]["path"].as_str().is_some_and(|path| !path.is_empty())
+        })
+    {
+        outln!(out, "{id}: {result}");
+        return Err(EngineError::Io("Requested WAV was not written. See the batch report.".to_owned()));
+    }
+    Ok(result)
 }
 
 /// One stderr line per media file a session refers to but could not load (the exit code is unchanged).
@@ -131,7 +146,7 @@ pub(crate) fn run_cmds(args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write)
     let mut e = load_engine(&args.engine, err)?;
     for CmdSpec { id, params } in &args.cmd {
         let before = e.messages_total();
-        let result = execute(&mut e, id, params);
+        let result = execute(&mut e, id, params, out);
         warn_messages(&e, before, err);
         match result {
             Ok(v) => outln!(out, "{id}: {v}"),
@@ -156,7 +171,7 @@ pub(crate) fn script(args: &ScriptArgs, out: &mut dyn Write, err: &mut dyn Write
         let (id, p) = line.split_once(char::is_whitespace).unwrap_or((line, "{}"));
         let params = serde_json::from_str::<Value>(p.trim()).map_err(|source| CliError::ScriptJson { path: path.clone(), line: n + 1, source })?;
         let before = e.messages_total();
-        let result = execute(&mut e, id, &params);
+        let result = execute(&mut e, id, &params, out);
         warn_messages(&e, before, err);
         match result {
             Ok(v) => outln!(out, "{id}: {v}"),
@@ -177,6 +192,21 @@ pub(crate) fn script(args: &ScriptArgs, out: &mut dyn Write, err: &mut dyn Write
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_wave_exports_are_bounded_and_keep_failures_visible() {
+        let mut engine = Engine::default();
+        let mut out = Vec::new();
+        let id = "file.wave_batch";
+        let mut params = json!({"clips":[123,456],"target_lufs":-14.0,"dir":"."});
+        assert!(matches!(execute(&mut engine, id, &params, &mut out), Err(EngineError::BadParams(..))));
+        assert!(out.is_empty());
+        params["clips"] = json!([123]);
+        assert!(matches!(execute(&mut engine, id, &params, &mut out), Err(EngineError::Io(..))));
+        assert!(String::from_utf8_lossy(&out).contains("error"));
+        let analysis = json!({"clips":[123,456],"target_lufs":-14.0});
+        assert!(execute(&mut engine, id, &analysis, &mut out).is_ok());
+    }
 
     #[test]
     fn plugin_marks_stay_in_memory_without_preferences_or_for_nightly() {

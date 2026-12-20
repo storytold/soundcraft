@@ -7,6 +7,11 @@ before installing. The ordinary DSP path needs none of these.
 
 ## Windows x64 setup
 
+If you already use Stem Manager, follow
+[Find the active Windows environment](audio-tools.md#find-the-active-windows-environment)
+before adding packages or weights. The steps below create a new manual
+installation only.
+
 Use Python 3.12 and a fresh environment. In PowerShell, run the following under
 your own account. Allow several GB of space. The downloads are needed once.
 
