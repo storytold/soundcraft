@@ -21,8 +21,9 @@
 //! closed as no longer listed or bound to another port now ([`Thru::release_dest`]), and on Stop and All MIDI Notes Off ([`Thru::release_all`]); a key
 //! released after that sends nothing more.
 //!
-//! Nothing here allocates per message once the tables have grown; it runs on the MIDI output
-//! worker, which owns the ports.
+//! This runs on the MIDI output worker, which owns the ports, not on the audio callback. Routing a
+//! message copies the names of its destination ports ([`destinations`]), and a Note-On or a pedal
+//! down records its destination by name, so these allocate per message.
 use crate::Session;
 use soundcraft_mix::{LiveMidi, MidiPorts, midi_output_muted, midi_port_bit, midi_thru};
 use soundcraft_model::{MidiInput, MidiOutput};
