@@ -161,7 +161,7 @@ pub(super) struct HumJob {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Editor {
-    fn start_hum(&mut self, app: &SoundApp, ctx: &egui::Context, p: &Value, mode: Option<&'static str>) {
+    fn start_hum(&mut self, app: &mut SoundApp, ctx: &egui::Context, p: &Value, mode: Option<&'static str>) {
         if self.studio.hum.is_some() {
             self.message = text("Hum removal is already running").to_owned();
             return;
@@ -184,6 +184,9 @@ impl Editor {
             })
         }) {
             Ok(_) => {
+                if mode.is_some() {
+                    app.wave_transport = app.wave_transport.wrapping_add(1);
+                }
                 self.studio.hum = Some(HumJob { source: snapshot, serial, transport: app.wave_transport, params: p.clone(), roots, result });
                 self.message = text("Removing hum…").to_owned();
                 ctx.request_repaint();
@@ -226,7 +229,16 @@ impl Editor {
                 }
                 Ok(HumResult::Listen(data)) => {
                     let now = app.engine.session();
-                    let same = job.source.find_clip(self.clip).zip(now.find_clip(self.clip)).is_some_and(|(a, b)| a == b);
+                    let same = job.source.find_clip(self.clip).zip(now.find_clip(self.clip)).is_some_and(|(a, b)| {
+                        a == b
+                            && a.1.source().is_some_and(|source| {
+                                job.source
+                                    .pool
+                                    .get(source)
+                                    .zip(now.pool.get(source))
+                                    .is_some_and(|(old, current)| std::sync::Arc::ptr_eq(old, current))
+                            })
+                    });
                     if job.serial != app.engine.session_serial()
                         || job.transport != app.wave_transport
                         || !app.engine.transport_requests.is_empty()

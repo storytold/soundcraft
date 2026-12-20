@@ -347,46 +347,48 @@ fn replacement(refs: &[Reference], k: usize, at: usize, old: Complex32) -> Compl
     }
 }
 
-// Project a swept rectangular brush onto each frequency bin. Interpolate
-// on the same square-root scale as edge(), rounding inward to samples.
-fn brush_support(points: &[(usize, f32)], samples: usize, hz: f32, f: f32, bin: f32, first: usize, last: usize) -> Vec<(usize, usize)> {
+// Evaluate the swept rectangular tip over a segment, rather than snapping
+// the stroke to discrete centres. At integer x the interval [x - r, x + r]
+// can include a frequency crossed entirely between two adjacent centres.
+fn brush_support(points: &[(usize, f32)], samples: usize, hz: f32, f: f32, bin: f32) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
+    let below = |v: f32| f - (v + hz) >= bin;
+    let above = |v: f32| (v - hz).max(0.) - f >= bin;
     for (&a, &b) in points.iter().zip(points.iter().skip(1).chain(points.last())) {
         let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-        if a.0.saturating_sub(samples) > last || b.0.saturating_add(samples) < first {
+        if above(a.1.min(b.1)) || below(a.1.max(b.1)) {
             continue;
         }
-        let low = f - hz - bin;
-        let high = f + hz + bin;
-        if a.1.min(b.1) >= high || a.1.max(b.1) <= low {
+        let from = a.0.saturating_sub(samples);
+        let to = b.0.saturating_add(samples);
+        if a.0 == b.0 || a.1 == b.1 {
+            ranges.push((from, to));
             continue;
         }
-        let (mut l, mut r) = (a.0, b.0);
-        if l < r && a.1 != b.1 {
-            let increasing = b.1 > a.1;
-            let search = |before: bool| {
-                let (mut lo, mut hi) = (a.0, b.0.saturating_add(1));
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    let v = edge(a, b, mid);
-                    let skip = match (increasing, before) {
-                        (true, true) => v <= low,
-                        (true, false) => v < high,
-                        (false, true) => v >= high,
-                        (false, false) => v > low,
-                    };
-                    if skip { lo = mid + 1 } else { hi = mid }
+        // On this monotone segment the leading edge enters the bin before
+        // the trailing edge leaves it. Search the expanded sample domain
+        // with exactly the same endpoint interpolation as column_spans.
+        let rising = b.1 > a.1;
+        let search = |entering: bool| {
+            let (mut lo, mut hi) = (from, to.saturating_add(1));
+            while lo < hi {
+                let x = lo + (hi - lo) / 2;
+                let tip = if entering { x.saturating_add(samples).min(b.0) } else { x.saturating_sub(samples).max(a.0) };
+                let v = edge(a, b, tip);
+                let before = if rising == entering { below(v) } else { above(v) };
+                if before == entering {
+                    lo = x + 1;
+                } else {
+                    hi = x;
                 }
-                lo
-            };
-            l = search(true);
-            let end = search(false);
-            if l >= end {
-                continue;
             }
-            r = end - 1;
+            lo
+        };
+        let l = search(true);
+        let end = search(false);
+        if l < end {
+            ranges.push((l, end - 1));
         }
-        ranges.push((l.saturating_sub(samples), r.saturating_add(samples)));
     }
     ranges.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -394,12 +396,88 @@ fn brush_support(points: &[(usize, f32)], samples: usize, hz: f32, f: f32, bin: 
         if let Some(prev) = merged.last_mut()
             && l <= prev.1.saturating_add(1)
         {
-            prev.1 = prev.1.max(r)
+            prev.1 = prev.1.max(r);
         } else {
-            merged.push((l, r))
+            merged.push((l, r));
         }
     }
     merged
+}
+
+// Project each stroke once per edit. Its inclusive intervals are disjoint
+// and ordered, so an FFT window can skip the entire history of the stroke.
+struct BrushProjection {
+    bins: Vec<Vec<(usize, usize)>>,
+}
+impl BrushProjection {
+    fn new(part: &Shape, bin: f32) -> Option<Self> {
+        let Shape::Brush { points, samples, hz } = part else { return None };
+        let bins = (0..=HOP).map(|k| brush_support(points, *samples, *hz, k as f32 * bin, bin)).collect();
+        Some(Self { bins })
+    }
+
+    fn intersecting(&self, k: usize, first: usize, last: usize) -> &[(usize, usize)] {
+        let ranges = &self.bins[k];
+        let start = ranges.partition_point(|&(_, end)| end < first);
+        let remaining = &ranges[start..];
+        &remaining[..remaining.partition_point(|&(begin, _)| begin <= last)]
+    }
+}
+
+// Bins sharing a taper use one inverse FFT. A steep stroke can instead
+// have one independent taper per bin. Synthesize small groups directly
+// from the conjugate pairs, leaving at most 64 full transforms per hop.
+struct Reconstruction {
+    inv: Arc<dyn Fft<f32>>,
+    work: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+    roots: Vec<Complex32>,
+    partials: Vec<(usize, Complex32)>,
+}
+impl Reconstruction {
+    fn new() -> Self {
+        let inv = FftPlanner::new().plan_fft_inverse(SIZE);
+        let roots = (0..SIZE)
+            .map(|n| {
+                let (sin, cos) = (std::f64::consts::TAU * n as f64 / SIZE as f64).sin_cos();
+                Complex32::new(cos as f32, sin as f32)
+            })
+            .collect();
+        let scratch = vec![Complex32::default(); inv.get_inplace_scratch_len()];
+        Self { inv, work: vec![Complex32::default(); SIZE], scratch, roots, partials: Vec::new() }
+    }
+
+    fn render(&mut self, bins: &[(usize, f32)], delta: impl Fn(usize) -> Complex32) {
+        self.partials.clear();
+        if bins.len() < 16 {
+            for &(k, gain) in bins {
+                let scale = if k == 0 || k == HOP { gain } else { 2. * gain };
+                self.partials.push((k, delta(k) * scale));
+            }
+        } else {
+            self.work.fill(Complex32::default());
+            for &(k, gain) in bins {
+                self.work[k] = delta(k) * gain;
+                if k != 0 && k != HOP {
+                    self.work[SIZE - k] = self.work[k].conj();
+                }
+            }
+            self.inv.process_with_scratch(&mut self.work, &mut self.scratch);
+        }
+    }
+
+    fn sample(&self, n: usize) -> f32 {
+        if self.partials.is_empty() {
+            return self.work[n].re;
+        }
+        self.partials
+            .iter()
+            .map(|&(k, z)| {
+                let w = self.roots[(n * k) % SIZE];
+                z.re * w.re - z.im * w.im
+            })
+            .sum()
+    }
 }
 
 pub fn band_gain(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, hz: (f32, f32), gain: f32) {
@@ -488,8 +566,7 @@ pub fn process_padded(
     let mut analysis = Analysis::default();
     let refs = reference_frames(&mut analysis, input, &range, change)?;
     let mut covered = false;
-    let inv = FftPlanner::new().plan_fft_inverse(SIZE);
-    let mut scratch = vec![Complex32::default(); inv.get_inplace_scratch_len()];
+    let mut reconstruction = Reconstruction::new();
     let mut diff = vec![0.0; range.len()];
     let ramp = (rate as usize / 500).max(1).min(range.len().div_ceil(2));
     let mut spans = Vec::new();
@@ -501,7 +578,7 @@ pub fn process_padded(
     if spans.is_empty() {
         return Err("Draw a wider spectral selection");
     }
-    let mut work = vec![Complex32::default(); SIZE];
+    let projections: Vec<_> = spans.iter().map(|&(shape, _, _)| BrushProjection::new(shape, bin)).collect();
 
     for center in (range.start / HOP * HOP..range.end.saturating_add(HOP)).step_by(HOP) {
         analysis.frame(input, center);
@@ -515,7 +592,7 @@ pub fn process_padded(
         let mut active = spans.clone();
         let mut brush_keys = std::collections::BTreeMap::new();
         let mut envelopes = std::collections::BTreeMap::new();
-        for (index, &(part, start, end)) in spans.iter().enumerate() {
+        for (index, (&(part, start, end), brush)) in spans.iter().zip(&projections).enumerate() {
             let first = left.saturating_sub(pad).max(start);
             let last = (right - 1).saturating_sub(pad).min(end);
             if first > last {
@@ -523,13 +600,11 @@ pub fn process_padded(
             }
             // Evaluate inside this shape, even when the window center falls
             // outside it. Lasso intersections are half-open at the right edge.
-            let pos = if matches!(part, Shape::Brush { .. }) && last > first + 1 {
-                center.saturating_sub(pad).clamp(first + 1, last - 1)
+            let bands = if brush.is_some() {
+                part.column_spans(first, last)
             } else {
-                center.saturating_sub(pad)
+                part.analysis_spans(center.saturating_sub(pad), first, last, start, end)
             };
-            let bands =
-                if matches!(part, Shape::Brush { .. }) { part.column_spans(first, last) } else { part.analysis_spans(pos, first, last, start, end) };
             // Shapes with identical tapers share one owner. In interior
             // windows even differently sized shapes share the outer ramp.
             let flat = left.saturating_sub(pad) >= start.saturating_add(ramp) && right.saturating_sub(pad).saturating_add(ramp) <= end;
@@ -541,9 +616,14 @@ pub fn process_padded(
                     let f = k as f32 * bin;
                     let weight = 1.0 - (lo - f).max(f - hi).max(0.0) / bin;
                     if weight > 0. {
-                        if let Shape::Brush { points, samples, hz } = part {
-                            for (l, h) in brush_support(points, *samples, *hz, f, bin, first, last) {
-                                let owner = *brush_keys.entry((l, h)).or_insert_with(|| {
+                        if let Some(projected) = brush {
+                            for &(l, h) in projected.intersecting(k, first, last) {
+                                // Once both tapers lie outside this frame the
+                                // absolute stroke endpoints have no effect.
+                                let flat =
+                                    left.saturating_sub(pad) >= l.saturating_add(ramp) && (right - 1).saturating_sub(pad).saturating_add(ramp) <= h;
+                                let key = (!flat).then_some((l, h));
+                                let owner = *brush_keys.entry(key).or_insert_with(|| {
                                     active.push((part, l, h));
                                     active.len() - 1
                                 });
@@ -585,21 +665,19 @@ pub fn process_padded(
         }
         for (ids, bins) in groups {
             covered = true;
-            work.fill(Complex32::default());
-            for (k, gain) in bins {
+            reconstruction.render(&bins, |k| {
                 let b = analysis.bins[k];
-                work[k] = gain
-                    * match change {
-                        Change::Gain(g) => b * (g - 1.),
-                        Change::Repair(strength) => (replacement(&refs, k, center, b) - b) * strength,
-                    };
-                if k != 0 && k != HOP {
-                    work[SIZE - k] = work[k].conj();
+                match change {
+                    Change::Gain(g) => b * (g - 1.),
+                    Change::Repair(strength) => (replacement(&refs, k, center, b) - b) * strength,
                 }
-            }
-            inv.process_with_scratch(&mut work, &mut scratch);
+            });
             let joined = join_intervals(&ids, &active);
-            for pos in left..right {
+            let lo = joined.iter().map(|e| e.0).min().unwrap_or_default();
+            let hi = joined.iter().map(|e| e.1).max().unwrap_or_default();
+            let from = left.max(lo.saturating_add(pad));
+            let to = right.min(hi.saturating_add(pad).saturating_add(1));
+            for pos in from..to {
                 let at = pos.saturating_sub(pad);
                 let mut envelope = 0.0_f32;
                 let outer = (pos - range.start + 1).min(range.end - pos) as f32 / ramp as f32;
@@ -615,7 +693,7 @@ pub fn process_padded(
                     envelope = envelope.max(f32::from_bits(bits) * (edge as f32 / width as f32).min(outer));
                 }
 
-                diff[pos - range.start] += work[pos + HOP - center].re / SIZE as f32 * envelope;
+                diff[pos - range.start] += reconstruction.sample(pos + HOP - center) / SIZE as f32 * envelope;
             }
         }
     }
@@ -758,6 +836,47 @@ mod tests {
         process(&mut b, 2048..6144, 48000, &high(), Change::Gain(0.)).unwrap();
         assert_eq!(&a[4600..5400], &b[4600..5400]);
         assert!(a[4096] < 0.15);
+    }
+    #[test]
+    fn adjacent_sample_brush_reaches_the_displayed_partial() {
+        let mut audio: Vec<f32> = (0..8192).map(|i| (std::f32::consts::TAU * ((i * 44) % SIZE) as f32 / SIZE as f32).cos()).collect();
+        let outside = [audio[4048], audio[4145]];
+        let brush = Shape::Brush { points: vec![(4096, 0.), (4097, 24000.)], samples: 48, hz: 120. };
+        process(&mut audio, 2048..6144, 48000, &brush, Change::Gain(0.)).unwrap();
+        assert!(audio[4096].abs() < 0.002);
+        assert!((audio[4048] - outside[0]).abs() < 0.0001 && (audio[4145] - outside[1]).abs() < 0.0001);
+    }
+    #[test]
+    fn swept_bin_intervals_agree_with_visible_columns_in_both_directions() {
+        let brush = Shape::Brush { points: vec![(2, 0.), (3, 24000.), (89, 0.), (92, 0.), (92, 6000.), (90, 2000.)], samples: 3, hz: 120. };
+        let bin = 48000. / SIZE as f32;
+        let projected = BrushProjection::new(&brush, bin).unwrap();
+        for x in 0..100 {
+            let bands = brush.spans(x);
+            for k in 0..=HOP {
+                let f = k as f32 * bin;
+                let visible = bands.iter().any(|&(lo, hi)| (lo - f).max(f - hi) < bin);
+                assert_eq!(!projected.intersecting(k, x, x).is_empty(), visible, "sample {x} bin {k}");
+            }
+        }
+    }
+    #[test]
+    fn independent_partials_sum_to_the_same_wave_as_a_dense_spectrum() {
+        let delta = |k| Complex32::new(0.5 + (k % 11) as f32 * 0.1, if k == 0 || k == HOP { 0. } else { 0.25 });
+        let mut reconstruction = Reconstruction::new();
+        let bins: Vec<_> = (0..=HOP).step_by(32).map(|k| (k, 0.7)).collect();
+        reconstruction.render(&bins, delta);
+        let full: Vec<_> = (0..SIZE).map(|n| reconstruction.sample(n)).collect();
+        let mut split = vec![0.; SIZE];
+        for small in bins.chunks(3) {
+            reconstruction.render(small, delta);
+            for (n, v) in split.iter_mut().enumerate() {
+                *v += reconstruction.sample(n);
+            }
+        }
+        for (one, many) in full.iter().zip(split) {
+            assert!((one - many).abs() < 0.0001);
+        }
     }
     #[test]
     fn brush_sweep_cannot_repair_a_tone_before_reaching_it() {
