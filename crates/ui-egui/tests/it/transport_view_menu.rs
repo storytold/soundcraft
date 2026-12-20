@@ -1,7 +1,7 @@
 //! Both Transport window menus and View > Transport show the sections the window actually renders.
 
 use egui::accesskit::{Role, Toggled};
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -20,9 +20,18 @@ fn click(h: &mut Harness<'_, SoundApp>, pos: Pos2, button: PointerButton) {
     h.run_steps(4);
 }
 
+fn named_menu_control(h: &Harness<'_, SoundApp>, label: &str, role: Role) -> (Rect, bool) {
+    // The global menu button appends a space when it has an empty shortcut.
+    let mut matches = h.query_all_by(|node| node.role() == role && node.label().is_some_and(|name| name.trim_end() == label));
+    let item = matches.next().unwrap_or_else(|| panic!("missing {role:?} with label {label:?}"));
+    assert!(matches.next().is_none(), "more than one {role:?} with label {label:?}");
+    (item.rect(), item.accesskit_node().is_disabled())
+}
+
 fn choose(h: &mut Harness<'_, SoundApp>, label: &str, role: Role) {
-    let at = h.get_by_role_and_label(role, label).rect().center();
-    click(h, at, PointerButton::Primary);
+    let (rect, disabled) = named_menu_control(h, label, role);
+    assert!(!disabled, "{label} must be enabled before choosing it");
+    click(h, rect.center(), PointerButton::Primary);
 }
 
 fn show_menu(h: &mut Harness<'_, SoundApp>) {
@@ -108,8 +117,8 @@ fn transport_view_menus_and_global_view_share_checked_actions() {
     choose(&mut h, "Transport", Role::Button);
     for label in VIEWS {
         let checked_label = format!("✔ {label}");
-        let item = h.get_by_role_and_label(Role::Button, &checked_label).accesskit_node();
-        assert_eq!(item.is_disabled(), matches!(label, "Counters" | "MIDI Controls"));
+        let (_, disabled) = named_menu_control(&h, &checked_label, Role::Button);
+        assert_eq!(disabled, matches!(label, "Counters" | "MIDI Controls"));
     }
     choose(&mut h, "✔ Expanded", Role::Button);
     assert_sections(&h, false, false);
