@@ -63,7 +63,8 @@ fn agent_builds_and_mixes_a_session() {
     let sess = session(&mut s);
     assert_eq!(track(&sess, "Bass")["inserts"].as_array().unwrap().iter().find(|i| i["slot"] == 2).unwrap()["bypass"], true);
 
-    // 4. New stereo aux fed from a send.
+    // 4. New stereo aux fed from a send. This existing agent flow relied on implicit bus
+    // creation before #1859; it now opts in explicitly.
     tool(
         &mut s,
         "batch",
@@ -75,6 +76,8 @@ fn agent_builds_and_mixes_a_session() {
         ]}),
     );
     let sess = session(&mut s);
+    let bus = sess["busses"].as_array().unwrap().iter().find(|b| b["name"] == "DelayBus").unwrap();
+    assert_eq!(track(&sess, "Delay")["input"], json!({"Bus": bus["id"].as_u64().unwrap()}), "the explicit caller creates and uses DelayBus");
     let lead = track(&sess, "Lead");
     assert_eq!(lead["sends"].as_array().unwrap().iter().find(|x| x["slot"] == 1).unwrap()["level_db"], json!(-6.0));
 

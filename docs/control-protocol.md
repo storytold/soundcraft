@@ -69,6 +69,22 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
   `"samples:48000"`.
 - Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
 
+## Route names and bus creation
+
+`track.input` and `track.output` accept only routing choices the session or the built-in input
+picker exposes: the `none` and `main` aliases, an existing bus, a numbered input or contiguous input
+range inside `In 1` through `In 8`, an output path configured in I/O Setup, or a MIDI input in the
+`MIDI:<channel 1-16 or *>:<device or *>` form. The MIDI device part is not connection-checked, so a
+session can keep a device that is temporarily unplugged. Unless bus creation is explicitly
+requested, an unknown or malformed name is an error and leaves the track unchanged.
+
+Automation compatibility: before the #1859 fix, an unknown name silently created a bus because
+`create_bus` defaulted to true. That made a typo take a track off the main mix without an error,
+so the default is deliberately false now. Scripts that intend the old creation behavior must pass
+`"create_bus": true`; the unknown name then becomes a bus and the reply includes `created_bus`.
+There is no compatibility alias: callers that omit the parameter fail loudly instead of being routed
+through an unintended bus.
+
 ## Examples
 
 ```sh

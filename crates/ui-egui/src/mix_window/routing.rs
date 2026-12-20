@@ -100,7 +100,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     // (label, the route the command is given)
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
     if input {
-        fixed.extend((1..=8).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
+        fixed.extend((1..=soundcraft_engine::no_input::NUMBERED_INPUT_COUNT).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
     } else {
         fixed.push((main_name, "main".to_string()));
     }
@@ -170,7 +170,7 @@ mod midi_input_tests {
             ("MIDI:10:Drum Pad", "Drum Pad ch 10"),
             ("MIDI:*:Keys", "Keys"),
             ("MIDI:2:*", "All ch 2"),
-            ("MIDI:99:*", "All MIDI"),
+            ("MIDI:16:*", "All ch 16"),
             ("none", "All MIDI"),
         ] {
             app.run("track.input", json!({"tracks": [midi], "input": input})).unwrap();

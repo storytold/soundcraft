@@ -214,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|In N[-M]|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), create_bus?: bool}",
+            "{tracks?, input: none|existing bus name|In N[-M] within 1-8|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), create_bus?: bool (default false)}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Output",
             [],
             None,
-            "{tracks?, output: main|none|bus name|output path name, create_bus?: bool}",
+            "{tracks?, output: main|none|existing bus name|output path name, create_bus?: bool (default false)}",
             has_selection,
             |e, p| route(e, p, false)
         ),
@@ -1026,6 +1026,43 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     }
 }
 
+fn decimal(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = text.parse::<usize>().ok()?;
+    (n.to_string() == text).then_some(n)
+}
+
+/// Whether `name` is one of the numbered hardware inputs the input picker exposes. Until named
+/// input paths are in the session, a hardware input must name a channel or contiguous channel
+/// range inside this built-in set.
+fn numbered_input(name: &str) -> bool {
+    if !name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("In ")) {
+        return false;
+    }
+    let rest = &name[3..];
+    let (first, last) = match rest.split_once('-') {
+        Some((first, last)) if !last.contains('-') => (first, last),
+        Some(_) => return false,
+        None => (rest, rest),
+    };
+    let (Some(first), Some(last)) = (decimal(first), decimal(last)) else { return false };
+    first >= 1 && first <= last && last <= crate::no_input::NUMBERED_INPUT_COUNT
+}
+
+/// A route the MIDI input selector can express. Device names are runtime port names rather than
+/// session objects, so validation fixes the selector's channel and wildcard shape; the device
+/// part itself only has to be present (`*` or a name, which may contain further colons).
+fn midi_input(name: &str) -> bool {
+    let Some((channel, device)) = name.strip_prefix("MIDI:").and_then(|rest| rest.split_once(':')) else { return false };
+    !device.is_empty() && (channel == "*" || decimal(channel).is_some_and(|c| (1..=16).contains(&c)))
+}
+
+fn known_hardware_route(s: &soundcraft_model::Session, name: &str, input: bool) -> bool {
+    if input { numbered_input(name) || midi_input(name) } else { s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(name)) }
+}
+
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
     let id = if input { "track.input" } else { "track.output" };
@@ -1037,11 +1074,10 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let mut created_bus = None;
     if let Route::Hardware(name) = &r {
         let name = name.clone();
-        // A name the session already knows routes unchanged: a hardware input ("In 3") or a MIDI
-        // input (device and channel, see `MidiInput`) for inputs, an I/O-setup output path for outputs.
-        let lower = name.to_ascii_lowercase();
-        let known =
-            if input { lower.starts_with("in ") || name.starts_with("MIDI:") } else { s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) };
+        // Only a route the session exposes may be assigned: a numbered input or MIDI selector
+        // input for inputs, an I/O-setup output path for outputs. Anything else is either an
+        // explicitly requested new bus or an error; it is never stored as a dangling route.
+        let known = known_hardware_route(s, &name, input);
         if !known {
             if create_bus {
                 let fmt = tracks
@@ -1089,6 +1125,11 @@ mod tests {
         for (cmd, key, name) in [
             ("track.output", "output", "Mian"),
             ("track.input", "input", "Inn 3"),
+            ("track.input", "input", "In 0"),
+            ("track.input", "input", "In 9"),
+            ("track.input", "input", "In 8-9"),
+            ("track.input", "input", "In 3-2"),
+            ("track.input", "input", "MIDI:99:*"),
             ("track.input", "input", "Mic 1"),
             ("track.output", "output", "Out 3-4"),
         ] {
@@ -1118,8 +1159,9 @@ mod tests {
         // An I/O-setup output path stays a hardware route; an In N input stays a hardware input.
         e.execute("track.output", &json!({"tracks": [id], "output": "ADAT 3-4"})).unwrap();
         e.execute("track.input", &json!({"tracks": [id], "input": "In 3"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id], "input": "In 7-8"})).unwrap();
         let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
-        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), (Route::Hardware("In 3".into()), Route::Hardware("ADAT 3-4".into())));
+        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), (Route::Hardware("In 7-8".into()), Route::Hardware("ADAT 3-4".into())));
         assert_eq!(e.session().busses.len(), 1, "no extra bus was made");
     }
 
@@ -1128,41 +1170,40 @@ mod tests {
         use soundcraft_model::MidiInput;
         let mut e = Engine::default();
         let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
-        let mut set = |input: &str| {
+        fn set(e: &mut Engine, id: u64, input: &str) -> Route {
             e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
             assert_eq!(e.session().busses.len(), 0, "{input}: no bus is made for a MIDI input");
             e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input.clone()
-        };
+        }
         // (what is typed, the device and channel the track listens to)
-        let cases: [(&str, Option<&str>, Option<u8>); 12] = [
+        let cases: [(&str, Option<&str>, Option<u8>); 5] = [
             ("MIDI:*:*", None, None),
             ("MIDI:1:*", None, Some(0)),
             ("MIDI:16:Pad", Some("Pad"), Some(15)),
             ("MIDI:*:Keys", Some("Keys"), None),
             // A device name may hold colons (ALSA names do): only the first one after the channel splits.
             ("MIDI:3:Launchkey MK3:MIDI 1", Some("Launchkey MK3:MIDI 1"), Some(2)),
-            // An empty device means every device.
-            ("MIDI:5:", None, Some(4)),
-            ("MIDI:*:", None, None),
-            // Channels outside 1–16 and other junk mean every channel; nothing fails.
-            ("MIDI:0:Pad", Some("Pad"), None),
-            ("MIDI:17:Pad", Some("Pad"), None),
-            ("MIDI:-1:Pad", Some("Pad"), None),
-            ("MIDI:abc:Pad", Some("Pad"), None),
-            // Without the second colon it is not a device choice: everything.
-            ("MIDI:7", None, None),
         ];
         for (typed, device, channel) in cases {
-            let route = set(typed);
+            let route = set(&mut e, id, typed);
             assert_eq!(route, Route::Hardware(typed.to_string()), "kept as typed");
             assert_eq!(MidiInput::of(&route), MidiInput { device, channel }, "{typed}");
+        }
+        // A malformed MIDI route, an empty device or a channel outside 1-16 is not a silent
+        // "all MIDI" choice: the command refuses it and leaves the track where it was.
+        for typed in ["MIDI:5:", "MIDI:*:", "MIDI:0:Pad", "MIDI:17:Pad", "MIDI:-1:Pad", "MIDI:abc:Pad", "MIDI:7"] {
+            let before = set(&mut e, id, "MIDI:2:*");
+            let err = e.execute("track.input", &json!({"tracks": [id], "input": typed})).unwrap_err();
+            assert!(err.to_string().contains(typed), "{typed}: {err}");
+            assert_eq!(e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input, before, "{typed}");
+            assert_eq!(e.session().busses.len(), 0, "{typed}: no bus is made");
         }
         // The route a choice is stored as reads back as the same choice.
         let stored = MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) }.route();
         let Route::Hardware(text) = &stored else { panic!("not a hardware route") };
-        assert_eq!(MidiInput::of(&set(text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
+        assert_eq!(MidiInput::of(&set(&mut e, id, text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
         // "none" takes the choice away: all devices, all channels.
-        assert_eq!(MidiInput::of(&set("none")), MidiInput::default());
+        assert_eq!(MidiInput::of(&set(&mut e, id, "none")), MidiInput::default());
     }
 
     #[test]

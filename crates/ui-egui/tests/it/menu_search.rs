@@ -192,6 +192,21 @@ fn io_menus_search_every_route_not_just_buses() {
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
 }
 
+/// The output menu's "new bus..." choice is the explicit creation opt-in: it makes the bus and
+/// routes the track through it. Without `create_bus: true` the engine refuses that unknown name.
+#[test]
+fn the_output_menus_new_bus_choice_creates_and_routes_the_bus() {
+    let mut h = harness(vox());
+    open(&mut h, "Output for Vox");
+    h.get_by_label("new bus...").click();
+    h.run_steps(3);
+
+    let session = &h.state().engine.session();
+    assert_eq!(session.busses.len(), 1, "the explicit choice made one bus");
+    assert_eq!(session.tracks[0].mixer.output, Route::Bus(session.busses[0].id), "the track routes through it");
+    assert!(h.query_by_label("new bus...").is_none(), "picking closes the menu");
+}
+
 /// Scripted typing and Enter reach a menu search even when the host window is unfocused.
 #[test]
 fn scripted_keys_reach_the_search_with_the_window_in_the_background() {

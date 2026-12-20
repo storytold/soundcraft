@@ -17,6 +17,9 @@ pub const NO_INPUT_MARKER: &str = "io.none_is_no_input";
 /// digital silence.
 pub const NO_INPUT_CHANNEL: usize = usize::MAX;
 
+/// The number of numbered inputs offered by the built-in input picker.
+pub const NUMBERED_INPUT_COUNT: usize = 8;
+
 /// The first hardware input path of a track of `format`: "In 1", "In 1-2", "In 1-6"…
 pub fn first_input(format: ChannelFormat) -> Route {
     match format.channels() {
