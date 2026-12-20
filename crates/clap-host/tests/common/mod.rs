@@ -2,8 +2,10 @@
 //! and installs it in a temp folder.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
+
+#[path = "../../../../tests/plugin_fixture.rs"]
+mod plugin_fixture;
 
 /// Builds the fixture once and returns a folder containing `Fixture.clap`.
 pub fn fixture_dir() -> &'static Path {
@@ -21,16 +23,6 @@ pub fn fixture_dir() -> &'static Path {
             PathBuf::from,
         );
         let target = tmp.join("clap-fixture-target");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let st = Command::new(cargo)
-            .args(["build", "--quiet", "--manifest-path"])
-            .arg(&manifest)
-            .arg("--target-dir")
-            .arg(&target)
-            .env_remove("RUSTFLAGS")
-            .status()
-            .expect("run cargo");
-        assert!(st.success(), "building the CLAP fixture failed");
         let lib = if cfg!(target_os = "macos") {
             "libclap_fixture.dylib"
         } else if cfg!(windows) {
@@ -38,18 +30,18 @@ pub fn fixture_dir() -> &'static Path {
         } else {
             "libclap_fixture.so"
         };
-        let built = target.join("debug").join(lib);
         let dir = tmp.join(format!("clap-fixture-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        if cfg!(target_os = "macos") {
+        let destination = if cfg!(target_os = "macos") {
             // Install as a real macOS bundle to exercise bundle resolution.
             let exe = dir.join("vendor/Fixture.clap/Contents/MacOS");
             std::fs::create_dir_all(&exe).unwrap();
-            std::fs::copy(&built, exe.join("Fixture")).unwrap();
+            exe.join("Fixture")
         } else {
             std::fs::create_dir_all(dir.join("vendor")).unwrap();
-            std::fs::copy(&built, dir.join("vendor/Fixture.clap")).unwrap();
-        }
+            dir.join("vendor/Fixture.clap")
+        };
+        plugin_fixture::build_and_copy(&manifest, &target, lib, &destination);
         assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 5);
         dir
     })

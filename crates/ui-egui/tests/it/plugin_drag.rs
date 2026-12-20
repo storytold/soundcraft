@@ -7,6 +7,9 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
+#[path = "../../../../tests/plugin_fixture.rs"]
+mod plugin_fixture;
+
 fn harness(engine: soundcraft_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
     harness_sized(engine, window, vec2(1600.0, 1400.0))
 }
@@ -290,16 +293,6 @@ fn install_clap_fixture() {
         use std::path::Path;
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let built = std::process::Command::new(cargo)
-            .args(["build", "--quiet", "--manifest-path"])
-            .arg(&manifest)
-            .arg("--target-dir")
-            .arg(&target)
-            .env_remove("RUSTFLAGS")
-            .status()
-            .unwrap();
-        assert!(built.success());
         let lib = if cfg!(target_os = "macos") {
             "libclap_fixture.dylib"
         } else if cfg!(windows) {
@@ -310,7 +303,7 @@ fn install_clap_fixture() {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ui-clap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
+        plugin_fixture::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"));
         dir
     });
     assert!(soundcraft_clap_host::add_search_dir(dir) > 0);
