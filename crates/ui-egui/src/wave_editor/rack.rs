@@ -69,6 +69,7 @@ impl Editor {
                 rack.saved = json!(rack.slots).to_string();
             }
             if ui.button(text("Load preset")).clicked() {
+                self.attempts = self.attempts.wrapping_add(1);
                 match serde_json::from_str::<Value>(&rack.saved)
                     .map_err(|e| e.to_string())
                     .and_then(|v| if v == json!([]) { Ok(Vec::new()) } else { rack::parse(&v).map_err(|e| e.to_string()) })

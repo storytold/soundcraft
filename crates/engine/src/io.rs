@@ -40,8 +40,10 @@ impl StagedWave {
             return Err(EngineError::Io("Export destination changed".into()));
         }
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
-        let result = publish_staged(self.temp.take().ok_or_else(|| EngineError::Io("Missing export".into()))?, path)?;
-        Ok(result)
+        let file = self.temp.take().ok_or_else(|| EngineError::Io("Missing export".into()))?;
+        let name = file.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
+        publish_staged(file, path)
+            .map_err(|err| EngineError::Io(format!("{err}. Check the export folder for a possible temporary audio file ({name}).")))
     }
 }
 

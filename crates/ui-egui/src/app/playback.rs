@@ -30,6 +30,7 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.wave_transport = self.wave_transport.wrapping_add(1);
         if self.wave_origin.is_some() {
             self.stop_play();
         }
@@ -83,6 +84,7 @@ impl SoundApp {
         self.monitor_wave_or_simulate(session, range)
     }
     fn monitor_wave_or_simulate(&mut self, session: soundcraft_model::Session, range: Range) -> Result<(), String> {
+        self.wave_transport = self.wave_transport.wrapping_add(1);
         if self.engine.transport.recording {
             return Err(crate::localization::text("Stop recording first").to_owned());
         }
@@ -91,6 +93,7 @@ impl SoundApp {
         }
         // Finish a running document pass at its own position before audition owns transport.
         if self.wave_origin.is_none() {
+            self.wave_was_running = self.engine.transport.playing;
             self.engine.transport.playing = false;
             self.write_automation();
             if (self.engine.revision != self.last_rev || self.last_gen_count != self.engine.state_generation_count())
@@ -121,6 +124,7 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        self.wave_transport = self.wave_transport.wrapping_add(1);
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);
@@ -555,6 +559,7 @@ impl SoundApp {
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
+            self.wave_transport = self.wave_transport.wrapping_add(1);
             if self.wave_origin.is_some() && !matches!(r, TransportRequest::ResetSession | TransportRequest::AllNotesOff) {
                 self.stop_play();
                 if matches!(r, TransportRequest::Stop | TransportRequest::Pause | TransportRequest::TogglePlay) {
@@ -693,10 +698,19 @@ mod tests {
         assert!(!app.is_playing());
     }
     #[test]
+    fn waveform_step_uses_stopped_selection() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.session_mut().edit.selection = Range::point(480000);
+        app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(0, 1000)).unwrap();
+        let v = app.run("transport.fast_forward", json!({"seconds":1.0})).unwrap();
+        assert_eq!(v["at"], 480000 + app.engine.session().sample_rate.samples(1.));
+    }
+    #[test]
     fn waveform_step_uses_the_parked_position() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         let start = 480000;
         app.engine.transport.position = start;
+        app.engine.transport.playing = true;
         app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(0, 1000)).unwrap();
         let result = app.run("transport.fast_forward", json!({"seconds":1.0})).unwrap();
         let target = start + app.engine.session().sample_rate.samples(1.);
