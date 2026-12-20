@@ -152,14 +152,33 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
         .map(|c| c.id)
 }
 
-/// The history snapshots own note values but do not carry the editor's selection.
-pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
-    let Some(id) = app.midi.clip else { return };
-    let Some((old, new)) = clip_notes(before, id).zip(clip_notes(app.engine.session(), id)).filter(|_| target_clip(app) == Some(id)) else {
+/// The notes of the editor's clip, when the selection or a gesture names some of them by index:
+/// what [`follow_notes`] compares with after a command ran. `None` for the notes when the clip
+/// is not there.
+pub(crate) fn notes_in_use(app: &SoundApp) -> Option<(ClipId, Option<Vec<Note>>)> {
+    let id = app.midi.clip.filter(|_| app.midi.has_note_interaction())?;
+    Some((id, clip_notes(app.engine.session(), id).map(<[Note]>::to_vec)))
+}
+
+/// Keep the selection on the same notes after a command that did not come from the editor.
+/// `before` is what [`notes_in_use`] gave before the command ran. A command that leaves the
+/// notes as they were changes nothing here. Undo and Redo (`history`) also end the selection
+/// when the editor no longer shows the clip: the history snapshots own note values but do not
+/// carry the editor's selection.
+pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note]>, history: bool) {
+    if app.midi.clip != Some(id) {
+        return;
+    }
+    let now = clip_notes(app.engine.session(), id);
+    if !history && before == now {
+        return;
+    }
+    let Some((old, new)) = before.zip(now).filter(|_| target_clip(app) == Some(id)) else {
         app.midi.clear_note_interaction();
         return;
     };
-    if old == new {
+    // A command that only set velocities left every note at its index.
+    if old == new || (!history && only_velocities_differ(old, new)) {
         return;
     }
     // A gesture started on the old note layout. A selected note can keep its identity only
@@ -171,7 +190,10 @@ pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
     if let Some(drag) = app.midi.vel_drag.as_mut() {
         drag.end();
     }
-    app.midi.erasing = None;
+    // An Erase drag notices a changed clip itself and says that nothing was erased.
+    if history {
+        app.midi.erasing = None;
+    }
     if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
         app.midi.selected.clear();
         return;
@@ -186,6 +208,11 @@ pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
         true
     });
     app.midi.selected.sort_unstable();
+}
+
+/// Whether `new` is `old` with nothing but velocities changed: every note still at its index.
+fn only_velocities_differ(old: &[Note], new: &[Note]) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b)
 }
 
 fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
@@ -707,7 +734,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
     if let Some((label, id, mut p)) = run {
         if id == "event.change_velocity" {
-            match app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
+            match app.run_note_edit("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
                 Ok(reply) => {
                     app.midi.follow_moves(&reply);
                     announce(app, crate::localized_format!("Done: {action}", action = label));
@@ -718,14 +745,13 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
         }
         p["clips"] = json!([cid.0]);
         let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
-        match app.run(id, p) {
+        match app.run_note_edit(id, p) {
             Ok(_) => {
                 // A velocity change leaves every note where it was, so the selection still names
                 // the same notes. Anything that moved, re-sorted or removed a note would leave the
                 // selected indices naming other notes.
-                let only_velocity = before
-                    .zip(clip_notes(app.engine.session(), cid))
-                    .is_some_and(|(old, new)| old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b));
+                let only_velocity =
+                    before.as_deref().zip(clip_notes(app.engine.session(), cid)).is_some_and(|(old, new)| only_velocities_differ(old, new));
                 if !only_velocity {
                     app.midi.selected.clear();
                 }
@@ -962,7 +988,8 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
                         app.midi.selected.iter().filter(|&&i| i != d.index).filter_map(|&i| sequence.notes.get(i).copied()).collect();
                     // One command, so a start trim (which moves both fields) is one undo step. The
                     // engine re-sorts the notes: find the selected ones again.
-                    let edited = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
+                    let edited =
+                        app.run_note_edit("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
                     let at = edited.ok().and_then(|v| v["index"].as_u64()).and_then(|i| usize::try_from(i).ok());
                     app.midi.selected = match (at, app.engine.session().find_clip(cid).map(|(_, c)| &c.content)) {
                         (Some(at), Some(ClipContent::Midi { sequence })) => reselected(&sequence.notes, &others, at),
@@ -971,7 +998,8 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
                 }
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
-            let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
+            let _ = app
+                .run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
             app.midi.selected.clear();
         }
     }
@@ -1057,7 +1085,7 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
     } else {
         Vec::new()
     };
-    if !gone.is_empty() && app.run("midi.note_delete", json!({"clip": cid.0, "indices": gone})).is_ok() {
+    if !gone.is_empty() && app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": gone})).is_ok() {
         app.midi.selected.clear();
     }
 }
@@ -1149,7 +1177,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             0
         };
         if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() {
-            let moved = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
+            let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
             app.midi.selected = moved.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
@@ -1164,7 +1192,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             })
         })
     {
-        let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
+        let _ = app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();
     }
 }

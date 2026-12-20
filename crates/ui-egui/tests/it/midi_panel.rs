@@ -76,7 +76,11 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
 }
 
 fn midi_history_harness() -> (Harness<'static, SoundApp>, ClipId) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    midi_harness(SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()))
+}
+
+/// `app` with a MIDI clip of three notes open in the editor: (58, 0), (62, 300) and (66, 500).
+fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
     app.ui.show_midi_editor = true;
     app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
     let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":0, "end":48_000})).unwrap()["clip"].as_u64().unwrap();
@@ -216,7 +220,8 @@ fn history_keeps_an_unchanged_note_and_drops_a_changed_note_without_reordering()
 
     // Identical duplicates in one snapshot cannot identify the selected instance.
     h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":66, "start_ticks":500, "length_ticks":140})).unwrap();
-    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+    assert!(selected_notes(h.state(), clip).is_empty(), "the added twin already makes the selected note ambiguous (#2836)");
+    h.state_mut().midi.selected = vec![2];
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(note_order(h.state(), clip), [(58, 0), (62, 300), (66, 500)]);
     assert!(selected_notes(h.state(), clip).is_empty());
@@ -507,4 +512,82 @@ fn a_slow_velocity_drag_that_ends_where_it_began_restores_the_velocity() {
     let (after, steps) = velocities_and_history(&h, clip);
     assert_eq!(after, before, "the release lands the drag where it ended: back at the starting velocity");
     assert!(steps.len() <= history.len() + 1, "the drag is at most one Undo step: {steps:?}");
+}
+
+/// #2836: a command that did not come from the editor (a menu, a shortcut, another client) can
+/// add, remove or re-sort the notes. The selection stays on the same notes, and a note that
+/// can no longer be told apart is deselected, never swapped for the note now at its index.
+#[test]
+fn the_selection_follows_notes_changed_by_a_command_from_elsewhere() {
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 66, 500);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+
+    // A note added before the selected one moves it up an index.
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(58, 0), (60, 100), (62, 300), (66, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after midi.note_add");
+
+    // A note deleted before it moves it down again.
+    h.state_mut().run("midi.note_delete", json!({"clip": clip.0, "indices": [1]})).unwrap();
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after midi.note_delete");
+
+    // An edit that re-sorts another note past it.
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": 0, "start_ticks": 600})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(62, 300), (66, 500), (58, 600)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after midi.note_edit");
+
+    // A velocity leaves every note at its index: the selection stays, also on the changed note.
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": 1, "velocity": 40})).unwrap();
+    assert_eq!(notes(h.state(), clip)[1].velocity, 40);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after a velocity change");
+
+    // The editor still draws and edits the selection it followed.
+    h.step();
+    history_key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(note_order(h.state(), clip), [(62, 300), (58, 600), (66, 740)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 740)]);
+
+    // The selected note itself deleted: nothing is selected, not the note that took its index.
+    h.state_mut().midi.selected = vec![1];
+    h.state_mut().run("midi.note_delete", json!({"clip": clip.0, "indices": [1]})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(62, 300), (66, 740)]);
+    assert!(h.state().midi.selected.is_empty(), "the deleted note's index is not kept");
+
+    // A command that changes every note leaves none of them identifiable.
+    h.state_mut().midi.selected = vec![0];
+    h.state_mut().run("event.transpose", json!({"semitones": 2, "clips": [clip.0]})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(64, 300), (68, 740)]);
+    assert!(h.state().midi.selected.is_empty(), "after event.transpose");
+}
+
+#[test]
+fn a_command_that_leaves_the_notes_alone_leaves_the_selection_and_gestures_alone() {
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 62, 300);
+    let origin = panel(&h.ctx).center();
+    h.state_mut().midi.band = Some(origin);
+    h.state_mut().run("transport.locate", json!({"at": 1000})).unwrap();
+    h.state_mut().run("track.new", json!({"name": "Bass", "kind": "midi"})).unwrap();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
+    assert_eq!(h.state().midi.band, Some(origin), "a rubber band in progress goes on");
+    // One that does change them ends the gesture: it began on the old notes.
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140})).unwrap();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
+    assert!(h.state().midi.band.is_none());
+}
+
+#[test]
+fn the_selection_follows_notes_changed_through_the_control_channel() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()).with_control(rx);
+    let (mut h, clip) = midi_harness(app);
+    click_note(&mut h, 66, 500);
+    let params = json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140});
+    let (request, reply) = soundcraft_ui_egui::ControlRequest::new("engine.execute", json!({"command": "midi.note_add", "params": params}));
+    tx.send(request).unwrap();
+    h.step();
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert_eq!(note_order(h.state(), clip), [(58, 0), (60, 100), (62, 300), (66, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
 }
