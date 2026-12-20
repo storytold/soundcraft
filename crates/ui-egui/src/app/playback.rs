@@ -519,13 +519,15 @@ impl SoundApp {
                         // running, like QuickPunch. `finish_recording` places the take
                         // without touching playback.
                         if self.is_playing() {
-                            self.finish_recording();
-                            // What is played from here on is kept for Retrospective Record.
+                            // What is played from here on is kept for Retrospective Record, also
+                            // what arrives while the take is being placed: the buffer is begun
+                            // first (the audio engine keeps for it only what comes after the pass).
                             self.collect_retro();
                             self.retro.begin(self.engine.transport.position, self.play_loop);
                             if self.player.is_some() && self.midi_inputs.is_some() {
                                 self.retro.filled_by_engine(None);
                             }
+                            self.finish_recording();
                         } else {
                             self.stop_play();
                         }

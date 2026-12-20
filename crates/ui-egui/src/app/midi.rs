@@ -65,9 +65,20 @@ impl RetroBuffer {
             let round: Vec<RetroMidi> = self.events.drain(self.round_from.min(self.events.len())..).collect();
             self.events.extend(unroll(&round, l, self.engine));
         }
+        // Read in a line, a key held over the loop end is two notes: past the cap, the oldest go.
+        self.trim();
         self.looped = looped;
         self.round_from = self.events.len();
         self.moved = true;
+    }
+
+    /// Let the oldest events go past [`soundcraft_engine::io::MAX_RETRO_EVENTS`], counted as lost.
+    fn trim(&mut self) {
+        while self.events.len() > soundcraft_engine::io::MAX_RETRO_EVENTS {
+            self.events.pop_front();
+            self.round_from = self.round_from.saturating_sub(1);
+            self.lost = self.lost.saturating_add(1);
+        }
     }
 
     /// The audio engine fills the buffer for the playback just begun, and marks where it applied
@@ -133,11 +144,7 @@ impl RetroBuffer {
                 continue;
             }
             self.events.push_back(*e);
-            if self.events.len() > soundcraft_engine::io::MAX_RETRO_EVENTS {
-                self.events.pop_front();
-                self.round_from = self.round_from.saturating_sub(1);
-                self.lost = self.lost.saturating_add(1);
-            }
+            self.trim();
         }
     }
 
@@ -438,7 +445,12 @@ impl SoundApp {
             })
             .sum();
         if take.clips.is_empty() {
-            self.ui.status = crate::localization::text("Retrospective Record: the tracks' inputs took none of what was played").into();
+            self.ui.status = if lost > 0 {
+                crate::localization::text("Retrospective Record: the tracks' inputs took none of what was played; some of what was played was lost")
+            } else {
+                crate::localization::text("Retrospective Record: the tracks' inputs took none of what was played")
+            }
+            .into();
         } else {
             self.retro.clear();
             self.ui.status = if lost > 0 {
@@ -915,6 +927,34 @@ mod tests {
             app.run("event.retrospective_record", json!({})).unwrap();
             assert!(start.elapsed() < std::time::Duration::from_secs(2));
             assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 480)])]);
+        }
+
+        #[test]
+        fn the_cap_holds_after_a_loop_is_read_in_a_line() {
+            let (mut app, _, _) = app();
+            let max = soundcraft_engine::io::MAX_RETRO_EVENTS;
+            app.retro.begin(0, Some(soundcraft_time::Range::new(0, 96_000)));
+            // A full buffer with a key held over the loop end: read in a line, it is two notes
+            // more (a release at the loop end, a press at the loop start).
+            let mut played: Vec<RetroMidi> = (0..max - 2).map(|i| ev(i as i64, 0xB0, 1, 0)).collect();
+            played.extend([ev(84_000, 0x90, 60, 100), ev(12_000, 0x80, 60, 0)]);
+            app.retro.keep(&played);
+            assert_eq!((app.retro.events.len(), app.retro.lost), (max, 0));
+            app.retro.relocate(None);
+            assert_eq!((app.retro.events.len(), app.retro.lost), (max, 2));
+        }
+
+        #[test]
+        fn what_was_lost_is_told_also_when_no_clip_is_made() {
+            let (mut app, _, _) = app();
+            app.retro.begin(0, None);
+            // A clock message: no track's input takes it.
+            app.retro.keep(&[ev(1, 0xF8, 0, 0)]);
+            app.retro.lost = 1;
+            app.retro.end(48_000);
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["lost"], 1);
+            assert!(app.ui.status.contains("took none") && app.ui.status.contains("lost"), "{}", app.ui.status);
         }
 
         #[test]
