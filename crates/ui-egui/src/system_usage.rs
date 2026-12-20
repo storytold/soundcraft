@@ -7,7 +7,8 @@ use soundcraft_model::Session;
 pub struct Usage {
     /// The whole process's resident memory in bytes, where the system says.
     pub process_bytes: Option<u64>,
-    /// Decoded audio held in memory (sources not played from disk).
+    /// Decoded audio of the session's sources held in memory (sources not played from disk). Audio
+    /// that only the undo history still holds, such as a removed file's, counts in `process_bytes`.
     pub audio_bytes: u64,
     /// What the files played from disk hold in memory now: their read-ahead caches and overviews.
     pub disk_cache_bytes: u64,
@@ -15,7 +16,7 @@ pub struct Usage {
     pub streamed_files: usize,
     /// Samples the audio thread wanted from disk before they were read (each played as silence).
     pub late_samples: u64,
-    /// Failed background reads of files played from disk.
+    /// Failed reads of files played from disk: read-ahead for playback and reads for exports.
     pub failed_reads: u64,
 }
 
@@ -29,7 +30,7 @@ pub fn usage(session: &Session) -> Usage {
                 u.streamed_files += 1;
                 u.disk_cache_bytes = u.disk_cache_bytes.saturating_add((st.cached_bytes() + st.overview_bytes()) as u64);
                 u.late_samples = u.late_samples.saturating_add(st.misses());
-                u.failed_reads = u.failed_reads.saturating_add(st.read_failures());
+                u.failed_reads = u.failed_reads.saturating_add(st.read_failures()).saturating_add(st.background_failures());
             }
             None => {
                 let samples: usize = audio.buffer.channels.iter().map(Vec::capacity).sum();
@@ -46,27 +47,30 @@ pub fn mib(bytes: u64) -> f64 {
 }
 
 /// The process's resident memory (working set) in bytes, as last sampled; `None` where the system
-/// does not say or before the first sample. The first call starts a background thread that asks
-/// the system every two seconds (this crate keeps to safe code, so it reads what the system's own
-/// tools print rather than calling the system directly).
+/// does not say, before the first sample and after a failed one. The first call starts a
+/// background thread that asks the system at once and then every two seconds, so no call waits
+/// for the system (this crate keeps to safe code, so it reads what the system's own tools print
+/// rather than calling the system directly).
 pub fn process_memory() -> Option<u64> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static BYTES: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if let Some(first) = sample_process_memory() {
-            BYTES.store(first, Ordering::Relaxed);
-        }
         let _ = std::thread::Builder::new().name("memory usage".into()).spawn(|| {
             loop {
+                store_sample(&PROCESS_BYTES, sample_process_memory());
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                if let Some(bytes) = sample_process_memory() {
-                    BYTES.store(bytes, Ordering::Relaxed);
-                }
             }
         });
     });
-    Some(BYTES.load(Ordering::Relaxed)).filter(|b| *b > 0)
+    Some(PROCESS_BYTES.load(Ordering::Relaxed)).filter(|b| *b > 0)
+}
+
+/// The last sampled resident memory in bytes; 0 means not reported.
+static PROCESS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Keeps `sample` as the figure; a failed sample (`None`) clears it to "not reported".
+fn store_sample(bytes: &std::sync::atomic::AtomicU64, sample: Option<u64>) {
+    bytes.store(sample.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Linux: `VmRSS` in `/proc/self/status` (kB).
@@ -137,7 +141,21 @@ mod tests {
     fn the_process_memory_is_read() {
         let bytes = sample_process_memory().expect("the system reports this process's memory");
         assert!(bytes > 1_048_576, "at least a mebibyte: {bytes}");
+        // The first call only starts the sampling thread; its first sample follows at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while process_memory().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(process_memory().is_some_and(|b| b > 1_048_576));
+    }
+
+    #[test]
+    fn a_failed_sample_clears_the_last_figure() {
+        let bytes = std::sync::atomic::AtomicU64::new(0);
+        store_sample(&bytes, Some(4_096));
+        assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 4_096);
+        store_sample(&bytes, None);
+        assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0, "not reported, not the old figure");
     }
 
     #[test]

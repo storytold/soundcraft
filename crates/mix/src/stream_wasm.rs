@@ -35,6 +35,26 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn cached_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn overview_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn misses(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn read_failures(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn background_failures(&self) -> u64 {
+        match self.0 {}
+    }
+
     pub fn for_each_block(&self, _: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
         match self.0 {}
     }
