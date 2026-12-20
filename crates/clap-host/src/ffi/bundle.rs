@@ -56,6 +56,11 @@ fn with_reason(e: &libloading::Error) -> String {
 }
 
 impl Bundle {
+    /// Whether `path` is loaded (and so kept loaded for the rest of the process).
+    pub fn is_loaded(path: &Path) -> bool {
+        loaded().lock().unwrap_or_else(PoisonError::into_inner).contains_key(path)
+    }
+
     /// Loads (once per path, then cached for the life of the process) and initialises a `.clap`.
     pub fn load(path: &Path) -> Result<Arc<Bundle>, ClapError> {
         let mut map = loaded().lock().unwrap_or_else(PoisonError::into_inner);
@@ -231,6 +236,8 @@ impl Bundle {
                 created: false,
                 visible: false,
                 window: None,
+                sizer: None,
+                closing: false,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT),
                 #[cfg(all(unix, not(target_os = "macos")))]
