@@ -2009,6 +2009,81 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
 }
 
+/// A lane left behind by a replaced plug-in is still drawn. A drag the engine refuses must not
+/// delete the point it started from.
+#[test]
+fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
+    engine.execute("track.view", &json!({"track": kick.0, "view": "plugin:a:input_gain"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 200.0);
+    h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "plugin:a:input_gain", "at": at, "value": 0.5})).unwrap();
+    h.state_mut().engine.execute("mix.insert", &json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    h.run_steps(2);
+    let points =
+        |h: &Harness<SoundApp>| h.state().engine.session().track(kick).and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
+    let before = points(&h);
+    assert_eq!(before.len(), 1);
+    let s = h.state().engine.session_arc();
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &param);
+    let k = (before[0].value.clamp(lo, hi) - lo) / (hi - lo);
+    let grab = pos2(x_of(&s, tl, before[0].at), lane.max.y - 4.0 - k * (lane.height() - 8.0));
+    drag(&mut h, grab, grab + vec2(60.0, 0.0));
+    assert_eq!(points(&h), before, "the point stays where it was");
+    assert!(h.state().ui.status.contains("input_gain"), "status: {}", h.state().ui.status);
+}
+
+/// A point at the last position the timeline allows can't be cleared on its own (the range
+/// would be empty, which clears the whole lane), so dragging it must not wipe the lane.
+#[test]
+fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
+    use soundcraft_time::MAX_POSITION;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let spp = engine.session().edit.zoom.samples_per_px;
+    engine.execute("view.scroll", &json!({"to": MAX_POSITION - (400.0 * spp) as i64})).unwrap();
+    let earlier = MAX_POSITION - (200.0 * spp) as i64;
+    for at in [earlier, MAX_POSITION] {
+        engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let points = |h: &Harness<SoundApp>| {
+        h.state()
+            .engine
+            .session()
+            .track(kick)
+            .and_then(|t| t.lane(&AutoParam::Volume))
+            .map(|l| l.points.iter().map(|p| p.at).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    assert_eq!(points(&h), [earlier, MAX_POSITION]);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let grab = pos2(x_of(&s, tl, MAX_POSITION), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    assert!(tl.contains(grab), "the last point is on screen");
+    drag(&mut h, grab, grab + vec2(-60.0, -10.0));
+    let after = points(&h);
+    assert!(after.contains(&earlier), "the other point stays: {after:?}");
+    assert_eq!(after.len(), 2, "the dragged point is still there: {after:?}");
+    let (at, value) = volume_points(&h, kick)[1];
+    assert_eq!(at, MAX_POSITION, "it keeps its position");
+    assert!(value > -40.0, "dragged up, its value rises: {value}");
+}
+
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
 /// the clip there: the screen position of each, and the clips as they were.
 fn breakpoints_over_a_clip(tool: &str) -> (Harness<'static, SoundApp>, TrackId, [Pos2; 2], Vec<Clip>) {
