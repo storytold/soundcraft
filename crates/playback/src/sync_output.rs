@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 pub(crate) fn output_ids(saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
     ports::available(saved)
 }
+pub(crate) use ports::Scanner;
 
 /// Extension point for OS-timestamped MIDI backends. The native midir backend
 /// sends immediately; each port retains future messages until their deadline.

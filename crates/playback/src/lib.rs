@@ -59,6 +59,29 @@ pub fn midi_sync_output_ids(saved: &BTreeMap<String, String>) -> Result<BTreeMap
         Err("MIDI output is not available on this system".into())
     }
 }
+
+/// Lists the MIDI output ports as [`midi_sync_output_ids`] does, with one MIDI client made when
+/// first needed and kept for the scanner's life, so repeated listings do not make a client each.
+#[derive(Default)]
+pub struct MidiOutputScanner {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    inner: sync_output::Scanner,
+}
+
+impl MidiOutputScanner {
+    /// Each port's label and its native port; `saved` keeps the labels of known devices.
+    pub fn ids(&mut self, saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.inner.ids(saved)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = saved;
+            Err("MIDI output is not available on this system".into())
+        }
+    }
+}
 pub mod devices;
 pub mod midi;
 pub mod record;

@@ -507,6 +507,10 @@ pub struct SoundApp {
     /// list), and when they were last listed (app uptime, seconds).
     pub midi_output_ports: Option<Result<Vec<String>, String>>,
     midi_output_scan_at: f64,
+    /// A MIDI output menu was shown this frame: the port list is kept fresh for it.
+    midi_output_menu_open: bool,
+    /// Lists the MIDI output ports with one MIDI client kept between listings.
+    midi_output_scanner: soundcraft_playback::MidiOutputScanner,
     /// The ports and compensation the audio engine's MIDI output last accepted.
     applied_midi_output: Option<(Vec<String>, bool)>,
     /// The MIDI output failure shown in the status line: the untranslated message, and the

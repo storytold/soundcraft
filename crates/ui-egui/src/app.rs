@@ -53,6 +53,8 @@ impl SoundApp {
             midi_scan_at: 0.0,
             midi_output_ports: None,
             midi_output_scan_at: 0.0,
+            midi_output_menu_open: false,
+            midi_output_scanner: Default::default(),
             applied_midi_output: None,
             last_midi_sync_error: None,
             midi_take: Vec::new(),

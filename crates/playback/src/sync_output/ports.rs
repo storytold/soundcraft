@@ -137,6 +137,31 @@ pub(super) fn available(saved: &Bindings) -> Result<Bindings, String> {
     .map_err(|_| "MIDI output enumeration failed".to_owned())?
 }
 
+/// Lists the output ports with one MIDI client, made when first needed and kept between
+/// listings: a client made for every listing is one that other MIDI software sees come and go.
+#[derive(Default)]
+pub(crate) struct Scanner(Option<MidiOutput>);
+
+impl Scanner {
+    pub(crate) fn ids(&mut self, saved: &Bindings) -> Result<Bindings, String> {
+        // midir panics on a few failures of the MIDI system; a new client is made next time.
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.0.is_none() {
+                self.0 = Some(MidiOutput::new(crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?);
+            }
+            Ok(self.0.as_ref().map(|midi| enumerate(midi, saved).1).unwrap_or_default())
+        }));
+        match found {
+            Ok(Ok(names)) => Ok(assign(saved, names)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                self.0 = None;
+                Err("MIDI output enumeration failed".to_owned())
+            }
+        }
+    }
+}
+
 fn selected<'a>(available: &'a Bindings, label: &str) -> Result<&'a str, String> {
     available.get(label).map(String::as_str).ok_or_else(|| format!("MIDI output {label} unavailable"))
 }
