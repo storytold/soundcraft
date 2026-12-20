@@ -11,7 +11,7 @@ Files and clipboard lists session audio clips as tabs. Import a path, copy, cut,
 
 ### Find and repair clicks, clipping and mains hum in waveform selections
 
-Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns per-channel peak, RMS, mains amplitudes over up to four seconds, transient and clipping counts and up to 64 sample offsets. Preview before applying. Operations declick, declip, hum50 and hum60 target isolated spikes, short flat peaks and steady mains tones with three overtones. Sustained distortion and drifting hum need other tools. Mains removal needs at least 100 ms.
+Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns per-channel peak, RMS, mains amplitudes over complete 100 ms periods across the selection, transient and clipping counts and up to 64 sample offsets. Preview before applying. Operations declick, declip, hum50 and hum60 target isolated spikes, short flat peaks and steady mains tones with three overtones. Sustained distortion and drifting hum need other tools. Mains removal needs at least 100 ms.
 
 ### Preview and apply ordered waveform effect racks with presets
 
@@ -25,7 +25,7 @@ Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable tar
 
 Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. On desktop, Export WAV batch creates new files in an existing folder and reports per-clip errors. In a browser it requests a download for each WAV. Check the browser download list and allow multiple downloads if asked. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Automation (including personal control) accepts one clip per export request and up to one page of audio per analysis request. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
 
-### Learn a local noise mask, separate center audio and fit music to duration
+### Learn a local noise mask and fit music to duration
 
 Mark at least 2048 samples of isolated noise or speech, choose Use selection as reference, then select the mixture. Operations extract and restore accept reference {clip, page, start, end} and amount (0 to 1). A small local spherical k-means model learns spectral templates from the reference at apply time. It separates matching and residual components. Shared frequencies can bleed. This is experimental reference-guided separation, not a pretrained four-stem model. Operation remix takes frames for the new selection duration and searches one matching splice with a 40 ms crossfade. It supports cuts or repeats below twice the length with room for the transition, without beat tracking.
 

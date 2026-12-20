@@ -72,7 +72,9 @@ impl Render {
         let src = crate::io::add_source(&mut s, "Preview", AudioBuffer { sample_rate: rate, channels: self.audio }, None, FileFormat::Wav);
         let tid = s.add_track(TrackKind::Audio, format, None);
         let id = s.new_clip_id();
-        crate::edit::place_clip(&mut s, tid, Clip::audio(id, "Preview", src, 0, at, len));
+        let mut preview = Clip::audio(id, "Preview", src, 0, at, len);
+        preview.gain_db = original.gain_db;
+        crate::edit::place_clip(&mut s, tid, preview);
         Ok((s, soundcraft_time::Range::new(at, at.saturating_add(len))))
     }
 }

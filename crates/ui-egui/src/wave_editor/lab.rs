@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 struct Job {
+    settings: Value,
     channel: String,
     transport: u64,
     flag: Arc<AtomicBool>,
@@ -135,8 +136,15 @@ impl Editor {
         }) {
             Ok(_) => {
                 self.message.clear();
-                self.studio.lab.job =
-                    Some(Job { channel: self.tools.channel.to_string(), transport: app.wave_transport, flag, result, action, params });
+                self.studio.lab.job = Some(Job {
+                    settings: self.studio.lab.config[tool].clone(),
+                    channel: self.tools.channel.to_string(),
+                    transport: app.wave_transport,
+                    flag,
+                    result,
+                    action,
+                    params,
+                });
                 ui.ctx().request_repaint();
             }
             Err(e) => self.message = e.to_string(),
@@ -183,9 +191,7 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if !(tool == "tune" && matches!(&job.action, Action::Analyze))
-            && self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v)))
-        {
+        if !(tool == "tune" && matches!(&job.action, Action::Analyze)) && job.settings != self.studio.lab.config[tool] {
             self.message = text("Processor settings changed").to_owned();
             return;
         }

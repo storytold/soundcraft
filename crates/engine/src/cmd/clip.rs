@@ -258,7 +258,12 @@ fn apply_elastic(e: &mut Engine, p: &Value) -> Result<Value> {
                 if normalize_legacy(s, *id, c.length).is_err() {
                     // A playback rate change does not require the original. Leave
                     // unresolved units intact for a later explicit restoration.
+                    if !c.stretch.is_finite() || c.stretch <= 0. {
+                        return Err(bad("clip.elastic_properties", "Invalid render rate"));
+                    }
                     if let Some(cm) = s.find_clip_mut(*id) {
+                        cm.length = soundcraft_time::to_samples((c.length as f64 / c.stretch) * ratio).max(1);
+                        cm.clamp_fades();
                         cm.stretch = ratio;
                     }
                     continue;
@@ -515,19 +520,7 @@ impl WarpMap {
         let mut length = number(get("base_len").or_else(|| get("len")))?;
         let anchor = number(get("anchor").or(Some(0.)))?;
         let mut ratio = get("ratio").unwrap_or(render_length as f64 / length as f64);
-        // After a non-unity conform, a full render verified against both
-        // the timeline and recorded source extent identifies its own baseline.
-        let render_baseline = |input: f64| {
-            s.find_clip(id).is_some_and(|(_, c)| {
-                c.stretch != 1.
-                    && c.stretch > 0.
-                    && c.stretch.is_finite()
-                    && c.source_offset() == 0
-                    && soundcraft_time::to_samples(input * c.stretch).max(1) == c.length
-                    && c.source().filter(|id| *id != source).and_then(|src| s.source(src)).is_some_and(|src| src.frames as f64 == input)
-                    && get("ratio").is_none_or(|r| soundcraft_time::to_samples(length as f64 * r) as f64 == input)
-            })
-        };
+
         if get("render").is_none()
             && get("base_len").is_none()
             && let (Some(&input), Some(&bpm)) = (s.edit.values.get(&format!("clip.len0.{}", id.0)), s.edit.values.get(&format!("clip.bpm.{}", id.0)))
@@ -545,13 +538,9 @@ impl WarpMap {
                 .ok_or_else(invalid)?;
             let fits = |frames: i64| offset.checked_add(frames).is_some_and(|end| end >= 0 && end as u64 <= available);
             let input_frames = number(Some(input))?;
-            let baseline = render_baseline(input);
-            match (fits(length), fits(input_frames), baseline) {
-                (true, _, true) => {
-                    ratio = input / length as f64;
-                }
-                (true, false, false) => {}
-                (false, true, false) => {
+            match (fits(length), fits(input_frames)) {
+                (true, false) => {}
+                (false, true) => {
                     ratio = soundcraft_time::to_samples(length as f64 * ratio).max(1) as f64 / input;
                     length = input_frames;
                 }
@@ -1037,6 +1026,15 @@ mod tests {
         assert_eq!(e.session().find_clip(copy).unwrap().1.length, length);
         e.execute("clip.remove_warp", &json!({"clips":[copy.0]})).unwrap();
         assert_eq!(e.session().find_clip(copy).unwrap().1.length, 12001);
+    }
+    #[test]
+    fn waveform_editor_trim_recovers_exact_endpoint() {
+        let (mut e, _, id) = elastic_clip(12009, 500, 12009);
+        e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":6})).unwrap();
+        let end = e.session().find_clip(id).unwrap().1.end();
+        e.execute("clip.waveform_edit", &json!({"clip":id.0,"operation":"trim","start":0,"end":599})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip":id.0,"end":end})).unwrap();
+        assert_eq!(super::source_frames(e.session(), e.session().find_clip(id).unwrap().1).unwrap(), 12009);
     }
     #[test]
     fn waveform_returning_trim_recovers_exact_endpoint() {
