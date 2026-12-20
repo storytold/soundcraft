@@ -6,6 +6,27 @@ use std::sync::{
     mpsc,
 };
 
+fn render_settings(tool: &str, config: &Value) -> Value {
+    let mut settings = config[tool].clone();
+    // Detect notes is a request, never a render parameter.
+    if tool == "tune"
+        && let Some(map) = settings.as_object_mut()
+    {
+        map.remove("inspect");
+    }
+    settings
+}
+
+#[test]
+fn tune_detection_does_not_invalidate_render_parameters() {
+    let mut cfg = json!({"tune":{"inspect":false,"mix":0.5}});
+    let first = render_settings("tune", &cfg);
+    cfg["tune"]["inspect"] = json!(true);
+    assert_eq!(first, render_settings("tune", &cfg));
+    cfg["tune"]["mix"] = json!(0.9);
+    assert_ne!(first, render_settings("tune", &cfg));
+}
+
 struct Job {
     settings: Value,
     channel: String,
@@ -135,9 +156,12 @@ impl Editor {
             })
         }) {
             Ok(_) => {
+                if matches!(action, Action::Preview) {
+                    app.wave_transport = app.wave_transport.wrapping_add(1);
+                }
                 self.message.clear();
                 self.studio.lab.job = Some(Job {
-                    settings: self.studio.lab.config[tool].clone(),
+                    settings: render_settings(tool, &self.studio.lab.config),
                     channel: self.tools.channel.to_string(),
                     transport: app.wave_transport,
                     flag,
@@ -191,7 +215,7 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if !(tool == "tune" && matches!(&job.action, Action::Analyze)) && job.settings != self.studio.lab.config[tool] {
+        if !(tool == "tune" && matches!(&job.action, Action::Analyze)) && job.settings != render_settings(tool, &self.studio.lab.config) {
             self.message = text("Processor settings changed").to_owned();
             return;
         }
