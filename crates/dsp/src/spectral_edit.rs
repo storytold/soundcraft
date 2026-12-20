@@ -89,6 +89,12 @@ impl Shape {
 
     /// Disjoint vertical spans at a sample, shared by preview and processing.
     pub fn spans(&self, x: usize) -> Vec<(f32, f32)> {
+        self.column_spans(x, x)
+    }
+
+    /// Sweep a brush over the inclusive display column. Other shapes are
+    /// sampled at its left edge. A single-sample column is an exact slice.
+    pub fn column_spans(&self, x: usize, right: usize) -> Vec<(f32, f32)> {
         let mut spans = Vec::new();
         match self {
             Self::Band(lo, hi) => spans.push((*lo, *hi)),
@@ -110,7 +116,7 @@ impl Shape {
                 // Sweep a rectangular tip along each segment, including a single dab.
                 for (&a, &b) in points.iter().zip(points.iter().skip(1).chain(points.last())) {
                     let lo = x.saturating_sub(*samples).max(a.0.min(b.0));
-                    let hi = x.saturating_add(*samples).min(a.0.max(b.0));
+                    let hi = right.saturating_add(*samples).min(a.0.max(b.0));
                     if lo > hi {
                         continue;
                     }

@@ -18,11 +18,13 @@ const WIDTH: usize = 1024;
 const HEIGHT: usize = 288;
 const FLOOR: f32 = -96.0;
 
+type EditedAudio = ((SourceId, i64, i64), std::sync::Weak<soundcraft_model::SourceAudio>);
 pub(crate) struct Editor {
     tools: Tools,
     clip: ClipId,
     key: (SourceId, i64, i64),
     displayed: std::sync::Weak<soundcraft_model::SourceAudio>,
+    local_edit: Option<EditedAudio>,
     audio: Vec<Vec<f32>>,
     selection: Range<usize>,
     view: Range<usize>,
@@ -49,6 +51,21 @@ fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
 }
 
 impl Editor {
+    // Retain the range only on the exact audio installed by this editor.
+    fn remember_edit(&mut self, app: &SoundApp) {
+        self.local_edit = key(app, self.clip).and_then(|current| {
+            let audio = app.engine.session().pool.get(current.0)?;
+            Some((current, std::sync::Arc::downgrade(audio)))
+        });
+    }
+    fn edit(&mut self, app: &mut SoundApp, p: Value) -> Result<Value, String> {
+        let v = app.run("clip.waveform_edit", p)?;
+        if v["unchanged"] != true {
+            self.remember_edit(app);
+        }
+        Ok(v)
+    }
+
     fn matches_audio(&self, app: &SoundApp) -> bool {
         app.engine.session().pool.get(self.key.0).is_some_and(|a| std::ptr::eq(std::sync::Arc::as_ptr(a), self.displayed.as_ptr()))
     }
@@ -96,11 +113,17 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if current != ed.key || replaced {
         match Editor::new(app, ed.clip) {
             Ok(mut fresh) => {
-                if current.2 == ed.key.2 {
+                let installed = ed.local_edit.as_ref().is_some_and(|(k, a)| *k == current && a.ptr_eq(&fresh.displayed));
+                let same_samples = current.0 == ed.key.0 && fresh.displayed.ptr_eq(&ed.displayed) && current.1 == ed.key.1;
+                if (same_samples || (installed)) && fresh.audio.len() == ed.audio.len() && fresh.audio[0].len() == ed.audio[0].len() {
                     fresh.selection = ed.selection;
                     fresh.view = ed.view;
                     fresh.band = ed.band;
                     fresh.tools = ed.tools;
+                } else if fresh.selection != ed.selection || ed.band.is_some() || ed.tools.mode != Mode::Rectangle {
+                    app.ui.status =
+                        crate::localized_format!("Selection reset to all channels, samples {} to {}", fresh.selection.start, fresh.selection.end);
+                    app.ui.announce_status();
                 }
                 fresh.db = ed.db;
                 ed = fresh;
@@ -161,6 +184,7 @@ impl Editor {
         Ok(Self {
             clip,
             tools: Tools::default(),
+            local_edit: None,
             displayed: std::sync::Arc::downgrade(app.engine.session().pool.get(key.0).ok_or_else(|| text("Missing audio").to_owned())?),
             key,
             audio,
@@ -335,8 +359,8 @@ impl Editor {
             }
             self.tools.params(&mut p);
             self.attempts = self.attempts.wrapping_add(1);
-            self.message = app
-                .run("clip.waveform_edit", p)
+            self.message = self
+                .edit(app, p)
                 .map_or_else(|e| e, |v| if v["unchanged"] == true { text("No change").to_string() } else { text("Applied").to_string() });
             ui.ctx().request_repaint();
         }
@@ -634,9 +658,15 @@ mod tests {
         assert!(ed.selection.start > ed.view.start && ed.selection.end < ed.view.end);
         let (lo, hi) = ed.band.unwrap();
         assert!(lo > 0.0 && hi > lo);
+        let prior_range = ed.selection.clone();
+        let prior_view = ed.view.clone();
         h.get_by_label("Apply band gain").click();
         h.run_steps(3);
         assert_ne!(key(h.state(), id).unwrap(), initial);
+        let next = h.state().wave_editor.as_ref().unwrap();
+        assert_eq!(next.selection, prior_range);
+        assert_eq!(next.view, prior_view);
+        assert_eq!(next.band, Some((lo, hi)));
         h.get_by_label("Undo").click();
         h.run_steps(3);
         assert_eq!(key(h.state(), id).unwrap(), initial);

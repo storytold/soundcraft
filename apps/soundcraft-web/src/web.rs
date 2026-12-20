@@ -185,8 +185,7 @@ impl WebShell {
         }
     }
 
-    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>, wave: bool) {
-        let mut clip = None;
+    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {
         let _language = localization::enter(self.app.ui.language);
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
@@ -196,8 +195,7 @@ impl WebShell {
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|v| {
-                    clip = v["clip"].as_u64();
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
                     e.push_undo(localization::text("Import Audio"), before);
                     localized_format!("Imported {name}", name = name)
                 })
@@ -211,12 +209,6 @@ impl WebShell {
             }
         };
         self.app.ui.status = result.unwrap_or_else(|err| err.to_string());
-        if wave
-            && let Some(id) = clip
-            && let Err(why) = self.app.open_imported_wave(id)
-        {
-            self.app.ui.status.push_str(&format!(" — {why}"));
-        }
     }
 }
 

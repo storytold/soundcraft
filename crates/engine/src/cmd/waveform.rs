@@ -197,7 +197,8 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
         None
     };
     let mut channels = samples(s, id)?;
-    let dry = matches!(op, "gain" | "fade_in" | "fade_out").then(|| channels.iter().map(|c| c[a as usize..b as usize].to_vec()).collect::<Vec<_>>());
+    let dry = matches!(op, "gain" | "fade_in" | "fade_out" | "reverse" | "silence" | "band" | "repair")
+        .then(|| channels.iter().map(|c| c[a as usize..b as usize].to_vec()).collect::<Vec<_>>());
     if let Some((_, Change::Repair(0.))) = &spectral {
         return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
     }
@@ -299,6 +300,8 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
                     std::sync::Arc::clone(audio),
                     Vec::new(),
                     crate::file_access::current().as_ref().map(std::sync::Arc::downgrade),
+                    crate::file_access::current().is_some_and(|r| r.is_local()),
+                    None,
                 )
             });
         }
@@ -334,6 +337,16 @@ pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_m
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+fn stream_stamp(_: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
+    None
+}
+#[cfg(any(unix, windows))]
+fn stream_stamp(audio: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
+    let st = soundcraft_mix::streamed(audio)?;
+    let meta = st.backing_file()?.metadata().ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
 fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
     if !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
@@ -345,6 +358,7 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     if let Some(roots) = crate::file_access::current()
         && !ids().any(|key| s.pool.get(key).is_some_and(|a| media.knows(a)))
         && !detached
+        && !(media.4 && roots.is_local())
         && !media
             .3
             .as_ref()
@@ -355,6 +369,11 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     }
     if let Some(audio) = ids().filter_map(|key| s.pool.get(key)).find(|a| {
         std::sync::Arc::ptr_eq(a, &media.1)
+            || media.5.as_ref().is_some_and(|known| {
+                std::ptr::eq(known.audio.as_ptr(), std::sync::Arc::as_ptr(a))
+                    && soundcraft_mix::streamed(a).is_some_and(|st| authorize_stream(&st).is_ok())
+                    && stream_stamp(a) == Some(known.stamp)
+            })
             || (media.knows(a) && soundcraft_mix::streamed(a).is_none() && soundcraft_mix::streamed(&media.1).is_none())
     }) {
         media.1 = audio.clone();
@@ -423,6 +442,7 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         // take again without pinning a previous document or its undo history.
         if let Some(entry) = e.clipboard.retained_audio.get_mut(&old) {
             entry.remember(id, &media.1);
+            entry.5 = stream_stamp(&media.1).map(|stamp| crate::VerifiedStream { audio: std::sync::Arc::downgrade(&media.1), stamp });
         }
         remap.insert(old, id);
         cb.retained_audio.insert(id, media);

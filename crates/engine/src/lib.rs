@@ -108,6 +108,9 @@ pub enum TransportRequest {
     TogglePlay,
     Record,
     Locate(Samples),
+    /// Return to Zero: locate to sample 0 like `Locate(0)`. Unlike an ordinary locate, a host whose
+    /// transport is stopped once it reaches this request also brings the timeline start into view.
+    ReturnToZero,
     PlaySelection,
     Pause,
     HalfSpeed,
@@ -123,11 +126,22 @@ pub struct TransportStatus {
     pub position: Samples,
 }
 
+/// A copied audio interval whose exact baseline cannot be recovered from rounded timeline units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipboardSpan {
+    pub(crate) frames: f64,
+    pub(crate) length: Samples,
+    pub(crate) bpm: Option<f64>,
+    pub(crate) trim: Option<(Samples, Samples)>,
+    pub(crate) original_end: Option<(Samples, Samples)>,
+}
+
 /// Clipboard contents: per-track clip copies relative to the copied range start.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
     /// Audio belongs to one document. Keep unrelated MIDI lanes usable on Open.
     pub audio_detached: bool,
+    pub audio_spans: std::collections::BTreeMap<soundcraft_model::ClipId, ClipboardSpan>,
     /// Source identity held across history changes, adopted only on paste.
     pub retained_audio: std::collections::BTreeMap<soundcraft_model::SourceId, ClipboardAudio>,
     pub length: Samples,
@@ -158,7 +172,15 @@ pub struct ClipboardAudio(
     pub(crate) Arc<soundcraft_model::SourceAudio>,
     pub(crate) Vec<(soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>)>,
     pub(crate) Option<std::sync::Weak<file_access::AutomationRoots>>,
+    // The local control request ends before the next paste. Never retain its grant.
+    pub(crate) bool,
+    pub(crate) Option<VerifiedStream>,
 );
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedStream {
+    pub(crate) audio: std::sync::Weak<soundcraft_model::SourceAudio>,
+    pub(crate) stamp: (u64, std::time::SystemTime),
+}
 impl ClipboardAudio {
     pub(crate) fn knows(&self, a: &Arc<soundcraft_model::SourceAudio>) -> bool {
         Arc::ptr_eq(&self.1, a) || self.2.iter().any(|(_, old)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(a)))
