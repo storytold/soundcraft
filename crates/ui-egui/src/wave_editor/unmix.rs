@@ -37,7 +37,13 @@ impl Editor {
         }
         if !state.reference.is_null() {
             let r = &state.reference;
-            ui.label(crate::localized_format!("Reference clip {} / page {} / {} to {}", r["clip"], r["page"], r["start"], r["end"]));
+            ui.label(crate::localized_format!(
+                "Reference clip {} / page {} / {} to {}",
+                r["clip"],
+                r["page"].as_u64().unwrap_or_default().saturating_add(1),
+                r["start"],
+                r["end"]
+            ));
             ui.checkbox(&mut state.extract, text("Keep matching sound instead of removing it"));
             ui.add(egui::Slider::new(&mut state.amount, 0.0..=100.0).text(text("Amount (%)")));
             let op = if state.extract { "extract" } else { "restore" };
@@ -52,6 +58,7 @@ impl Editor {
         let r = ui.label(text("New selection duration (seconds)"));
         ui.add(egui::DragValue::new(&mut self.studio.unmix.seconds).speed(0.01).range(0.12..=3600.0)).labelled_by(r.id);
         if ui.button(text("Fit duration")).clicked() {
+            self.attempts = self.attempts.wrapping_add(1);
             let mut p = self.params("remix");
             p["channel"] = json!("both");
             p["frames"] = json!((self.studio.unmix.seconds * rate).round() as usize);
