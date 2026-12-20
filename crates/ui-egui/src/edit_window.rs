@@ -131,6 +131,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let height = (left.size().y + 8.0).max(22.0);
     egui::Panel::bottom("edit_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
         let r = ui.max_rect();
+        let left_pos = pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0);
         // Other controls announce their own messages. Avoid speaking them again in this live region.
         #[cfg(any(unix, windows))]
         if app.engine.media_catalog.enabled {
@@ -143,7 +144,18 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
                 node.set_live(egui::accesskit::Live::Polite);
             });
         }
-        ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0), left, t.text_dim);
+        if !status.is_empty() {
+            let id = ui.scope_id().with("status_message");
+            let ctx = ui.ctx();
+            ctx.register_accesskit_parent(id, ui.unique_id());
+            let bounds = Rect::from_min_size(left_pos, left.size());
+            let _ = ctx.accesskit_node_builder(id, |node| {
+                node.set_role(egui::accesskit::Role::Label);
+                node.set_value(status.clone());
+                node.set_bounds(egui::accesskit::Rect::new(bounds.min.x as f64, bounds.min.y as f64, bounds.max.x as f64, bounds.max.y as f64));
+            });
+        }
+        ui.painter().galley(left_pos, left, t.text_dim);
         ui.painter().galley(pos2(r.max.x - 10.0 - right.size().x, r.center().y - right.size().y / 2.0), right, t.text_dim);
     });
 }
