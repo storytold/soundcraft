@@ -34,7 +34,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | French | fr | 🟡 1,368 of ~2,210 catalog strings (≈ 62 %); engine errors not yet translated | 🟡 partial | Latin ✅ | no | partial | 1–3 | ✅ |
 | Portuguese (Brazil) | pt-BR | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages and engine errors; catalog tests pass | 🟡 partial | Latin ✅ | no (native review pending) | full | 0–4 | ❌ |
 | Indonesian | id | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ❌ |
-| Japanese | ja | ✅ 100 % of the strings the other catalogs translate (2,110), all menu labels, and 282 engine error templates (every one pt-BR has but one, whose plural suffix has no Japanese counterpart) | 🟡 partial | Kana and kanji ✅ (bundled Noto Sans JP, OFL); no IME testing | no (AI-assisted, native review pending) | full | 0–4 (native review) | ✅ |
+| Japanese | ja | ✅ 100 % of the strings the other catalogs translate (2,110), all menu labels, and 282 engine error templates (every one pt-BR has but one, whose plural suffix has no Japanese counterpart) | 🟡 partial | Kana and kanji ✅ (bundled Noto Sans JP, OFL); no IME testing | partial (AI-assisted; two terms, grid and Show / Hide, confirmed by a native speaker; the rest of the review pending) | full | 0–4 (native review) | ✅ |
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |

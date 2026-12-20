@@ -38,4 +38,5 @@ The strings the first catalog did not cover (about 900 UI strings and 80 engine 
 translated for this port, AI-assisted, with the term decisions recorded in `docs/i18n/glossary-ja.md`.
 One error template, whose `{plural}` suffix has no Japanese counterpart, stays in English.
 
-Review status: AI-assisted, not yet read by a native-speaking audio engineer.
+Review status: AI-assisted. Utakata, a native Japanese speaker, settled two terms in PR #1958 (the
+grid and the Show / Hide wording, applied in `ja.tsv`); no native-speaking audio engineer has read the rest.
