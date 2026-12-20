@@ -5,7 +5,9 @@ def transcribe(x, rate, p):
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     model = whisper.load_model(str(checked("tiny.pt", "65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9")), device="cpu")
     mix = x.mean(axis=0)
-    if np.mean(mix**2) < .05 * np.max(np.mean(x**2,axis=1)):
+    # Only replace an effectively silent downmix. Quiet speech can
+    # survive stereo cancellation even when the louder channel lacks it.
+    if np.max(np.abs(mix)) <= np.finfo(np.float32).eps:
         mix = x[np.argmax(np.mean(x**2,axis=1))]
     mono = convert(mix, rate, 16000)
     result = model.transcribe(mono, fp16=False, word_timestamps=True, temperature=0,
@@ -35,11 +37,16 @@ def transcribe(x, rate, p):
 
 
 def process(x, rate, p):
-    words = p.get("words") or transcribe(x, rate, p)
+    words = p.get("words")
+    if words is None:
+        words = transcribe(x, rate, p)
+    elif not isinstance(words,list) or not words:
+        raise ValueError("Supply a nonempty timed word list")
     duration = x.shape[1] / rate
     for w in words:
         if not 0 <= w["start"] <= w["end"] <= duration:
             raise ValueError("Invalid word timing")
+    retained = []
     protected = []
     skip = []
     previous = ""
@@ -55,6 +62,7 @@ def process(x, rate, p):
         if w.get("cut") or (p.get("fillers") and filler) or (p.get("repeats") and token and previous == token):
             skip.append((a,b))
         else:
+            retained.append(w)
             protected.append((a,b))
         if last and p.get("pauses") and a-last > rate*limit:
             keep = int(rate*limit/2)
@@ -90,13 +98,26 @@ def process(x, rate, p):
             lo += before[-1]+1
         if len(after):
             hi = at+after[0]
-        if at-lo>=2:
-            y[:,lo:at] *= np.linspace(1,0,at-lo)
-        if hi-at>=2:
-            y[:,at:hi] *= np.linspace(0,1,hi-at)
+        # Bring both sides to a common boundary value. Use padding
+        # first. At abutting words treat only a sub-millisecond seam.
+        if lo == hi:
+            width = max(1,rate//2000)
+            lo,hi = max(left,at-width),min(right,at+width)
+        if lo == at:
+            seam = y[:,at-1:at].copy()
+        elif hi == at:
+            seam = y[:,at:at+1].copy()
+        else:
+            seam = .5*y[:,at-1:at]+.5*y[:,at:at+1]
+        if lo < at:
+            w = np.linspace(1,0,at-lo)[::-1]
+            y[:,lo:at] = y[:,lo:at]*(1-w)+seam*w
+        if at < hi:
+            w = np.linspace(1,0,hi-at)
+            y[:,at:hi] = y[:,at:hi]*(1-w)+seam*w
     clock = np.concatenate(([0], np.cumsum(keep)))
     edited = []
-    for w in words:
+    for w in retained:
         a,b = [clock[min(round(w[k]*rate),len(keep))]/rate for k in ("start","end")]
         if b>a:
             edited.append(dict(w,start=float(a),end=float(b)))

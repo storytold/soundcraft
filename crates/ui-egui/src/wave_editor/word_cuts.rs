@@ -41,6 +41,9 @@ impl Editor {
             }
         });
         check(ui, p, "speakers", "Estimate two speakers", false);
+        if p.get("words").is_none() {
+            p["words"] = Value::Null;
+        }
         if ui.add_enabled(!busy, egui::Button::new(text("Transcribe selection"))).clicked() {
             self.launch(ui, app, "word_cuts", Action::Analyze);
             return;

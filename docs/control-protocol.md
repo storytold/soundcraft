@@ -309,6 +309,6 @@ Personal clients should include the inspected revision for deferred edits and ex
 After admission, the server can report an unknown outcome if the second reply interval expires.
 Check the session and destination before retrying.
 
-For offline desktop commands, use the engine.execute method with the command parameter to get the longer reply interval. The command method alias and the id parameter alias use the standard 90-second reply interval. Allow a 90-second reply interval and one further interval after admission for clip.wave_stems and clip.wave_analyze or clip.wave_process. Check the session after an unknown outcome before retrying an edit.
+The desktop control server applies the same admission and reply deadlines to both methods (engine.execute and command) and both parameter names (command and id). A queued request can time out before it starts. Allow a 90-second reply interval and one further interval after admission for clip.wave_stems and clip.wave_analyze or clip.wave_process. Check the session after an unknown outcome before retrying an edit.
 
 For synchronous stem separation through desktop control, select at most 30 seconds and supply both endpoints. Use the editor queue for longer recordings.
