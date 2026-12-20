@@ -93,8 +93,9 @@ pub(crate) fn track_submenu(app: &SoundApp, ui: &mut Ui, source: TrackId) -> Opt
         soundcraft_engine::cmd::route_to_track_destinations(s, source).into_iter().filter_map(|d| s.track(d).map(|t| (d, t.name.clone()))).collect();
     let label = crate::localization::text("Track");
     if destinations.is_empty() {
-        ui.add_enabled(false, egui::Button::new(label))
-            .on_disabled_hover_text(crate::localization::text("No Aux Input or Routing Folder track with a bus or no input"));
+        ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text(crate::localization::text(
+            "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop",
+        ));
         return None;
     }
     let mut picked = None;

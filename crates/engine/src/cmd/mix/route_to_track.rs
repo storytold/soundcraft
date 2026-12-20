@@ -9,7 +9,8 @@ use soundcraft_model::{Route, SEND_SLOTS, Session, TrackId, TrackKind};
 
 /// Why `destination` cannot take `source`'s output or send through a bus, or `None` when it can.
 /// A destination is an active track whose strip plays the bus on its input (an Aux Input or a
-/// Routing Folder), whose input is a bus or no input, and which is not the source itself.
+/// Routing Folder), whose input is a bus or no input, and which is not the source itself and
+/// does not already feed it (no loop).
 pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId) -> Option<&'static str> {
     let Some(d) = s.track(destination) else { return Some("no such track") };
     if destination == source {
@@ -21,8 +22,17 @@ pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId
     if d.inactive {
         return Some("the track is inactive");
     }
-    if !matches!(d.mixer.input, Route::Bus(_) | Route::None) {
-        return Some("the track's input must be a bus or no input");
+    let loops = match d.mixer.input {
+        // Whatever plays the bus (the destination, or a track sharing its input) reaches the source.
+        Route::Bus(bus) => super::send_transfer::feeds(s, bus, source, None),
+        // The bus would be new and only the destination reads it: its output and sends lead on.
+        Route::None => std::iter::once(&d.mixer.output)
+            .chain(d.mixer.sends.iter().flatten().map(|x| &x.target))
+            .any(|r| matches!(r, Route::Bus(bus) if super::send_transfer::feeds(s, *bus, source, None))),
+        _ => return Some("the track's input must be a bus or no input"),
+    };
+    if loops {
+        return Some("it already feeds the source track, so routing to it would make a loop");
     }
     None
 }
@@ -212,6 +222,66 @@ mod tests {
         assert!(e.execute("track.route_to_track", &json!({"track": keys.0, "destination": verb.0, "slot": 12})).is_err());
         assert_eq!(serde_json::to_value(&e.session().tracks).unwrap(), snapshot);
         assert_eq!(e.session().busses.len(), busses);
+    }
+
+    fn routed(e: &mut Engine, source: TrackId, destination: TrackId) -> [bool; 2] {
+        [json!({"track": source.0, "destination": destination.0}), json!({"track": source.0, "destination": destination.0, "slot": "b"})]
+            .map(|p| e.execute("track.route_to_track", &p).is_ok())
+    }
+
+    /// Verb's output reaches Delay through the Delay bus, so routing Delay's output or a send to
+    /// Verb would close a loop: refused, and Verb is not in Delay's Track submenu. Verb on a bus
+    /// and Verb on no input (the bus would be new) alike.
+    #[test]
+    fn a_destination_that_feeds_the_source_is_refused() {
+        for verb_input in ["Verb Bus", "none"] {
+            let mut e = engine();
+            let (gtr, verb) = (id(&e, "Gtr"), id(&e, "Verb"));
+            e.execute("track.input", &json!({"tracks": [verb.0], "input": verb_input})).unwrap();
+            e.execute("track.new", &json!({"name": "Delay", "kind": "aux", "format": "stereo"})).unwrap();
+            let delay = id(&e, "Delay");
+            e.execute("track.input", &json!({"tracks": [delay.0], "input": "Dly Bus"})).unwrap();
+            e.execute("track.output", &json!({"tracks": [verb.0], "output": "Dly Bus"})).unwrap();
+            let snapshot = serde_json::to_value(&e.session().tracks).unwrap();
+            let busses = e.session().busses.len();
+            assert_eq!(routed(&mut e, delay, verb), [false, false], "Verb on {verb_input}");
+            let err = e.execute("track.route_to_track", &json!({"track": delay.0, "destination": verb.0})).unwrap_err().to_string();
+            assert!(err.contains("loop"), "{err}");
+            assert!(!crate::cmd::route_to_track_destinations(e.session(), delay).contains(&verb));
+            assert_eq!(serde_json::to_value(&e.session().tracks).unwrap(), snapshot);
+            assert_eq!(e.session().busses.len(), busses);
+            assert_eq!(routed(&mut e, gtr, verb), [true, true], "a source Verb doesn't reach is fine");
+        }
+    }
+
+    /// Verb reaches Delay only through a send on a third aux: still a loop, still refused.
+    #[test]
+    fn a_destination_that_feeds_the_source_through_another_track_is_refused() {
+        let mut e = engine();
+        let verb = id(&e, "Verb");
+        e.execute("track.input", &json!({"tracks": [verb.0], "input": "Verb Bus"})).unwrap();
+        e.execute("track.new", &json!({"name": "Mid", "kind": "aux", "format": "stereo"})).unwrap();
+        e.execute("track.new", &json!({"name": "Delay", "kind": "aux", "format": "stereo"})).unwrap();
+        let (mid, delay) = (id(&e, "Mid"), id(&e, "Delay"));
+        e.execute("track.input", &json!({"tracks": [mid.0], "input": "Mid Bus"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [delay.0], "input": "Dly Bus"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [verb.0], "output": "Mid Bus"})).unwrap();
+        e.execute("mix.send", &json!({"track": mid.0, "slot": 0, "bus": "Dly Bus"})).unwrap();
+        assert_eq!(routed(&mut e, delay, verb), [false, false]);
+        assert!(!crate::cmd::route_to_track_destinations(e.session(), delay).contains(&verb));
+        assert!(crate::cmd::route_to_track_destinations(e.session(), delay).contains(&id(&e, "Room")), "an unrelated aux stays listed");
+    }
+
+    /// Two aux tracks on one input bus: routing one into the other feeds it its own input.
+    #[test]
+    fn a_destination_sharing_the_source_input_bus_is_refused() {
+        let mut e = engine();
+        e.execute("track.new", &json!({"name": "Room 2", "kind": "aux", "format": "stereo"})).unwrap();
+        let (room, room2) = (id(&e, "Room"), id(&e, "Room 2"));
+        e.execute("track.input", &json!({"tracks": [room2.0], "input": "Room Bus"})).unwrap();
+        assert_eq!(routed(&mut e, room, room2), [false, false]);
+        assert_eq!(routed(&mut e, room2, room), [false, false]);
+        assert!(!crate::cmd::route_to_track_destinations(e.session(), room).contains(&room2));
     }
 
     #[test]

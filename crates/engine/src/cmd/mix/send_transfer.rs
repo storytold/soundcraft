@@ -95,7 +95,7 @@ fn view_id(a: &AutoParam) -> String {
 /// as its input (no other kind reads one) and
 /// whose output or sends write another bus, and so on. `leaving` is a send not counted (one being
 /// moved off its slot).
-fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
+pub(super) fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
     let mut seen = HashSet::new();
     let mut todo = vec![bus];
     while let Some(b) = todo.pop() {
