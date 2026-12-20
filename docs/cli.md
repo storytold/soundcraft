@@ -88,16 +88,25 @@ link stays. An existing file that is not an input is replaced without asking.
 - The automation roots (`--automation-read-root`, `--automation-write-root`) are flags only. No
   variable grants file access.
 
-`SOUNDCRAFT_CONFIG_DIR`, `SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND`
-(Linux) and `RUST_LOG` configure the desktop app (see the [README](../README.md#logs) and
-[the control protocol](control-protocol.md)), not the CLI. `soundcraft --help` lists them.
-An empty variable counts as unset (RFC-0012 rule 1.7), except `SOUNDCRAFT_CONFIG_DIR`: empty means
-no settings folder.
+`run` and `script` use the same settings folder for plugin preferences and the CLI's own
+`cli-plugin-scan` cache. When a command requests VST3 or CLAP discovery, the helper scans
+reuse results for unchanged binaries across runs. To scan again, use
+`--cmd 'engine.vst3_plugins={"rescan":true}'` or `--cmd 'engine.clap_plugins={"rescan":true}'`.
+The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CLI cache.
+
+`SOUNDCRAFT_CONFIG_DIR` selects the settings folder. An empty value or `SOUNDCRAFT_NO_PREFS=1`
+disables persistence. Without an override, Stable uses the user profile or a writable
+`SoundCraftData` beside the executable in portable mode. Nightly needs an explicit
+`SOUNDCRAFT_CONFIG_DIR` to persist these settings.
+
+The desktop app also reads `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND` (Linux) and
+`RUST_LOG` (see the [README](../README.md#logs) and [the control protocol](control-protocol.md)).
+`soundcraft --help` lists them.
 
 `SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS` and `SOUNDCRAFT_WAYLAND` are on/off switches with
 one rule: `1/on/true/yes` is on, `0/off/false/no` is off (any case, spaces ignored), and unset or
-blank is the default (off). A value that isn't one of these spellings is ignored (the default applies) and logs a warning that
-names the variable.
+blank is the default (off). A value that isn't one of these spellings is ignored (the default applies).
+The desktop app logs a warning that names the variable.
 
 ## Desktop app launch flags
 

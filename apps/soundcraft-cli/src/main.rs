@@ -8,17 +8,19 @@ fn main() {
     if let Some(code) = soundcraft_vst3_host::isolated::worker_main(&args).or_else(|| soundcraft_clap_host::isolated::worker_main(&args)) {
         std::process::exit(code);
     }
-    // Scan VST3 and CLAP plugins in helper copies of this program, so a plugin that crashes while it
-    // loads is skipped instead of aborting the command (no cache: the CLI has no settings folder).
-    if let Ok(exe) = std::env::current_exe() {
-        soundcraft_vst3_host::isolated::enable(exe.clone(), None);
-        soundcraft_clap_host::isolated::enable(exe, None);
-    }
     soundcraft_cli::logger::install();
     // `args_os`, not `args`: a non-Unicode argument must reach clap, not panic before anything is printed.
-    let code = soundcraft_cli::run(std::env::args_os().skip(1), &mut std::io::stdout(), &mut std::io::stderr());
+    let code = soundcraft_cli::run_with_scanner(&args, &mut std::io::stdout(), &mut std::io::stderr(), enable_plugin_scans);
     // The subcommand's engine and its plugin instances are gone by now. This is process teardown,
     // so it lives here and not in `run`, which tests call many times in one process.
     soundcraft_engine::shutdown_plugin_hosts();
     std::process::exit(code);
+}
+
+/// Scan in helper copies of this program so a plugin crash does not abort the command.
+fn enable_plugin_scans(cache: Option<std::path::PathBuf>) {
+    if let Ok(exe) = std::env::current_exe() {
+        soundcraft_vst3_host::isolated::enable(exe.clone(), cache.as_ref().map(|dir| dir.join("vst3.json")));
+        soundcraft_clap_host::isolated::enable(exe, cache.map(|dir| dir.join("clap.json")));
+    }
 }
