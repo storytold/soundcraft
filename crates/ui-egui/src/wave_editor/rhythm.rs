@@ -18,11 +18,7 @@ impl Editor {
                     *b += self.selection.start;
                 }
 
-                self.message = crate::localized_format!(
-                    "{} beats · {} BPM",
-                    g.beats.len() - usize::from(g.beats.last() == Some(&self.selection.end)),
-                    g.bpm.round() as usize
-                );
+                self.message = crate::localized_format!("{} beats · {} BPM", g.beats.len() - usize::from(g.inferred_end), g.bpm.round() as usize);
             } else {
                 self.message = text("No stable pulse. Select several bars.").to_string();
             }
@@ -44,10 +40,12 @@ impl Editor {
                     self.band = None;
                     self.message = crate::localized_format!("Bar {}, samples {} to {}", self.rhythm.bar, self.selection.start, self.selection.end);
                     self.rhythm.bar_message = Some(self.message.clone());
-                    self.view = 0..self.audio[0].len();
-                    self.column = 0;
-                    self.peaks.clear();
-                    self.spectrum = None;
+                    if self.view != (0..self.audio[0].len()) {
+                        self.view = 0..self.audio[0].len();
+                        self.column = 0;
+                        self.peaks.clear();
+                        self.spectrum = None;
+                    }
                 }
             }
         } else {

@@ -72,6 +72,7 @@ impl Editor {
                     .map_or_else(|e| e, |_| text("Created four muted tracks").to_string())
             }
         }
+        self.attempts = self.attempts.wrapping_add(1);
         self.studio.job = None;
     }
 }
