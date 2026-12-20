@@ -1,5 +1,12 @@
 use super::{SoundApp, Tokens, Ui, json, mono};
+use soundcraft_model::TrackId;
 use std::io::Write as _;
+
+#[derive(Clone, Default)]
+struct Scrub {
+    values: Vec<f32>,
+    editors: Vec<TrackId>,
+}
 
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
 /// can be large and which the window never reads, so drawing doesn't copy it every frame.
@@ -239,9 +246,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             // the keyboard and the pointer is up), and so Escape can only take back the drag
                             // it ends. A drag cancelled in the same pass as a new one begins is still taken back
                             // below, so its merge is left to the cancel.
-                            if edges.began {
-                                ui.data_mut(|d| d.remove::<Vec<f32>>(wrote_id));
-                                if !matches!(entry, Entry::Cancelled(_)) && app.engine.merge_key() == Some(merge().as_str()) {
+                            if edges.began && !matches!(entry, Entry::Cancelled(_)) {
+                                ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
+                                if app.engine.merge_key() == Some(merge().as_str()) {
                                     app.engine.end_merge();
                                 }
                             }
@@ -280,7 +287,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // way back is a step of its own; one it never wrote is another edit's, which stays (the
                         // field lets go of a drag whose value changes under it, so this is a guard).
                         if let Some(before) = cancelled {
-                            let wrote = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(wrote_id)).unwrap_or_default();
+                            let wrote = ui.data_mut(|d| d.remove_temp::<Scrub>(wrote_id)).unwrap_or_default();
                             if app.engine.cancel_merge(&merge()) {
                                 let now = app
                                     .engine
@@ -288,13 +295,12 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                     .track(tid)
                                     .and_then(|t| if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() })
                                     .map_or(p.default, |i| i.params.get(p.id).copied().unwrap_or(p.default));
-                                let ours = wrote.iter().any(|w| (w - now).abs() <= f32::EPSILON);
+                                let ours = wrote.values.iter().any(|w| (w - now).abs() <= f32::EPSILON);
                                 if (now - before).abs() > f32::EPSILON && ours {
                                     x = before;
                                     fence = true;
-                                } else if let Some(pl) = app.player.as_ref().filter(|_| !instrument) {
-                                    // Keep the plugin's own editor in step.
-                                    pl.editor_set_param(tid, slot, p.id, before);
+                                } else {
+                                    app.restore_insert_editors(wrote.editors, slot, p);
                                 }
                             } else {
                                 x = before;
@@ -302,21 +308,22 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                         // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
                         let moved = fence || (x - v).abs() > f32::EPSILON;
-                        if moved && instrument {
-                            let _ = app.engine.execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge());
-                        } else if moved {
-                            let _ = app.engine.execute_merged(
-                                "mix.insert_param",
-                                &json!({"track": tid.0, "slot": slot, "param": p.id, "value": x}),
-                                &merge(),
-                            );
-                            if let Some(pl) = &app.player {
-                                // Keep the plugin's own editor in step.
-                                pl.editor_set_param(tid, slot, p.id, x);
+                        if moved {
+                            let applied = if instrument {
+                                app.engine
+                                    .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
+                                    .ok()
+                                    .map(|_| (x, Vec::new()))
+                            } else {
+                                app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
+                            };
+                            if scrubbing && let Some((value, editors)) = applied {
+                                ui.data_mut(|d| {
+                                    let wrote = d.get_temp_mut_or_default::<Scrub>(wrote_id);
+                                    wrote.values.push(value);
+                                    wrote.editors = editors;
+                                });
                             }
-                        }
-                        if moved && scrubbing {
-                            ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(wrote_id).push(x));
                         }
                         let _ = resp;
                         if fence {
@@ -324,7 +331,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                         // A drag that was let go is done: its step is no longer one a cancel can take back.
                         if committed {
-                            ui.data_mut(|d| d.remove::<Vec<f32>>(wrote_id));
+                            ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
                             if app.engine.merge_key() == Some(merge().as_str()) {
                                 app.engine.end_merge();
                             }

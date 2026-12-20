@@ -196,26 +196,57 @@ impl SoundApp {
                 continue;
             }
             let key = format!("param:{}:{slot}:{param}", t.0);
-            let Ok(r) = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key)
-            else {
-                continue;
-            };
-            let linked = r["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if let Some(v) = r["value"].as_f64() {
-                for id in linked.iter().filter_map(serde_json::Value::as_u64) {
-                    self.linked_echoes.record((TrackId(id), slot, param.clone()), v as f32, now);
-                    // A sibling's open editor shows the linked value too: setting the plugin's
-                    // value doesn't reach a VST3 editor's controls by itself. Its report of the
-                    // value is then the echo just recorded.
-                    self.correct_editor(TrackId(id), slot, &param, v as f32);
-                }
-            }
+            let _ = self.edit_insert_param(t, slot, &param, value, &key, false);
         }
         let _ = self.store_plugin_states(states);
     }
 }
 
 impl SoundApp {
+    /// A panel edit also reaches the source editor. An edit from the editor itself only needs
+    /// to reach its siblings. The command decides both the value and which siblings took it.
+    pub(crate) fn edit_insert_param(
+        &mut self,
+        t: TrackId,
+        slot: usize,
+        param: &str,
+        value: f32,
+        key: &str,
+        from_panel: bool,
+    ) -> Option<(f32, Vec<TrackId>)> {
+        let args = json!({"track": t.0, "slot": slot, "param": param, "value": value});
+        let reply = self.engine.execute_merged("mix.insert_param", &args, key).ok()?;
+        let held = reply["value"].as_f64()? as f32;
+        let linked = reply["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
+        let mut shown = Vec::new();
+        for track in from_panel.then_some(t).into_iter().chain(siblings) {
+            self.show_insert_value(track, slot, param, held);
+            if from_panel {
+                shown.push(track);
+            }
+        }
+        Some((held, shown))
+    }
+
+    /// Cancelling a scrub can restore a different value on each member. Read them back without
+    /// issuing another command, which would link them again and change the undo history.
+    pub(crate) fn restore_insert_editors(&mut self, tracks: Vec<TrackId>, slot: usize, param: &soundcraft_dsp::ParamInfo) {
+        for track in tracks {
+            if let Some(i) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()) {
+                let held = i.params.get(param.id).copied().unwrap_or(param.default);
+                self.show_insert_value(track, slot, param.id, held);
+            }
+        }
+    }
+
+    /// Setting a plugin's value doesn't reach a VST3 editor's controls by itself. Its report of
+    /// the value we show it is an echo, including when Escape restores a scrubbed parameter.
+    fn show_insert_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
+        self.linked_echoes.record((t, slot, param.to_string()), held, self.clock_now());
+        self.correct_editor(t, slot, param, held);
+    }
+
     /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
     fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
         #[cfg(test)]
