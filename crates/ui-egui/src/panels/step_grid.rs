@@ -7,6 +7,7 @@ use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Event, EventFilter, Id, Key, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Steps shown at once. A page is a fixed run of steps, not a bar: the meter may differ from 4/4.
 const PAGE: i64 = 16;
@@ -45,12 +46,13 @@ enum Move {
 }
 
 /// The grid of a clip as read from `midi.step_grid`, valid for one document revision.
-#[derive(Clone)]
 struct Grid {
     clip: u64,
     revision: u64,
     steps: i64,
     on: HashMap<(u8, i64), u8>,
+    /// The pitches shown, low to high: the default drum rows and every pitch with a step on.
+    rows: Vec<u8>,
 }
 
 fn cell_id(pitch: u8, step: i64) -> Id {
@@ -77,17 +79,20 @@ fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
             on.insert((pitch, s["step"].as_i64().unwrap_or(0)), s["velocity"].as_u64().and_then(|v| u8::try_from(v).ok()).unwrap_or(100));
         }
     }
-    Ok(Grid { clip, revision: app.engine.revision, steps: g["steps"].as_i64().unwrap_or(0), on })
+    let mut rows: Vec<u8> = DEFAULT_ROWS.iter().copied().chain(on.keys().map(|k| k.0)).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    Ok(Grid { clip, revision: app.engine.revision, steps: g["steps"].as_i64().unwrap_or(0), on, rows })
 }
 
-/// The grid for the document as it is now: reused until the document changes.
-fn grid(app: &mut SoundApp, ctx: &egui::Context, clip: u64) -> Result<Grid, String> {
+/// The grid for the document as it is now: reused until the document changes. Shared, so a frame does not copy it.
+fn grid(app: &mut SoundApp, ctx: &egui::Context, clip: u64) -> Result<Arc<Grid>, String> {
     let key = Id::unique("step_grid_cache");
-    if let Some(g) = ctx.data(|d| d.get_temp::<Grid>(key)).filter(|g| g.clip == clip && g.revision == app.engine.revision) {
+    if let Some(g) = ctx.data(|d| d.get_temp::<Arc<Grid>>(key)).filter(|g| g.clip == clip && g.revision == app.engine.revision) {
         return Ok(g);
     }
-    let g = read_grid(app, clip)?;
-    ctx.data_mut(|d| d.insert_temp(key, g.clone()));
+    let g = Arc::new(read_grid(app, clip)?);
+    ctx.data_mut(|d| d.insert_temp(key, Arc::clone(&g)));
     Ok(g)
 }
 
@@ -109,17 +114,15 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let t = Tokens::current();
     let Some(clip) = crate::midi_editor::target_clip(app) else { return };
     let ctx = ui.ctx().clone();
-    let Grid { steps, on, .. } = match grid(app, &ctx, clip.0) {
+    let g = match grid(app, &ctx, clip.0) {
         Ok(g) => g,
         Err(e) => {
             ui.label(crate::localization::error_text(&e));
             return;
         }
     };
+    let (steps, on, rows) = (g.steps, &g.on, &g.rows);
     let (cursor_key, page_key, want_key) = (Id::unique("step_grid_cursor"), Id::unique("step_grid_page"), Id::unique("step_grid_want_focus"));
-    let mut rows: Vec<u8> = DEFAULT_ROWS.iter().copied().chain(on.keys().map(|k| k.0)).collect();
-    rows.sort_unstable();
-    rows.dedup();
     let pages = (steps + PAGE - 1) / PAGE;
     let saved = ctx.data(|d| d.get_temp::<Cursor>(cursor_key));
     let mut cursor = saved.filter(|c| rows.contains(&c.pitch) && c.step < steps).unwrap_or(Cursor { pitch: rows[0], step: 0 });
@@ -212,9 +215,10 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     let sense = if here == cursor { Sense::click() } else { Sense::CLICK };
                     let resp = ui.interact(rect, id, sense);
                     let velocity = on.get(&(pitch, step)).copied();
-                    let label = crate::localized_format!("{row}, step {step}", row = name, step = step + 1);
+                    // Built only when egui asks: for an event or a screen reader, not on every frame.
                     resp.widget_info(|| {
-                        let mut info = WidgetInfo::selected(Role::Cell, true, velocity.is_some(), label.clone());
+                        let label = crate::localized_format!("{row}, step {step}", row = name, step = step + 1);
+                        let mut info = WidgetInfo::selected(Role::Cell, true, velocity.is_some(), label);
                         info.value = velocity.map(f64::from);
                         info
                     });
