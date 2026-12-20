@@ -13,6 +13,8 @@ enum ClipRow {
 struct ClipRows {
     revision: u64,
     filter: String,
+    /// The numbers' format is translated, so a language change can change which number a name needs.
+    language: crate::localization::Language,
     rows: std::sync::Arc<Vec<ClipRow>>,
     numbers: std::sync::Arc<std::collections::HashMap<u64, usize>>,
 }
@@ -37,6 +39,13 @@ fn repeated_name_numbers(s: &soundcraft_model::Session) -> std::collections::Has
         numbers.insert(c.id.0, *n);
     }
     numbers
+}
+
+impl ClipRows {
+    /// Whether these rows still describe the session at `revision`, filtered by `filter`, in `language`.
+    fn fresh(&self, revision: u64, filter: &str, language: crate::localization::Language) -> bool {
+        self.revision == revision && self.filter == filter && self.language == language
+    }
 }
 
 /// The name a clip row shows: the clip's name, numbered when another clip has the same name.
@@ -74,13 +83,14 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     let needle = filter.to_lowercase();
     let rkey = egui::Id::unique("clip_rows");
     let revision = app.engine.revision;
-    let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.revision == revision && c.filter == needle);
+    let language = crate::localization::current_language();
+    let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.fresh(revision, &needle, language));
     let (rows, numbers) = match cached {
         Some(c) => (c.rows, c.numbers),
         None => {
             let numbers = std::sync::Arc::new(repeated_name_numbers(app.engine.session()));
             let rows = std::sync::Arc::new(clip_rows(app.engine.session(), &needle, &numbers));
-            let cache = ClipRows { revision, filter: needle, rows: rows.clone(), numbers: numbers.clone() };
+            let cache = ClipRows { revision, filter: needle, language, rows: rows.clone(), numbers: numbers.clone() };
             ui.ctx().memory_mut(|m| m.data.insert_temp(rkey, cache));
             (rows, numbers)
         }
@@ -283,6 +293,16 @@ mod tests {
         let shown: Vec<String> = names.iter().zip(&ids).map(|(n, id)| row_name(n, numbers.get(id).copied())).collect();
         let distinct: std::collections::HashSet<&String> = shown.iter().collect();
         assert_eq!(distinct.len(), shown.len(), "no two rows read the same: {shown:?}");
+    }
+
+    #[test]
+    fn cached_rows_go_stale_when_the_language_changes() {
+        use crate::localization::Language;
+        let rows =
+            ClipRows { revision: 3, filter: "kick".into(), language: Language::default(), rows: Default::default(), numbers: Default::default() };
+        assert!(rows.fresh(3, "kick", Language::default()));
+        assert!(!rows.fresh(3, "kick", Language::SimplifiedChinese), "a new language can need other numbers");
+        assert!(!rows.fresh(4, "kick", Language::default()));
     }
 
     #[test]
