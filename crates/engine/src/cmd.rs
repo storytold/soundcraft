@@ -14,6 +14,7 @@ mod audiosuite;
 mod auto_rename;
 mod clap;
 mod clip;
+pub(crate) use clip::trim_origin;
 mod clip_list;
 mod clip_more;
 mod edit;
