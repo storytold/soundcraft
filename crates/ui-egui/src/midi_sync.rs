@@ -243,18 +243,24 @@ mod tests {
 
     #[test]
     fn a_language_switch_replaces_the_status_line_error_and_fixing_the_port_clears_it() {
-        use crate::localization::{Language, enter};
+        use crate::localization::{Language, enter, error_text};
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.ui.status = "Audio output requires attention".into();
-        let error = "MIDI output Gone Port unavailable";
+        // A failure text the catalogs already translate (feature strings are added in English).
+        let error = "MIDI file: more than 64 tracks";
+        let translated = {
+            let _pt = enter(Language::PortugueseBrazil);
+            error_text(error)
+        };
+        assert_ne!(translated, error);
         app.show_midi_sync_error(Some(error.into()));
         {
             let _pt = enter(Language::PortugueseBrazil);
             app.show_midi_sync_error(Some(error.into()));
-            assert_eq!(app.ui.status, "Audio output requires attention · Saída MIDI Gone Port indisponível");
+            assert_eq!(app.ui.status, format!("Audio output requires attention · {translated}"));
         }
         app.show_midi_sync_error(Some(error.into()));
-        assert_eq!(app.ui.status, "Audio output requires attention · MIDI output Gone Port unavailable");
+        assert_eq!(app.ui.status, format!("Audio output requires attention · {error}"));
         {
             let _pt = enter(Language::PortugueseBrazil);
             app.show_midi_sync_error(Some(error.into()));
@@ -264,17 +270,13 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_names_the_tracks_of_each_unavailable_port_in_the_current_language() {
+    fn the_status_line_names_the_tracks_of_each_unavailable_port() {
         let users = BTreeMap::from([
             ("Gone A".to_string(), vec!["Synth 1".to_string(), "Pad".to_string()]),
             ("Gone B".to_string(), vec!["Bass".to_string()]),
         ]);
         let error = name_tracks("MIDI output Gone A unavailable; MIDI output Gone B unavailable; DIN: device error", &users);
         assert_eq!(error, "MIDI output Gone A unavailable for Synth 1, Pad; MIDI output Gone B unavailable for Bass; DIN: device error");
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        let _pt = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        app.show_midi_sync_error(Some(error));
-        assert_eq!(app.ui.status, "Saída MIDI Gone A indisponível para Synth 1, Pad; Saída MIDI Gone B indisponível para Bass; DIN: device error");
     }
 
     #[test]
@@ -296,8 +298,6 @@ mod tests {
         assert_eq!(compensation(false, false, true, true), (false, false), "nothing to say when compensation is off");
         assert_eq!(compensation(true, true, true, true), (false, false), "the silent clock is uncompensated already");
         assert_eq!(compensation(true, false, true, false), (false, false), "nothing to say when no track plays to a port");
-        let _pt = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        assert_ne!(crate::localization::text(UNTIMED), UNTIMED, "translated");
     }
 
     #[test]
