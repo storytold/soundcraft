@@ -361,6 +361,42 @@ fn at_one_position_bank_select_precedes_the_program_and_both_precede_the_note() 
     assert!(at(&[0xc0, 9]) < at(&[0x90, 60, 100]), "{sent:?}");
 }
 
+/// A program change can reset a device's controllers, so at one position only bank select goes
+/// before it: a volume stored at the same tick as the program reaches the device after it.
+#[test]
+fn at_one_position_the_program_goes_before_the_other_controllers() {
+    let base = Instant::now();
+    let mut s = session();
+    let ctrls = vec![cc(96, CtrlKind::Cc(7), 90), cc(96, CtrlKind::Cc(0), 1), cc(96, CtrlKind::Program, 9), cc(96, CtrlKind::Cc(10), 30)];
+    add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 96, 48)], ctrls, "DIN", 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, rolling(base, 1, 0), Duration::ZERO, Duration::from_millis(100), &mut wire);
+    let sent = bytes(&wire);
+    let at = |m: &[u8]| sent.iter().position(|x| x == m).unwrap();
+    assert!(at(&[0xb0, 0, 1]) < at(&[0xc0, 9]), "bank select first: {sent:?}");
+    assert!(at(&[0xc0, 9]) < at(&[0xb0, 7, 90]) && at(&[0xc0, 9]) < at(&[0xb0, 10, 30]), "then the program: {sent:?}");
+    assert!(at(&[0xb0, 7, 90]) < at(&[0x90, 60, 100]), "and the controllers before the note: {sent:?}");
+}
+
+/// Two tracks on one port and channel: a start chases every track's bank and program before
+/// any track's other controllers, so the second track's program cannot reset what the first
+/// track's chase just set.
+#[test]
+fn a_start_chases_every_program_on_a_shared_channel_before_the_controllers() {
+    let base = Instant::now();
+    let mut s = session();
+    add_track(&mut s, TrackKind::Midi, vec![], vec![cc(0, CtrlKind::Cc(7), 100)], "DIN", 0);
+    add_track(&mut s, TrackKind::Midi, vec![], vec![cc(0, CtrlKind::Cc(0), 2), cc(0, CtrlKind::Program, 5)], "DIN", 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, rolling(base, 1, 960 * TICK), Duration::ZERO, Duration::from_millis(5), &mut wire);
+    let sent = bytes(&wire);
+    let at = |m: &[u8]| sent.iter().position(|x| x == m).unwrap();
+    assert!(at(&[0xb0, 0, 2]) < at(&[0xc0, 5]), "{sent:?}");
+    assert!(at(&[0xc0, 5]) < at(&[0xb0, 7, 100]), "the other track's volume comes after the program: {sent:?}");
+}
+
 /// Play `s` for 50 ms, apply `change`, play on: what was sent after the change.
 fn after_change(s: &mut Session, change: impl FnOnce(&mut Session)) -> Vec<Vec<u8>> {
     let base = Instant::now();

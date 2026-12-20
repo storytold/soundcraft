@@ -86,8 +86,12 @@ track itself (p740, step 2) is not available.
   recorded in a clip (CC 120-127, such as Reset All Controllers) play where they are, but are
   never chased: sent again at a locate they would wipe the controllers chased with them.
 - Notes that started before the play position do not sound (no note chasing yet).
-- At one position, releases go first, then control changes, program changes, bend and pressure,
-  then new notes.
+- At one position, releases go first, then bank select, program changes, the other control
+  changes, bend and pressure, then new notes: a program change cannot reset a controller stored
+  at the same position.
+- Tracks that share a port and channel are chased together: every track's bank select and
+  program first, then every track's other controllers, so one track's program change cannot
+  reset what another track's chase set.
 
 ## 3. Timing
 
