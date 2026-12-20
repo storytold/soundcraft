@@ -281,19 +281,82 @@ fn each_folders_row_shows_its_colour_with_the_frames_painted() {
         app.run("track.color", json!({"tracks": [name], "color": c})).unwrap();
     }
     let h = harness(app);
-    let x = rect_of(&h, "Lead level").center().x;
+    assert_folder_rows(&h, "Lead", &palette[..2]);
+}
+
+/// The rows of `track`'s top and foot bands for each of `folders` (name and colour) show that folder's colour all the
+/// way down, at the strip's middle, with every frame painted.
+fn assert_folder_rows(h: &Harness<'_, SoundApp>, track: &str, folders: &[(&str, [u8; 3])]) {
+    let x = rect_of(h, &format!("{track} level")).center().x;
     for top in [true, false] {
-        let rows = band_rows(&h, "Lead", top);
-        for (name, c) in &palette[..2] {
+        let rows = band_rows(h, track, top);
+        for (name, c) in folders {
             let want = colour(*c);
-            let row = rows.iter().find(|(_, fill)| *fill == want).unwrap_or_else(|| panic!("Lead's band has no {name} row")).0;
+            let row = rows.iter().find(|(_, fill)| *fill == want).unwrap_or_else(|| panic!("{track}'s band has no {name} row")).0;
             // Clear of the half-point gutters that part the rows.
             let mut y = row.min.y + 0.55;
             while y < row.max.y - 0.5 {
-                let got = painted_at(&h, egui::pos2(x, y));
-                assert_eq!(got, Some(want), "{} band: {name}'s row shows another colour at y {y} (row {row:?})", if top { "top" } else { "foot" });
+                let got = painted_at(h, egui::pos2(x, y));
+                let band = if top { "top" } else { "foot" };
+                assert_eq!(got, Some(want), "{track}'s {band} band: {name}'s row shows another colour at y {y} (row {row:?})");
                 y += 0.25;
             }
         }
     }
+}
+
+/// The folders' rows line up with their frames however the frames fall: round a folder's strip and its members,
+/// round a closed folder's strip alone, split by a track between a folder's members, and six folders deep.
+#[test]
+fn the_folders_rows_line_up_with_closed_split_and_deep_frames() {
+    const RHYTHM: (&str, [u8; 3]) = ("Rhythm", [60, 120, 220]);
+    const DRUMS: (&str, [u8; 3]) = ("Drums", [230, 170, 40]);
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    for (name, c) in [("Kick", [200, 60, 60]), ("Snare", [90, 200, 90]), ("Bass", [150, 80, 200]), ("Keys", [40, 170, 170])] {
+        app.run("track.new", json!({"name": name})).unwrap();
+        app.run("track.color", json!({"tracks": [name], "color": c})).unwrap();
+    }
+    app.run("track.move_to_new_folder", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+    app.run("track.move_to_new_folder", json!({"tracks": ["Drums", "Bass"], "name": "Rhythm"})).unwrap();
+    for (name, c) in [RHYTHM, DRUMS] {
+        app.run("track.color", json!({"tracks": [name], "color": c})).unwrap();
+    }
+    let mut h = harness(app);
+    for track in ["Kick", "Snare"] {
+        assert_folder_rows(&h, track, &[RHYTHM, DRUMS]);
+    }
+    for track in ["Drums", "Bass"] {
+        assert_folder_rows(&h, track, &[RHYTHM]);
+    }
+
+    // Drums closed: its frame holds only its own strip, inside Rhythm's.
+    h.state_mut().run("track.folder_toggle", json!({"track": "Drums", "open": false})).unwrap();
+    h.run_steps(4);
+    for track in ["Drums", "Bass"] {
+        assert_folder_rows(&h, track, &[RHYTHM]);
+    }
+
+    // Open again, with Keys moved between Kick and Snare: Drums' and Rhythm's frames each split in two.
+    h.state_mut().run("track.folder_toggle", json!({"track": "Drums", "open": true})).unwrap();
+    let at = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().tracks.iter().position(|t| t.name == name).unwrap();
+    let (from, to) = (at(&h, "Keys"), at(&h, "Snare"));
+    h.state_mut().run("track.move", json!({"track": "Keys", "to": if from < to { to - 1 } else { to }})).unwrap();
+    h.run_steps(4);
+    for track in ["Kick", "Snare"] {
+        assert_folder_rows(&h, track, &[RHYTHM, DRUMS]);
+    }
+
+    // Six folders deep: the bands show the three outermost, each row along its frame.
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Leaf"})).unwrap();
+    let deep: Vec<(String, [u8; 3])> = (1..=6u8).map(|k| (format!("F{k}"), [20 + 35 * k, 210 - 30 * k, 60 + 20 * k])).collect();
+    let mut inner = "Leaf".to_owned();
+    for (name, c) in deep.iter().rev() {
+        app.run("track.move_to_new_folder", json!({"tracks": [inner], "name": name})).unwrap();
+        app.run("track.color", json!({"tracks": [name], "color": c})).unwrap();
+        inner.clone_from(name);
+    }
+    let h = harness(app);
+    let outer: Vec<(&str, [u8; 3])> = deep.iter().take(3).map(|(n, c)| (n.as_str(), *c)).collect();
+    assert_folder_rows(&h, "Leaf", &outer);
 }

@@ -38,7 +38,13 @@ fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
     // A typed `+3` is the number 3, as in SoundCraft's own fields, not 3 added to the shown value.
     let absolute = |decimals: usize| craft_behavior::NumberCodec::new(reader.clone().leading_plus_absolute(true), decimals);
     match d {
-        Dialog::Number { key, value, suffix, .. } => {
+        Dialog::Number { cmd, key, value, suffix, .. } => {
+            // A command that takes only whole numbers (Repeat's count) gets a whole field in its range. It commits
+            // a typed fraction rounded, so the count it shows is the count OK runs.
+            if let Some((low, high)) = super::whole_count(cmd) {
+                let kind = ParamKind::number(Some(low), Some(high), *value, 1.0, 0);
+                return vec![Param::new("value", text("Value"), kind).codec(absolute(0)).unit_label(text(suffix)).whole_only()];
+            }
             // Whole counts step by one; a shift in seconds by a tenth.
             let step = if key == "by_seconds" { 0.1 } else { 1.0 };
             vec![Param::new("value", text("Value"), ParamKind::number(None, None, *value, step, 3)).codec(absolute(3)).unit_label(text(suffix))]
@@ -86,10 +92,7 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
 /// The command OK runs with the values `d` holds, as the dialog ran it before it was a shared form.
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
-        Dialog::Number { cmd, key, value, .. } => {
-            let v = if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key.as_str(): value}) };
-            Some((cmd.clone(), v))
-        }
+        Dialog::Number { cmd, key, value, .. } => Some((cmd.clone(), super::number_params(cmd, key, *value))),
         Dialog::TempoChange { at, bpm } => Some(super::tempo_change_action(*at, *bpm)),
         Dialog::Fades { shape } => Some(("edit.fades_create".into(), json!({"shape": shape}))),
         _ => None,
