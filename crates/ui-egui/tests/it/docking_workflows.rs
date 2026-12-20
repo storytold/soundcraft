@@ -92,6 +92,18 @@ fn the_step_sequencer_opens_the_edit_layout_from_mix_but_not_over_a_separate_mix
     assert_eq!(h.state().ui.window, MainWindow::Mix, "the Mix window stays where it is");
 }
 
+/// Bring to Front from the Mix window shows the MIDI Editor, which lives in the Edit layout.
+#[test]
+fn bring_to_front_from_mix_opens_the_edit_layout() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    h.state_mut().run("window.midi_front", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.window, MainWindow::Edit, "the editor is on screen");
+    assert!(h.state().ui.docking.layout().contains(&Panel::Midi));
+}
+
 /// A MIDI Editor that is a tab behind another panel comes to the front when the Step Sequencer or Bring to Front asks for it.
 #[test]
 fn the_step_sequencer_and_bring_to_front_show_a_midi_editor_that_is_a_tab_behind_another_panel() {

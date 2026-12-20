@@ -69,7 +69,9 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
-        let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        // The piano roll selects notes by index: an undo, a redo or a step edit (from the grid or an agent) can move them.
+        let before_history =
+            (matches!(id, "edit.undo" | "edit.redo" | "midi.step_set") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
@@ -105,7 +107,7 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true)
+                    && (v["undone"] == true || v["redone"] == true || id == "midi.step_set")
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }

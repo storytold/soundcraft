@@ -331,10 +331,8 @@ fn set_step(app: &mut SoundApp, clip: u64, c: Cursor, on: bool, velocity: Option
     if let Some(v) = velocity {
         p["velocity"] = Value::from(v);
     }
-    let before = app.engine.session_arc();
+    // `run` keeps the piano roll's selection on its notes.
     let _ = app.run("midi.step_set", p);
-    // The piano roll selects notes by index, and a step edit can move them, as an undo can.
-    crate::midi_editor::reconcile_note_history(app, &before);
 }
 
 fn paint_cell(ui: &egui::Ui, rect: Rect, velocity: Option<u8>, playing: bool, alt_beat: bool, t: &Tokens) {
@@ -378,21 +376,22 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Each pair touches in the painted grid: text and marks on the window, the cell's edge against
-    /// the window and its own ground, the velocity bar on the on-step fill.
+    /// Each pair touches in the painted grid: text and marks on the editor body, the cell's edge against
+    /// the body and its own ground, the velocity bar on the on-step fill. The MIDI Editor fills its body
+    /// with `panel_bg` (`panel_bg2` is only its header).
     #[test]
     fn grid_colours_meet_contrast_in_both_themes() {
         for (theme, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let pairs = [
-                ("step numbers and row names on the window", t.text, t.panel_bg2, 4.5),
-                ("off step edge on the window", t.text_dim, t.panel_bg2, 3.0),
+                ("step numbers and row names on the body", t.text, t.panel_bg, 4.5),
+                ("off step edge on the body", t.text_dim, t.panel_bg, 3.0),
                 ("off step edge on its ground", t.text_dim, t.playlist_bg, 3.0),
                 ("off step edge on the alternate ground", t.text_dim, t.playlist_alt, 3.0),
-                ("on step edge on the window", t.text, t.panel_bg2, 3.0),
+                ("on step edge on the body", t.text, t.panel_bg, 3.0),
                 ("velocity bar on the on step", t.mode_on_text, t.mode_on, 3.0),
-                ("focus ring on the window", t.accent, t.panel_bg2, 3.0),
-                ("playing step number on the window", t.text, t.panel_bg2, 4.5),
-                ("playing step mark on the window", t.playhead, t.panel_bg2, 3.0),
+                ("focus ring on the body", t.accent, t.panel_bg, 3.0),
+                ("playing step number on the body", t.text, t.panel_bg, 4.5),
+                ("playing step mark on the body", t.playhead, t.panel_bg, 3.0),
             ];
             for (what, fg, bg, min) in pairs {
                 let got = ratio(fg, bg);

@@ -297,6 +297,19 @@ fn a_step_edit_keeps_the_piano_roll_selection_on_its_note() {
     assert_eq!(h.state().midi.selected, [0], "the selection follows its note to the new index");
 }
 
+/// The same holds for a step edit that comes from outside the grid, such as an agent's `midi.step_set`.
+#[test]
+fn a_step_edit_from_a_command_keeps_the_piano_roll_selection_on_its_note() {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 36, "step": 4, "on": true})).unwrap();
+    h.state_mut().midi.clip = Some(clip);
+    h.state_mut().midi.selected = vec![0];
+    h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 36, "step": 0, "on": true})).unwrap();
+    assert_eq!(notes(&h), [(36, 0), (36, 960)], "the new note comes first");
+    assert_eq!(h.state().midi.selected, [1], "the selection follows its note to the new index");
+}
+
 #[test]
 fn many_rows_scroll_and_the_focused_row_stays_in_view() {
     let mut h = harness();
