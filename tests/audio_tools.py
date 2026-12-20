@@ -53,6 +53,17 @@ class AudioTests(unittest.TestCase):
         assert y.shape == x.shape and m["ai"] and not np.allclose(x, y)
 
 
+    def test_word_cuts_preserve_overlap_but_remove_the_cut_label(self):
+        x = np.full((2,SR), .5)
+        x[:,3*SR//4:] = -.5
+        words = [dict(text="keep",start=0.,end=.5), dict(text="um",start=.25,end=.75),
+                 dict(text="next",start=.75,end=1.)]
+        y, m = render("word_cuts",x,words=words,fillers=True)
+        self.assertEqual(y.shape,(2,3*SR//4))
+        self.assertEqual([w["text"] for w in m["words"]],["keep","next"])
+        self.assertEqual(len(m["source_words"]),3)
+        self.assertTrue(np.allclose(y[:,SR//2-1],y[:,SR//2]))
+
     def test_words(self):
         x = np.ones((2, SR*2))
         words = [dict(text=t, start=a, end=b) for t,a,b in

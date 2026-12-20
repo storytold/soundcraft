@@ -107,7 +107,13 @@ impl Editor {
         let source = app.engine.session_arc();
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = flag.clone();
-        let p = params.clone();
+        let mut p = params.clone();
+        if tool == "word_cuts" && matches!(action, Action::Analyze) {
+            p["words"] = Value::Null;
+            for key in ["fillers", "repeats", "pauses"] {
+                p[key] = json!(false);
+            }
+        }
         let (tx, result) = mpsc::channel();
         let scope = soundcraft_engine::file_access::current();
         match std::thread::Builder::new().spawn(move || {
@@ -173,10 +179,18 @@ impl Editor {
             }
         }
         self.studio.lab.reports[tool] = render.report.clone();
+        self.attempts = self.attempts.wrapping_add(1);
         self.message = match job.action {
-            Action::Analyze => String::new(),
+            Action::Analyze => text("Analysis complete").to_string(),
             Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
-            Action::Apply => render.install(&mut app.engine).map_or_else(|e| e.to_string(), |_| text("Applied").to_string()),
+            Action::Apply => match render.install(&mut app.engine) {
+                Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
+                Ok(_) => {
+                    self.remember_edit(app);
+                    text("Applied").to_owned()
+                }
+                Err(e) => e.to_string(),
+            },
         };
     }
 }
