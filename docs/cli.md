@@ -100,6 +100,10 @@ dependency or replaced a binary without changing its size or modification time,
 refresh that format's results with
 `soundcraft-cli run --cmd 'engine.vst3_plugins={"rescan":true}'` or
 `soundcraft-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
+The rescan returns the fresh results for that call. If another scan finishes writing
+later or the cache cannot be saved, the next call may still see older results.
+In that case, wait for other scans to finish, check the settings folder is writable
+and repeat the rescan.
 
 `SOUNDCRAFT_CONFIG_DIR` selects the settings folder. An empty value or `SOUNDCRAFT_NO_PREFS=1`
 disables persistence. Without an override, Stable uses the user profile or a writable
