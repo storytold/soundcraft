@@ -314,6 +314,23 @@ impl HeardStamps {
             .map_or(0, |h| h.compensation)
     }
 
+    /// How long the input keeps taking in after a punch-out for the main mix's delay
+    /// compensation: the longer of the latest stamp's (the last punched sample still leaves the
+    /// mix that much later) and that of the stamp of `record_start`, the latest record pass's
+    /// start (the take is placed earlier by it, see [`HeardStamps::take_start_compensation`]),
+    /// each at the transport speed its callback rendered at, which a Stop putting the speed back
+    /// does not change. Zero before any stamp.
+    pub fn punch_compensation(&self, record_start: f64, rate: f64) -> Duration {
+        let time = |h: Heard| Duration::try_from_secs_f64(h.compensation as f64 / (rate * h.speed).max(1.0)).unwrap_or_default();
+        let latest = self.last.lock().ok().and_then(|l| *l).map(time);
+        let start = self
+            .record_start(record_start, rate)
+            .map(|(_, begun)| begun)
+            .or_else(|| self.heard_from(record_start, rate).map(|(_, stamp)| stamp))
+            .map(time);
+        latest.max(start).unwrap_or_default()
+    }
+
     /// [`HeardStamps::heard_at`], with the stamp it comes from.
     fn heard_from(&self, sample: f64, rate: f64) -> Option<(Moment, Heard)> {
         let latest = self.passes.load(Acquire);
@@ -464,19 +481,34 @@ pub(crate) fn from_host_time(host_time: f64, device_latency: Duration, input: bo
 /// trip the converters show; cpal's capture and playback times give twice the buffer and both
 /// safety offsets more. `None` when the device or the property cannot be read; that stream then
 /// stamps no time on the stream clock (see [`clock_usable`]) and the callback timing places the
-/// take (see [`placement_offset`]).
+/// take (see [`placement_offset`]). So does a device whose name another device of the same
+/// direction shares: the property is read from a device found by its name, which could then be
+/// the other one.
 #[cfg(target_os = "macos")]
 pub(crate) fn coreaudio_device_latency(device: &cpal::Device, input: bool, rate: u32) -> Option<Duration> {
-    use coreaudio::audio_unit::macos_helpers::{audio_unit_from_device_id_uninitialized, get_device_id_from_name};
+    use coreaudio::audio_unit::macos_helpers::{
+        audio_unit_from_device_id_uninitialized, get_audio_device_ids, get_audio_device_supports_scope, get_device_name,
+    };
     use coreaudio::audio_unit::{Element, Scope};
     /// `kAudioDevicePropertyLatency` ('ltnc').
     const DEVICE_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
     let name = crate::devices::device_name(device)?;
-    let id = get_device_id_from_name(&name, input)?;
-    let unit = audio_unit_from_device_id_uninitialized(id, input).ok()?;
     let scope = if input { Scope::Input } else { Scope::Output };
+    let named = get_audio_device_ids()
+        .ok()?
+        .into_iter()
+        .filter(|id| get_device_name(*id).is_ok_and(|n| n == name) && get_audio_device_supports_scope(*id, scope).unwrap_or_default());
+    let id = only(named)?;
+    let unit = audio_unit_from_device_id_uninitialized(id, input).ok()?;
     let frames: u32 = unit.get_property(DEVICE_LATENCY, scope, Element::Output).ok()?;
     Some(Duration::from_secs_f64(f64::from(frames) / f64::from(rate.max(1))))
+}
+
+/// The one item of `items`: `None` when there is none, or more than one to tell apart.
+#[cfg(any(target_os = "macos", test))]
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
 }
 
 /// Elsewhere the backends' own capture and playback times are used as they are.
@@ -538,6 +570,16 @@ mod tests {
 
     use super::*;
     use cpal::{InputCallbackInfo, InputStreamTimestamp, OutputCallbackInfo, OutputStreamTimestamp, StreamInstant};
+
+    /// A Core Audio device is found by its name: one whose name another device of the same
+    /// direction shares is not told apart, and its latency is not read (the callback timing then
+    /// places the take).
+    #[test]
+    fn a_device_name_two_devices_share_names_neither() {
+        assert_eq!(only([7].into_iter()), Some(7));
+        assert_eq!(only([7, 9].into_iter()), None);
+        assert_eq!(only(std::iter::empty::<u32>()), None);
+    }
 
     fn at(micros: u64) -> StreamInstant {
         StreamInstant::from_micros(micros)
@@ -632,6 +674,38 @@ mod tests {
         stamps.record_begun(&mut pending);
         let (heard, _) = stamps.take_start_heard(4_784.0, rate, Some(4_800.0), None).unwrap();
         assert!(heard.clock.is_some_and(|c| (c - (120.0 + 4_752.0 / rate)).abs() < 1e-9), "{heard:?}");
+    }
+
+    /// The punch tail waits for the delay compensation at the speed its stamps rendered at (a Stop
+    /// that puts the speed back to 1 does not halve it), and for the record start's compensation
+    /// when an insert removed since has lowered the latest one.
+    #[test]
+    fn a_punch_tail_waits_for_the_compensation_of_its_stamps() {
+        let rate = 48_000.0;
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let moment = |s: f64| Moment { at: shift(t0, s).unwrap(), clock: None };
+        let heard = |sample: f64, speed: f64, compensation: usize| Heard {
+            sample,
+            when: moment(sample / rate),
+            speed,
+            output_latency: None,
+            round: None,
+            compensation,
+        };
+        let stamps = HeardStamps::default();
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::ZERO);
+        stamps.begin_record();
+        // 480 samples of compensation at half speed: 20 ms.
+        let mut pending = Some((stamps.latest_record(), heard(0.0, 0.5, 480)));
+        stamps.record_begun(&mut pending);
+        stamps.record(heard(4_800.0, 0.5, 480), false, &mut None);
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::from_millis(20));
+        // The latent insert is removed during the pass: the take is still placed by the 480.
+        stamps.record(heard(9_600.0, 0.5, 0), false, &mut None);
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::from_millis(20));
+        // One added: the latest stamp's is the longer.
+        stamps.record(heard(14_400.0, 1.0, 1_440), false, &mut None);
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::from_millis(30));
     }
 
     /// cpal moves a Core Audio stream of the default device to the new default: from then on it

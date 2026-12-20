@@ -92,11 +92,19 @@ impl SoundApp {
         }
     }
 
+    /// SoundCraft's Quit, from the command or the control channel: the window closes without
+    /// asking. A take still recording or in its punch tail then is noted, so it stays (see
+    /// `close_autosave`) even when its tail ends before the window closes.
+    pub(crate) fn request_quit(&mut self) {
+        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some();
+        self.quit_requested = true;
+    }
+
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
     /// launch, unless the user quit with SoundCraft's Quit; a take still recording, or still
-    /// taking in its punch tail, is finished and always stays.
+    /// taking in its punch tail (when Quit was asked for, or now), is finished and always stays.
     pub fn close_autosave(&mut self) {
-        let recording = self.engine.transport.recording || self.take_tail.is_some();
+        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
         if self.engine.transport.recording {
             self.stop_play();
         }

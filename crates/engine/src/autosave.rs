@@ -885,7 +885,7 @@ mod tests {
         drop(w);
         // Stop places the punch; the session it gives is never autosaved.
         let placed = crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
-        assert_eq!(placed.len(), 1);
+        assert_eq!(placed.clips.len(), 1);
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();

@@ -208,6 +208,19 @@ impl SoundApp {
         }
     }
 
+    /// While a pass records, its plan follows the record offset, which places the take at the
+    /// punch-out, and is autosaved again: a take recovered after a crash is placed by the same
+    /// offset as on finishing. A take in its punch tail keeps the offset of its punch-out.
+    pub(crate) fn follow_record_offset(&mut self) {
+        let offset = Samples::default().saturating_sub(self.ui.record_offset);
+        let recording = self.engine.transport.recording;
+        let Some(plan) = self.take_plan.as_mut().filter(|p| recording && p.placement_offset != offset) else { return };
+        plan.placement_offset = offset;
+        if let Some(root) = self.autosave_dir.clone() {
+            self.queue_autosave(root);
+        }
+    }
+
     /// Arm the input for the record-enabled tracks; a session never saved records into its
     /// autosave folder. Returns the takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
@@ -276,9 +289,10 @@ impl SoundApp {
     /// compensation and `record_offset` apply: the mix delays what is heard by the compensation
     /// whatever the driver reports, so a take recorded with it on still lands where it was
     /// played, as far as the record offset makes up the devices' share. The
-    /// output's latency is the one the stamp of `start` included: one the stream reported only
-    /// after it does not time it, and one lost since (the output went away during the take) does
-    /// not stop it timing the take. When
+    /// output's latency is the one the stamp of `start` included, and the input's the one the
+    /// take's first sample was latched with: one a stream reported only after does not time it,
+    /// and one lost since (the device went away during the take) does not stop it timing the
+    /// take. When
     /// `start` was heard is the moment latched as the record pass began, which neither a PlayFrom
     /// while recording (a new pass from another position) nor a Locate moves. In `looped`
     /// playback the sample at `start` is heard once a round: the round the take began in counts.
@@ -292,7 +306,9 @@ impl SoundApp {
         let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
         let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured)).unzip();
         let output = output.flatten();
-        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.input_latency()));
+        // Both latencies as the stamps that time the take included them: a report changed, or a
+        // device lost, since does not change what was measured.
+        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.first_capture_latency()));
         // The compensation the record start's stamp included; the timed offset has it already.
         let compensation = player.map_or(0, |p| p.take_start_compensation(start, rate));
         // Without both latencies the capture moment lacks the input's share, and the punch-out
@@ -344,7 +360,7 @@ impl SoundApp {
             && let Some(wait) = punch_tail(
                 self.player.as_ref().and_then(|p| p.output_latency()),
                 self.recorder.as_ref().and_then(|r| r.input_latency()),
-                self.player.as_ref().map(|p| p.compensation(self.engine.session().sample_rate.as_f64())).unwrap_or_default(),
+                self.player.as_ref().map(|p| p.punch_compensation(self.record_start, self.engine.session().sample_rate.as_f64())).unwrap_or_default(),
                 self.ui.record_offset.saturating_add(self.take_plan.as_ref().map_or(0, earliest_input_offset)),
                 self.engine.session().sample_rate.as_f64(),
             )
@@ -420,7 +436,7 @@ impl SoundApp {
         // pass start, which is stamped exactly.
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
-        let ids = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
+        let soundcraft_engine::io::Finished { clips: ids, before_start } = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -442,6 +458,8 @@ impl SoundApp {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
+        } else if ids.is_empty() && midi_clips == 0 && before_start {
+            crate::localization::text("No clip was placed: after the offset, the take fell before the record start").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
         } else {
@@ -907,6 +925,25 @@ mod tests {
         assert!(app.take_tail.is_none() && app.take_plan.is_none());
     }
 
+    /// Quit from the control channel while a punch is in its tail: the tail can end, and the take
+    /// be placed, before the window closes. The take still stays in the autosave.
+    #[test]
+    fn a_take_in_its_tail_when_quit_was_asked_for_keeps_its_autosave() {
+        let root = std::env::temp_dir().join(format!("soundcraft-quit-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = app_punching(-480);
+        app.autosave_dir = Some(root.clone());
+        app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        app.request_quit();
+        app.end_take_tail();
+        assert!(app.take_tail.is_none() && !app.engine.transport.recording);
+        app.close_autosave();
+        assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1, "the take's session stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_new_pass_finishes_the_take_still_in_its_tail_first() {
         // 480 samples: 10 ms at 48 kHz.
@@ -1002,6 +1039,36 @@ mod tests {
         let saved = app.take_plan.as_ref().map(|p| p.placement_offset);
         assert_eq!(saved, Some(128));
         assert_eq!(saved, Some(app.placement_offset(app.record_start, None, app.ui.record_offset)));
+    }
+
+    /// A record offset changed while the pass records reaches the autosaved plan, which recovery
+    /// places the take by, as the Stop places it by the offset at the punch-out; one changed in
+    /// the punch tail does not.
+    #[test]
+    fn the_autosaved_take_plan_follows_a_record_offset_changed_while_recording() {
+        let root = std::env::temp_dir().join(format!("soundcraft-offset-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = app_punching(0);
+        app.autosave_dir = Some(root.clone());
+        app.ui.record_offset = -480;
+        app.follow_record_offset();
+        assert_eq!(app.take_plan.as_ref().map(|p| p.placement_offset), Some(480));
+        let _ = app.autosaver.as_ref().map(soundcraft_engine::autosave::Autosaver::flush);
+        let saved: Vec<i64> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|d| std::fs::read_to_string(d.path().join("recording.json")).ok())
+            .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok()?["placement_offset"].as_i64())
+            .collect();
+        assert_eq!(saved, [480], "the autosaved plan");
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        app.ui.record_offset = 0;
+        app.follow_record_offset();
+        assert_eq!(app.take_plan.as_ref().map(|p| p.placement_offset), Some(480), "frozen at the punch-out");
+        app.end_take_tail();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1181,5 +1248,41 @@ mod tests {
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
         assert!(!exists, "the unused take file is removed");
         assert!(app.ui.status.contains("punch-in"), "the status names the punch-in: {}", app.ui.status);
+    }
+
+    /// A take the record offset moves wholly before the record start places nothing, and the
+    /// status says why rather than blaming the input.
+    #[test]
+    fn a_take_the_offset_moves_before_the_record_start_is_reported() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-before-start-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        // One second of take, placed two seconds earlier.
+        app.ui.record_offset = -96_000;
+        app.record_start = 0;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, input_offset: 0 }],
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 48_000;
+        app.stop_play();
+        let exists = take.exists();
+        let _ = std::fs::remove_file(&take);
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
+        assert!(!exists, "the take file goes, as the record-start crop leaves nothing of it");
+        assert!(app.ui.status.contains("before the record start"), "the status names the record start: {}", app.ui.status);
     }
 }

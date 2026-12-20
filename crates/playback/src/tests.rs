@@ -835,6 +835,49 @@ fn a_record_stamp_without_an_output_latency_keeps_the_delay_compensation() {
     }
 }
 
+/// A record start stamped on a frame left over from a block rendered before an insert was added
+/// counts with that block's compensation, not with that of the block the same fill renders next.
+/// Frames are left over when the device rate differs from the session's (44.1 kHz here).
+#[test]
+fn a_record_stamp_counts_with_the_compensation_of_the_block_that_rendered_its_frame() {
+    use soundcraft_model::ChannelFormat;
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
+        s.edit.delay_compensation = true;
+        let t = s.tracks[0].id;
+        maximizers(s, t, 1);
+    });
+    st.device_rate = 44_100.0;
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    let t0 = Instant::now();
+    let mut k = 0u64;
+    let mut fill = |st: &mut AudioState| {
+        st.callback_at = Some(t0 + Duration::from_micros(k * 5_805));
+        k += 1;
+        st.fill(&mut [0.0; 512], 2);
+    };
+    // Play until a fill ends inside a block: its next frame comes from that block.
+    for _ in 0..64 {
+        fill(&mut st);
+        if st.read < st.pending_len as f64 {
+            break;
+        }
+    }
+    assert!(st.read < st.pending_len as f64, "a frame is left over");
+    // A second Maximizer goes in, and the record pass begins, before the next fill.
+    let mut s = (*st.session).clone();
+    let t = s.tracks[0].id;
+    maximizers(&mut s, t, 2);
+    st.session = Arc::new(s);
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    fill(&mut st);
+    assert!(st.shared.heard.record_start_heard(0.0, 48_000.0).is_some(), "the record start is stamped");
+    assert_eq!(st.shared.heard.take_start_compensation(0.0, 48_000.0), MAXIMIZER, "the left-over frame's block had one Maximizer");
+    fill(&mut st);
+    assert_eq!(st.shared.heard.compensation(), 2 * MAXIMIZER, "later blocks have two");
+}
+
 #[test]
 fn mono_device_averages_stereo_before_clipping() {
     use soundcraft_model::ChannelFormat;
