@@ -1141,6 +1141,53 @@ mod apply_params_tests {
         assert!((now - own).abs() < 1e-5, "back at {now}, own {own}");
     }
 
+    /// A plugin that reads back every key it was sent, and `own` for the rest.
+    struct OwnValues {
+        own: f32,
+        values: HashMap<String, f32>,
+        sets: Arc<Mutex<Vec<(String, f32)>>>,
+    }
+
+    impl Plugin for OwnValues {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _sr: f32, _mb: usize, _ch: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.sets.lock().unwrap().push((id.to_string(), v));
+            self.values.insert(id.to_string(), v);
+            true
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            Some(self.values.get(id).copied().unwrap_or(self.own))
+        }
+        fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+    }
+
+    /// Several steady lanes for unstored keys, out of name order: each keeps driving its key in the next block, none
+    /// is taken for undriven and put back to the plugin's own value.
+    #[test]
+    fn steady_lanes_for_several_unstored_keys_keep_driving_them() {
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let plugin = OwnValues { own: 0.8, values: HashMap::new(), sets: Arc::clone(&sets) };
+        let mut slot = PluginSlot::test_instance("gain".into(), 2, Box::new(plugin));
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let ins = Insert::new("gain");
+        tr.automation = vec![lane(0, "c", Some(0.1)), lane(0, "a", Some(0.2)), lane(0, "b", Some(0.3))];
+        for _ in 0..3 {
+            apply_params(&mut slot, &ins, tr, 0, 0);
+        }
+        let log = sets.lock().unwrap().clone();
+        assert_eq!(log.len(), 3, "each lane sent once: {log:?}");
+        for (k, v) in [("a", 0.2), ("b", 0.3), ("c", 0.1)] {
+            let now = slot.plugin.param(k).unwrap();
+            assert!((now - v).abs() < 1e-5, "{k} at {now}, its lane at {v}: {log:?}");
+        }
+    }
+
     /// One override replaced by another of the same value: the new key is sent, though the map keeps its length.
     #[test]
     fn an_override_moved_to_another_key_is_sent() {
