@@ -123,6 +123,7 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
         ("file.import_clip_groups", json!({"path": p("group.scgrp")})),
         ("file.import_session_data", json!({"path": p("song.scraft")})),
         ("track.load_preset", json!({"path": p("bass.json"), "tracks": ["Bass"]})),
+        ("session.templates", json!({"folder": s(dir)})),
     ]
 }
 
