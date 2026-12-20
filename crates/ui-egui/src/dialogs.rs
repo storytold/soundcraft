@@ -945,21 +945,34 @@ fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) {
+/// Filter keys before both the default action and egui's focused buttons see them.
+/// Return whether the window can use a fresh Enter for its default action.
+fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) -> bool {
     if !floating {
-        return;
+        return true;
     }
+    let owns_enter = floating_window_owns_enter(app, ctx);
+    let mac = ctx.os().is_mac();
     // The floating window stays open with its button focused, so a held Enter (or Space) would
     // press that button again on every repeat and rerun its scan. Only a fresh press counts.
     ctx.input_mut(|i| {
-        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. } => false,
+            // Enter stays out of the session shortcuts while Strip Silence floats.
+            // Its Go to End chord must not edit audio instead.
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if owns_enter => {
+                !crate::shortcuts::go_to_end_chord(*modifiers, mac)
+            }
+            _ => true,
+        })
     });
     // A fresh Enter or Space it cannot claim (a click this pass landed outside it) must not reach
     // its own focused button either: egui takes the key as a click on that button before the
     // outside press clears its focus. Keys aimed at other windows' controls are left alone.
-    if focus_in_floating_window(app, ctx) && !floating_window_owns_enter(app, ctx) {
+    if !owns_enter && focus_in_floating_window(app, ctx) {
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
     }
+    owns_enter
 }
 
 /// The title bar text of dialog `d`, in English: the window translates it.
@@ -1047,12 +1060,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let title = dialog_title(&d).to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
+    let owns_enter = filter_floating_dialog_keys(app, ctx, d.floats());
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
-    let enter = !first_frame
-        && ctx.input(fresh_enter)
-        && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
-        && (!d.floats() || floating_window_owns_enter(app, ctx));
+    let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
     let esc = crate::framework::escape_pressed(ctx);
     // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
     // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
@@ -1075,7 +1086,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     } else {
         window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
     };
-    filter_floating_dialog_keys(app, ctx, d.floats());
     let shown = window.hidden_when(shared, &mut hidden).show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
             if esc {

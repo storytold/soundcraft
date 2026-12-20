@@ -55,6 +55,10 @@ fn search_chord(m: Modifiers, mac: bool) -> bool {
     mac && m.command && m.ctrl
 }
 
+pub(crate) fn go_to_end_chord(m: Modifiers, mac: bool) -> bool {
+    mods_match(if mac { Modifiers::ALT } else { Modifiers::COMMAND }, m, mac)
+}
+
 /// What a clipboard chord asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Clip {
@@ -448,7 +452,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true
         }
-        Key::Enter if mods_match(if mac { Modifiers::ALT } else { Modifiers::COMMAND }, m, mac) => {
+        Key::Enter if go_to_end_chord(m, mac) => {
             let _ = app.run("transport.go_to_end", json!({}));
             true
         }
