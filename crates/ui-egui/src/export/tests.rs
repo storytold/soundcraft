@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::Services;
 use soundcraft_model::{ChannelFormat, Insert, Session, TrackKind};
@@ -100,7 +99,7 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     let dir = Folder::new();
     let (app, track) = fixture();
     let before = Before::new(&app);
-    let mut copy = detached_engine(&app.engine, capture(track)).unwrap();
+    let mut copy = detached_engine(&app.engine, capture(track));
     check_states(&copy, track);
     let path = dir.path("Copy.scraft");
     copy.execute("session.save_copy", &json!({"path":path})).unwrap();
@@ -110,12 +109,16 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     before.check(&app);
 }
 #[test]
-fn partial_capture_application_failure_never_writes_original() {
+fn skipped_captures_keep_saved_state_and_apply_valid_overlays() {
     let (app, track) = fixture();
     let before = Before::new(&app);
-    let mut states = capture(track);
+    let mut states = vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])];
     states.push((TrackId(u64::MAX), 0, b"stale".to_vec()));
-    assert!(detached_engine(&app.engine, states).is_err());
+    states.push((track, soundcraft_mix::INSTRUMENT_SLOT, b"live instrument".to_vec()));
+    let copy = detached_engine(&app.engine, states);
+    let tr = copy.session().track(track).unwrap();
+    assert_eq!(tr.mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"stored insert");
+    assert_eq!(tr.instrument.as_ref().unwrap().state_bytes().unwrap(), b"live instrument");
     before.check(&app);
 }
 #[test]
@@ -125,7 +128,7 @@ fn direct_file_exports_preserve_dirty_history_and_document_identity() {
     let before = Before::new(&app);
     for (id, params) in [
         ("file.bounce_mix", json!({"path":dir.path("mix.wav"),"start":0,"end":32,"dither":false})),
-        ("file.bounce_stems", json!({"dir":dir.path("stems"),"start":0,"end":32})),
+        (BOUNCE_STEMS_ID, json!({"dir":dir.path("stems"),"start":0,"end":32})),
         ("session.save_copy", json!({"path":dir.path("copy.scraft")})),
     ] {
         app.run(id, params).unwrap();
@@ -136,7 +139,7 @@ fn direct_file_exports_preserve_dirty_history_and_document_identity() {
 fn refused_direct_exports_preserve_original_and_recovery_bookkeeping() {
     let (mut app, _) = fixture();
     let before = Before::new(&app);
-    for id in ["file.bounce_mix", "file.bounce_stems", "session.save_copy"] {
+    for id in ["file.bounce_mix", BOUNCE_STEMS_ID, "session.save_copy"] {
         assert!(app.run(id, json!({})).is_err());
         before.check(&app);
     }
@@ -168,7 +171,7 @@ fn detached_exports_keep_the_current_file_gateway_authority() {
         for (id, params) in [
             ("session.save_copy", json!({"path":dir.path("outside.scraft")})),
             ("file.bounce_mix", json!({"path":dir.path("outside.wav"),"start":0,"end":32})),
-            ("file.bounce_stems", json!({"dir":dir.path("outside-stems"),"start":0,"end":32})),
+            (BOUNCE_STEMS_ID, json!({"dir":dir.path("outside-stems"),"start":0,"end":32})),
         ] {
             assert!(app.run(id, params).is_err());
         }
@@ -235,7 +238,7 @@ fn direct_save_copy_routes_injected_capture_only_into_the_saved_document() {
     before.check(&app);
 }
 #[test]
-fn stale_capture_refuses_direct_and_modal_bounces_before_creating_output() {
+fn stale_capture_does_not_prevent_direct_and_modal_bounces() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
     let before = Before::new(&app);
@@ -243,14 +246,12 @@ fn stale_capture_refuses_direct_and_modal_bounces_before_creating_output() {
     states.push((TrackId(u64::MAX), 0, b"stale".to_vec()));
     app.captured_states_for_test = Some(states);
     let direct = dir.path("direct.wav");
-    assert!(app.run("file.bounce_mix", json!({"path":direct,"start":0,"end":32})).is_err());
+    app.run("file.bounce_mix", json!({"path":direct,"start":0,"end":32})).unwrap();
     before.check(&app);
-    assert!(!direct.exists());
+    assert!(direct.is_file());
     let modal = dir.path("modal.wav");
     crate::bounce::start(&mut app, &json!({"path":modal,"start":0,"end":32}));
-    assert!(app.bounce.is_none());
-    assert!(!modal.exists());
-    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    assert!(app.bounce.is_some());
     before.check(&app);
 }
 #[test]
@@ -277,4 +278,23 @@ fn clean_original_save_copy_keeps_the_original_recovery_folder_open() {
     writer.close(true);
     writer.flush().unwrap();
     assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1);
+}
+
+#[test]
+fn save_copy_leaves_the_open_session_file_unchanged_even_with_replace() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let active = dir.path("Open.scraft");
+    app.run("session.save_as", json!({"path":active})).unwrap();
+    let active_file = soundcraft_engine::io::session_file(active.to_str().unwrap());
+    let bytes = std::fs::read(&active_file).unwrap();
+    app.captured_states_for_test = Some(capture(track));
+    let revision = app.engine.revision;
+    let doc = app.engine.session_arc();
+    let error = app.run("session.save_copy", json!({"path":active,"replace":true})).unwrap_err();
+    assert!(error.contains("other than the open session"), "{error}");
+    assert_eq!(std::fs::read(active_file).unwrap(), bytes);
+    assert!(Arc::ptr_eq(&doc, &app.engine.session_arc()));
+    assert_eq!(app.engine.revision, revision);
+    assert!(!app.engine.is_dirty());
 }

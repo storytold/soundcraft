@@ -11,7 +11,7 @@ pub fn start(app: &mut SoundApp, params: &Value) {
         app.ui.status = crate::localization::text("A bounce is already running").into();
         return;
     }
-    match app.export_engine().and_then(|copy| soundcraft_engine::cmd::bounce_job(&copy, params).map_err(|error| error.to_string())) {
+    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job),
         Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
     }

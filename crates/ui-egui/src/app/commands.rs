@@ -14,7 +14,7 @@ impl SoundApp {
             return r;
         }
         if crate::export::is_detached(id) {
-            let result = self.export_engine().and_then(|mut copy| copy.execute(id, &params).map_err(|error| error.to_string()));
+            let result = self.export_engine().execute(id, &params).map_err(|error| error.to_string());
             if let Err(error) = &result {
                 self.ui.status = crate::localization::error_text(error);
                 log::warn!("{id}: {error}");
