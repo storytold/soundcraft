@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 struct Job {
+    settings: Value,
     channel: String,
     transport: u64,
     roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>,
@@ -148,6 +149,7 @@ impl Editor {
             Ok(_) => {
                 self.message.clear();
                 self.studio.lab.job = Some(Job {
+                    settings: self.studio.lab.config[tool].clone(),
                     channel: self.tools.channel.to_string(),
                     transport: app.wave_transport,
                     roots: soundcraft_engine::file_access::current(),
@@ -202,9 +204,7 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if !(tool == "tune" && matches!(&job.action, Action::Analyze))
-            && self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v)))
-        {
+        if !(tool == "tune" && matches!(&job.action, Action::Analyze)) && job.settings != self.studio.lab.config[tool] {
             self.message = text("Processor settings changed").to_owned();
             return;
         }
@@ -227,7 +227,7 @@ impl Editor {
                 let roots = job.roots.clone();
                 let mut render = render;
                 // Staging is complete. Validate and publish without an intervening UI turn.
-                let warning = match soundcraft_engine::file_access::confine(roots.as_ref(), || render.commit_master(&path)) {
+                let (path, warning) = match soundcraft_engine::file_access::confine(roots.as_ref(), || render.commit_master(&path)) {
                     Ok(w) => w,
                     Err(e) => {
                         self.message = e.to_string();

@@ -678,25 +678,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             }
             if id == "file.wave_batch"
                 && req.agent.is_some()
-                && params["clips"].as_array().is_some_and(|ids| {
-                    ids.len() > 1
-                        && ids
-                            .iter()
-                            .filter_map(|v| app.engine.session().find_clip(soundcraft_model::ClipId(v.as_u64()?)))
-                            .filter(|(_, c)| {
-                                c.is_audio()
-                                    && c.stretch == 1.
-                                    && c.source().and_then(|id| app.engine.session().pool.get(id)).is_some_and(|audio| {
-                                        (1..=2).contains(
-                                            &soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels()),
-                                        )
-                                    })
-                            })
-                            .map(|(_, c)| c.length)
-                            .filter(|n| (1..=1 << 23).contains(n))
-                            .sum::<i64>()
-                            > 1 << 23
-                })
+                && params["clips"].as_array().is_some_and(|ids| soundcraft_engine::cmd::waveform::batch::exceeds_budget(app.engine.session(), ids))
             {
                 return Some(err("Analyze smaller groups of clips"));
             }
@@ -767,15 +749,16 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if id == "clip.wave_stems" => err("Use a bounded clip.wave_stems command or start separation locally"),
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
-                Some(id) => {
-                    if id == "window.waveform_editor" {
-                        if let Err(msg) = app.run(&id, json!({})) {
-                            return Some(err(msg));
-                        }
-                    } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                Some(id) if id == "window.waveform_editor" => {
+                    if let Err(msg) = app.run(&id, json!({})) {
+                        return Some(err(msg));
                     }
+                    ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
+                }
+                Some(id) => {
+                    crate::menus::invoke_menu(app, &id, path);
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 None => err(format!("menu item `{path}` is not implemented yet")),
