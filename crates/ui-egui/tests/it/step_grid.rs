@@ -149,6 +149,19 @@ fn space_on_a_focused_cell_plays_and_stops_and_leaves_the_step_alone() {
     assert_eq!(notes(&h), [(36, 240)], "Enter still toggles the focused step");
 }
 
+/// The frame right after a click on another cell already gives Space to Play/Stop: it never toggles the clicked cell back.
+#[test]
+fn space_in_the_frame_after_a_click_on_another_cell_plays() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Cell, &format!("{SNARE}, step 3")).click();
+    h.run_steps(1);
+    assert_eq!(notes(&h), [(38, 480)], "the click sets the step");
+    h.key_press(Key::Space);
+    h.run_steps(1);
+    assert!(h.state().is_playing(), "Space starts playback");
+    assert_eq!(notes(&h), [(38, 480)], "and leaves the clicked step on");
+}
+
 #[test]
 fn plus_and_minus_change_only_the_velocity_of_an_on_step() {
     let mut h = harness();

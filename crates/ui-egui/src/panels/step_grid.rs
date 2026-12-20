@@ -239,6 +239,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                         cursor = here;
                         // Focus only: a clicked cell is under the pointer already, so the grid must not scroll.
                         resp.request_focus();
+                        // Recorded now, so the next frame's shortcuts already see the clicked cell as the grid's.
+                        focused_cell = Some(id);
                         toggle = Some((here, velocity.is_some()));
                     }
                     paint_cell(ui, rect, velocity, now == Some(step), (step / 4) % 2 == 1, &t);
