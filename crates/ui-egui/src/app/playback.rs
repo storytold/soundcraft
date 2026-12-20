@@ -27,9 +27,14 @@ impl SoundApp {
     /// Where a punch on the fly begins: the audio engine's own playhead as the input is armed.
     /// The transport's copy is read back once per frame, after the frame's requests, so by now
     /// it can be a callback or more behind, and the take would be placed that much early.
+    /// At the end of a loop, the audio engine stands there until its next callback goes round:
+    /// what it records next is from the loop's start.
     fn punch_in_at(&self) -> Samples {
         match &self.player {
-            Some(p) if self.is_playing() => p.position(),
+            Some(p) if self.is_playing() => match (p.position(), self.play_loop) {
+                (at, Some(l)) if at >= l.end => l.start,
+                (at, _) => at,
+            },
             _ => self.position(),
         }
     }
@@ -712,6 +717,25 @@ mod tests {
         assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
         assert_eq!(app.record_start, 100_256, "the punch-in is the audio engine's playhead");
         assert_eq!(app.take_plan.as_ref().map(|r| r.start), Some(100_256), "the take is planned from there");
+    }
+
+    /// A punch on the fly while the audio engine stands at the end of the loop (its next callback
+    /// goes round) starts at the loop's start, not outside the loop.
+    #[test]
+    fn a_punch_on_the_fly_at_the_loop_end_starts_at_the_loop_start() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"kind": "midi"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 95_744;
+        app.play_loop = Some(Range::new(48_000, 96_000));
+        app.player.as_ref().unwrap().locate(96_000);
+        app.start_recording();
+        assert_eq!(app.record_start, 48_000, "the loop end is the loop start");
     }
 
     /// A note played right after a punch on the fly is in the MIDI take, where it was played. The
