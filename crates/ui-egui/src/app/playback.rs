@@ -380,13 +380,23 @@ impl SoundApp {
     /// A punch-out or Stop inside the punch range ends the range there: the take is cut where
     /// recording stopped, not at the end of the selection. What the input takes in after it (in
     /// the tail, of a take placed later than the one the tail is sized for) would otherwise
-    /// replace what the track holds after the punch-out. Where the output was rendering is the
-    /// punch-out, as the press that punches in on the fly starts the take there. After a jump in
-    /// the pass that position says nothing about the take, and the range stays.
+    /// replace what the track holds after the punch-out. Recording stopped where the output was
+    /// heard then: the take is placed by when its input was heard, and the output had rendered
+    /// further by its latency and the delay compensation, which the input takes in only after
+    /// the press. After a jump in the pass the position says nothing about the take, and the
+    /// range stays.
     fn end_punch_at_punch_out(&mut self) {
-        let at = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
-        let Some(p) = self.punch.filter(|p| !self.pass_moved && p.start < at && at < p.end) else { return };
-        let cut = Range::new(p.start, at);
+        let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
+        let rate = self.engine.session().sample_rate.as_f64();
+        // As the take is placed: the compensation of its start's stamp, and the output latency
+        // at the speed the pass played (a Stop has put the speed back already).
+        let behind = self.player.as_ref().map_or(0, |p| {
+            let speed = p.heard_at(self.record_start, rate).map_or(1.0, |(_, speed)| speed);
+            let latency = p.output_latency().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as Samples);
+            latency.saturating_add(p.take_start_compensation(self.record_start, rate))
+        });
+        let Some(cut) = self.punch.filter(|_| !self.pass_moved).and_then(|p| punch_cut(p, rendered, behind)) else { return };
+        log::info!("punch range ended at {}: rendered to {rendered}, heard {behind} behind", cut.end);
         self.punch = Some(cut);
         if let Some(plan) = self.take_plan.as_mut() {
             plan.punch = Some(cut);
@@ -796,6 +806,15 @@ fn device_round_trip(output: Option<std::time::Duration>, input: Option<std::tim
     output.zip(input).map(|(o, i)| o + i).filter(|rt| *rt < std::time::Duration::from_secs(1))
 }
 
+/// The punch range `punch` ended by a punch-out or Stop while the output had rendered up to
+/// `rendered`, `behind` samples ahead of what was heard then: it ends where it was heard, empty
+/// when that was before the punch-in. `None` when the output had not reached the range or was
+/// heard past its end.
+fn punch_cut(punch: Range, rendered: Samples, behind: Samples) -> Option<Range> {
+    let heard = rendered.saturating_sub(behind.max(0)).max(punch.start);
+    (punch.start < rendered && heard < punch.end).then(|| Range::new(punch.start, heard))
+}
+
 /// How long the input keeps recording after a punch-out: the devices' reported round trip plus
 /// the main mix's delay `compensation`, the time the last punched sample takes from the mix
 /// through the output back to the input, and a negative `record_offset` (session samples at
@@ -1189,6 +1208,21 @@ mod tests {
             assert_eq!(clips.len(), 1, "{request:?}: the take is placed");
             assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_000), "{request:?}: cut at the punch-out");
         }
+    }
+
+    /// A Stop inside the punch ends the take where it was heard: the output had rendered further,
+    /// by its latency and the delay compensation, and what the input takes in for those samples
+    /// was played after the Stop, also when the output had rendered past the punch-out. A Stop
+    /// heard before the punch-in keeps nothing.
+    #[test]
+    fn a_stop_inside_the_punch_cuts_the_take_where_it_was_heard() {
+        let punch = Range::new(48_000, 96_000);
+        assert_eq!(punch_cut(punch, 60_960, 960), Some(Range::new(48_000, 60_000)));
+        assert_eq!(punch_cut(punch, 60_000, 0), Some(Range::new(48_000, 60_000)), "nothing reported");
+        assert_eq!(punch_cut(punch, 48_500, 960), Some(Range::new(48_000, 48_000)), "heard before the punch-in");
+        assert_eq!(punch_cut(punch, 96_480, 960), Some(Range::new(48_000, 95_520)), "rendered past the punch-out, heard before it");
+        assert_eq!(punch_cut(punch, 96_960, 960), None, "heard at the punch-out");
+        assert_eq!(punch_cut(punch, 48_000, 0), None, "not yet in the range");
     }
 
     /// After a jump during the pass the transport position no longer tells where the take is: the
