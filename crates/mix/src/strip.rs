@@ -26,8 +26,8 @@ pub(crate) struct PluginSlot {
     /// Channel count the plugin was prepared for.
     pub(crate) ch: usize,
     pub(crate) plugin: Box<dyn Plugin>,
-    /// Last values pushed to the plugin, in the insert's parameter-map order.
-    applied: Vec<f32>,
+    /// Last values pushed to the plugin, with their keys, in the insert's parameter-map order.
+    applied: Vec<(String, f32)>,
     /// The plugin's own value of a key before the host first wrote it, by a stored override or by a
     /// lane for a key the insert does not store; `None` when it could not be read then. Sent back
     /// once neither drives the key any more, so undoing the override or clearing the lane does not
@@ -38,8 +38,8 @@ pub(crate) struct PluginSlot {
     lanes: Vec<usize>,
     /// Lane indexes for parameters the insert does not store, reused across blocks.
     auto_ids: Vec<usize>,
-    /// Last value sent for each of `auto_ids`, so a steady lane is not set again every block.
-    auto_sent: Vec<(usize, f32)>,
+    /// Lane index, key and last value sent for each of `auto_ids`, so a steady lane is not set again every block.
+    auto_sent: Vec<(usize, String, f32)>,
     pub(crate) failed: bool,
     /// A failed plugin is retried once on the next reset; a second failure keeps it out for the
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
@@ -778,8 +778,8 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         _ => false,
     });
     let mut next = order.iter().copied().peekable();
-    // Only keys the host wrote are in `prior`, so this stays a short scan.
-    let driven = |k: &str| unlisted.iter().any(|&j| name(j) == k);
+    // `unlisted` keeps `order`'s name order, one lane per name.
+    let driven = |k: &str| unlisted.binary_search_by(|&j| name(j).cmp(k)).is_ok();
     apply_values(slot, ins, driven, |k, val| {
         while next.next_if(|&j| name(j) < k).is_some() {}
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| lanes.get(j))
@@ -789,14 +789,15 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         }
         val
     });
-    let same = slot.auto_sent.len() == unlisted.len() && slot.auto_sent.iter().zip(&unlisted).all(|((id, _), j)| id == j);
+    // By index and name: a lane replaced at the same index by one for another key is a new target.
+    let same = slot.auto_sent.len() == unlisted.len() && slot.auto_sent.iter().zip(&unlisted).all(|((id, key, _), j)| id == j && key == name(*j));
     if !same {
         slot.auto_sent.clear();
-        slot.auto_sent.extend(unlisted.iter().copied().map(|j| (j, f32::NAN)));
+        slot.auto_sent.extend(unlisted.iter().copied().map(|j| (j, name(j).to_owned(), f32::NAN)));
     }
     for n in 0..slot.auto_sent.len() {
         let j = slot.auto_sent[n].0;
-        let last = slot.auto_sent[n].1;
+        let last = slot.auto_sent[n].2;
         let Some(l) = lanes.get(j) else { continue };
         let AutoParam::Plugin { param, .. } = &l.param else { continue };
         if l.points.is_empty() {
@@ -808,7 +809,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
                 slot.prior.insert(param.clone(), slot.plugin.param(param));
             }
             slot.plugin.set_param(param, val);
-            slot.auto_sent[n].1 = val;
+            slot.auto_sent[n].2 = val;
         }
     }
     slot.lanes = order;
@@ -830,11 +831,18 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, driven: i
         false
     });
     slot.prior = prior;
-    if slot.applied.len() != ins.params.len() {
-        slot.applied = vec![f32::NAN; ins.params.len()];
-    }
-    for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
+    slot.applied.truncate(ins.params.len());
+    for (i, (k, v)) in ins.params.iter().enumerate() {
+        // A key new at this place (the map changed) is sent, whatever value the place held before.
+        if slot.applied.get(i).is_none_or(|(key, _)| key != k) {
+            let fresh = (k.clone(), f32::NAN);
+            match slot.applied.get_mut(i) {
+                Some(place) => *place = fresh,
+                None => slot.applied.push(fresh),
+            }
+        }
         let val = value(k, *v);
+        let last = &mut slot.applied[i].1;
         if val.to_bits() != last.to_bits() {
             // The first attempt counts, unreadable included: a later read would see a value the host wrote.
             if !slot.prior.contains_key(k) {
@@ -1131,6 +1139,55 @@ mod apply_params_tests {
         apply_params(&mut slot, &ins, tr, 0, 0);
         let now = slot.plugin.param("gain").unwrap();
         assert!((now - own).abs() < 1e-5, "back at {now}, own {own}");
+    }
+
+    /// One override replaced by another of the same value: the new key is sent, though the map keeps its length.
+    #[test]
+    fn an_override_moved_to_another_key_is_sent() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("a".into(), 0.5);
+        let (mut slot, sets) = recorder();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        ins.params.clear();
+        ins.params.insert("b".into(), 0.5);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let log = sets.lock().unwrap().clone();
+        assert!(log.iter().any(|(k, v)| k == "b" && (*v - 0.5).abs() < 1e-6), "{log:?}");
+    }
+
+    /// A lane replaced at the same index by a lane for another key, with the same value: the new key is sent.
+    #[test]
+    fn a_lane_replaced_by_one_for_another_key_is_sent() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let ins = Insert::new("gain");
+        let (mut slot, sets) = recorder();
+        tr.automation = vec![lane(0, "a", Some(0.3))];
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        tr.automation = vec![lane(0, "b", Some(0.3))];
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let log = sets.lock().unwrap().clone();
+        assert!(log.iter().any(|(k, v)| k == "b" && (*v - 0.3).abs() < 1e-6), "{log:?}");
+    }
+
+    /// Many lanes for keys the insert does not store: every later block stays linear in the lanes.
+    #[test]
+    fn many_unstored_lanes_apply_again_without_a_quadratic_search() {
+        let n = 40_000;
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.automation = (0..n).rev().map(|i| lane(0, &format!("p{i:06}"), Some(i as f32))).collect();
+        let ins = Insert::new("gain");
+        let (mut slot, _sets) = recorder();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let start = std::time::Instant::now();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
