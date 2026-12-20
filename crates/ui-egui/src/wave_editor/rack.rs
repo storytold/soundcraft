@@ -36,9 +36,13 @@ impl Editor {
             let Some(info) = soundcraft_dsp::plugin_info(&slot.id) else { continue };
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut slot.bypass, text("Bypass"));
+                    let name = |label: &str| format!("{} · {} {}", text(label), i + 1, info.name);
+                    let check = ui.checkbox(&mut slot.bypass, text("Bypass"));
+                    ui.ctx().accesskit_node_builder(check.id, |node| node.set_label(name("Bypass")));
                     for (n, label) in [(-1, "Up"), (1, "Down"), (0, "Remove")] {
-                        if ui.button(text(label)).clicked() {
+                        let button = ui.button(text(label));
+                        ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(name(label)));
+                        if button.clicked() {
                             action = Some((i, n));
                         }
                     }
@@ -86,7 +90,7 @@ impl Editor {
         let slots = json!(rack.slots);
         let mut p = self.params("rack");
         p["rack"] = slots;
-        if refresh && self.studio.rack.slots.is_empty() && app.wave_origin.is_some() {
+        if self.studio.rack.slots.is_empty() && app.rack_audition && app.wave_origin.is_some() {
             app.stop_play();
         }
         if refresh && !self.studio.rack.slots.is_empty() {

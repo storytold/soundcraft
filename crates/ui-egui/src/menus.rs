@@ -970,7 +970,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
             let preserve = app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local());
-            if !preserve && app.wave_editor.is_some() {
+            if preserve {
+                let msg = crate::localization::text("Close the waveform editor locally").to_owned();
+                app.ui.status.clone_from(&msg);
+                app.ui.announce_status();
+                return Some(Err(msg));
+            }
+            if app.wave_editor.is_some() {
                 let _ = crate::wave_editor::open(app, &serde_json::json!({"value":false}));
             }
             app.ui.show_transport = false;

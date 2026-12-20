@@ -5,7 +5,7 @@ use super::{Engine, Result, Value, files, json};
 fn click(x: &[f32], i: usize) -> bool {
     let (a, b) = (x[i - 1], x[i + 1]);
     let local = (a - x[i - 2]).abs() + (b - x[i + 2]).abs() + (b - a).abs();
-    (x[i] - 0.5 * (a + b)).abs() > 0.12 + 3.0 * local
+    (0.5 * (a + b)).abs() < 0.999 && (x[i] - 0.5 * (a + b)).abs() > 0.12 + 3.0 * local
 }
 
 #[cfg(test)]
@@ -29,13 +29,11 @@ fn stats_at(x: &[f32], rate: u32, context: &[f32], base: usize) -> Value {
             positions.push(i);
         }
     }
+    let period = (rate as usize / 10).max(1);
+    let n = x.len() / period * period;
     let tone = |f: f64| {
         let step = std::f64::consts::TAU * f / rate as f64;
         let (mut a, mut b) = (0.0, 0.0);
-        let n = x.len().min(rate as usize * 4);
-        // Complete 100 ms periods separate 50 and 60 Hz.
-        let period = (rate as usize / 10).max(1);
-        let n = n / period * period;
         let mean = x[..n].iter().map(|v| *v as f64).sum::<f64>() / n.max(1) as f64;
         for (i, &v) in x[..n].iter().enumerate() {
             let (s, c) = (i as f64 * step).sin_cos();
@@ -44,7 +42,7 @@ fn stats_at(x: &[f32], rate: u32, context: &[f32], base: usize) -> Value {
         }
         (n > 0).then(|| 2.0 * a.hypot(b) / n as f64)
     };
-    json!({"peak":peaks,"rms":(power/x.len().max(1) as f64).sqrt(),"clipped":clipped,"clicks":clicks,"positions":positions,"hz50":tone(50.0),"hz60":tone(60.0)})
+    json!({"peak":peaks,"rms":(power/x.len().max(1) as f64).sqrt(),"clipped":clipped,"clicks":clicks,"positions":positions,"tone_frames":n,"hz50":tone(50.0),"hz60":tone(60.0)})
 }
 
 pub(super) fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -61,7 +59,11 @@ pub(super) fn declick(x: &mut [f32]) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn declip(x: &mut [f32]) {
+    declip_range(x, 0..x.len());
+}
+pub(super) fn declip_range(x: &mut [f32], range: std::ops::Range<usize>) {
     // Short, bounded cubic bridges only. Keep the reconstructed peak below
     // full scale with a smooth local headroom adjustment.
     let mut i = 0;
@@ -75,7 +77,9 @@ pub(super) fn declip(x: &mut [f32]) {
         while i < x.len() && x[i] * sign >= 0.999 {
             i += 1;
         }
-        if start < 2
+        if start < range.start
+            || i > range.end
+            || start < 2
             || i + 1 >= x.len()
             || i - start > 128
             || [x[start - 2], x[start - 1], x[i], x[i + 1]].iter().any(|a| !a.is_finite() || a.abs() >= 0.999)
@@ -159,6 +163,14 @@ pub(super) fn dehum(x: &mut [f32], rate: u32, f: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_plateau_is_not_repaired() {
+        let mut x = [0.6, 0.8, 1., 1., 1., 0.8, 0.6];
+        let before = x;
+        declip_range(&mut x, 3..6);
+        assert_eq!(x, before);
+        assert!(!click(&[1., 1., 0., 1., 1.], 2));
+    }
     #[test]
     fn short_scan_and_silent_bridge() {
         assert!(stats(&[0.; 12], 48000)["hz50"].is_null());
