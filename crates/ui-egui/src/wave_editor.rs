@@ -134,6 +134,9 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     {
         return Ok(json!({"value":true,"clip":id.0,"frames":ed.audio[0].len()}));
     }
+    if app.wave_editor.as_ref().is_some_and(|ed| ed.studio.job.is_some()) {
+        return Err(text("Finish or cancel separation before switching clips").to_owned());
+    }
     let mut editor = Editor::new(app, id)?;
     if app.wave_origin.is_some() {
         app.stop_play();

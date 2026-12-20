@@ -11,6 +11,10 @@ use soundcraft_model::{Session, TrackId};
 
 pub mod dynamic;
 
+pub(crate) const CLIP_GAIN_DIALOG_COMMAND: &str = "ui.clip_gain_dialog";
+const CLIP_GAIN_DIALOG_PATH: &str = "Clip > Clip Gain > Adjust Clip Gain...";
+pub(crate) const CLIP_GAIN_DIALOG_LABEL: &str = "Adjust Clip Gain...";
+
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
@@ -87,6 +91,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
     ("ui.set", "Set UI State", "", None),
@@ -289,6 +294,7 @@ pub fn tree() -> Vec<MenuNode> {
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
+    insert_path(&mut roots, CLIP_GAIN_DIALOG_PATH);
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         clip.children.rotate_right(1);
     }
@@ -482,6 +488,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     } else {
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
+            Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
@@ -669,6 +676,16 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     }
 }
 
+pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static str> {
+    let Some(clip) = crate::dialogs::selected_audio_clip(&app.engine) else {
+        let message = app.ui.language.text("Select an audio clip.");
+        app.ui.status = message.to_owned();
+        return Err(message);
+    };
+    app.dialogs.open_clip_gain(app.engine.session(), clip);
+    Ok(())
+}
+
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if let Some((item, why)) = unavailable_parts(id, path) {
@@ -692,6 +709,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if id == "audiosuite.process" {
         let p = params_for(path, id);
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
+        return;
+    }
+    if id == CLIP_GAIN_DIALOG_COMMAND {
+        let _ = invoke_clip_gain_dialog(app);
         return;
     }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
@@ -970,7 +991,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
             let preserve = app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local());
-            if !preserve && app.wave_editor.is_some() {
+            if preserve {
+                let msg = crate::localization::text("Close the waveform editor locally").to_owned();
+                app.ui.status.clone_from(&msg);
+                app.ui.announce_status();
+                return Some(Err(msg));
+            }
+            if app.wave_editor.is_some() {
                 let _ = crate::wave_editor::open(app, &serde_json::json!({"value":false}));
             }
             app.ui.show_transport = false;
@@ -988,12 +1015,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.close_all_plugin_windows();
             app.ui.output_window = None;
             app.ui.audiosuite = None;
-            if preserve {
-                let msg = crate::localization::text("Close the waveform editor locally").to_owned();
-                app.ui.status.clone_from(&msg);
-                app.ui.announce_status();
-                return Some(Err(msg));
-            }
             json!({})
         }
         "view.mix_section" => {
