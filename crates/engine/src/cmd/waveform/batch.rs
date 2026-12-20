@@ -117,6 +117,31 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
     Ok(Ready { row: result, export, download })
 }
 
+pub fn exceeds_budget(s: &Session, ids: &[Value]) -> bool {
+    ids.iter()
+        .filter_map(|v| s.find_clip(ClipId(v.as_u64()?)))
+        .filter(|(_, c)| {
+            c.is_audio()
+                && c.stretch == 1.
+                && c.source().and_then(|id| s.pool.get(id)).is_some_and(|audio| {
+                    let soundcraft_model::ClipContent::Audio { offset, .. } = c.content else { return false };
+                    if audio.buffer.sample_rate != s.sample_rate.hz()
+                        || usize::try_from(offset)
+                            .ok()
+                            .and_then(|at| at.checked_add(c.length as usize))
+                            .is_none_or(|end| end > soundcraft_mix::source_frames(audio))
+                        || soundcraft_mix::streamed(audio).is_some_and(|st| super::authorize_stream(&st).is_err())
+                    {
+                        return false;
+                    }
+                    (1..=2).contains(&soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels()))
+                })
+        })
+        .map(|(_, c)| c.length)
+        .filter(|n| (1..=files::PAGE as i64).contains(n))
+        .sum::<i64>()
+        > files::PAGE as i64
+}
 pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
     if e.transport.recording {
         return Err(bad(EDIT, "Stop recording first"));
@@ -125,32 +150,7 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
     if ids.len() > 1 && p.get("dir").is_some() && crate::file_access::current().is_some() {
         return Err(bad(EDIT, "Submit one batch clip at a time through automation"));
     }
-    if crate::file_access::current().is_some()
-        && ids
-            .iter()
-            .filter_map(|v| e.session().find_clip(ClipId(v.as_u64()?)))
-            .filter(|(_, c)| {
-                c.is_audio()
-                    && c.stretch == 1.
-                    && c.source().and_then(|id| e.session().pool.get(id)).is_some_and(|audio| {
-                        let soundcraft_model::ClipContent::Audio { offset, .. } = c.content else { return false };
-                        if audio.buffer.sample_rate != e.session().sample_rate.hz()
-                            || usize::try_from(offset)
-                                .ok()
-                                .and_then(|at| at.checked_add(c.length as usize))
-                                .is_none_or(|end| end > soundcraft_mix::source_frames(audio))
-                            || soundcraft_mix::streamed(audio).is_some_and(|st| super::authorize_stream(&st).is_err())
-                        {
-                            return false;
-                        }
-                        (1..=2).contains(&soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels()))
-                    })
-            })
-            .map(|(_, c)| c.length)
-            .filter(|n| (1..=files::PAGE as i64).contains(n))
-            .sum::<i64>()
-            > files::PAGE as i64
-    {
+    if crate::file_access::current().is_some() && exceeds_budget(e.session(), ids) {
         return Err(bad(EDIT, "Submit smaller groups of clips for analysis"));
     }
     let slots = match p.get("rack") {
