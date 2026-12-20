@@ -788,7 +788,7 @@ impl SoundApp {
         self.engine.transport.position = at;
     }
 
-    /// Rewind, Fast Forward or Return to Zero to `at`. During the count-off of a record pass they
+    /// Rewind, Fast Forward, Return to Zero or Go to End to `at`. During the count-off of a record pass they
     /// stop the transport there and the pass goes, as Stop does then; otherwise a locate.
     fn step(&mut self, at: Samples) {
         if !self.counting_off_a_pass() {
@@ -858,6 +858,7 @@ impl SoundApp {
                 }
                 TransportRequest::Step(at) => self.step(at),
                 TransportRequest::ReturnToZero => self.step(0),
+                TransportRequest::GoToEnd(at) => self.step(at),
                 // During the count-off of a record pass a cue only moves the selection (done
                 // already): the pass goes on from its own start.
                 TransportRequest::Cue(at) => {
@@ -1635,12 +1636,15 @@ mod tests {
         }
     }
 
-    /// Rewind, Fast Forward and Return to Zero during the count-off of a record pass: the pass is
-    /// cancelled and the transport stops where they go.
+    /// Rewind, Fast Forward, Return to Zero and Go to End during the count-off of a record pass:
+    /// the pass is cancelled and the transport stops where they go.
     #[test]
-    fn rewind_fast_forward_and_return_to_zero_during_a_record_count_off_cancel_the_pass_and_stop() {
-        for (cmd, to) in [("transport.rewind", 48_000), ("transport.fast_forward", 144_000), ("transport.rtz", 0)] {
+    fn rewind_fast_forward_return_to_zero_and_go_to_end_during_a_record_count_off_cancel_the_pass_and_stop() {
+        for (cmd, to) in
+            [("transport.rewind", Some(48_000)), ("transport.fast_forward", Some(144_000)), ("transport.rtz", Some(0)), ("transport.go_to_end", None)]
+        {
             let (mut app, undo) = counting_midi_pass(false);
+            let to = to.unwrap_or_else(|| app.engine.session().content_end());
             app.run(cmd, json!({"seconds": 1.0})).unwrap();
             app.handle_transport(0.0);
             assert_nothing_recorded(&app, &undo, cmd);
