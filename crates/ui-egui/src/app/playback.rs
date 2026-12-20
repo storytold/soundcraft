@@ -202,6 +202,7 @@ impl SoundApp {
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
         let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
         let placement_offset = Samples::default().saturating_sub(self.ui.record_offset);
+        self.pass_moved = false;
         self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, placement_offset, rate, takes });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -344,6 +345,7 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
+        self.end_punch_at_punch_out();
         // A punch stops where the output stopped rendering, but what it played up to the punch-out
         // reaches the input a round trip later. The take is placed by that round trip, and a
         // negative record offset places it earlier still, so keep taking in until then: the take
@@ -367,6 +369,25 @@ impl SoundApp {
             return;
         }
         self.complete_take(midi_pass, self.play_loop, self.ui.record_offset);
+    }
+
+    /// A punch-out or Stop inside the punch range ends the range there: the take is cut where
+    /// recording stopped, not at the end of the selection. What the input takes in after it (in
+    /// the tail, of a take placed later than the one the tail is sized for) would otherwise
+    /// replace what the track holds after the punch-out. Where the output was rendering is the
+    /// punch-out, as the press that punches in on the fly starts the take there. After a jump in
+    /// the pass that position says nothing about the take, and the range stays.
+    fn end_punch_at_punch_out(&mut self) {
+        let at = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
+        let Some(p) = self.punch.filter(|p| !self.pass_moved && p.start < at && at < p.end) else { return };
+        let cut = Range::new(p.start, at);
+        self.punch = Some(cut);
+        if let Some(plan) = self.take_plan.as_mut() {
+            plan.punch = Some(cut);
+        }
+        if let Some(root) = self.autosave_dir.clone() {
+            self.queue_autosave(root);
+        }
     }
 
     /// Finish a punch whose tail is over; `Some` (time left) while it is still taking in.
@@ -616,6 +637,7 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
+                        self.pass_moved |= self.engine.transport.recording;
                         // A punch still in its tail takes in what was played up to its punch-out
                         // until the tail ends: after the jump the input would hear `at` instead
                         // and put it into the end of the punch. Finish it first, as a new pass
@@ -660,6 +682,7 @@ impl SoundApp {
                 }
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
+                        self.pass_moved |= self.engine.transport.recording;
                         // As for PlayFrom: a punch in its tail is finished before the jump.
                         self.settle_take_tail();
                         if let Some(p) = &self.player {
@@ -1070,6 +1093,65 @@ mod tests {
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// A punch range with a 60 000-sample take recorded from 0, placed 480 samples later by a
+    /// record offset of +480, and the transport at 60 000, inside the range.
+    fn app_punched_to_60_000(name: &str) -> (SoundApp, TrackId, std::path::PathBuf) {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-{name}-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 60_000]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        app.ui.record_offset = 480;
+        app.record_start = 0;
+        app.punch = Some(Range { start: 48_000, end: 96_000 });
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: app.punch,
+            placement_offset: -480,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.start_play(60_000, None, None);
+        app.engine.transport.recording = true;
+        (app, track, take)
+    }
+
+    /// A punch-out or a Stop inside the punch range ends the take there: what the input took in
+    /// after it, which an offset placing the take later moves into the range, does not replace
+    /// what the track holds after the punch-out.
+    #[test]
+    fn a_punch_out_inside_the_punch_range_ends_the_take_there() {
+        for request in [TransportRequest::Record, TransportRequest::Stop] {
+            let (mut app, track, take) = app_punched_to_60_000("punch-out-inside");
+            app.engine.transport_requests.push(request.clone());
+            app.handle_transport(1.0 / 60.0);
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            let _ = std::fs::remove_file(&take);
+            assert_eq!(clips.len(), 1, "{request:?}: the take is placed");
+            assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_000), "{request:?}: cut at the punch-out");
+        }
+    }
+
+    /// After a jump during the pass the transport position no longer tells where the take is: the
+    /// punch-out does not cut it there.
+    #[test]
+    fn a_punch_out_after_a_jump_keeps_the_punch_range() {
+        let (mut app, track, take) = app_punched_to_60_000("punch-out-after-jump");
+        app.engine.transport_requests.push(TransportRequest::Locate(50_000));
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(clips.len(), 1, "the take is placed");
+        assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_480), "trimmed to the punch range only");
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
