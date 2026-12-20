@@ -682,6 +682,12 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    // Search lists this setting: picking it opens Preferences where it is set.
+    if id == "ui.src_quality" {
+        app.ui.preferences_page = crate::preferences::PreferencesPage::Processing;
+        let _ = app.run("setup.preferences", json!({"value": true}));
+        return;
+    }
     if let Some((_, w)) = MENU_WINDOWS.iter().find(|(p, _)| *p == path)
         && w.starts_with("window.")
     {
@@ -1187,6 +1193,18 @@ mod tests {
         assert!(app.ui.show_preferences);
         invoke_menu(&mut app, "setup.preferences", "Setup > Preferences...");
         assert!(app.ui.show_preferences);
+    }
+
+    /// Picking Sample Rate Conversion Quality in Search opens Preferences on the page that sets it,
+    /// and leaves the quality as it was.
+    #[test]
+    fn search_src_quality_opens_preferences_on_processing() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let before = app.ui.src_quality.clone();
+        invoke_menu(&mut app, "ui.src_quality", "");
+        assert!(app.ui.show_preferences);
+        assert_eq!(app.ui.preferences_page, crate::preferences::PreferencesPage::Processing);
+        assert_eq!(app.ui.src_quality, before);
     }
 
     /// Generic UI-state updates clamp and immediately synchronize the engine history limit.
