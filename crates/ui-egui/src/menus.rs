@@ -1109,6 +1109,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
+                        // At once, so a sampler load later in the same batch converts at it.
+                        soundcraft_dsp::offline::set_src_quality(crate::preferences::src_quality(&app.ui.src_quality));
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
                         app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {

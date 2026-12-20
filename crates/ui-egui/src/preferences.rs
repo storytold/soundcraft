@@ -1516,6 +1516,24 @@ mod tests {
         assert_eq!(app.ui.undo_levels, 64);
     }
 
+    /// Sample Rate Conversion Quality is a preference: recalling a layout, saved with another
+    /// quality or before the preference existed, keeps the current one.
+    #[test]
+    fn configuration_recall_keeps_the_conversion_quality() {
+        for legacy in [false, true] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.src_quality = "low".into();
+            app.run("window.config_new", json!({})).unwrap();
+            let mut saved = app.ui.configurations[0].1.clone();
+            if legacy {
+                saved.as_object_mut().unwrap().remove("src_quality");
+            }
+            app.ui.src_quality = "best".into();
+            crate::windows::recall_configuration(&mut app, &saved).unwrap();
+            assert_eq!(app.ui.src_quality, "best");
+        }
+    }
+
     /// Window-layout recall preserves live preferences and drafts, including with legacy snapshots.
     #[test]
     fn configuration_recall_preserves_live_preferences_and_draft() {
