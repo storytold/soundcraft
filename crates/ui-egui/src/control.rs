@@ -743,15 +743,16 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if id == "clip.wave_stems" => err("Use a bounded clip.wave_stems command or start separation locally"),
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
-                Some(id) => {
-                    if id == "window.waveform_editor" {
-                        if let Err(msg) = app.run(&id, json!({})) {
-                            return Some(err(msg));
-                        }
-                    } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                Some(id) if id == "window.waveform_editor" => {
+                    if let Err(msg) = app.run(&id, json!({})) {
+                        return Some(err(msg));
                     }
+                    ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
+                }
+                Some(id) => {
+                    crate::menus::invoke_menu(app, &id, path);
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 None => err(format!("menu item `{path}` is not implemented yet")),

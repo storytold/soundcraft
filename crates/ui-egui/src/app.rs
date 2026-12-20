@@ -87,6 +87,7 @@ impl SoundApp {
             wave_generation: 0,
             wave_picker: false,
             wave_origin: None,
+            wave_was_running: false,
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
@@ -432,9 +433,9 @@ impl SoundApp {
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
-        if ctx.data(|d| d.get_temp::<(f64, u64, u64)>(egui::Id::unique("audio_spot"))).is_some()
-            && self.dialogs.open.is_none()
-            && !self.ui.show_preferences
+        if ctx
+            .data(|d| d.get_temp::<(f64, u64, u64)>(egui::Id::unique("audio_spot")))
+            .is_some_and(|(_, id, epoch)| !cancel_audio_spot(self, &ctx, id, epoch))
             && !crate::framework::widget_has_keyboard(&ctx)
         {
             // Preserve the indices of other injected events.
@@ -591,20 +592,25 @@ pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separ
     });
 }
 
+fn cancel_audio_spot(app: &SoundApp, ctx: &egui::Context, id: u64, epoch: u64) -> bool {
+    let session = app.engine.session();
+    epoch != app.doc_epoch
+        || app.dialogs.open.is_some()
+        || app.ui.show_preferences
+        || crate::framework::escape_pressed(ctx)
+        || (!app.ui.mix_separate && !matches!(app.ui.window, MainWindow::Edit))
+        || !matches!(session.edit.tool, soundcraft_model::Tool::Smart | soundcraft_model::Tool::Grabber)
+        || session.edit.edit_mode != soundcraft_model::EditMode::Spot
+        || session.edit.selected_clips.as_slice() != [soundcraft_model::ClipId(id)]
+        || ctx.input(|s| s.pointer.any_pressed() || s.key_pressed(egui::Key::Escape))
+        || session.find_clip(soundcraft_model::ClipId(id)).is_none()
+}
 fn settle_audio_spot(app: &mut SoundApp, ctx: &egui::Context) {
     let spot_key = egui::Id::unique("audio_spot");
     let ack_key = egui::Id::unique("audio_spot_delivery");
     if let Some((deadline, id, epoch)) = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)) {
         let session = app.engine.session();
-        let cancel = epoch != app.doc_epoch
-            || app.dialogs.open.is_some()
-            || app.ui.show_preferences
-            || crate::framework::escape_pressed(ctx)
-            || (!app.ui.mix_separate && !matches!(app.ui.window, MainWindow::Edit))
-            || !matches!(session.edit.tool, soundcraft_model::Tool::Smart | soundcraft_model::Tool::Grabber)
-            || session.edit.edit_mode != soundcraft_model::EditMode::Spot
-            || session.edit.selected_clips.as_slice() != [soundcraft_model::ClipId(id)]
-            || ctx.input(|s| s.pointer.any_pressed() || s.key_pressed(egui::Key::Escape));
+        let cancel = cancel_audio_spot(app, ctx, id, epoch);
         if cancel || ctx.input(|s| s.time) >= deadline {
             ctx.data_mut(|d| d.remove::<(f64, u64, u64)>(spot_key));
             if !cancel && let Some(spot) = crate::spot::Spot::clips(session, vec![soundcraft_model::ClipId(id)], None, 0) {
