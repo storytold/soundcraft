@@ -70,9 +70,8 @@ fn apply_customization(app: &mut SoundApp, ctx: &egui::Context) {
         crate::preferences::ReduceVisualEffects::Always => true,
     };
     let want = (app.extra.ui_scale.clamp(0.75, 1.5), reduce);
-    // Rescaling mid-drag would move the Interface scale slider out from under the pointer, in whichever window it is.
-    let viewports: Vec<egui::ViewportId> = ctx.input(|i| i.raw.viewports.keys().copied().collect());
-    if app.extra.applied == Some(want) || viewports.into_iter().any(|id| ctx.input_for(id, |i| i.pointer.any_down())) {
+    // Rescaling mid-drag would move the Interface scale slider out from under the pointer.
+    if app.extra.applied == Some(want) || ctx.input(|i| i.pointer.any_down()) {
         return;
     }
     // Only touch the zoom once the user has changed it, so platform scaling stays untouched.
@@ -118,7 +117,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .default_size(vec2(380.0, 440.0))
         .resizable(true);
-    if crate::os_dialog::show(ctx, window, "Renderer", false, crate::os_dialog::Size::Free(vec2(380.0, 440.0), egui::Vec2::ZERO), |ui| {
+    if crate::os_dialog::show(ctx, window, "Renderer", false, crate::os_dialog::Size::Free(vec2(380., 440.), egui::Vec2::ZERO), |ui| {
         ui.label(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
         let side = ui.available_width().min(360.0);
         let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
@@ -147,9 +146,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
         ui.add_space(4.0);
         if objects.is_empty() {
             ui.label(
-                egui::RichText::new(crate::localization::text("No object tracks. Use the Object view in the Mix window to route tracks as objects."))
-                    .small()
-                    .color(t.text_dim),
+                egui::RichText::new(crate::localization::text("No object tracks. Object routing isn't available yet.")).small().color(t.text_dim),
             );
         } else {
             ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
