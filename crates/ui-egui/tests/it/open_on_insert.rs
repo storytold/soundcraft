@@ -42,15 +42,10 @@ fn two_effects() -> (String, &'static soundcraft_dsp::PluginInfo, &'static sound
     (format!("{:?}", first.category), first, other)
 }
 
-/// Opens `slot`'s menu (a click on an empty slot, a right-click on a filled one) and picks
+/// Opens `slot`'s quick menu (a right-click; a click on an empty slot opens the slot panel instead) and picks
 /// `plugin` from its category.
-fn pick(h: &mut Harness<SoundApp>, slot: &str, filled: bool, category: &str, plugin: &str) {
-    let node = h.get_by_label(slot);
-    if filled {
-        node.click_secondary();
-    } else {
-        node.click();
-    }
+fn pick(h: &mut Harness<SoundApp>, slot: &str, category: &str, plugin: &str) {
+    h.get_by_label(slot).click_secondary();
     h.run_steps(3);
     h.get_by_label(category).hover();
     h.run_steps(3);
@@ -67,19 +62,22 @@ fn inserted(h: &Harness<SoundApp>) -> Option<String> {
 fn picking_a_plugin_for_an_empty_insert_opens_it() {
     let (category, plugin, _) = two_effects();
     let mut h = harness(vox(), MainWindow::Mix);
-    pick(&mut h, "Insert A for Vox", false, &category, plugin.name);
+    pick(&mut h, "Insert A for Vox", &category, plugin.name);
     assert_eq!(inserted(&h).as_deref(), Some(plugin.id));
     let id = vox_id(&h);
     assert_eq!(h.state().ui.plugin_windows, vec![(id, 0)], "the new insert's window opened");
 }
 
-/// A plugin chosen by typing a search and pressing Enter also opens its window.
+/// A plugin chosen in the slot panel an empty slot opens (search, Down, Enter) also opens its window.
 #[test]
-fn picking_from_the_search_opens_it_too() {
+fn picking_from_the_slot_panel_opens_it_too() {
     let mut h = harness(vox(), MainWindow::Mix);
     h.get_by_label("Insert A for Vox").click();
     h.run_steps(3);
+    assert!(h.state().ui.show_plugin_slot, "a click on an empty slot opens the slot panel");
     h.event(egui::Event::Text("reverb".into()));
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
     h.run_steps(2);
     h.key_press(Key::Enter);
     h.run_steps(3);
@@ -97,7 +95,7 @@ fn replacing_a_filled_insert_opens_the_new_plugin() {
     engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": first.id})).unwrap();
     let mut h = harness(engine, MainWindow::Mix);
     assert!(h.state().ui.plugin_windows.is_empty(), "nothing opens before a pick");
-    pick(&mut h, "Insert A for Vox", true, &category, second.name);
+    pick(&mut h, "Insert A for Vox", &category, second.name);
     assert_eq!(inserted(&h).as_deref(), Some(second.id));
     assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
 }
@@ -107,7 +105,7 @@ fn replacing_a_filled_insert_opens_the_new_plugin() {
 fn the_edit_windows_inserts_column_opens_it_too() {
     let (category, plugin, _) = two_effects();
     let mut h = harness(vox(), MainWindow::Edit);
-    pick(&mut h, "Insert A for Vox", false, &category, plugin.name);
+    pick(&mut h, "Insert A for Vox", &category, plugin.name);
     assert_eq!(inserted(&h).as_deref(), Some(plugin.id));
     let id = vox_id(&h);
     assert_eq!(h.state().ui.plugin_windows, vec![(id, 0)]);

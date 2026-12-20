@@ -227,6 +227,30 @@ fn run_value_flags_take_a_separate_or_inline_value() {
 }
 
 #[test]
+fn a_saved_template_starts_a_new_session_headless() {
+    let dir = sandbox("template");
+    let saved = invoke(&dir, &["run", "--demo", "--cmd", r#"session.save_template={"path":"band.scraft"}"#]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    let inspect = |args: &[&str]| -> serde_json::Value {
+        let got = invoke(&dir, args);
+        assert_eq!(got.code, 0, "{args:?}: {}", got.stderr);
+        // The last line is the session; the lines before it are the commands' results.
+        serde_json::from_str(got.stdout.lines().last().unwrap()).unwrap()
+    };
+    let demo = inspect(&["run", "--demo", "--inspect", "--compact"]);
+    let new = inspect(&["run", "--cmd", r#"session.new={"template":"band.scraft","name":"Song B"}"#, "--inspect", "--compact"]);
+    let names = |s: &serde_json::Value| s["tracks"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect::<Vec<_>>();
+    assert_eq!(names(&new), names(&demo), "the template's tracks");
+    assert!(new["tracks"].as_array().unwrap().iter().all(|t| t["clips"].as_array().unwrap().is_empty()), "no clips");
+    assert_eq!(new["name"], "Song B");
+    assert!(new["path"].is_null(), "not saved anywhere yet");
+    // A missing template fails the run.
+    let missing = invoke(&dir, &["run", "--cmd", r#"session.new={"template":"gone.scraft"}"#]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("cannot use the template"), "{}", missing.stderr);
+}
+
+#[test]
 fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
     let dir = sandbox("run-repeat");
     assert_eq!(invoke(&dir, &["run", "--cmd", "track.new", "--cmd=track.new"]).stdout, "track.new: {\"tracks\":[1]}\ntrack.new: {\"tracks\":[2]}\n");
@@ -598,4 +622,23 @@ fn non_unicode_session_outputs_are_rejected() {
         assert!(out.is_empty());
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_prints_the_engine_s_warnings_to_stderr() {
+    let dir = sandbox("engine-warnings");
+    std::fs::write(dir.join("plugins.json"), "{broken").unwrap();
+    let out = Command::new(crate::common::soundcraft_cli_binary())
+        .env("SOUNDCRAFT_NO_PREFS", "0")
+        .env("SOUNDCRAFT_CONFIG_DIR", &dir)
+        .env_remove("SOUNDCRAFT_CONTROL_PORT")
+        .current_dir(&dir)
+        .args(["run", "--cmd", "plugins.list"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: plugin favorites not read"), "moving the broken file aside isn't silent: {stderr}");
+    assert!(dir.join("plugins.json.unreadable").exists());
 }
