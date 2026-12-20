@@ -3112,3 +3112,113 @@ fn a_bounce_with_a_click_track_matches_playback_without_the_click() {
     let quiet = render_playback(&s, len, 512, false);
     assert_eq!(bounce, quiet, "the bounce is playback without the click");
 }
+
+/// A hosted insert that only reports a lookahead: the audio passes through.
+struct Lookahead(Box<dyn Plugin>, usize);
+
+impl Plugin for Lookahead {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.0.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.0.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.0.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.0.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.0.process(io, frames);
+    }
+    fn latency(&self) -> usize {
+        self.1
+    }
+}
+
+/// Where each click starts in `c`: a sample above the noise floor after a stretch of silence.
+fn click_onsets(c: &[f32]) -> Vec<usize> {
+    let mut quiet = usize::MAX;
+    let mut onsets = Vec::new();
+    for (i, x) in c.iter().enumerate() {
+        if x.abs() > 1e-4 {
+            if quiet >= 2_000 {
+                onsets.push(i);
+            }
+            quiet = 0;
+        } else {
+            quiet = quiet.saturating_add(1);
+        }
+    }
+    onsets
+}
+
+/// A delay compensation longer than a beat holds the Click track's click back past the end of the
+/// count-off and past a loop's end: what the count-off clicked last, and the end of each round, is
+/// still heard, once and on the beat, and nothing from before where the transport starts is.
+#[test]
+fn a_click_held_back_past_the_count_off_keeps_every_beat_once() {
+    let delay: usize = 30_000;
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    add_click_track(&mut s);
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lookahead"));
+    let c = CountOff::at(&s, 0, 1);
+    let beat = c.beat_at(1);
+    // From the start of the timeline, from between two beats, and round a loop a beat and a half
+    // long: the count-off, then the transport, played as the callback does.
+    for (from, looped) in [(0, None), (4 * beat + beat / 2, None), (4 * beat, Some(Range::new(4 * beat, 4 * beat + 3 * beat / 2)))] {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.metronome = true;
+        let gain = soundcraft_dsp::create("gain").unwrap();
+        eng.adopt(vec![PreparedInstance {
+            track: latent,
+            slot: 0,
+            id: "clap:test.lookahead".into(),
+            ch: 1,
+            plugin: Box::new(Lookahead(gain, delay)),
+        }]);
+        let total = c.length() as usize + 4 * beat as usize + delay;
+        let mut heard = Vec::with_capacity(total + 512);
+        // Where the beats are heard: the count-off's, then each beat the transport passes.
+        let mut want: Vec<usize> = (0..c.beats()).map(|k| c.beat_at(k) as usize).collect();
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let (mut elapsed, mut pos) = (0, from);
+        while heard.len() < total {
+            let mut n = 512;
+            if elapsed < c.length() {
+                n = n.min((c.length() - elapsed) as usize);
+                eng.countoff = Some((c, elapsed));
+                eng.monitor_only = true;
+                eng.render(&s, from, n, &mut out);
+                elapsed += n as i64;
+            } else {
+                if let Some(l) = looped
+                    && pos >= l.end
+                {
+                    pos = l.start;
+                }
+                if let Some(l) = looped {
+                    n = n.min((l.end - pos) as usize);
+                }
+                eng.countoff = None;
+                eng.monitor_only = false;
+                eng.render(&s, pos, n, &mut out);
+                want.extend((0..n).filter(|i| (pos + *i as i64) % beat == 0).map(|i| heard.len() + i));
+                pos += n as i64;
+            }
+            heard.extend_from_slice(&out[0][..n]);
+        }
+        assert_eq!(eng.track_latency, delay, "the fixture holds every track back");
+        heard.truncate(total);
+        // A blip's first sample is silent.
+        let want: Vec<usize> = want.into_iter().map(|at| at + delay + 1).filter(|at| *at < total).collect();
+        assert_eq!(click_onsets(&heard), want, "from {from}, loop {looped:?}: one click a beat, each held back as long");
+    }
+}

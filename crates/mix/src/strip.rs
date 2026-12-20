@@ -85,6 +85,10 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// A Click track's click as it is generated, and the line that holds it back by the delay
+    /// compensation ([`LiveInput::click_delay`]).
+    click_buf: Vec<Vec<f32>>,
+    click_line: DelayLine,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -197,6 +201,8 @@ impl Strip {
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            click_buf: Vec::new(),
+            click_line: DelayLine::default(),
             listening: false,
             outbuf: Vec::new(),
             failures: PluginFailures::default(),
@@ -264,7 +270,7 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) click: Click,
     /// How far the busses an aux reads are held back by delay compensation: a Click track's
     /// click waits as long, so it stays in time with what reaches it from the tracks.
-    pub(crate) click_delay: Samples,
+    pub(crate) click_delay: usize,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
 }
@@ -383,7 +389,7 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     if let Route::Bus(b) = &t.mixer.input
         && let Some(src) = busses.get(b)
     {
-        let input_age = src.age.input();
+        let input_age = src.age;
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
         let m = if src.fmt == dst_fmt && ns == nd {
@@ -401,7 +407,31 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
         return input_age;
     }
-    SignalAge::Known(0)
+    SignalAge::Empty
+}
+
+/// Add the block's click to a Click track's strip. The click is generated where the transport is,
+/// or where the count-off is, and held back through a delay line rather than generated for an
+/// earlier position, so what the line still holds when the count-off ends, or the loop goes
+/// round, plays out: the count-off's last beat and the end of each round are heard, and nothing
+/// from before where the transport starts is.
+fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples, frames: usize) {
+    let ch = strip.buf.len();
+    if strip.click_buf.len() != ch {
+        strip.click_buf.resize_with(ch, Vec::new);
+    }
+    for c in &mut strip.click_buf {
+        c.clear();
+        c.resize(frames, 0.0);
+    }
+    live.click.render(s, pos, frames, &mut strip.click_buf);
+    strip.click_line.set(live.click_delay, ch);
+    strip.click_line.process(&mut strip.click_buf, frames);
+    for (dst, src) in strip.buf.iter_mut().zip(&strip.click_buf) {
+        for (d, x) in dst.iter_mut().zip(src).take(frames) {
+            *d += *x;
+        }
+    }
 }
 
 /// Render the track's instrument into the strip.
@@ -645,11 +675,13 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
-            input_age = read_aux_bus(t, strip, busses, frames);
+            let mut age = read_aux_bus(t, strip, busses, frames);
             // A Click track's source: the click, ahead of its inserts and fader.
             if is_click_track(t) {
-                live.click.render(s, pos, live.click_delay, frames, &mut strip.buf);
+                play_click(s, strip, live, pos, frames);
+                age.include(SignalAge::Known(u64::try_from(live.click_delay).unwrap_or(u64::MAX)));
             }
+            input_age = age.input();
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}

@@ -523,7 +523,7 @@ impl MixEngine {
             monitor_only: self.monitor_only,
             recording: self.recording,
             click: self.click,
-            click_delay: i64::try_from(self.track_latency).unwrap_or(i64::MAX),
+            click_delay: self.track_latency,
             armed_input,
         }
     }
@@ -711,7 +711,7 @@ impl MixEngine {
         // speakers without passing through any track, send or insert. A session with a Click
         // track plays it there instead (an inactive one, or one routed nowhere, stays silent).
         if !s.tracks.iter().any(is_click_track) {
-            self.click.render(s, pos, 0, frames, &mut self.main);
+            self.click.render(s, pos, frames, &mut self.main);
         }
         // Output: min(out.len(), main channels) channels; any further output channels are silent.
         for (c, o) in out.iter_mut().enumerate() {

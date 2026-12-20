@@ -14,13 +14,12 @@ pub(crate) enum Click {
 }
 
 impl Click {
-    /// Adds the block's clicks to every channel of `buf`, the block starting at `pos`, held back
-    /// by `delay` frames.
-    pub(crate) fn render(self, s: &Session, pos: Samples, delay: Samples, frames: usize, buf: &mut [Vec<f32>]) {
+    /// Adds the block's clicks to every channel of `buf`, the block starting at `pos`.
+    pub(crate) fn render(self, s: &Session, pos: Samples, frames: usize, buf: &mut [Vec<f32>]) {
         match self {
             Click::Off => {}
-            Click::Metronome => render(s, pos.saturating_sub(delay), frames, buf),
-            Click::CountOff(c, elapsed) => render_countoff(s, &c, elapsed.saturating_sub(delay), frames, buf),
+            Click::Metronome => render(s, pos, frames, buf),
+            Click::CountOff(c, elapsed) => render_countoff(s, &c, elapsed, frames, buf),
         }
     }
 }

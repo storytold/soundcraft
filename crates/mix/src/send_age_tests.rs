@@ -128,3 +128,40 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     assert_eq!(aux_strip.send_post_age.clock(300).at(0), 300);
     assert_eq!(aux_strip.buf, vec![vec![0.25; 16]], "overflow preserves the output instead of silencing it");
 }
+
+/// A Click track's click is held back by the delay compensation: its sends read their automation
+/// that far back, as for the bus audio it may also take, and by the track's clock when the two
+/// are held back differently.
+#[test]
+fn a_click_tracks_send_age_counts_the_clicks_delay() {
+    let mut s = Session::default();
+    s.edit.click = true;
+    let bus = s.add_bus("Into the click", ChannelFormat::Mono);
+    let click = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
+    s.track_mut(click).unwrap().comments = crate::CLICK_TRACK_COMMENT.into();
+    let live = LiveInput {
+        input: &[],
+        midi: &[],
+        ports: None,
+        midi_lost: 0,
+        monitor_only: false,
+        recording: false,
+        click: crate::click::Click::Metronome,
+        click_delay: 300,
+        armed_input: ArmedInput::Clips,
+    };
+    let blk = Block { pos: 0, frames: 16, any_solo: false };
+    let age = |s: &Session, busses: &HashMap<_, _>| {
+        let mut strip = Strip::new();
+        strip.buf = vec![vec![0.0; 16]];
+        strip.scratch = vec![0.0; 16];
+        process_strip(s, s.track(click).unwrap(), &mut strip, busses, &live, blk);
+        strip.send_post_age
+    };
+    assert_eq!(age(&s, &HashMap::new()), SignalAge::Known(300), "the click alone");
+    s.track_mut(click).unwrap().mixer.input = Route::Bus(bus);
+    let fed = |a| HashMap::from([(bus, BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.0; 16]], age: a })]);
+    assert_eq!(age(&s, &fed(SignalAge::Empty)), SignalAge::Known(300), "nothing on the bus");
+    assert_eq!(age(&s, &fed(SignalAge::Known(300))), SignalAge::Known(300), "the bus held back as long");
+    assert_eq!(age(&s, &fed(SignalAge::Known(500))), SignalAge::Mixed, "the bus held back longer");
+}
