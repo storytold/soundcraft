@@ -88,8 +88,7 @@ pub use services::Services;
 pub use state::{DragSource, InsertDrag, MainWindow};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
-/// The record offset's range in session samples, either way: two seconds at 48 kHz.
-pub(crate) const RECORD_OFFSET_LIMIT: i64 = 96_000;
+pub(crate) use soundcraft_engine::RECORD_OFFSET_LIMIT;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
