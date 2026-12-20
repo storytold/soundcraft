@@ -561,15 +561,21 @@ impl SoundApp {
         }
     }
 
-    /// While playing, record volume automation from fader positions for tracks in Write mode, and
-    /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
-    /// same rules, per send, from its slot or its floating send window. Each point replaces the
-    /// automation since the previous one, and Stop writes a last point. A pass and whatever is
-    /// dragged during it, its fader included, are one undo step.
+    /// While playing (once any count-off is over), record volume automation from fader positions
+    /// for tracks in Write mode, and for Touch/Latch tracks whose fader is (or, for Latch, was)
+    /// being moved. Send levels follow the same rules, per send, from its slot or its floating
+    /// send window. Each point replaces the automation since the previous one, and Stop writes a
+    /// last point. A pass and whatever is dragged during it, its fader included, are one undo step.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
         const PASS: &str = "automation_pass";
         let playing = self.is_playing();
+        // Counting off, the transport stands at its start: the pass writes from when it rolls, and
+        // one stopped before that writes nothing.
+        if playing && self.countoff_left() > 0 {
+            self.last_write_at = i64::MIN;
+            return;
+        }
         let may_write =
             playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
         self.engine.hold_merge(may_write.then_some(PASS));
@@ -1002,6 +1008,36 @@ mod tests {
     }
 
     const THEN: &str = "Reconnect it.";
+
+    /// A track in Write mode writes nothing while the transport stands counting off: a pass
+    /// stopped during the count-off leaves its automation and the undo history as they were, and
+    /// one that rolls writes from where the transport starts.
+    #[test]
+    fn write_automation_waits_for_the_count_off() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("automation.set_point", json!({"track": "Kick", "at": 0, "value": -30.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+        let undo = app.engine.undo_label().map(str::to_owned);
+        let lane =
+            |app: &SoundApp| app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().points.clone();
+        let before = lane(&app);
+        let countoff = soundcraft_mix::CountOff::at(app.engine.session(), 0, 1);
+        app.start_play_counted(0, None, None, Some(countoff));
+        assert!(app.countoff_left() > 0, "counting off");
+        app.write_automation();
+        assert_eq!(lane(&app), before, "written during the count-off");
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.write_automation();
+        assert_eq!(lane(&app), before, "a pass stopped during the count-off changed the automation");
+        assert_eq!(app.engine.undo_label().map(str::to_owned), undo, "a pass stopped during the count-off left an undo step");
+        // Counted off and rolling: the pass writes.
+        app.start_play_counted(0, None, None, Some(countoff));
+        app.handle_transport(10.0);
+        assert_eq!(app.countoff_left(), 0, "the count-off is over");
+        app.write_automation();
+        assert_ne!(lane(&app), before, "a pass that rolls writes");
+    }
 
     /// Unplugging a device takes its input and output down a moment apart, in either order: the
     /// status line still says that Record Ready was cancelled, and names both.
