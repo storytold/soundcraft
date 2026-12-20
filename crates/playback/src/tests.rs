@@ -1294,6 +1294,34 @@ fn midi_played_outside_a_record_pass_is_kept_for_retrospective_record() {
 }
 
 #[test]
+fn retrospective_midi_heard_before_the_first_loop_round_stays_at_the_play_start() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    st.fill(&mut out, 2);
+    // Played 2047 frames before the playhead (49 024): before the loop start, with no round
+    // before this one. Nothing was heard before the play start.
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(1 + 42_646);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.at).collect::<Vec<_>>(), [48_000]);
+    // After the loop went round, the same lateness is the end of the round before.
+    for _ in 0..45 {
+        st.fill(&mut out, 2);
+    }
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(1 + 2 * 42_646);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.len(), 1);
+    assert!(retro[0].at > 90_000, "{:?}", retro);
+}
+
+#[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own
     // (256 a callback). The releases are among what is dropped.

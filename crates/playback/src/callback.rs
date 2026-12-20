@@ -204,6 +204,9 @@ pub(crate) struct AudioState {
     /// the first position the player heard since. A recorded event heard before it (in the first
     /// output latency) goes there.
     heard_from: Samples,
+    /// The loop went round since the transport last started or moved: a round came before the
+    /// one playing.
+    went_round: bool,
     /// Called between taking the MIDI in and reading the commands, for tests of what arrives
     /// right there.
     #[cfg(test)]
@@ -278,6 +281,7 @@ impl AudioState {
             midi_stopped_loop: None,
             midi_started: false,
             heard_from: 0,
+            went_round: false,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
@@ -364,6 +368,7 @@ impl AudioState {
                 Cmd::Play { from, end, looped } => {
                     self.pos = from;
                     self.heard_from = from;
+                    self.went_round = false;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
@@ -390,6 +395,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.pos = at;
                     self.heard_from = at;
+                    self.went_round = false;
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
@@ -547,6 +553,7 @@ impl AudioState {
             pos: pass.pos,
             lag,
             floor: pass.floor,
+            went_round: pass.went_round,
             looped: pass.looped,
             wraps: pass.wraps,
             running: pass.running,
@@ -696,6 +703,7 @@ impl AudioState {
             self.pos = l.start;
             // From the next round on, the loop start is the first position heard.
             self.heard_from = l.start;
+            self.went_round = true;
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
             }
@@ -799,6 +807,7 @@ impl AudioState {
             // A pass the transport stopped in goes on in the loop it was recording.
             looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
+            went_round: self.went_round,
             wraps: self.midi_wraps,
             reach: self.midi_reach,
             rate: self.session.sample_rate.as_f64(),
@@ -968,6 +977,8 @@ struct Pass {
     /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
     /// pass is where the next pass starts, not this one.
     floor: Samples,
+    /// The loop went round since the transport started or moved (`AudioState::went_round`).
+    went_round: bool,
     /// Times the loop went round that are not in the take yet (`AudioState::midi_wraps`): for
     /// the capture that ends the pass, those the first read of the queue left owed. A Play or a
     /// new pass read with the end starts the count anew for the next pass.
@@ -995,6 +1006,8 @@ struct TakeWriter<'a> {
     /// The first position heard since the transport started or moved: nothing was heard before
     /// it, so an entry is never placed before it.
     floor: Samples,
+    /// A round of the loop came before the one playing.
+    went_round: bool,
     looped: Option<Range>,
     /// Times the loop went round, as rendered, that are not written to the take yet: since the
     /// last callback, and any the player has not heard yet.
@@ -1099,11 +1112,14 @@ impl TakeWriter<'_> {
     /// The timeline position the player was hearing `age` session frames ago, for an event that is
     /// not part of a take (Retrospective Record): [`Self::at`] without its take's order, ends or
     /// rounds owed. In a loop, a position before the loop start was heard at the end of the round
-    /// before.
+    /// before, once there was one; in the first round, as in the first output latency after Play
+    /// or Locate, nothing was heard before where the transport started (`floor`).
     fn heard_at(&self, age: i64) -> Samples {
         let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
         match self.looped {
-            Some(l) if at < l.start && self.pos >= l.start => at.saturating_add(l.len().max(1)).clamp(l.start, l.end.saturating_sub(1).max(l.start)),
+            Some(l) if self.went_round && at < l.start && self.pos >= l.start => {
+                at.saturating_add(l.len().max(1)).clamp(l.start, l.end.saturating_sub(1).max(l.start))
+            }
             _ => at.max(self.floor),
         }
     }
