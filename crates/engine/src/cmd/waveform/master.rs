@@ -48,12 +48,24 @@ pub(super) fn reference(s: &Session, p: &Value) -> Result<Option<AudioBuffer>> {
     files::interval(s, &json!({"clip":id})).map(Some)
 }
 impl super::suite::Render {
-    pub fn export_master(self, path: &std::path::Path) -> Result<Value> {
+    pub fn stage_master(mut self, path: &std::path::Path) -> Result<Self> {
+        if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
+            return Err(bad(EDIT, "Use a .wav extension"));
+        }
+        let data = AudioBuffer { sample_rate: self.sample_rate(), channels: std::mem::take(&mut self.audio) };
+        self.staged = Some(crate::io::StagedWave::create(path, &data)?);
+        self.audio = data.channels;
+        Ok(self)
+    }
+    pub fn commit_master(&mut self, path: &std::path::Path) -> Result<Option<String>> {
+        self.staged.take().ok_or_else(|| bad(EDIT, "Missing staged master"))?.publish(path)
+    }
+    pub fn verify_master(self, path: &std::path::Path, warning: Option<String>) -> Result<Value> {
         let rate = self.sample_rate();
         let frames = self.audio[0].len();
         let count = self.audio.len();
         let rendered = AudioBuffer { sample_rate: rate, channels: self.audio };
-        let warning = files::write_new(path, &rendered)?;
+
         let verify = || -> Result<Value> {
             let expected = craft_audio::encode(&rendered, &craft_audio::EncodeOptions::default()).map_err(|e| bad(EDIT, e.to_string()))?;
             let bytes = crate::io::read_master(path, expected.len())?;

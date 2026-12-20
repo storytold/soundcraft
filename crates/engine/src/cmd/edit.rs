@@ -265,6 +265,80 @@ fn restore_selection(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(json!({"selection": range}))
 }
 
+// Capture exact durations before Cut changes the source playlist. A fragment
+// needs its own rounded endpoints, not the original clip's full baseline.
+fn capture_audio_spans(s: &Session, track: TrackId, start: Samples, clips: &mut [Clip], cb: &mut Clipboard) {
+    let Some(t) = s.track(track) else { return };
+    let mut originals = t.clips().iter();
+    for piece in clips {
+        // copy_range and take_range preserve playlist order.
+        let Some(old) = originals.find(|c| c.id == piece.id) else { continue };
+        let soundcraft_model::ClipContent::Audio { source, offset } = old.content else { continue };
+        let Some(mut frames) = super::clip::saved_frames(s, old) else { continue };
+        let mut trim = super::clip::trim_origin(s, old);
+        let mut original_end = trim.and_then(|_| super::clip::trim_endpoint(s, old.id));
+        if piece.length != old.length {
+            let from = start.saturating_add(piece.start).saturating_sub(old.start);
+            let to = from.saturating_add(piece.length);
+            let (base, delta) = trim.unwrap_or((offset, 0));
+            let bound = offset.saturating_add(soundcraft_time::to_samples(frames).max(1));
+            let at = |x: Samples| base.saturating_add(soundcraft_time::to_samples(delta.saturating_add(x) as f64 / old.stretch)).clamp(offset, bound);
+            let left = at(from);
+            let right = if to == old.length { bound } else { at(to) };
+            if right <= left {
+                continue;
+            }
+            piece.content = soundcraft_model::ClipContent::Audio { source, offset: left };
+            frames = (right - left) as f64;
+            trim = Some((base, delta.saturating_add(from)));
+            original_end = Some((delta.saturating_add(to), right));
+        }
+        let bpm = s.edit.values.get(&format!("clip.bpm.{}", old.id.0)).copied().filter(|n| n.is_finite() && *n > 0.);
+        cb.audio_spans.insert(piece.id, crate::ClipboardSpan { frames, length: piece.length, bpm, trim, original_end });
+    }
+}
+
+// Install under the new id and the adopted recording's id, never a document-local
+// id from the original clipboard. Repeat to Fill may shorten the last copy.
+pub(super) fn paste_span(s: &mut Session, cb: &Clipboard, clip: &Clip, id: ClipId) {
+    let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
+    let Some(saved) = cb.audio_spans.get(&clip.id) else { return };
+    let mut frames = saved.frames;
+    let mut trim = saved.trim;
+    let mut original_end = saved.original_end;
+    if clip.length != saved.length {
+        let (base, delta) = trim.unwrap_or((offset, 0));
+        let end = delta.saturating_add(clip.length);
+        let n = base.saturating_add(soundcraft_time::to_samples(end as f64 / clip.stretch)).saturating_sub(offset);
+        if n <= 0 {
+            return;
+        }
+        frames = n.min(soundcraft_time::to_samples(frames).max(1)) as f64;
+        trim = Some((base, delta));
+        original_end = Some((end, offset.saturating_add(frames as i64)));
+    }
+    s.edit.values.insert(format!("clip.len0.{}", id.0), frames);
+    if let Some(bpm) = saved.bpm {
+        s.edit.values.insert(format!("clip.bpm.{}", id.0), bpm);
+    }
+    if let Some((base, delta)) = trim {
+        for (k, x) in [
+            ("source", source.0 as f64),
+            ("offset", offset as f64),
+            ("length", clip.length as f64),
+            ("rate", clip.stretch),
+            ("base", base as f64),
+            ("delta", delta as f64),
+        ] {
+            s.edit.values.insert(format!("wave_trim.{}.{k}", id.0), x);
+        }
+        if let Some((end, frame)) = original_end {
+            s.edit.values.insert(format!("wave_trim.{}.end", id.0), end as f64);
+            s.edit.values.insert(format!("wave_trim.{}.frame", id.0), frame as f64);
+        }
+    }
+}
+
 fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let range = range_param(e, id, p)?;
@@ -276,7 +350,8 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     for t in &tracks {
         // Cut carries only what it removes; a locked clip stays where it is (see `ops::take_range`).
         let s = e.session();
-        let clips = if cut { ops::take_range(s, *t, range) } else { ops::copy_range(s, *t, range) };
+        let mut clips = if cut { ops::take_range(s, *t, range) } else { ops::copy_range(s, *t, range) };
+        capture_audio_spans(s, *t, range.start, &mut clips, &mut cb);
         cb.push_clips(s, range.start, clips);
         let lanes = e
             .session()
@@ -327,7 +402,9 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     e.clipboard = cb;
     let snapshot = e.session_arc();
     super::waveform::carry_clipboard(e, &snapshot);
-    super::waveform::collect_private(e);
+    if cut {
+        super::waveform::collect_private(e);
+    }
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
@@ -409,7 +486,11 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
-        pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
+        let ids = ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?;
+        pasted += ids.len();
+        for (clip, id) in clips.iter().zip(ids) {
+            paste_span(s, &cb, clip, id);
+        }
         if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i % cb.automation.len().max(1)), s.track_mut(*t)) {
             for l in lanes {
                 let dst = tr.lane_mut(&l.param);
@@ -531,7 +612,10 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                         c
                     })
                     .collect();
-                let _ = ops::paste(s, *t, at, &trimmed, (range.end - at).min(len), false);
+                let ids = ops::paste(s, *t, at, &trimmed, (range.end - at).min(len), false).map_err(|why| bad("edit.paste_repeat_to_fill", why))?;
+                for (clip, id) in trimmed.iter().zip(ids) {
+                    paste_span(s, &cb, clip, id);
+                }
             }
         }
         at = at.saturating_add(len);
@@ -1121,23 +1205,43 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     let follows = s.edit.selected_clips.as_slice() == [id]
         && s.find_clip(id).is_some_and(|(track, clip)| s.edit.selected_tracks.as_slice() == [track] && clip.range() == previous);
     let original = s.find_clip(id).map(|(_, c)| c.clone());
+    // A Shuffle trim restores timeline start before applying the right handle.
+    // Ask for the bounded start alone to recover its actual displacement.
+    let moved = if sh && start.is_some() && end.is_some() && original.as_ref().is_some_and(|c| c.stretch != 1. && c.is_audio()) {
+        ops::trimmed_clip(s, id, start, None, true).map(|piece| piece.length)
+    } else {
+        None
+    };
     let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
     if let Some(old) = original
         && old.stretch != 1.
-        && (c.start != old.start || c.length != old.length)
+        && (c.start != old.start || c.length != old.length || moved.is_some_and(|n| n != old.length))
         && let soundcraft_model::ClipContent::Audio { source, offset } = old.content
         && let Ok(total) = super::clip::source_frames(s, &old)
     {
-        let (base, prior) = super::clip::trim_origin(s, &old).unwrap_or((offset, 0));
-        let shift = sh && end.is_none();
-        let delta = prior.saturating_add(if shift { old.length.saturating_sub(c.length) } else { c.start.saturating_sub(old.start) });
-        let left =
-            base.saturating_add(soundcraft_time::to_samples(delta as f64 / old.stretch)).max(0).min(offset.saturating_add(total).saturating_sub(1));
-        let right = if shift || c.end() == old.end() {
-            offset.saturating_add(total)
+        let origin = super::clip::trim_origin(s, &old);
+        let (base, prior) = origin.unwrap_or((offset, 0));
+        let shift = if sh && start.is_some() { old.length.saturating_sub(moved.unwrap_or(c.length)) } else { c.start.saturating_sub(old.start) };
+        let delta = prior.saturating_add(shift);
+        let raw = base.saturating_add(soundcraft_time::to_samples(delta as f64 / old.stretch));
+        let previous_end = offset.saturating_add(total);
+        let left = raw.max(0).min(previous_end.saturating_sub(1));
+        let old_stop = prior.saturating_add(old.length);
+        let stop = delta.saturating_add(c.length);
+        let (mut original_stop, original_frame) = origin.and_then(|_| super::clip::trim_endpoint(s, id)).unwrap_or((old_stop, previous_end));
+        let right = if stop == old_stop {
+            previous_end
+        } else if stop == original_stop {
+            original_frame
         } else {
-            base.saturating_add(soundcraft_time::to_samples(delta.saturating_add(c.length) as f64 / old.stretch))
-                .min(s.source(source).map_or(i64::MAX, |src| i64::try_from(src.frames).unwrap_or(i64::MAX)))
+            base.saturating_add(soundcraft_time::to_samples(stop as f64 / old.stretch))
+        }
+        .min(s.source(source).map_or(i64::MAX, |src| i64::try_from(src.frames).unwrap_or(i64::MAX)));
+        let (base, delta) = if raw == left {
+            (base, delta)
+        } else {
+            original_stop = original_stop.saturating_sub(delta);
+            (left, 0)
         };
         let n = right.saturating_sub(left).max(1);
         if let Some(clip) = s.find_clip_mut(id) {
@@ -1149,8 +1253,10 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
             ("offset", left as f64),
             ("length", c.length as f64),
             ("rate", c.stretch),
-            ("base", if delta < 0 { left } else { base } as f64),
-            ("delta", delta.max(0) as f64),
+            ("base", base as f64),
+            ("delta", delta as f64),
+            ("end", original_stop as f64),
+            ("frame", original_frame as f64),
         ] {
             s.edit.values.insert(format!("wave_trim.{}.{k}", id.0), x);
         }

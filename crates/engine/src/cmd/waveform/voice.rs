@@ -38,7 +38,7 @@ fn envelope(key: &[Vec<f32>], rate: u32, p: &Value, duck: bool) -> Result<Vec<f3
             (target - db).clamp(-18.0, 12.0)
         };
         let next = db_to_gain(desired);
-        let tau = if next < gain && (duck || next < 1.) { 0.008 } else { release / 1000.0 };
+        let tau = if next < gain && (duck || db >= threshold || next < 1.) { 0.008 } else { release / 1000.0 };
         let k = 1.0 - (-1.0 / (tau * rate as f32)).exp();
         for _ in start..end {
             gain += (next - gain) * k;

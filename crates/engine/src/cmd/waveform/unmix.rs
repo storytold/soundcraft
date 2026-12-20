@@ -44,7 +44,7 @@ pub(super) fn fit(channels: &mut [Vec<f32>], range: std::ops::Range<usize>, targ
         let b = range.start + off + skip;
         let mut err = 0.0;
         for ch in channels.iter() {
-            for j in (0..fade).step_by(4) {
+            for j in 0..fade {
                 let diff = ch[a + j] as f64 - ch[b + j] as f64;
                 err += diff * diff;
             }

@@ -137,7 +137,12 @@ impl Editor {
         let scope = soundcraft_engine::file_access::current();
         match std::thread::Builder::new().spawn(move || {
             soundcraft_engine::file_access::confine(scope.as_ref(), || {
-                let _ = tx.send(prepare(serial, source, p, || cancel.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
+                let destination = matches!(action, Action::Export).then(|| std::path::PathBuf::from(p["export_path"].as_str().unwrap_or_default()));
+                let result = prepare(serial, source, p, || cancel.load(Ordering::Relaxed)).and_then(|render| match destination {
+                    Some(path) if !cancel.load(Ordering::Relaxed) => render.stage_master(&path),
+                    _ => Ok(render),
+                });
+                let _ = tx.send(result.map_err(|e| e.to_string()));
             })
         }) {
             Ok(_) => {
@@ -214,14 +219,25 @@ impl Editor {
             }
         }
         self.studio.lab.reports[tool] = render.report.clone();
+        self.attempts = self.attempts.wrapping_add(1);
         self.message = match job.action {
-            Action::Analyze => String::new(),
+            Action::Analyze => text("Analysis complete").to_string(),
             Action::Export => {
                 let path = std::path::PathBuf::from(p["export_path"].as_str().unwrap_or_default());
                 let roots = job.roots.clone();
+                let mut render = render;
+                // Staging is complete. Validate and publish without an intervening UI turn.
+                let warning = match soundcraft_engine::file_access::confine(roots.as_ref(), || render.commit_master(&path)) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        self.message = e.to_string();
+                        return;
+                    }
+                };
                 let (tx, rx) = mpsc::channel();
                 match std::thread::Builder::new().spawn(move || {
-                    let result = soundcraft_engine::file_access::confine(roots.as_ref(), || render.export_master(&path)).map_err(|e| e.to_string());
+                    let result =
+                        soundcraft_engine::file_access::confine(roots.as_ref(), || render.verify_master(&path, warning)).map_err(|e| e.to_string());
                     if let Err(lost) = tx.send(result) {
                         eprintln!("Master export to {} completed after editor closed: {:?}", path.display(), lost.0);
                     }
@@ -230,13 +246,20 @@ impl Editor {
                         app.master_delivery = Some((app.wave_generation, rx));
                         self.studio.lab.export = Some(());
                         ui.ctx().request_repaint();
-                        text("Exporting WAV").to_owned()
+                        text("Verifying WAV").to_owned()
                     }
-                    Err(err) => err.to_string(),
+                    Err(err) => crate::localized_format!("WAV published, verification could not start. {}", err),
                 }
             }
             Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
-            Action::Apply => render.install(&mut app.engine).map_or_else(|e| e.to_string(), |_| text("Applied").to_string()),
+            Action::Apply => match render.install(&mut app.engine) {
+                Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
+                Ok(_) => {
+                    self.remember_edit(app);
+                    text("Applied").to_owned()
+                }
+                Err(e) => e.to_string(),
+            },
         };
     }
 }

@@ -22,8 +22,11 @@ def process(x, rate, p):
     scale = p.get("scale","auto")
     modes = {"major":[0],"minor":[1]}.get(scale,range(2))
     roots = range(12) if chosen<0 else [int(chosen)]
-    root, mode = max(((i,m) for i in roots for m in modes),
-                     key=lambda z: sum(hist[(z[0]+k)%12] for k in scales[z[1]])+.15*hist[z[0]])
+    def best_key(keys, modes):
+        return max(((i,m) for i in keys for m in modes),
+                   key=lambda z: sum(hist[(z[0]+k)%12] for k in scales[z[1]])+.15*hist[z[0]])
+    estimated_root, estimated_mode = best_key(range(12), range(2))
+    root, mode = best_key(roots, modes)
     key = number(p,"key",root,-1,11)
     if int(key) != key:
         raise ValueError("Expected integer pitch class")
@@ -42,7 +45,7 @@ def process(x, rate, p):
         value = base+delta+(midi[a:b]-base)*number(p,"vibrato",1.,0.,2.)
         target[a:b] = np.where(f0[a:b]>0, 440*2**((value-69)/12),0)
         report.append([float(t[a]),min(float(b*.005),x.shape[1]/rate),base,float(wet*(nearest-base))])
-    meta = dict(notes=report,key=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"][root]+[" major"," minor"][mode])
+    meta = dict(notes=report,key=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"][estimated_root]+[" major"," minor"][estimated_mode])
     if p.get("inspect"):
         return x,meta
     formant = 2**(number(p,"formant",0.,-5.,5.)/12)

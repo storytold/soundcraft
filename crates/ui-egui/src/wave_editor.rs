@@ -32,6 +32,7 @@ const WIDTH: usize = 1024;
 const HEIGHT: usize = 288;
 const FLOOR: f32 = -96.0;
 
+type EditedAudio = ((SourceId, i64, i64), std::sync::Weak<soundcraft_model::SourceAudio>);
 pub(crate) struct Editor {
     studio: studio::Studio,
     page: usize,
@@ -42,6 +43,7 @@ pub(crate) struct Editor {
     clip: ClipId,
     key: (SourceId, i64, i64),
     displayed: std::sync::Weak<soundcraft_model::SourceAudio>,
+    local_edit: Option<EditedAudio>,
     rhythm: rhythm::Rhythm,
     audio: Vec<Vec<f32>>,
     selection: Range<usize>,
@@ -69,17 +71,32 @@ fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
 }
 
 impl Editor {
+    // Retain the range only on the exact audio installed by this editor.
+    fn remember_edit(&mut self, app: &SoundApp) {
+        self.local_edit = key(app, self.clip).and_then(|current| {
+            let audio = app.engine.session().pool.get(current.0)?;
+            Some((current, std::sync::Arc::downgrade(audio)))
+        });
+    }
+    fn edit(&mut self, app: &mut SoundApp, p: Value) -> Result<Value, String> {
+        let v = app.run("clip.waveform_edit", p)?;
+        if v["unchanged"] != true {
+            self.remember_edit(app);
+        }
+        Ok(v)
+    }
+    pub(crate) fn valid_for_picker(&self, app: &SoundApp) -> bool {
+        key(app, self.clip).is_some()
+    }
     fn matches_audio(&self, app: &SoundApp) -> bool {
         app.engine.session().pool.get(self.key.0).is_some_and(|a| std::ptr::eq(std::sync::Arc::as_ptr(a), self.displayed.as_ptr()))
     }
 }
+pub(crate) use batch::Delivery;
 pub(crate) fn stop_batch(app: &mut SoundApp) {
-    if let Some(ed) = app.wave_editor.as_ref()
-        && let Some(msg) = ed.studio.batch.summary()
-    {
-        app.ui.status = msg.clone();
-        app.ui.announcement = msg;
-        app.ui.announcements += 1;
+    if let Some(mut ed) = app.wave_editor.take() {
+        ed.studio.batch.close(app);
+        app.wave_editor = Some(ed);
     }
 }
 pub(crate) fn import_finished(app: &mut SoundApp, owner: Option<u64>) {
@@ -118,6 +135,13 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         };
         only.id
     };
+    if let Some(ed) = &app.wave_editor
+        && ed.clip == id
+        && key(app, id) == Some(ed.key)
+        && ed.matches_audio(app)
+    {
+        return Ok(json!({"value":true,"clip":id.0,"frames":ed.audio[0].len()}));
+    }
     let mut editor = Editor::new(app, id)?;
     if app.wave_origin.is_some() {
         app.stop_play();
@@ -126,9 +150,7 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         editor.studio.rack = std::mem::take(&mut old.studio.rack);
         editor.studio.voice = std::mem::take(&mut old.studio.voice);
         editor.studio.batch = std::mem::take(&mut old.studio.batch);
-        if old.studio.unmix.reference["clip"] != id.0 {
-            editor.studio.unmix = std::mem::take(&mut old.studio.unmix);
-        }
+        editor.studio.unmix = std::mem::take(&mut old.studio.unmix);
     }
     let n = editor.view.end;
     app.wave_generation = app.wave_generation.wrapping_add(1);
@@ -137,6 +159,13 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    let before = app.ui.announcements;
+    show_wave(app, ctx);
+    if soundcraft_engine::file_access::current().is_none_or(|r| r.is_local()) {
+        batch::poll_deliveries(app, ctx, before);
+    }
+}
+fn show_wave(app: &mut SoundApp, ctx: &egui::Context) {
     // Defer the whole editor, including local completions, to an unscoped pass.
     if app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
         ctx.request_repaint();
@@ -204,7 +233,8 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         }
         return;
     };
-    if current == ed.key
+    if current.0 == ed.key.0
+        && current.1 == ed.key.1
         && let Some((_, clip)) = app.engine.session().find_clip(ed.clip)
     {
         ed.timeline_start = clip.start.saturating_add((ed.page * PAGE) as i64);
@@ -212,21 +242,36 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     let replaced = current == ed.key && !ed.matches_audio(app);
     if current != ed.key || replaced {
         let start = app.engine.session().find_clip(ed.clip).map_or(0, |(_, c)| c.start);
-        let anchor = ed.timeline_start.saturating_sub(start);
+        let anchor = if current.0 == ed.key.0 {
+            ed.key.1.saturating_add((ed.page * PAGE) as i64).saturating_sub(current.1)
+        } else {
+            ed.timeline_start.saturating_sub(start)
+        };
         let page = if (0..current.2).contains(&anchor) { anchor as usize / PAGE } else { 0 };
         match Editor::at_page(app, ed.clip, page) {
             Ok(mut fresh) => {
-                if current.0 == ed.key.0 && fresh.timeline_start == ed.timeline_start && fresh.audio[0].len() == ed.audio[0].len() && !replaced {
+                let installed = ed.local_edit.as_ref().is_some_and(|(k, a)| *k == current && a.ptr_eq(&fresh.displayed));
+                let same_samples = current.0 == ed.key.0
+                    && fresh.displayed.ptr_eq(&ed.displayed)
+                    && current.1.saturating_add((fresh.page * PAGE) as i64) == ed.key.1.saturating_add((ed.page * PAGE) as i64);
+                if (same_samples || (installed && fresh.timeline_start == ed.timeline_start))
+                    && fresh.audio.len() == ed.audio.len()
+                    && fresh.audio[0].len() == ed.audio[0].len()
+                {
                     fresh.selection = ed.selection;
                     fresh.view = ed.view;
                     fresh.band = ed.band;
                     fresh.tools = ed.tools;
+                } else if fresh.selection != ed.selection || ed.band.is_some() || ed.tools.mode != Mode::Rectangle || ed.tools.channel != "both" {
+                    app.ui.status =
+                        crate::localized_format!("Selection reset to all channels, samples {} to {}", fresh.selection.start, fresh.selection.end);
+                    app.ui.announce_status();
                 }
                 fresh.path = ed.path;
                 fresh.import_pending = ed.import_pending;
                 fresh.studio = ed.studio;
                 if fresh.studio.unmix.reference["clip"] == fresh.clip.0 {
-                    fresh.studio.unmix = Default::default();
+                    fresh.studio.unmix.clear_reference();
                 }
                 fresh.studio.lab.reset_results();
                 if fresh.studio.lab.config["master"]["reference"] == fresh.clip.0 {
@@ -248,9 +293,10 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.announcements += 1;
                     app.ui.status = msg;
                 }
-                let batch = std::mem::take(&mut ed.studio.batch);
-                ed.studio = Default::default();
-                ed.studio.batch = batch;
+                let old = std::mem::take(&mut ed.studio);
+                ed.studio.rack = old.rack;
+                ed.studio.voice = old.voice;
+                ed.studio.batch = old.batch;
                 app.wave_generation = app.wave_generation.wrapping_add(1);
                 ed.import_pending = false;
                 if ed.studio.batch.invalidated(ctx, app) {
@@ -281,10 +327,9 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         if ed.selection != before.0 && ed.message == before.2 && ed.rhythm.bar_message.as_ref() == Some(&ed.message) {
             ed.message.clear();
         }
-        if app.ui.announcements == prior_status && (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
-            app.ui.status.clone_from(&ed.message);
-            app.ui.announcement = ed.message.clone();
-            app.ui.announcements += 1;
+        if (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
+            app.ui.status = if app.ui.announcements != prior_status { format!("{} · {}", app.ui.status, ed.message) } else { ed.message.clone() };
+            app.ui.announce_status();
         } else if app.ui.announcements != prior_status { /* Preserve batch completion. */
         } else if prior_page != ed.page
             || before.0 != ed.selection
@@ -306,11 +351,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         }
         app.wave_editor = Some(ed);
     } else {
-        if let Some(msg) = ed.studio.batch.summary() {
-            app.ui.status.clone_from(&msg);
-            app.ui.announcement = msg;
-            app.ui.announcements += 1;
-        }
+        ed.studio.batch.close(app);
         app.wave_generation = app.wave_generation.wrapping_add(1);
     }
 }
@@ -341,6 +382,7 @@ impl Editor {
             import_pending: false,
             path: String::new(),
             tools: Tools::default(),
+            local_edit: None,
             displayed: std::sync::Arc::downgrade(app.engine.session().pool.get(key.0).ok_or_else(|| text("Missing audio").to_owned())?),
             key,
             rhythm: Default::default(),
@@ -527,8 +569,8 @@ impl Editor {
             }
             self.tools.params(&mut p);
             self.attempts = self.attempts.wrapping_add(1);
-            self.message = app
-                .run("clip.waveform_edit", p)
+            self.message = self
+                .edit(app, p)
                 .map_or_else(|e| e, |v| if v["unchanged"] == true { text("No change").to_string() } else { text("Applied").to_string() });
             ui.ctx().request_repaint();
         }
@@ -585,7 +627,7 @@ impl Editor {
                             if ui.button(text(label)).clicked(){
                                 self.attempts=self.attempts.wrapping_add(1);let id=if action.contains('.') {action}else{"clip.waveform_edit"};
                                 let p=json!({"clip":self.clip.0,"start":self.selection.start,"page":self.page,"end":self.selection.end,"operation":action,"path":self.path});
-                                self.message=match app.run(id,p){Ok(v) if v["download_requested"]==true=>text("Download requested").to_owned(),Ok(v)=>v["export_warning"].as_str().map_or_else(||text("Done").to_owned(),str::to_owned),Err(e)=>e};
+                                self.message=match if id=="clip.waveform_edit" {self.edit(app,p)}else{app.run(id,p)} {Ok(v) if v["download_requested"]==true=>text("Download requested").to_owned(),Ok(v)=>v["export_warning"].as_str().map_or_else(||text("Done").to_owned(),str::to_owned),Err(e)=>e};
                             }
                         }
                     });
@@ -654,7 +696,11 @@ impl Editor {
         self.attempts = self.attempts.wrapping_add(1);
         self.message = soundcraft_engine::cmd::waveform::audition(&app.engine, p, mode)
             .map_err(|e| e.to_string())
-            .and_then(|(session, r)| app.monitor_wave(session, r))
+            .and_then(|(session, r)| {
+                app.monitor_wave(session, r)?;
+                app.rack_audition = p["operation"] == "rack";
+                Ok(())
+            })
             .map_or_else(|e| e, |_| text("Audition started").to_owned());
     }
 
@@ -952,9 +998,15 @@ mod tests {
         assert!(ed.selection.start > ed.view.start && ed.selection.end < ed.view.end);
         let (lo, hi) = ed.band.unwrap();
         assert!(lo > 0.0 && hi > lo);
+        let prior_range = ed.selection.clone();
+        let prior_view = ed.view.clone();
         h.get_by_label("Apply band gain").click();
         h.run_steps(3);
         assert_ne!(key(h.state(), id).unwrap(), initial);
+        let next = h.state().wave_editor.as_ref().unwrap();
+        assert_eq!(next.selection, prior_range);
+        assert_eq!(next.view, prior_view);
+        assert_eq!(next.band, Some((lo, hi)));
         h.get_by_label("Undo").click();
         h.run_steps(3);
         assert_eq!(key(h.state(), id).unwrap(), initial);
