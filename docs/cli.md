@@ -93,6 +93,11 @@ link stays. An existing file that is not an input is replaced without asking.
 scan results when the bundle path and the binary's size and modification time match.
 The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CLI cache.
 
+With persistence enabled, listing plugins can use the cache. Before creating the first
+instance of a plugin ID, the CLI runs one extra helper on the selected bundle to confirm
+that it provides that ID, even after a fresh scan. This includes creating an instance
+to read its parameters. Later instances of the same ID in that process reuse the check.
+
 A plugin that crashes the scanner or times out stays skipped across runs until one of
 those values changes or you force a rescan. If the helper reports a load error or
 cannot start, the next run that requests discovery retries the plugin. If you fixed a
@@ -102,6 +107,7 @@ refresh that format's results with
 `soundcraft-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
 The rescan returns the fresh results for that call. If another scan finishes writing
 later or the cache cannot be saved, the next call may still see older results.
+For example, a plugin path that is not valid Unicode can prevent saving the cache.
 In that case, wait for other scans to finish, check the settings folder is writable
 and repeat the rescan.
 

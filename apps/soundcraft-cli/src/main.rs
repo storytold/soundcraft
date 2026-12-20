@@ -20,7 +20,7 @@ fn main() {
 /// Scan in helper copies of this program so a plugin crash does not abort the command.
 fn enable_plugin_scans(cache: Option<std::path::PathBuf>) {
     if let Ok(exe) = std::env::current_exe() {
-        soundcraft_vst3_host::isolated::enable(exe.clone(), cache.as_ref().map(|dir| dir.join("vst3.json")));
-        soundcraft_clap_host::isolated::enable(exe, cache.map(|dir| dir.join("clap.json")));
+        soundcraft_vst3_host::isolated::enable_for_cli(exe.clone(), cache.as_ref().map(|dir| dir.join("vst3.json")));
+        soundcraft_clap_host::isolated::enable_for_cli(exe, cache.map(|dir| dir.join("clap.json")));
     }
 }

@@ -46,6 +46,7 @@ const CACHE_VERSION: u32 = 2;
 struct Config {
     exe: PathBuf,
     cache: Option<PathBuf>,
+    confirm_first_load: bool,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -53,7 +54,13 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 /// Scan in helper processes started from `exe` (the running app, which must call [`worker_main`]
 /// first thing in `main`), keeping results in `cache` when given. Only the first call counts.
 pub fn enable(exe: PathBuf, cache: Option<PathBuf>) {
-    let _ = CONFIG.set(Config { exe, cache });
+    let _ = CONFIG.set(Config { exe, cache, confirm_first_load: false });
+}
+
+/// Like [`enable`], but when the CLI persists discovery results, check each requested id
+/// in a fresh helper before its first instance. Catalog entries alone are for listing.
+pub fn enable_for_cli(exe: PathBuf, cache: Option<PathBuf>) {
+    let _ = CONFIG.set(Config { exe, confirm_first_load: cache.is_some(), cache });
 }
 
 pub(crate) fn enabled() -> bool {
@@ -475,6 +482,28 @@ fn decode(answer: &str, status: Option<ExitStatus>, bundle: &Path) -> Outcome {
     }
 }
 
+/// Called outside the registry lock. A full or partial rescan may have replaced the catalog
+/// since discovery, so check the selected bundle directly without consulting the cache.
+pub(crate) fn confirm_first_load(desc: &mut ClapDescriptor) -> Result<(), String> {
+    let Some(config) = CONFIG.get().filter(|c| c.confirm_first_load) else { return Ok(()) };
+    let answer = scan_in_helper(&config.exe, &desc.path);
+    confirm_descriptor(desc, answer)
+}
+
+fn confirm_descriptor(desc: &mut ClapDescriptor, answer: Outcome) -> Result<(), String> {
+    let found = match answer {
+        Outcome::Found(found) => found,
+        Outcome::Failed(why) | Outcome::NotStarted(why) => return Err(why),
+        Outcome::Crashed(why) => return Err(format!("plugin scanner crashed ({why})")),
+        Outcome::TimedOut => return Err("plugin scanner timed out".into()),
+    };
+    *desc = found
+        .into_iter()
+        .find(|d| d.id == desc.id && d.path == desc.path)
+        .ok_or_else(|| format!("the plugin scanner did not confirm {}", desc.id))?;
+    Ok(())
+}
+
 /// Runs one helper on `bundle`.
 fn scan_in_helper(exe: &Path, bundle: &Path) -> Outcome {
     let mut cmd = Command::new(exe);
@@ -760,6 +789,20 @@ mod tests {
             is_instrument: false,
             path: path.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn first_load_requires_the_requested_id_in_the_selected_bundle_and_uses_its_fresh_metadata() {
+        let bundle = Path::new("Selected.clap");
+        let mut listed = descriptor("wanted", bundle);
+        let other = descriptor("wanted", Path::new("Other.clap"));
+        let sibling = descriptor("another", bundle);
+        assert!(confirm_descriptor(&mut listed, Outcome::Found(vec![other, sibling.clone()])).is_err());
+        assert!(confirm_descriptor(&mut listed, Outcome::TimedOut).is_err());
+        let mut fresh = descriptor("wanted", bundle);
+        fresh.name = "Current".into();
+        assert!(confirm_descriptor(&mut listed, Outcome::Found(vec![sibling, fresh.clone()])).is_ok());
+        assert_eq!(listed, fresh);
     }
 
     #[test]

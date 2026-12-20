@@ -869,14 +869,19 @@ fn build_info(d: &ClapDescriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapError> {
     let plugin_id = parse_id(id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
-    let desc = {
+    let (mut desc, known) = {
         let r = ensure_scanned(lock());
         let desc = copy_for(&r, id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(ClapError::Instantiate(plugin_id.to_string(), "failed before".into()));
         }
-        desc
+        (desc, r.infos.contains_key(id))
     };
+    // The first successful instance pins the verified copy and its info for this id.
+    if !known && let Err(why) = crate::isolated::confirm_first_load(&mut desc) {
+        lock().failed.insert(id.to_string(), desc.path.clone());
+        return Err(helper_error(&desc.path, why));
+    }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(plugin_id));
