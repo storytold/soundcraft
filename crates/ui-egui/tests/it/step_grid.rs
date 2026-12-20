@@ -121,22 +121,38 @@ fn arrow_keys_move_real_focus_and_cross_to_the_next_row() {
 }
 
 #[test]
-fn space_and_enter_toggle_the_step_through_the_command() {
+fn enter_toggles_the_step_through_the_command() {
     let mut h = harness();
     press(&mut h, Key::ArrowRight);
-    press(&mut h, Key::Space);
+    press(&mut h, Key::Enter);
     assert_eq!(notes(&h), [(36, 240)], "step 2 of a sixteenth grid starts a quarter of a quarter in");
     press(&mut h, Key::Enter);
     assert!(notes(&h).is_empty(), "the same key turns it off again");
-    press(&mut h, Key::Space);
+    press(&mut h, Key::Enter);
     assert_eq!(notes(&h).len(), 1);
     assert!(h.state().engine.can_undo(), "the toggle is an undoable engine edit");
+}
+
+/// While a pattern is programmed Space stays Play/Stop, as everywhere else in the session: it never edits a step.
+#[test]
+fn space_on_a_focused_cell_plays_and_stops_and_leaves_the_step_alone() {
+    let mut h = harness();
+    press(&mut h, Key::ArrowRight);
+    press(&mut h, Key::Space);
+    assert!(h.state().is_playing(), "Space starts playback from the grid");
+    assert!(notes(&h).is_empty(), "and does not toggle the step");
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 2")), "the cell keeps the focus");
+    press(&mut h, Key::Space);
+    assert!(!h.state().is_playing(), "Space stops it again");
+    assert!(notes(&h).is_empty());
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h), [(36, 240)], "Enter still toggles the focused step");
 }
 
 #[test]
 fn plus_and_minus_change_only_the_velocity_of_an_on_step() {
     let mut h = harness();
-    press(&mut h, Key::Space);
+    press(&mut h, Key::Enter);
     let velocity =
         |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 1")).accesskit_node().numeric_value().unwrap();
     let v0 = velocity(&h);
@@ -192,7 +208,7 @@ fn a_row_that_vanishes_on_another_page_leaves_a_cell_to_focus() {
         press(&mut h, Key::ArrowRight);
     }
     assert!(focused_label(&h).is_some_and(|l| l.ends_with("(D2), step 20")), "the cursor is on the extra row");
-    press(&mut h, Key::Space);
+    press(&mut h, Key::Enter);
     h.run_steps(2);
     assert!(cell(&h).is_none(), "the row is gone with its last note");
     assert!(focused_label(&h).is_some(), "a cell keeps the keyboard focus");

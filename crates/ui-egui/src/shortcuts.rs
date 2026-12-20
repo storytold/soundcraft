@@ -204,8 +204,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
-    // play, stop and record from there as from the session (#2007). Enter still presses a focused button.
-    let transport_only = wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx);
+    // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
+    // Sequencer cell does the same, so Space plays and stops while a pattern is programmed and Enter toggles the step.
+    let transport_only = wants_keys && (crate::panels::plugin_window_has_keyboard(app, ctx) || crate::panels::step_grid_has_keyboard(ctx));
     if wants_keys && !transport_only {
         return;
     }

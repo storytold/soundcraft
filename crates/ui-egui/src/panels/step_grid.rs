@@ -1,7 +1,7 @@
 //! Step Sequencer, a view of the MIDI Editor: rows of pitches by 16 steps per page for the target MIDI clip. Every edit goes through
 //! `midi.step_set`; the grid is read with `midi.step_grid` (again only when the document changes).
 //! Keyboard follows the WAI-ARIA grid pattern with one tab stop: arrows, Home/End and
-//! PageUp/PageDown move focus, Space or Enter toggles a step.
+//! PageUp/PageDown move focus, Enter toggles a step. Space stays Play/Stop (see [`has_keyboard`]).
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Event, EventFilter, Id, Key, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo, pos2, vec2};
@@ -55,6 +55,17 @@ struct Grid {
 
 fn cell_id(pitch: u8, step: i64) -> Id {
     Id::unique("step_grid_cell").with((pitch, step))
+}
+
+fn focused_cell_key() -> Id {
+    Id::unique("step_grid_focused_cell")
+}
+
+/// Whether a grid cell has the keyboard. The shortcuts then run only Space, Shift+Space and Cmd+Space and take them out of
+/// the input, as from a plugin window: while programming a pattern Space keeps playing and stopping, Enter toggles the step.
+pub(crate) fn has_keyboard(ctx: &egui::Context) -> bool {
+    let cell = ctx.data(|d| d.get_temp::<Option<Id>>(focused_cell_key())).flatten();
+    cell.is_some() && ctx.memory(|m| m.focused()) == cell
 }
 
 fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
@@ -161,6 +172,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let x_of = |i: i64| MARGIN + NAME_WIDTH + i as f32 * (CELL + GAP) + (i / 4) as f32 * BEAT_GAP;
     let width = x_of(PAGE) + MARGIN;
     let mut ring: Option<Rect> = None;
+    let mut focused_cell: Option<Id> = None;
     // The editor can be narrower than the grid: the header and the rows scroll sideways together.
     egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
         // Step numbers stay put while the rows scroll. The playing step is bold and carries a triangle in the playhead colour.
@@ -218,6 +230,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     }
                     if resp.has_focus() {
                         ring = Some(rect);
+                        focused_cell = Some(id);
                         ctx.memory_mut(|m| {
                             m.set_focus_lock_filter(id, EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false })
                         });
@@ -245,8 +258,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
 
     ui.add_space(4.0);
     ui.label(
-        egui::RichText::new(crate::localization::text("Arrow keys move, Space or Enter turns a step on or off, plus and minus change its velocity."))
-            .small(),
+        egui::RichText::new(crate::localization::text("Arrow keys move, Enter turns a step on or off, plus and minus change its velocity.")).small(),
     );
 
     let on_cell = ring.is_some();
@@ -306,6 +318,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     }
     ctx.data_mut(|d| {
         d.insert_temp(cursor_key, cursor);
+        d.insert_temp(focused_cell_key(), focused_cell);
         d.insert_temp(page_key, page);
         d.insert_temp(want_key, want);
     });
