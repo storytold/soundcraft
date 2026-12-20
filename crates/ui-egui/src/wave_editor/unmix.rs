@@ -13,6 +13,11 @@ impl Default for Unmix {
     }
 }
 
+impl Unmix {
+    pub(super) fn clear_reference(&mut self) {
+        *self = Self { seconds: self.seconds, ..Self::default() };
+    }
+}
 impl Editor {
     pub(super) fn unmix_panel(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         ui.label(text("Select an isolated voice or noise example, then select the mixture."));
@@ -28,7 +33,7 @@ impl Editor {
                 .is_some_and(|(src, _, _)| app.engine.session().pool.get(src).is_some_and(|a| std::sync::Arc::as_ptr(a) == state.source.as_ptr()))
                 || super::key(app, soundcraft_model::ClipId(id)) != state.span)
         {
-            *state = Unmix::default();
+            state.clear_reference();
         }
         if !state.reference.is_null() {
             let r = &state.reference;
@@ -48,8 +53,9 @@ impl Editor {
         ui.add(egui::DragValue::new(&mut self.studio.unmix.seconds).speed(0.01).range(0.12..=3600.0)).labelled_by(r.id);
         if ui.button(text("Fit duration")).clicked() {
             let mut p = self.params("remix");
+            p["channel"] = json!("both");
             p["frames"] = json!((self.studio.unmix.seconds * rate).round() as usize);
-            self.message = app.run("clip.waveform_edit", p).map_or_else(|e| e, |_| text("Applied").to_owned());
+            self.message = self.edit(app, p).map_or_else(|e| e, |_| text("Applied").to_owned());
         }
     }
 }
