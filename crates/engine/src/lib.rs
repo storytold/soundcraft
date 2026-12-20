@@ -504,6 +504,18 @@ impl Engine {
         &self.doc
     }
 
+    /// Position shown by the transport counters and used for the next Main Counter step.
+    /// A stopped step inside a selection moves the playhead without moving the insertion.
+    pub fn counter_position(&self) -> Samples {
+        if self.transport.playing {
+            self.transport.position
+        } else if self.stopped_step_revision == Some(self.revision) {
+            self.session().edit.playhead
+        } else {
+            self.session().edit.selection.start
+        }
+    }
+
     /// The height the Edit window draws `t` at: the height Zoom Toggle fitted it to, or its own.
     pub fn shown_height(&self, t: &Track) -> TrackHeight {
         self.zoom_fit.shown.get(&t.id).copied().unwrap_or(t.height)

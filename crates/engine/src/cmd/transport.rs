@@ -38,7 +38,8 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
     let counter = params.get("seconds").is_none().then_some(session.edit.main_counter);
     let stopped_step = counter.is_some() && !e.transport.playing;
-    let position = if stopped_step && e.stopped_step_revision == Some(e.revision) { session.edit.playhead } else { cur(e) };
+    // An explicit duration still starts at the stopped insertion.
+    let position = if counter.is_none() && !e.transport.playing { session.edit.selection.start } else { e.counter_position() };
     let sr = session.sample_rate;
     let rate = session.frame_rate;
     let at = match counter {
@@ -106,10 +107,6 @@ fn bar_start(tempo: &TempoMap, tick: i64) -> i64 {
     // Beat and tick within the bar stay meaningful even if a renumbered display label saturates.
     let beat = tempo.bar_beat_at_tick(tick);
     tick - (beat.beat - 1) * tempo.meter_at_tick(tick).ticks_per_beat() - beat.tick
-}
-
-fn cur(e: &Engine) -> i64 {
-    if e.transport.playing { e.transport.position } else { e.session().edit.selection.start }
 }
 
 fn locate(e: &mut Engine, at: i64) -> Result<Value> {
@@ -241,6 +238,27 @@ mod tests {
         assert_step(&mut e, last_bar, "transport.fast_forward", json!({}), last_bar);
         assert_step(&mut e, MAX_POSITION, "transport.rewind", json!({}), last_bar);
         assert_step(&mut e, MAX_POSITION, "transport.fast_forward", json!({}), MAX_POSITION);
+    }
+
+    #[test]
+    fn counters_show_a_stopped_step_inside_a_selection_until_the_origin_changes() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "feet_frames"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps24;
+        let select = json!({"start": 0, "end": 36_000});
+        e.execute("edit.select", &select).unwrap();
+        e.execute("transport.fast_forward", &json!({})).unwrap();
+        assert_eq!(e.session().edit.selection, Range::new(0, 36_000));
+        assert_eq!(e.counter_position(), 32_000);
+
+        e.execute("edit.select", &select).unwrap();
+        assert_eq!(e.counter_position(), 0);
+        e.execute("transport.fast_forward", &json!({"seconds": 0.25})).unwrap();
+        assert_eq!(e.session().edit.playhead, 12_000);
+        assert_eq!(e.counter_position(), 0);
+        e.transport.playing = true;
+        e.transport.position = 15_000;
+        assert_eq!(e.counter_position(), 15_000);
     }
 
     #[test]
