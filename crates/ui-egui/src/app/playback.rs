@@ -16,7 +16,7 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 /// The status line after a locate during the count-off of a record pass.
 const LOCATED: &str = "Located during the count-off: nothing was recorded.";
 
-/// The status line after Play Edit or Half-Speed Playback during the count-off of a record pass.
+/// The status line after Play Edit during the count-off of a record pass.
 const RESTARTED: &str = "Restarted during the count-off: nothing was recorded.";
 
 /// The status line in Record Ready.
@@ -875,12 +875,17 @@ impl SoundApp {
                     self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
-                    self.cancel_counted_pass(RESTARTED);
-                    if let Some(p) = &self.player {
-                        p.set_speed(0.5);
+                    // During the count-off of a record pass it is a Stop: the pass goes and
+                    // nothing plays.
+                    if self.counting_off_a_pass() {
+                        self.stop_play();
+                    } else {
+                        if let Some(p) = &self.player {
+                            p.set_speed(0.5);
+                        }
+                        // Not counted off: the clicks would be played at half speed too.
+                        self.play_selection(false);
                     }
-                    // Not counted off: the clicks would be played at half speed too.
-                    self.play_selection(false);
                 }
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
@@ -1614,26 +1619,39 @@ mod tests {
         assert_nothing_recorded(&app, &undo, "play from");
     }
 
-    /// Play Edit (and Half-Speed Playback) during the count-off of a record pass: the pass is
-    /// cancelled and the selection plays at once, without a count-off, out of record, and stops
-    /// at its end.
+    /// Play Edit during the count-off of a record pass: the pass is cancelled and the selection
+    /// plays at once, without a count-off, out of record, and stops at its end.
     #[test]
-    fn play_edit_or_half_speed_during_a_record_count_off_cancels_the_pass_and_plays_the_selection() {
-        for cmd in ["transport.play_selection", "transport.half_speed"] {
-            let (mut app, undo) = counting_midi_pass(false);
-            app.run("edit.select", json!({"start": 288_000, "end": 384_000})).unwrap();
-            app.run(cmd, json!({})).unwrap();
-            app.handle_transport(0.0);
-            assert_nothing_recorded(&app, &undo, cmd);
-            assert_eq!(app.ui.status, "Restarted during the count-off: nothing was recorded.", "{cmd}");
-            assert!(app.is_playing() && app.countoff_left() == 0, "{cmd}: plays at once");
-            assert_eq!(app.engine.transport.position, 288_000, "{cmd}: from the selection");
-            app.handle_transport(1.0);
-            assert!(app.is_playing() && !app.engine.transport.recording, "{cmd}");
-            app.handle_transport(1.5);
-            assert!(!app.is_playing(), "{cmd}: stops at the end of the selection");
-            assert_nothing_recorded(&app, &undo, cmd);
-        }
+    fn play_edit_during_a_record_count_off_cancels_the_pass_and_plays_the_selection() {
+        let (mut app, undo) = counting_midi_pass(false);
+        app.run("edit.select", json!({"start": 288_000, "end": 384_000})).unwrap();
+        app.run("transport.play_selection", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_nothing_recorded(&app, &undo, "play edit");
+        assert_eq!(app.ui.status, "Restarted during the count-off: nothing was recorded.");
+        assert!(app.is_playing() && app.countoff_left() == 0, "plays at once");
+        assert_eq!(app.engine.transport.position, 288_000, "from the selection");
+        app.handle_transport(1.0);
+        assert!(app.is_playing() && !app.engine.transport.recording);
+        app.handle_transport(1.5);
+        assert!(!app.is_playing(), "stops at the end of the selection");
+        assert_nothing_recorded(&app, &undo, "play edit");
+    }
+
+    /// Half-Speed Playback during the count-off of a record pass: the pass is cancelled and the
+    /// transport stops at the start, as Stop does then; nothing plays.
+    #[test]
+    fn half_speed_during_a_record_count_off_cancels_the_pass_and_stops() {
+        let (mut app, undo) = counting_midi_pass(false);
+        app.run("edit.select", json!({"start": 288_000, "end": 384_000})).unwrap();
+        app.run("transport.half_speed", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_nothing_recorded(&app, &undo, "half speed");
+        assert_eq!(app.ui.status, "Stopped during the count-off: nothing was recorded.");
+        assert!(!app.is_playing() && app.countoff_left() == 0, "stops");
+        assert_eq!(app.engine.transport.position, 96_000, "the counter stays at the start");
+        app.handle_transport(1.0);
+        assert!(!app.is_playing(), "nothing plays");
     }
 
     /// Rewind, Fast Forward, Return to Zero and Go to End during the count-off of a record pass:
