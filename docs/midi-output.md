@@ -5,7 +5,8 @@ another program through a MIDI output port.
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM). It has been
 played on macOS, to a hardware synth through a USB MIDI interface and to the IAC bus, and on
-Windows, to a virtual port and to a TASCAM Model 12 over USB. On Linux it has been played to
+Windows, to a virtual port, to a TASCAM Model 12 over USB and to the system's built-in software
+synth. On Linux it has been played to
 `aseqdump`, an ALSA sequencer client standing in for a synth (notes on the chosen channel at the
 clip's timing, mute, Stop, and a port unplugged and plugged back), not yet to a hardware synth.
 There is no MIDI output on FreeBSD or in the web version: the selector says so.
