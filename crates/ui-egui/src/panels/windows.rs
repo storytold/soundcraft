@@ -166,7 +166,7 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         let process =
             u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
         ui.label(crate::localized_format!(
-            "Memory: SoundCraft {}; audio in memory {:.1} MB; disk read-ahead {:.1} MB",
+            "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB",
             process,
             mib(u.audio_bytes),
             mib(u.disk_cache_bytes)

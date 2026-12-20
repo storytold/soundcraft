@@ -310,8 +310,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retard (ticks)",
         "Delay Compensation" => "Compensation du délai",
         "Delay compensation" => "Compensation du délai",
-        "Memory: SoundCraft {}; audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
-            "Mémoire : SoundCraft {} ; audio en mémoire {:.1} Mo ; lecture anticipée du disque {:.1} Mo"
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Mémoire : SoundCraft {} ; audio de la session en mémoire {:.1} Mo ; lecture anticipée du disque {:.1} Mo"
         }
         "{:.0} MB" => "{:.0} Mo",
         "Disk: {} files played from disk; {} samples read late, {} reads failed" => {

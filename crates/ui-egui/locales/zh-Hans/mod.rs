@@ -324,7 +324,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "延迟（Tick）",
         "Delay Compensation" => "延迟补偿",
         "Delay compensation" => "延迟补偿",
-        "Memory: SoundCraft {}; audio in memory {:.1} MB; disk read-ahead {:.1} MB" => "内存：SoundCraft {}；内存中的音频 {:.1} MB；磁盘预读 {:.1} MB",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => "内存：SoundCraft {}；内存中的会话音频 {:.1} MB；磁盘预读 {:.1} MB",
         "{:.0} MB" => "{:.0} MB",
         "Disk: {} files played from disk; {} samples read late, {} reads failed" => "磁盘：{} 个文件从磁盘播放；{} 个采样读取过晚，{} 次读取失败",
         "not reported" => "未报告",
