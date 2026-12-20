@@ -879,57 +879,45 @@ pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], holds: &[f32], labels: &[St
     }
 }
 
-/// egui's checkbox, plus drag-to-set (#399): press one box and drag over its neighbours, and each
-/// box the pointer passes takes the state the first one switched to. A click toggles one box.
-pub fn checkbox(ui: &mut Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> Response {
-    // egui's own toggle works on a copy: `drag_toggle` decides clicks and drags alike.
-    let mut copy = *on;
-    let mut resp = ui.checkbox(&mut copy, label.into()).interact(Sense::drag());
-    if drag_toggle(ui, &resp, on) {
-        resp.mark_changed();
-    }
-    resp
+/// A check box with its label after it, drawn by craft-ui's `Checkbox`. `label` is already translated: it is shown
+/// as given and is the box's accessible name.
+///
+/// Drag-to-set (#399) is craft-ui's toggle sweep: press one box and drag over its neighbours in the same layout, and
+/// each box the pointer passes takes the state the first one switched to. A click, Space or Enter toggles one box.
+/// The response is changed in the pass the box's value changed, by any of these.
+///
+/// The sweep reaches the boxes drawn in `Ui`s with the same scope id. A child `Ui` made without an id of its own
+/// (`add_enabled_ui`, `horizontal`) shares its siblings' scope id but not its parent's, so boxes in two sibling
+/// `horizontal` rows sweep together, while a box wrapped in such a child is out of reach of a drag from boxes drawn
+/// directly in the parent. Disable a box with [`checkbox_enabled`] rather than a scope of its own.
+pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    checkbox_enabled(ui, true, on, label)
 }
 
-/// The new state lives in the egui context from the first box's drag start until the button is
-/// released. Returns whether `on` changed.
-fn drag_toggle(ui: &Ui, resp: &Response, on: &mut bool) -> bool {
-    let ctx = ui.ctx();
-    let key = egui::Id::unique("soundcraft-checkbox-drag-target");
-    if !ctx.input(|i| i.pointer.primary_down()) {
-        ctx.data_mut(|d| d.remove::<bool>(key));
-    }
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        *on = !*on;
-        ctx.data_mut(|d| d.insert_temp(key, *on));
-        return true;
-    }
-    if resp.clicked() {
-        *on = !*on;
-        return true;
-    }
-    let Some(target) = ctx.data(|d| d.get_temp::<bool>(key)) else { return false };
-    // Clipped and layer-aware: rows scrolled out of view or under another window stay as they are.
-    if ui.rect_contains_pointer(resp.rect) && *on != target {
-        *on = target;
-        return true;
-    }
-    false
+/// A [`checkbox`] that is disabled unless `enabled`, in the caller's own `Ui`, so a drag from its neighbours still
+/// reaches it (and passes over it without changing it while disabled).
+pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
+    use craft_ui::contract::{Bind, Props as _, Show as _};
+    craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled).show(ui).response
 }
 
 #[cfg(test)]
 mod tests {
     use super::{clip_gain_from_pos, clip_gain_to_pos};
+    use egui::accesskit::Role;
     use egui::{Event, Modifiers, PointerButton, Pos2};
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
-    fn press(h: &mut Harness<'_, [bool; 4]>, pos: Pos2, pressed: bool) {
+    fn press<S>(h: &mut Harness<'_, S>, pos: Pos2, pressed: bool) {
         h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
         h.run_steps(2);
     }
 
     fn boxes() -> (Harness<'static, [bool; 4]>, Vec<Pos2>) {
-        let mut h = Harness::new_ui_state(
+        let mut h = runtime(
             |ui, s: &mut [bool; 4]| {
                 ui.vertical(|ui| {
                     for b in s.iter_mut() {
@@ -1013,6 +1001,23 @@ mod tests {
         assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "t/l").is_none(), "the abbreviation is not the name");
     }
 
+    /// A box inside a scope its caller disabled ignores clicks and says it is disabled.
+    #[test]
+    fn a_checkbox_in_a_disabled_scope_does_not_toggle() {
+        let mut h = runtime(
+            |ui, on: &mut bool| {
+                ui.add_enabled_ui(false, |ui| super::checkbox(ui, on, "Dither (TPDF)"));
+            },
+            false,
+        );
+        h.run();
+        let node = h.get_by_role_and_label(Role::CheckBox, "Dither (TPDF)");
+        assert!(node.accesskit_node().is_disabled(), "the tree says the box is disabled");
+        node.click();
+        h.run();
+        assert!(!*h.state(), "a disabled box keeps its value");
+    }
+
     /// #399: pressing a box and dragging over its neighbours sets them all to the state the first
     /// one switched to; the box past the drag stays as it was.
     #[test]
@@ -1047,29 +1052,37 @@ mod tests {
         assert_eq!(*h.state(), [true, false, false, true]);
     }
 
-    /// A row scrolled out of view isn't set when the drag passes over the place it would be.
+    /// A row scrolled out of view isn't set when the drag passes over the place it would be: a drag from the first
+    /// box to below the scroll area sets the first box and leaves every box the scroll area hides as it was.
     #[test]
     fn dragging_past_a_scroll_area_leaves_hidden_rows_alone() {
-        let mut h = Harness::new_ui_state(
-            |ui, s: &mut [bool; 4]| {
+        let mut h = runtime(
+            |ui, s: &mut [bool; 6]| {
                 egui::ScrollArea::vertical().max_height(30.0).show(ui, |ui| {
                     for b in s.iter_mut() {
                         super::checkbox(ui, b, "Box");
                     }
                 });
             },
-            [false; 4],
+            [false; 6],
         );
         h.run();
-        let at: Vec<Pos2> = h.get_all_by_label("Box").map(|n| n.rect().center()).collect();
-        assert_eq!(at.len(), 4);
-        h.event(Event::PointerMoved(at[0]));
+        // The tree clips each box to the scroll area: a hidden box has no height left.
+        let rects: Vec<egui::Rect> = h.get_all_by_label("Box").map(|n| n.rect()).collect();
+        assert_eq!(rects.len(), 6);
+        let hidden: Vec<usize> = (0..rects.len()).filter(|&i| rects[i].height() <= 0.0).collect();
+        assert!(!hidden.is_empty(), "the scroll area hides some boxes, or the test proves nothing");
+        let below = rects[*hidden.last().unwrap_or(&5)].center() + egui::vec2(0.0, 40.0);
+        h.event(Event::PointerMoved(rects[0].center()));
         h.run_steps(1);
-        press(&mut h, at[0], true);
-        h.event(Event::PointerMoved(at[3]));
+        press(&mut h, rects[0].center(), true);
+        h.event(Event::PointerMoved(below));
         h.run_steps(2);
-        press(&mut h, at[3], false);
-        assert_eq!(*h.state(), [true, false, false, false]);
+        press(&mut h, below, false);
+        assert!(h.state()[0], "the pressed box takes the new state");
+        for i in hidden {
+            assert!(!h.state()[i], "box {i}, scrolled out of view, keeps its value");
+        }
     }
 
     /// A click still toggles just the one box, once.
@@ -1344,5 +1357,93 @@ mod selector_visual_regressions {
                 assert_eq!(drawn, focused, "lit: {clip}, focused: {focused}");
             }
         }
+    }
+}
+
+/// True while the keyboard is opening `resp`'s context menu: Shift+F10 pressed on it this frame, or a menu
+/// it opened that has not yet handed the focus to its first item. A click on `resp` then is an Enter or
+/// Space typed right behind the menu key, meant for the menu, so the control should not act on it.
+pub fn context_menu_by_key(resp: &Response) -> bool {
+    let ctx = &resp.ctx;
+    let pending = egui::Popup::default_response_id(resp).with("focus_first");
+    let menu_key = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::F10, pressed: true, modifiers, .. } if modifiers.matches_logically(egui::Modifiers::SHIFT));
+    (resp.has_focus() && ctx.input(|i| i.events.iter().any(menu_key))) || ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false)
+}
+
+/// Whether `id` is a widget of the menu on `layer`, or of a submenu that menu (or one of its submenus) opened.
+fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
+    ctx.viewport(|v| {
+        let widgets = &v.this_pass.widgets;
+        let mut layers = vec![layer];
+        let mut i = 0;
+        while let Some(&l) = layers.get(i) {
+            if widgets.get_layer(l).any(|w| w.id == id) {
+                return true;
+            }
+            let subs: Vec<egui::Id> = widgets.get_layer(l).map(|w| egui::containers::menu::SubMenu::id_from_widget_id(w.id)).collect();
+            let opened: Vec<egui::LayerId> = widgets.layer_ids().filter(|s| subs.contains(&s.id) && !layers.contains(s)).collect();
+            layers.extend(opened);
+            i += 1;
+        }
+        false
+    })
+}
+
+/// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
+/// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
+/// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
+/// choosing an item, the focus goes back to `resp` unless something else has taken it, or `give_back` is
+/// false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
+/// dialog gives the focus back when it closes.
+pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = &resp.ctx;
+    let popup_id = egui::Popup::default_response_id(resp);
+    let keyed = context_menu_by_key(resp);
+    let by_key = resp.has_focus() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    if by_key {
+        egui::Popup::open_id(ctx, popup_id);
+    }
+    let mut popup = egui::Popup::context_menu(resp);
+    if keyed {
+        // An Enter or Space that reached `resp` before the menu took the focus does not close the menu.
+        popup = popup.open_memory(None);
+    }
+    // A menu the pointer opened stays where it was clicked; one the keyboard opened has no such point.
+    if egui::Popup::is_id_open(ctx, popup_id) && egui::Popup::position_of_id(ctx, popup_id).is_none() {
+        popup = popup.anchor(resp.rect);
+    }
+    // `resp` registered for the focus before the menu existed, so moving the focus "next" finds nothing after it,
+    // and a menu's first frame takes no input: on its first frame that does, its first enabled item takes the focus.
+    let pending = popup_id.with("focus_first");
+    let focus_inside = popup_id.with("focus_inside");
+    if by_key {
+        ctx.data_mut(|d| d.insert_temp(pending, true));
+    }
+    let Some(shown) = popup.show(add_contents) else {
+        ctx.data_mut(|d| d.remove::<bool>(pending));
+        // Escape clears the focus as it closes the menu, and a chosen item's focus dies with the menu:
+        // give it back to the control the menu belongs to.
+        if let Some(item) = ctx.data(|d| d.get_temp::<egui::Id>(focus_inside)) {
+            ctx.data_mut(|d| d.remove::<egui::Id>(focus_inside));
+            if give_back && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
+                ctx.memory_mut(|m| m.request_focus(resp.id));
+            }
+        }
+        return;
+    };
+    let menu = shown.response.layer_id;
+    if ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false) {
+        let first = ctx.viewport(|v| {
+            v.this_pass.widgets.get_layer(menu).find(|w| w.id != shown.response.id && w.enabled && w.sense.is_focusable()).map(|w| w.id)
+        });
+        if let Some(first) = first {
+            ctx.memory_mut(|m| m.request_focus(first));
+            ctx.data_mut(|d| d.remove::<bool>(pending));
+        }
+    }
+    if let Some(f) = ctx.memory(|m| m.focused())
+        && in_menu(ctx, menu, f)
+    {
+        ctx.data_mut(|d| d.insert_temp(focus_inside, f));
     }
 }

@@ -825,6 +825,35 @@ impl Plugin for Ears {
     }
 }
 
+/// An instrument replaced while a clip note sounds (moved or copied in, say) is struck with it.
+#[test]
+fn a_replaced_instrument_takes_up_the_notes_held() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start: 0, length: 1920 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 96_000, seq));
+    let keys = |heard: &Arc<std::sync::Mutex<Vec<(u8, u8)>>>| PreparedInstance {
+        track: t,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.keys".into(),
+        ch: 2,
+        plugin: Box::new(Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(heard) }),
+    };
+    let (old, new) = (Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![keys(&old)]);
+    render_block(&mut eng, &s, 0);
+    render_block(&mut eng, &s, 512);
+    assert_eq!(*old.lock().unwrap(), vec![(60, 90)]);
+    eng.adopt(vec![keys(&new)]);
+    render_block(&mut eng, &s, 1024);
+    assert_eq!(*new.lock().unwrap(), vec![(60, 90)], "the new instance plays the note still held");
+}
+
 #[test]
 fn notes_held_across_a_seek_are_struck_again() {
     let mut s = Session::default();
@@ -1153,6 +1182,58 @@ fn a_new_instance_replaces_a_matching_one_in_its_slot() {
     assert_eq!(retired[0].save_state(), Some(b"old".to_vec()), "the new instance stays");
 }
 
+/// The host was to give a slot a new instance of the plugin it runs (a state given on purpose)
+/// and could not make one: the slot must not go on playing the old instance's settings.
+#[test]
+fn a_slot_whose_new_instance_could_not_be_made_stops_playing_the_old_one() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut gain = soundcraft_dsp::create("gain").unwrap();
+    gain.prepare(48_000.0, 512, 1);
+    let old = Box::new(Stateful { inner: gain, blob: b"old".to_vec(), sets });
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: old }]);
+    render_block(&mut eng, &s, 0);
+    assert!(eng.take_retired().is_empty());
+    eng.unload(vec![(t, 0)]);
+    render_block(&mut eng, &s, 512);
+    let retired = eng.take_retired();
+    assert_eq!(retired.len(), 1, "the old instance is taken out of service");
+    render_block(&mut eng, &s, 1024);
+    assert!(eng.take_retired().is_empty(), "and nothing else after it");
+}
+
+/// A replacement queued before a later one failed doesn't take the slot: the failure unloads it too.
+#[test]
+fn a_failed_replacement_also_drops_an_earlier_one_still_waiting() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let instance = |blob: &[u8]| {
+        let mut gain = soundcraft_dsp::create("gain").unwrap();
+        gain.prepare(48_000.0, 512, 1);
+        let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        PreparedInstance {
+            track: t,
+            slot: 0,
+            id: "clap:test.fake".into(),
+            ch: 1,
+            plugin: Box::new(Stateful { inner: gain, blob: blob.to_vec(), sets }),
+        }
+    };
+    eng.adopt(vec![instance(b"live")]);
+    render_block(&mut eng, &s, 0);
+    eng.adopt(vec![instance(b"queued")]);
+    eng.unload(vec![(t, 0)]);
+    render_block(&mut eng, &s, 512);
+    assert_eq!(eng.take_retired().len(), 2, "neither the live instance nor the queued one plays on");
+    render_block(&mut eng, &s, 1024);
+    assert!(eng.take_retired().is_empty());
+}
+
 #[test]
 fn stored_state_comes_first_then_session_params() {
     let (mut s, t) = session_with_dc(0.5, 48_000);
@@ -1241,6 +1322,84 @@ fn reset_clears_delay_compensation_history() {
     eng.reset();
     eng.render(&s, 1_000_000, 512, &mut out);
     assert!(out.iter().flatten().all(|x| *x == 0.0), "old aligned audio after a reset");
+}
+
+/// Live input that delay compensation holds for an armed track is not played after the track
+/// stops hearing it: neither when the option turns off while the engine keeps rendering, nor when
+/// it turns on again after rendering paused ([`MixEngine::forget_live_input`]).
+#[test]
+fn delay_compensation_does_not_replay_input_after_monitoring_stops() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let tr = s.track_mut(armed).unwrap();
+    tr.mixer.record_arm = true;
+    tr.mixer.input = Route::Hardware("In 1".into());
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.monitor_only = true;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let monitor = |eng: &mut MixEngine, s: &Session, out: &mut Vec<Vec<f32>>| {
+        eng.input = vec![vec![0.25; 512]];
+        for _ in 0..4 {
+            eng.render(s, 0, 512, out);
+        }
+    };
+    monitor(&mut eng, &s, &mut out);
+    assert!(eng.latency > 0 && out[0][500] > 0.1, "the input is heard through the alignment delay");
+    // On to off, the engine still rendering (as for an armed instrument): silence at once.
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, false);
+    eng.input = vec![vec![0.0; 512]];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "option off: the delayed input is not played out");
+    // Off to on after rendering paused: the old input is not replayed ahead of the new.
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    monitor(&mut eng, &s, &mut out);
+    eng.forget_live_input();
+    eng.input = vec![vec![0.1; 512]];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out[0].iter().all(|x| *x < 0.1), "on again: none of the 0.25 heard before the pause");
+    assert!(out[0][500] > 0.05, "and the fresh input is heard");
+}
+
+/// Delay compensation drops only live input, never clip audio: with the option on, an armed track
+/// that plays its clips in the pre-roll of a punch keeps playing them without a gap when the
+/// recording pass ends and playback goes on, and when the option turns off.
+#[test]
+fn delay_compensation_keeps_clip_audio_when_a_recording_pass_ends() {
+    for turn_off in [false, true] {
+        let (mut s, armed) = session_with_dc(0.5, 48_000);
+        s.edit.click = false;
+        let tr = s.track_mut(armed).unwrap();
+        tr.mixer.record_arm = true;
+        tr.mixer.input = Route::Hardware("In 1".into());
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut comp = Insert::new("compressor");
+        comp.params.insert("lookahead".into(), 5.0);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.input = vec![vec![0.0; 512]];
+        eng.recording = true;
+        eng.punch = Some(Range::new(40_000, 44_000));
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for b in 0..4i64 {
+            eng.render(&s, b * 512, 512, &mut out);
+        }
+        assert!(eng.latency > 0 && out[0][500] > 0.1, "the pre-roll plays the clip through the alignment delay");
+        if turn_off {
+            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, false);
+        } else {
+            eng.recording = false;
+        }
+        eng.render(&s, 2048, 512, &mut out);
+        let gap = out[0].iter().filter(|x| x.abs() < 0.1).count();
+        assert_eq!(gap, 0, "option turned off: {turn_off}; {gap} frames of the clip were dropped");
+    }
 }
 
 /// A reset (stop, locate) must clear the cached clip EQ/compressor history too.
@@ -1488,6 +1647,90 @@ fn input_monitoring_replaces_clips() {
     assert!(out[0][100].abs() < 1e-6, "stopped, unmonitored: silence");
 }
 
+/// Issue #42: record-enable alone never monitors the input (no feedback through the output);
+/// only the input-monitor switch does.
+#[test]
+fn record_arm_alone_does_not_monitor_input() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    let mut out = vec![vec![0.0; 512]; 2];
+    let clip = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    // Stopped and armed: silence, the input is not heard.
+    eng.monitor_only = true;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out[0][100].abs() < 1e-6, "stopped, armed: {}", out[0][100]);
+    // Recording and armed: silent, neither the take it replaces nor the input.
+    eng.monitor_only = false;
+    eng.recording = true;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out[0][100].abs() < 1e-6, "recording, armed: {}", out[0][100]);
+    // Playing back after the take, still armed and unmuted: the clips play.
+    eng.recording = false;
+    eng.render(&s, 512, 512, &mut out);
+    assert!((out[0][100] - clip).abs() < 1e-3, "playback, armed: {}", out[0][100]);
+    // The input-monitor switch alone turns monitoring on, while recording too.
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    eng.recording = true;
+    eng.render(&s, 1024, 512, &mut out);
+    assert!((out[0][100] - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "recording, monitored: {}", out[0][100]);
+}
+
+/// With Options > Monitor Input on Record-Enabled Tracks off, a recording pass with no punch range
+/// leaves a clean hole on an armed track: every sample is silent, neither the clip under it (the
+/// take it replaces) nor the input, which is only captured (#42). An unarmed track beside it keeps
+/// playing its clip, and the armed one plays its clip again once the pass ends.
+#[test]
+fn a_recording_pass_with_the_option_off_silences_the_armed_track() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.edit.click = false;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    eng.recording = true;
+    let clip = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..3i64 {
+        eng.render(&s, b * 512, 512, &mut out);
+        assert!(out[0].iter().all(|x| x.abs() < 1e-6), "block {b} of the pass: {:?}", out[0].iter().find(|x| x.abs() >= 1e-6));
+    }
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    eng.render(&s, 1536, 512, &mut out);
+    assert!(out[0].iter().all(|x| (x - clip).abs() < 1e-3), "unarmed while recording: the clip plays");
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    eng.recording = false;
+    eng.render(&s, 2048, 512, &mut out);
+    assert!(out[0].iter().all(|x| (x - clip).abs() < 1e-3), "armed, pass over: the clip plays");
+}
+
+/// With Options > Monitor Input on Record-Enabled Tracks on, record-enable alone makes the input
+/// heard while stopped and while recording, as it did before #42; playing back still plays the clips.
+#[test]
+fn the_armed_input_option_monitors_record_enabled_tracks() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    let mut out = vec![vec![0.0; 512]; 2];
+    let input = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    let clip = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    eng.monitor_only = true;
+    eng.render(&s, 0, 512, &mut out);
+    assert!((out[0][100] - input).abs() < 1e-3, "stopped, armed: {}", out[0][100]);
+    eng.monitor_only = false;
+    eng.recording = true;
+    eng.render(&s, 0, 512, &mut out);
+    assert!((out[0][100] - input).abs() < 1e-3, "recording, armed: {}", out[0][100]);
+    eng.recording = false;
+    eng.render(&s, 512, 512, &mut out);
+    assert!((out[0][100] - clip).abs() < 1e-3, "playback, armed: {}", out[0][100]);
+}
+
 /// A track whose input is "no input" (`Route::None`) hears nothing, not hardware input 1.
 #[test]
 fn a_track_with_no_input_monitors_nothing() {
@@ -1510,6 +1753,8 @@ fn a_punch_plays_the_clips_in_the_pre_and_post_roll() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
     s.track_mut(t).unwrap().mixer.record_arm = true;
+    // Armed tracks hear their input in a punch only with the option on (#42).
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]];
     eng.recording = true;
@@ -1539,6 +1784,8 @@ fn a_punch_switches_to_the_input_at_its_samples() {
     s.edit.click = false;
     s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
     s.track_mut(t).unwrap().mixer.record_arm = true;
+    // Armed tracks hear their input in a punch only with the option on (#42).
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.recording = true;
     let punch = Range::new(700, 1300);
@@ -1562,6 +1809,70 @@ fn a_punch_switches_to_the_input_at_its_samples() {
     }
 }
 
+/// With Options > Monitor Input on Record-Enabled Tracks off (the default), an armed track is
+/// silent inside the punch (neither the take it replaces nor its input, which is only captured)
+/// and plays its clip in the pre- and post-roll (#42).
+#[test]
+fn a_punch_with_the_option_off_is_silent_inside_and_plays_the_clip_around_it() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.edit.click = false;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    eng.recording = true;
+    let punch = Range::new(700, 1300);
+    eng.punch = Some(punch);
+    let clip = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..4i64 {
+        eng.render(&s, b * 512, 512, &mut out);
+        for (i, x) in out[0].iter().enumerate() {
+            let at = b * 512 + i as i64;
+            if punch.contains(at) {
+                assert!(x.abs() < 1e-6, "sample {at}, inside the punch: {x}, want silence");
+            } else {
+                assert!((x - clip).abs() < 1e-3, "sample {at}, outside the punch: {x}, want the clip's {clip}");
+            }
+        }
+    }
+}
+
+/// A punch replaces the source, not the effects: with the option off the armed track's clip is
+/// silenced inside the punch, but its inserts keep running, so a reverb fed by the pre-roll rings
+/// out into the punch and decays naturally. Inside the punch the output is the same as a clip that
+/// ends where the punch starts.
+#[test]
+fn a_punch_lets_insert_tails_from_the_pre_roll_decay() {
+    let render = |clip_frames: usize| {
+        let (mut s, t) = session_with_dc(0.5, clip_frames);
+        s.edit.click = false;
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.input = Route::Hardware("In 1".into());
+        tr.mixer.record_arm = true;
+        tr.mixer.inserts[0] = Some(Insert::new("room_reverb"));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.input = vec![vec![0.0; 512]];
+        eng.recording = true;
+        eng.punch = Some(Range::new(2048, 4096));
+        let mut out = vec![vec![0.0; 512]; 2];
+        let mut punched = Vec::new();
+        for b in 0..8i64 {
+            eng.render(&s, b * 512, 512, &mut out);
+            if (4..8).contains(&b) {
+                punched.extend_from_slice(&out[0]);
+            }
+        }
+        punched
+    };
+    let long = render(4800);
+    let ends_at_punch = render(2048);
+    assert!(long.iter().take(512).any(|x| x.abs() > 1e-4), "the reverb tail rings into the punch");
+    for (i, (a, b)) in long.iter().zip(&ends_at_punch).enumerate() {
+        assert!((a - b).abs() < 1e-6, "punch sample {i}: {a}, but {b} with the clip ending at the punch: the source is heard");
+    }
+}
+
 /// An armed track with no input route is silent inside the punch, though the device has input
 /// and the track has a clip there, and plays its clip around it.
 #[test]
@@ -1570,6 +1881,8 @@ fn a_punch_on_a_track_with_no_input_is_silent() {
     s.edit.click = false;
     s.track_mut(t).unwrap().mixer.input = Route::None;
     s.track_mut(t).unwrap().mixer.record_arm = true;
+    // Armed tracks hear their input in a punch only with the option on (#42).
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]];
     eng.recording = true;
@@ -1594,6 +1907,8 @@ fn a_punch_with_no_input_device_is_silent() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     s.edit.click = false;
     s.track_mut(t).unwrap().mixer.record_arm = true;
+    // Armed tracks hear their input in a punch only with the option on (#42).
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.recording = true;
     let punch = Range::new(700, 1300);
@@ -1622,6 +1937,8 @@ fn a_punch_from_an_absurd_input_number_does_not_overflow() {
     tr.format = ChannelFormat::Quad;
     tr.mixer.input = Route::Hardware("In 18446744073709551615".into());
     tr.mixer.record_arm = true;
+    // Armed tracks hear their input in a punch only with the option on (#42).
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]; 2];
     eng.recording = true;
@@ -1646,6 +1963,8 @@ fn a_clip_comes_back_after_the_punch_with_its_effects_up_to_date() {
     s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), 5.0);
     s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
     s.track_mut(t).unwrap().mixer.record_arm = true;
+    // Armed tracks hear their input in a punch only with the option on (#42).
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
     let punch = Range::new(1024, 2048);
     let mut armed = MixEngine::new(48_000.0, 512);
     armed.input = vec![vec![0.0; 512]];
