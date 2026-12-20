@@ -2322,6 +2322,37 @@ fn what_is_played_as_playback_runs_to_its_end_is_in_the_take_and_what_follows_is
 }
 
 #[test]
+fn queued_audition_does_not_consume_the_first_project_note() {
+    for playing in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        if playing {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        let mut out = vec![0.0f32; 2048];
+        st.fill(&mut out, 2);
+        let f = feed.clone();
+        let shared = st.shared.clone();
+        let start = 80_000;
+        st.before_capture = Some(Box::new(move || {
+            shared.requested.store(1, Ordering::Release);
+            tx.send(Cmd::StartAudition(Arc::new(soundcraft_model::Session::default()), Range::new(0, 1024), None, 1, vec![])).unwrap();
+            tx.send(Cmd::Stop).unwrap();
+            f.set_clock(2_000);
+            f.begin_pass();
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            shared.requested.store(2, Ordering::Release);
+            tx.send(Cmd::ProjectPlay(start, None, None, 2)).unwrap();
+            f.set_clock(3_000);
+            f.receive(0, &[0x90, 62, 100]);
+        }));
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        assert!(rec.iter().any(|e| e.status == 0x90 && e.data1 == 62 && e.at >= start));
+    }
+}
+
+#[test]
 fn a_pass_begun_while_the_queue_is_being_read_records_from_when_it_began() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();

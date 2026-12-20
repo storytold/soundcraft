@@ -168,21 +168,14 @@ pub(super) fn save(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(EDIT, "Select both endpoints"));
     }
     let data = interval(e.session(), p)?;
-    let warning = write_new(std::path::Path::new(path), &data)?;
+    let (published, warning) = crate::io::save_new_wave(dest, &data)?;
     if let Some(msg) = warning {
-        return Ok(json!({"path":path,"frames":data.channels[0].len(),"export_warning":msg}));
+        return Ok(json!({"path":published.to_string_lossy(),"requested_path":path,"frames":data.channels[0].len(),"export_warning":msg}));
     }
     if cfg!(target_arch = "wasm32") {
         return Ok(json!({"download_requested":true,"frames":data.channels[0].len()}));
     }
     Ok(json!({"path":path,"frames":data.channels[0].len()}))
-}
-
-pub(super) fn write_new(path: &std::path::Path, data: &AudioBuffer) -> Result<Option<String>> {
-    if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
-        return Err(bad(EDIT, "Use a .wav extension"));
-    }
-    crate::io::save_new_wave(path, data)
 }
 
 pub(super) fn splice(e: &mut Engine, _p: &Value, op: &str, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {

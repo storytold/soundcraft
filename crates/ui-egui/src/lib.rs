@@ -727,6 +727,7 @@ impl SoundApp {
         crate::wave_editor::open(self, &serde_json::json!({"clip":id})).map(|_| ())
     }
     pub fn file_picker_owner(&self) -> (u64, u64) {
-        (self.doc_epoch, self.wave_generation)
+        let invalid = self.wave_editor.as_ref().is_some_and(|ed| !ed.valid_for_picker(self));
+        (self.doc_epoch, self.wave_generation.wrapping_add(u64::from(invalid)))
     }
 }
