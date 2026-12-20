@@ -34,6 +34,9 @@ impl SoundApp {
         if !self.engine.transport.playing && !self.engine.transport.recording {
             self.collect_retro();
             self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
+            if self.player.is_some() && self.midi_inputs.is_some() {
+                self.retro.filled_by_engine();
+            }
         } else {
             self.collect_retro();
             self.retro.relocate(looped.filter(|l| soundcraft_playback::loops(*l)));
@@ -518,6 +521,9 @@ impl SoundApp {
                             // What is played from here on is kept for Retrospective Record.
                             self.collect_retro();
                             self.retro.begin(self.engine.transport.position, self.play_loop);
+                            if self.player.is_some() && self.midi_inputs.is_some() {
+                                self.retro.filled_by_engine();
+                            }
                         } else {
                             self.stop_play();
                         }

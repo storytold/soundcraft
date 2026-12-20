@@ -380,6 +380,13 @@ impl AudioState {
                     self.mix.reset();
                 }
                 Cmd::Stop => {
+                    // Everything played up to the Stop is in the queue ahead of its mark: what
+                    // Retrospective Record waits for.
+                    if self.playing
+                        && let Some(feed) = &self.midi
+                    {
+                        feed.retro_mark(self.pos, midi::RetroMidi::STOP);
+                    }
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -717,6 +724,11 @@ impl AudioState {
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = None;
+                }
+                if self.playing
+                    && let Some(feed) = &self.midi
+                {
+                    feed.retro_mark(self.pos, midi::RetroMidi::STOP);
                 }
                 self.playing = false;
                 self.end = None;

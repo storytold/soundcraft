@@ -13,6 +13,10 @@ use soundcraft_playback::midi::{MidiInputs, RetroMidi};
 /// [`soundcraft_engine::io::MAX_RETRO_EVENTS`] events, the oldest leaving first (counted as lost).
 /// A record pass empties it, and so do Retrospective Record once it made a clip from it and a new
 /// document; punching out while the transport plays on starts it over from there.
+///
+/// When the audio engine fills it ([`Self::filled_by_engine`]), the engine marks where it applied the
+/// Stop: what was played up to the Stop is ahead of that mark, and Retrospective Record waits for
+/// it ([`SoundApp::await_retro_stop`]).
 #[derive(Debug, Default)]
 pub(crate) struct RetroBuffer {
     events: std::collections::VecDeque<RetroMidi>,
@@ -27,6 +31,10 @@ pub(crate) struct RetroBuffer {
     moved: bool,
     /// Events that did not reach the buffer (the audio thread's queue was full) or left it at the cap.
     lost: u64,
+    /// The audio engine fills the buffer for this playback and marks its Stop.
+    engine: bool,
+    /// The audio engine's mark of the Stop of this playback came in: nothing of it follows.
+    stop_seen: bool,
 }
 
 impl RetroBuffer {
@@ -52,6 +60,18 @@ impl RetroBuffer {
         self.looped = looped;
         self.round_from = self.events.len();
         self.moved = true;
+    }
+
+    /// The audio engine fills the buffer for the playback just begun, and marks where it applied
+    /// its Stop.
+    pub(crate) fn filled_by_engine(&mut self) {
+        self.engine = true;
+    }
+
+    /// The playback stopped, and the audio engine has not yet marked that it applied the Stop:
+    /// what was played just before it may still be on the way.
+    fn stop_owed(&self) -> bool {
+        self.engine && !self.stop_seen && matches!(self.pass, Some((_, Some(_))))
     }
 
     /// What was played, read in a line, and the loop it was played round when it is all within one.
@@ -80,6 +100,14 @@ impl RetroBuffer {
             return;
         }
         for e in got {
+            // Nothing of the playback comes after its Stop.
+            if self.stop_seen {
+                return;
+            }
+            if e.is_stop() {
+                self.stop_seen = true;
+                continue;
+            }
             self.events.push_back(*e);
             if self.events.len() > soundcraft_engine::io::MAX_RETRO_EVENTS {
                 self.events.pop_front();
@@ -96,6 +124,8 @@ impl RetroBuffer {
         self.round_from = 0;
         self.moved = false;
         self.lost = 0;
+        self.engine = false;
+        self.stop_seen = false;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -269,6 +299,23 @@ impl SoundApp {
         self.retro.lost = self.retro.lost.saturating_add(u64::from(lost));
     }
 
+    /// Take in what the audio thread kept, and when the playback stopped, wait until the audio
+    /// engine has marked that it applied the Stop: a Stop is only sent to it, and what was played
+    /// just before reaches the buffer with its next callback (milliseconds). An audio device that
+    /// stopped calling back never marks it; the wait gives up after a tenth of a second and the
+    /// clip is made of what is there.
+    pub(crate) fn await_retro_stop(&mut self) {
+        self.collect_retro();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let start = std::time::Instant::now();
+            while self.retro.stop_owed() && start.elapsed() < std::time::Duration::from_millis(100) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                self.collect_retro();
+            }
+        }
+    }
+
     /// Event › Retrospective Record without notes passed in: a clip from what was played on the
     /// MIDI inputs during the last playback ([`RetroBuffer`]), the notes where they were heard, the
     /// clip from where that playback started to where it stopped. A key still down at Stop gets the
@@ -285,7 +332,7 @@ impl SoundApp {
 
     fn retro_record(&mut self, p: &serde_json::Value) -> Result<serde_json::Value, String> {
         use soundcraft_engine::io::MidiTakeEvent;
-        self.collect_retro();
+        self.await_retro_stop();
         if self.retro.is_empty() {
             let message = "Retrospective Record: nothing was played on a MIDI input during the last playback".to_string();
             self.ui.status = crate::localization::text("Retrospective Record: nothing was played on a MIDI input during the last playback").into();
@@ -731,6 +778,36 @@ mod tests {
             app.retro.end(48_000);
             app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 1), (1200, 240)])]);
+        }
+
+        #[test]
+        fn what_was_played_up_to_the_engines_stop_is_in_the_clip() {
+            let (mut app, keys, _) = app();
+            app.retro.begin(0, None);
+            app.retro.filled_by_engine();
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100)]);
+            app.retro.end(96_000);
+            assert!(app.retro.stop_owed(), "the audio engine has not applied the Stop yet");
+            // Its next callback hands on the release played just before Stop, then the mark.
+            // Nothing after the mark belongs to this playback.
+            let stop = RetroMidi { status: RetroMidi::STOP, ..ev(96_000, 0, 0, 0) };
+            app.retro.keep(&[ev(36_000, 0x80, 60, 0), stop, ev(40_000, 0x90, 62, 100)]);
+            assert!(!app.retro.stop_owed());
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(clips(&app, keys), [(0, 96_000, vec![(960, 480)])]);
+        }
+
+        #[test]
+        fn a_stop_the_engine_never_marks_is_waited_for_a_tenth_of_a_second_at_most() {
+            let (mut app, keys, _) = app();
+            app.retro.begin(0, None);
+            app.retro.filled_by_engine();
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(36_000, 0x80, 60, 0)]);
+            app.retro.end(48_000);
+            let start = std::time::Instant::now();
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 480)])]);
         }
 
         #[test]

@@ -1294,6 +1294,41 @@ fn midi_played_outside_a_record_pass_is_kept_for_retrospective_record() {
 }
 
 #[test]
+fn the_stop_of_a_playback_is_marked_after_what_was_played_up_to_it() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // Released just before Stop: the callback that applies the Stop takes it in first.
+    feed.receive(0, &[0x80, 60, 0]);
+    tx.send(Cmd::Stop).unwrap();
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [0x90], "the release is still on the way");
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [0x80, midi::RetroMidi::STOP]);
+    // A Stop while stopped marks nothing; nor does a key played then.
+    tx.send(Cmd::Stop).unwrap();
+    feed.receive(0, &[0x90, 62, 100]);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert!(retro.is_empty(), "{retro:?}");
+    // A playback that reaches its end stops there: marked too.
+    tx.send(Cmd::Play { from: 0, end: Some(1000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::STOP]);
+}
+
+#[test]
 fn retrospective_midi_heard_before_the_first_loop_round_stays_at_the_play_start() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);

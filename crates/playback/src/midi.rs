@@ -47,6 +47,10 @@ const RECORDED: usize = 16_384;
 /// Events played outside a record pass while the transport ran, waiting for the UI thread's
 /// retrospective buffer.
 const RETRO: usize = 4096;
+/// Room in the retrospective queue that played events leave free, for the marks the audio thread
+/// puts among them ([`RetroMidi::STOP`]): a full queue loses what was played, never where a
+/// playback ended.
+const RETRO_MARKS: usize = 8;
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {
@@ -79,6 +83,12 @@ impl Ring {
         e.store(event, Ordering::Relaxed);
         self.write.store(w.wrapping_add(1), Ordering::Release);
         true
+    }
+
+    /// How many more entries fit. For the one writer: the reader only makes more room.
+    fn room(&self) -> usize {
+        let n = self.events.len();
+        n.saturating_sub(self.write.load(Ordering::Relaxed).wrapping_sub(self.read.load(Ordering::Acquire)))
     }
 
     fn pop(&self) -> Option<(i64, u32)> {
@@ -136,7 +146,8 @@ impl RecordedMidi {
     }
 }
 
-/// A MIDI message played outside a record pass while the transport ran, for Retrospective Record.
+/// A MIDI message played outside a record pass while the transport ran, for Retrospective Record;
+/// or, by its `status`, a mark the audio thread put among them ([`Self::STOP`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetroMidi {
     /// The timeline position the player was hearing when it arrived.
@@ -146,6 +157,17 @@ pub struct RetroMidi {
     pub status: u8,
     pub data1: u8,
     pub data2: u8,
+}
+
+impl RetroMidi {
+    /// The `status` of a mark that says the audio thread applied a Stop (or the transport stopped
+    /// at the end of what it played): everything played before it is in the queue ahead of it.
+    pub const STOP: u8 = 0xFD;
+
+    /// Whether this entry marks a Stop the audio thread applied.
+    pub fn is_stop(&self) -> bool {
+        self.status == Self::STOP
+    }
 }
 
 /// The place of the bit of `port` in the lost-ports mask ([`midi_port_bit`]): ports without an
@@ -575,13 +597,22 @@ impl MidiFeed {
     /// Audio thread: an event played outside a record pass while the transport runs, for
     /// Retrospective Record, at `at`, the timeline position the player was hearing when it arrived.
     pub(crate) fn retro(&self, at: Samples, e: &LiveMidi) {
-        if !self.retro_played.push(at, pack(e)) {
+        if self.retro_played.room() <= RETRO_MARKS || !self.retro_played.push(at, pack(e)) {
+            self.retro_lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Audio thread: a mark for Retrospective Record ([`RetroMidi::STOP`]) at `at`. It may use
+    /// the room events leave free.
+    pub(crate) fn retro_mark(&self, at: i64, status: u8) {
+        if !self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 })) {
             self.retro_lost.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// UI thread: move what was played outside record passes since the last call to the end of
-    /// `out`, oldest first; and how many events did not fit the queue meanwhile.
+    /// `out`, oldest first, with the marks among it ([`RetroMidi`]); and how many events did not
+    /// fit the queue meanwhile.
     pub fn take_retro(&self, out: &mut Vec<RetroMidi>) -> u32 {
         while let Some((at, e)) = self.retro_played.pop() {
             let e = unpack(e);
