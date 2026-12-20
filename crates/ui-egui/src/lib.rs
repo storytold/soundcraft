@@ -552,6 +552,8 @@ pub struct SoundApp {
     wave_origin: Option<i64>,
     wave_was_running: bool,
     pub(crate) wave_editor: Option<wave_editor::Editor>,
+    #[cfg(any(unix, windows))]
+    pending_paste: Option<std::sync::mpsc::Receiver<soundcraft_engine::cmd::waveform::PendingPaste>>,
     rack_audition: bool,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
