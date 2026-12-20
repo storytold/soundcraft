@@ -148,6 +148,7 @@ impl SoundApp {
         }
         let Some(p) = &self.player else {
             self.editor_states.clear();
+            self.panel_corrections.clear();
             return;
         };
         let (edits, states) = editor_changes(
@@ -176,28 +177,34 @@ impl SoundApp {
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
             let echo_key = (t, slot, param);
+            let (_, _, param) = &echo_key;
             if self.linked_echoes.is_echo(&echo_key, value) {
                 // A report the guard takes for an echo but that the session no longer holds is a
                 // late echo, or an edit back to a value just linked, which no report can tell
                 // apart. Show the editor the held value again, so the plugin never keeps one the
                 // session dropped. An editor that can't be shown a value (CLAP) keeps what it
                 // reported, so take that as the edit: plugin and session must agree.
-                let (_, _, param) = &echo_key;
                 match insert_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
                     None => continue,
                     Some(held) if self.correct_editor(t, slot, param, held) => continue,
                     Some(_) => {}
                 }
             }
-            let (_, _, param) = echo_key;
             // A report of exactly the value the session holds changes nothing; linking it would
             // only bounce it between members' editors.
-            if insert_value(self.engine.session(), t, slot, &param) == Some(value) {
+            if insert_value(self.engine.session(), t, slot, param) == Some(value) {
                 continue;
             }
             let key = format!("param:{}:{slot}:{param}", t.0);
-            let _ = self.edit_insert_param(t, slot, &param, value, &key, false);
+            // A VST3 edit can already be queued when the panel sets the source controller.
+            // Show the accepted edit there too, but only on the poll that drains that queue.
+            if let Some((held, _)) = self.edit_insert_param(t, slot, param, value, &key, false)
+                && self.panel_corrections.contains(&echo_key)
+            {
+                self.correct_editor(t, slot, param, held);
+            }
         }
+        self.panel_corrections.clear();
         let _ = self.store_plugin_states(states);
     }
 }
@@ -221,8 +228,8 @@ impl SoundApp {
         let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
         // Only a sibling received a link. Guarding the source would discard a fresh edit
         // in its own editor back to a value the panel just passed through.
-        if from_panel {
-            self.correct_editor(t, slot, param, held);
+        if from_panel && self.correct_editor(t, slot, param, held) {
+            self.panel_corrections.insert((t, slot, param.to_string()));
         }
         let mut shown = Vec::new();
         for track in siblings {

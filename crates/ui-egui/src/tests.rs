@@ -1942,6 +1942,26 @@ fn a_source_editor_can_revisit_a_recent_panel_value() {
 }
 
 #[test]
+fn a_queued_edit_reaches_the_source_again_after_a_panel_change() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    let queued = (kick, 1, "gain".into(), -3.0);
+    app.edit_insert_param(kick, 1, "gain", -6.0, "drag", true).unwrap();
+    app.editor_corrections.as_mut().unwrap().clear();
+    app.store_editor_changes(vec![queued], Vec::new());
+    for track in [kick, snare] {
+        assert_eq!(linked_gain(&app, track), -3.0);
+        assert!(app.editor_corrections.as_ref().unwrap().contains(&(track, 1, "gain".into(), -3.0)));
+    }
+
+    // Even an empty poll drains the queue. Later edits only need to reach the sibling.
+    app.edit_insert_param(kick, 1, "gain", -6.0, "drag", true).unwrap();
+    app.store_editor_changes(Vec::new(), Vec::new());
+    app.editor_corrections.as_mut().unwrap().clear();
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -3.0)][..]));
+}
+
+#[test]
 fn a_panel_scrub_and_its_cancel_reach_each_linked_editor() {
     check_panel_scrub_cancel(false);
 }
