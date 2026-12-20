@@ -172,8 +172,9 @@ pub struct Dialogs {
     /// The user's session templates folder (native apps set it): New Session lists the templates in it, and Save As
     /// Template starts there.
     pub template_dir: Option<std::path::PathBuf>,
-    /// The folders in force when New Session opened, which its template list keeps to.
-    template_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// The folders in force when New Session opened, which its template list keeps to: `Some(None)` when it opened
+    /// unconfined, `None` when it did not open through [`Dialogs::open_for_command`].
+    template_roots: Option<Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>>,
 }
 
 impl Dialogs {
@@ -406,7 +407,7 @@ impl Dialogs {
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => {
-                self.template_roots = soundcraft_engine::file_access::current();
+                self.template_roots = Some(soundcraft_engine::file_access::current());
                 Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() }
             }
             "file.bounce_mix" => {

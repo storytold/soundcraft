@@ -388,7 +388,8 @@ type Listed = (Arc<Vec<Value>>, Option<String>);
 fn template_list(app: &SoundApp, ctx: &egui::Context) -> Templates {
     let folder = app.dialogs.template_dir.as_deref()?.to_str()?.to_owned();
     let slot = Arc::new(OnceLock::new());
-    let roots = app.dialogs.template_roots.clone().or_else(soundcraft_engine::file_access::current);
+    // Opened unconfined stays unconfined, even when an agent's queued input confines the pass that draws it.
+    let roots = app.dialogs.template_roots.clone().unwrap_or_else(soundcraft_engine::file_access::current);
     let (filled, ctx, list) = (slot.clone(), ctx.clone(), app.services.list_templates.clone());
     let read = move || {
         // By reference: `list` lives until this closure ends, after the result is published.
@@ -657,10 +658,9 @@ mod tests {
     use soundcraft_engine::file_access;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// An agent's `ui.menu.invoke` opens New Session inside the agent's folders, and a later, unconfined pass draws the
-    /// form: its template list still keeps to those folders.
-    #[test]
-    fn new_session_reads_its_templates_inside_the_folders_it_was_opened_in() {
+    /// Opens New Session, inside an agent's folders or not, draws it in a pass that is or isn't confined, and tells
+    /// whether its template list was read inside folders.
+    fn read_confined(opened_by_agent: bool, drawn_confined: bool) -> bool {
         let confined = Arc::new(AtomicBool::new(false));
         let seen = confined.clone();
         let list: crate::services::ListTemplatesFn = Arc::new(move |_| {
@@ -671,13 +671,30 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
         app.dialogs.template_dir = Some("Templates".into());
         let agent = file_access::AutomationRoots::none();
-        file_access::confine(Some(&agent), || assert!(app.dialogs.open_for_command(&app.engine, "session.new")));
-        let Some(slot) = template_list(&app, &egui::Context::default()) else { panic!("no templates folder") };
+        let at = |on: bool| on.then_some(&agent);
+        file_access::confine(at(opened_by_agent), || assert!(app.dialogs.open_for_command(&app.engine, "session.new")));
+        let Some(slot) = file_access::confine(at(drawn_confined), || template_list(&app, &egui::Context::default())) else {
+            panic!("no templates folder")
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while slot.get().is_none() {
             assert!(std::time::Instant::now() < deadline, "the templates folder was not read in time");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(confined.load(Ordering::SeqCst), "the template list was read outside the agent's folders");
+        confined.load(Ordering::SeqCst)
+    }
+
+    /// An agent's `ui.menu.invoke` opens New Session inside the agent's folders, and a later, unconfined pass draws the
+    /// form: its template list still keeps to those folders.
+    #[test]
+    fn new_session_reads_its_templates_inside_the_folders_it_was_opened_in() {
+        assert!(read_confined(true, false), "the template list was read outside the agent's folders");
+    }
+
+    /// The person's New Session reads the person's templates, even when an agent's queued input confines the pass that
+    /// draws it.
+    #[test]
+    fn new_session_the_person_opened_reads_its_templates_unconfined() {
+        assert!(!read_confined(false, true), "the person's template list was kept to an agent's folders");
     }
 }

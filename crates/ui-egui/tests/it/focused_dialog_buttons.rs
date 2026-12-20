@@ -110,7 +110,9 @@ fn browse_in_save_as_template_asks_where_to_save() {
     let picked = "picked/Mine.scraft";
     let pick_save: Box<dyn Fn(&str, &std::path::Path) -> Option<PathBuf>> =
         Box::new(move |purpose, _| (purpose == "session.save_template").then(|| PathBuf::from(picked)));
-    let services = Services { pick_save: Some(pick_save), ..Services::default() };
+    // The app sets both pickers: a second Browse that opens files must not show up next to it.
+    let pick_open: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(|_, _| panic!("Save As Template opened a file to read"));
+    let services = Services { pick_save: Some(pick_save), pick_open: Some(pick_open), ..Services::default() };
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
     menus::invoke_menu(&mut app, "session.save_template", "File > Save As Template...");
     let mut h = harness(app);
