@@ -13,6 +13,73 @@ use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDial
 use craft_ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
 use soundcraft_model::SESSION_EXTENSION;
+use std::sync::{Arc, OnceLock};
+
+/// New Session's choice of starting point: `blank`, `demo` or a template's path. Picking one sets the Template and demo
+/// fields ([`start_picked`]); editing those sets it back ([`start_follows`]).
+const START: &str = "start";
+
+/// The starting point the Template and demo fields name.
+fn start_of(template: &str, demo: bool) -> String {
+    match template.trim() {
+        "" if demo => "demo".to_owned(),
+        "" => "blank".to_owned(),
+        path => path.to_owned(),
+    }
+}
+
+/// The Template and demo fields follow the starting point picked.
+fn start_picked(fields: &mut DialogFields) {
+    let (template, demo) = match fields.text(START) {
+        Some("blank") => (String::new(), false),
+        Some("demo") => (String::new(), true),
+        Some(path) => (path.to_owned(), false),
+        None => return,
+    };
+    fields.set(TEMPLATE, FieldValue::Text(template));
+    fields.set("demo", FieldValue::Bool(demo));
+}
+
+/// The starting point follows a template typed or browsed, or the demo checked; a file not in the list picks none.
+fn start_follows(fields: &mut DialogFields) {
+    let start = start_of(fields.text(TEMPLATE).unwrap_or(""), fields.bool("demo").unwrap_or(false));
+    fields.set(START, FieldValue::Text(start));
+}
+
+/// New Session's starting points: Blank, Demo and the templates `listed`, tempo first so a set reads at a glance, each
+/// with its tracks and meter, or why it can't be read. A radio group: the arrows move, Enter, Space or a click picks.
+fn start_row(listed: &[Value], start: &str) -> Param {
+    let text = |s: &str| crate::localization::text(s).to_owned();
+    let mut options = vec![
+        ("blank".to_owned(), text("Blank session"), text("No tracks, at the sample rate chosen below")),
+        ("demo".to_owned(), text("Demo session"), text("The demo song, at its own sample rate")),
+    ];
+    options.extend(listed.iter().filter_map(|t| {
+        let path = t["path"].as_str()?.to_owned();
+        let name = t["name"].as_str().unwrap_or_default();
+        let label = t["bpm"].as_f64().map_or_else(|| name.to_owned(), |bpm| format!("{:>3}  {name}", bpm.round()));
+        let detail = match t["error"].as_str() {
+            Some(error) => crate::localization::error_text(error),
+            None => crate::localized_format!(
+                "{n} tracks · {meter}",
+                n = t["tracks"].as_array().map_or(0, Vec::len),
+                meter = t["meter"].as_str().unwrap_or_default()
+            ),
+        };
+        Some((path, label, detail))
+    }));
+    let options = options.into_iter().map(|(id, label, detail)| (id, label.into(), detail.into())).collect();
+    Param::new(START, text("Start from"), ParamKind::radio_with_details(options, Some(start.to_owned()))).on_change(start_picked)
+}
+
+/// The tracks and busses of the template New Session has chosen, under the starting points.
+fn template_preview_row(listed: std::sync::Arc<Vec<Value>>) -> Param {
+    Param::custom("template_preview", "", move |ui, fields, _| {
+        let chosen = fields.text(TEMPLATE).map_or("", str::trim).to_owned();
+        ui.vertical(|ui| template_preview(ui, &chosen, &listed)).response
+    })
+    .full_width()
+}
 
 /// The form open on the dialog host: its host id, its command (the key it was opened with) and which of that command's
 /// dialogs it is ([`instance`]).
@@ -68,8 +135,8 @@ fn ok_word(d: &Dialog) -> &'static str {
 }
 
 /// The form's rows. Labels and option names are English keys, shown in the interface language. `can_pick`: the app
-/// has a file picker for Browse.
-fn params(d: &Dialog, can_pick: bool) -> Vec<Param> {
+/// has a file picker for Browse. `templates`: New Session's list ([`template_list`]).
+fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
     let text = |s: &str| crate::localization::text(s).to_owned();
     match d {
         Dialog::Session { frame_rate, bit_depth } => {
@@ -89,16 +156,40 @@ fn params(d: &Dialog, can_pick: bool) -> Vec<Param> {
         Dialog::NewSession { name, sample_rate, demo, template } => {
             let rates = soundcraft_time::SampleRate::COMMON.iter().map(|r| (r.to_string(), format!("{r} Hz").into())).collect();
             // A template keeps its own rate and content: the rate and the demo apply to a blank or demo session.
-            vec![
-                Param::new("name", text("Name"), ParamKind::text(name.clone())),
+            let mut rows = vec![Param::new("name", text("Name"), ParamKind::text(name.clone()))];
+            // The user's templates folder: its templates as starting points beside Blank and Demo, and what the chosen one
+            // starts. The Template row below stays for any other file.
+            if let Some(slot) = templates {
+                let reading = Listed::default();
+                let (listed, failed) = slot.get().unwrap_or(&reading);
+                rows.push(start_row(listed, &start_of(template, *demo)));
+                // Still reading the folder: Blank and Demo are there at once, the templates follow. A folder that could
+                // not be read says why, not that it is empty.
+                if slot.get().is_none() {
+                    rows.push(Param::read_only_text("templates_hint", "", text("Reading the templates folder…")).full_width());
+                } else if let Some(why) = failed {
+                    rows.push(Param::read_only_text("templates_hint", "", crate::localization::error_text(why)).full_width());
+                } else if listed.is_empty() {
+                    rows.push(
+                        Param::read_only_text("templates_hint", "", text("Templates you save with File › Save As Template are listed here."))
+                            .full_width(),
+                    );
+                }
+                if slot.get().is_some() {
+                    rows.push(template_preview_row(listed.clone()));
+                }
+            }
+            rows.extend([
                 Param::new("template", text("Template"), ParamKind::text(template.clone()))
                     .browse(PathKind::open_file(&[SESSION_EXTENSION]))
                     .browse_enabled(can_pick)
-                    .hint(text("None (blank session)")),
+                    .hint(text("None (blank session)"))
+                    .on_change(start_follows),
                 Param::new("sample_rate", text("Sample Rate"), ParamKind::choice(rates, Some(sample_rate.to_string()))).enabled_when(TEMPLATE, ""),
-                Param::new("demo", text("Start from the demo session"), ParamKind::bool(*demo)).enabled_when(TEMPLATE, ""),
+                Param::new("demo", text("Start from the demo session"), ParamKind::bool(*demo)).enabled_when(TEMPLATE, "").on_change(start_follows),
                 new_session_status_row(),
-            ]
+            ]);
+            rows
         }
         Dialog::MemoryLocation(l) => l.params(),
         d => rename_forms::params(d),
@@ -122,6 +213,7 @@ fn fields(d: &Dialog) -> DialogFields {
             (TEMPLATE, FieldValue::Text(template.clone())),
             ("sample_rate", FieldValue::Text(sample_rate.to_string())),
             ("demo", FieldValue::Bool(*demo)),
+            (START, FieldValue::Text(start_of(template, *demo))),
             (ERROR, FieldValue::Text(String::new())),
             (ERROR_FOR, FieldValue::Text(String::new())),
         ]),
@@ -187,10 +279,12 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
 
 /// The hosted form for `d`, titled `title`. New Session holds its Create (`held_ok`) until `session.new` has run, so a
 /// template that can't be used leaves the form open with what was typed ([`held_create`]).
-fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, closed: Closed, ids_epoch: u64) -> HostedParamDialog {
+fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, templates: &Templates, closed: Closed, ids_epoch: u64) -> HostedParamDialog {
     let key = command(d);
     let title = crate::localization::text(title).to_owned();
-    let params = params(d, can_pick);
+    let params = params(d, can_pick, templates);
+    // New Session's rows again once its templates are read, with the list in them; built once.
+    let (templates, listed_rows, opened) = (templates.clone(), OnceLock::new(), d.clone());
     // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
@@ -209,7 +303,10 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, closed: 
             let v = v.lock().ok()?;
             v.1.clone().filter(|_| v.0 == super::memory_location::snapshot(values))
         });
-        let mut rows = params.clone();
+        let mut rows = match templates.as_ref().and_then(|slot| slot.get()) {
+            Some(_) => listed_rows.get_or_init(|| self::params(&opened, can_pick, &templates)).clone(),
+            None => params.clone(),
+        };
         if example {
             rows.push(rename_forms::example(values));
         }
@@ -278,6 +375,73 @@ fn new_session_status(error: Option<&str>, from_template: bool, demo: bool) -> S
     }
 }
 
+/// New Session's templates: `None` without a folder (the web build); else a slot that a background read of the folder
+/// fills once, so the form opens at once. Each form has its own slot: a late read reaches only the form it was for.
+type Templates = Option<Arc<OnceLock<Listed>>>;
+/// The templates `session.templates` lists and, when the folder could not be read, why.
+type Listed = (Arc<Vec<Value>>, Option<String>);
+
+/// Starts reading the templates in [`Dialogs::template_dir`](super::Dialogs::template_dir) for New Session's list, off
+/// the UI thread ([`Services::list_templates`](crate::Services::list_templates) stands in for the engine in tests). The
+/// read stays inside the folders New Session was opened in: an agent's `ui.menu.invoke` opens it under the agent's
+/// folders, but the form is drawn in a later, unconfined pass.
+fn template_list(app: &SoundApp, ctx: &egui::Context) -> Templates {
+    let folder = app.dialogs.template_dir.as_deref()?.to_str()?.to_owned();
+    let slot = Arc::new(OnceLock::new());
+    // Opened unconfined stays unconfined, even when an agent's queued input confines the pass that draws it.
+    let roots = app.dialogs.template_roots.clone().unwrap_or_else(soundcraft_engine::file_access::current);
+    let (filled, ctx, list) = (slot.clone(), ctx.clone(), app.services.list_templates.clone());
+    let read = move || {
+        // By reference: `list` lives until this closure ends, after the result is published.
+        let listed = soundcraft_engine::file_access::confine(roots.as_ref(), || match &list {
+            Some(list) => list(&folder),
+            None => {
+                let r = soundcraft_engine::Engine::default().execute("session.templates", &json!({"folder": folder}));
+                r.map(|r| r["templates"].as_array().cloned().unwrap_or_default()).map_err(|err| err.to_string())
+            }
+        });
+        let _ = filled.set(listed.map_or_else(|err| (Arc::default(), Some(err)), |t| (Arc::new(t), None)));
+        ctx.request_repaint();
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(read);
+    #[cfg(target_arch = "wasm32")]
+    read();
+    Some(slot)
+}
+
+/// What the template New Session has chosen starts: its tempo and rate, tracks and busses. Nothing for Blank, Demo or a
+/// file not in the list, which the status line describes. The summary is a live region, so picking says it.
+fn template_preview(ui: &mut egui::Ui, chosen: &str, listed: &[Value]) {
+    let dim = |s: String| egui::RichText::new(s).color(Tokens::current().text_dim);
+    let Some(t) = listed.iter().find(|t| t["path"].as_str() == Some(chosen) && t["error"].is_null()) else { return };
+    let summary = crate::localized_format!(
+        "{name}: {bpm} BPM, {meter}, {hz} Hz",
+        name = t["name"].as_str().unwrap_or_default(),
+        bpm = t["bpm"].as_f64().unwrap_or_default().round(),
+        meter = t["meter"].as_str().unwrap_or_default(),
+        hz = t["sample_rate"].as_u64().unwrap_or_default()
+    );
+    let said = ui.label(egui::RichText::new(&summary).strong());
+    ui.ctx().accesskit_node_builder(said.id, |node| {
+        node.set_role(egui::accesskit::Role::Status);
+        node.set_label(summary.as_str());
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    egui::Grid::new("new_session_template_tracks").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+        for track in t["tracks"].as_array().map_or(&[][..], Vec::as_slice) {
+            ui.label(track["name"].as_str().unwrap_or_default());
+            let what = track["instrument"].as_str().or_else(|| track["kind"].as_str()).unwrap_or_default();
+            ui.label(dim(what.to_owned()));
+            ui.end_row();
+        }
+    });
+    let busses: Vec<&str> = t["busses"].as_array().map_or(&[][..], Vec::as_slice).iter().filter_map(Value::as_str).collect();
+    if !busses.is_empty() {
+        ui.label(dim(crate::localized_format!("Busses: {names}", names = busses.join(" · "))));
+    }
+}
+
 /// One pass of the setup form `d`, titled `title`: opens it on the host when it is not open there yet, and copies the
 /// host's fields into `d`. The host's OK or Cancel is applied by [`finish`], in the same pass, once the host has run.
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, title: &str) -> Outcome {
@@ -323,7 +487,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
             }
             app.dialogs.hosted_closed = Closed::default();
             let can_pick = app.services.pick_open.is_some();
-            let form = hosted(ctx, d, title, can_pick, app.dialogs.hosted_closed.clone(), ids_epoch);
+            let templates = if matches!(d, Dialog::NewSession { .. }) { template_list(app, ctx) } else { Templates::default() };
+            let form = hosted(ctx, d, title, can_pick, &templates, app.dialogs.hosted_closed.clone(), ids_epoch);
             app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(form), key, instance(d, ids_epoch)));
         }
     }
@@ -485,4 +650,51 @@ fn take_closed(app: &mut SoundApp) {
     app.dialogs
         .closing
         .retain(|&id| Some(id) != current && host.take_by_id::<HostedParamDialog>(id).is_none() && host.get_by_id::<HostedParamDialog>(id).is_some());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_engine::file_access;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Opens New Session, inside an agent's folders or not, draws it in a pass that is or isn't confined, and tells
+    /// whether its template list was read inside folders.
+    fn read_confined(opened_by_agent: bool, drawn_confined: bool) -> bool {
+        let confined = Arc::new(AtomicBool::new(false));
+        let seen = confined.clone();
+        let list: crate::services::ListTemplatesFn = Arc::new(move |_| {
+            seen.store(file_access::current().is_some(), Ordering::SeqCst);
+            Ok(Vec::new())
+        });
+        let services = crate::Services { list_templates: Some(list), ..crate::Services::default() };
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+        app.dialogs.template_dir = Some("Templates".into());
+        let agent = file_access::AutomationRoots::none();
+        let at = |on: bool| on.then_some(&agent);
+        file_access::confine(at(opened_by_agent), || assert!(app.dialogs.open_for_command(&app.engine, "session.new")));
+        let Some(slot) = file_access::confine(at(drawn_confined), || template_list(&app, &egui::Context::default())) else {
+            panic!("no templates folder")
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while slot.get().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the templates folder was not read in time");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        confined.load(Ordering::SeqCst)
+    }
+
+    /// An agent's `ui.menu.invoke` opens New Session inside the agent's folders, and a later, unconfined pass draws the
+    /// form: its template list still keeps to those folders.
+    #[test]
+    fn new_session_reads_its_templates_inside_the_folders_it_was_opened_in() {
+        assert!(read_confined(true, false), "the template list was read outside the agent's folders");
+    }
+
+    /// The person's New Session reads the person's templates, even when an agent's queued input confines the pass that
+    /// draws it.
+    #[test]
+    fn new_session_the_person_opened_reads_its_templates_unconfined() {
+        assert!(!read_confined(false, true), "the person's template list was kept to an agent's folders");
+    }
 }

@@ -15,7 +15,25 @@ fn stamp(s: &Session, params: &Value) -> Result<Vec<(u64, std::time::SystemTime)
     }
     Ok(stamps)
 }
+// Bind the render to the decoded selection, even if an external editor
+// preserves both file size and timestamp. Use bounded scratch space.
+fn sample_digest(channels: &[Vec<f32>], range: std::ops::Range<usize>) -> Result<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&channels.len().to_le_bytes());
+    hash.update(&range.len().to_le_bytes());
+    for channel in channels {
+        let samples = channel.get(range.clone()).ok_or_else(|| bad(EDIT, "Incomplete input recording"))?;
+        for block in samples.chunks(16384) {
+            let bytes: Vec<_> = block.iter().copied().flat_map(f32::to_le_bytes).collect();
+            hash.update(&bytes);
+        }
+    }
+    Ok(hash.finalize())
+}
+
 pub struct Render {
+    input_digest: Option<blake3::Hash>,
+
     stamps: Vec<(u64, std::time::SystemTime)>,
     serial: u64,
     source: Arc<Session>,
@@ -101,7 +119,8 @@ pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn
     if stamps != stamp(&source, &params)? {
         return Err(bad(EDIT, "Recording changed during processing"));
     }
-    Ok(Render { stamps, serial, source, params, report, audio })
+    let input_digest = (!stamps.is_empty()).then(|| sample_digest(&input.channels, 0..input.channels[0].len())).transpose()?;
+    Ok(Render { input_digest, stamps, serial, source, params, report, audio })
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -210,6 +229,12 @@ pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 pub(super) fn replace(e: &mut Engine, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {
     let job = e.wave_render.take().ok_or_else(|| bad(EDIT, "Render missing"))?;
+    // Compare the exact frames about to be replaced, not a second read.
+    if let Some(expected) = job.input_digest
+        && sample_digest(channels, range.clone())? != expected
+    {
+        return Err(bad(EDIT, "Recording changed during processing"));
+    }
     let frames = job.audio[0].len();
     if job.audio.len() != channels.len() || channels[0].len() - range.len() + frames > super::MAX_SAMPLES / channels.len() {
         return Err(bad(EDIT, "Output exceeds waveform capacity"));
@@ -234,5 +259,33 @@ fn synchronous_deadline() -> impl Fn() -> bool {
         {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_render_checks_the_selected_frames_before_splicing() -> Result<()> {
+        let mut e = Engine::default();
+        let mut channels = vec![vec![0.1, 0.2, 0.3], vec![0.4, 0.5, 0.6]];
+        let expected = sample_digest(&[vec![0.2], vec![0.5]], 0..1)?;
+        assert_eq!(sample_digest(&channels, 1..2)?, expected);
+        e.wave_render = Some(Render {
+            input_digest: Some(expected),
+
+            stamps: Vec::new(),
+            serial: e.session_serial(),
+            source: e.session_arc(),
+            params: json!({}),
+            report: Value::Null,
+            audio: vec![vec![0.9], vec![0.8]],
+        });
+        channels[1][1] = 0.7;
+        let before = channels.clone();
+        assert!(replace(&mut e, &mut channels, 1..2).is_err());
+        assert_eq!(channels, before);
+        Ok(())
     }
 }

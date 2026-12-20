@@ -260,6 +260,7 @@ pub(super) fn poll_deliveries(app: &mut SoundApp, ctx: &egui::Context, before: u
             messages.insert(0, app.ui.status.clone());
         }
         app.ui.status = messages.join(" · ");
+        app.local_batch_status.clone_from(&app.ui.status);
         app.ui.announce_status();
     }
     if !app.batch_deliveries.is_empty() {
@@ -276,6 +277,7 @@ impl Batch {
         } else {
             row.clone()
         };
+        app.local_batch_status.clone_from(&msg);
         app.ui.status.clone_from(&msg);
         app.ui.announcement = msg;
         app.ui.announcements += 1;
@@ -328,8 +330,9 @@ impl Batch {
         if remaining > 0 {
             self.stopping = true;
             self.pending.clear();
-            self.job = None;
-            messages.push(crate::localized_format!("Clip {} cancelled. Check the export folder for temporary audio.", self.active));
+            if self.job.take().is_some() {
+                messages.push(crate::localized_format!("Clip {} cancelled. Check the export folder for temporary audio.", self.active));
+            }
             messages.push(format!(
                 "{} · {} {} · {} {} · {}",
                 text("Batch stopped"),
@@ -351,6 +354,7 @@ impl Batch {
         }
         if !messages.is_empty() {
             app.ui.status = messages.join(" · ");
+            app.local_batch_status.clone_from(&app.ui.status);
             app.ui.announce_status();
         }
     }
@@ -369,11 +373,14 @@ impl Batch {
         if self.dismissed {
             return self.job.is_some();
         }
-        if self.rows.is_empty() {
-            return false;
+        if self.rows.is_empty() && !self.stopping {
+            return self.job.is_some();
         }
         let mut open = true;
         egui::Window::new(text(if self.stopping { "Batch stopped" } else { "Batch complete" })).open(&mut open).show(ctx, |ui| {
+            if self.stopping && self.rows.is_empty() {
+                ui.label(text("Batch stopped"));
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for row in &self.rows {
                     ui.label(row);
@@ -396,6 +403,17 @@ fn announce_stop(app: &mut SoundApp) {
 mod tests {
     use super::*;
     #[test]
+    fn invalidated_batch_keeps_pending_work_without_counting_a_stop_as_a_result() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut batch = Batch { job: Some(rx), dismissed: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        assert!(batch.invalidated(&ctx, &mut app));
+        assert!(batch.rows.is_empty());
+        drop(tx);
+        assert!(!batch.invalidated(&ctx, &mut app));
+    }
+    #[test]
     fn closing_queue_keeps_an_admitted_result() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -403,6 +421,7 @@ mod tests {
         batch.close(&mut app);
         assert!(batch.pending.is_empty());
         assert_eq!(app.batch_deliveries.len(), 1);
+        assert!(!app.ui.status.contains("Clip 1 cancelled"));
         tx.send(Ok(json!({"name":"tone","path":"tone.wav","export_warning":"warning"}))).unwrap();
         let events = app.ui.announcements;
         poll_deliveries(&mut app, &egui::Context::default(), events);

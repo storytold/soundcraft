@@ -2346,6 +2346,65 @@ fn what_is_played_as_playback_runs_to_its_end_is_in_the_take_and_what_follows_is
 }
 
 #[test]
+fn a_busy_midi_writer_keeps_the_punch_in_and_the_next_notes_spacing() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    // The test clock advances 10 ms per callback of 480 stereo frames.
+    let mut out = vec![0.0f32; 960];
+    feed.set_clock(0);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(1_000);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.set_clock(2_000);
+    feed.receive(0, &[0x90, 60, 100]);
+
+    // A device owns the writer lock. Its second note is stamped
+    // now but reaches the queue only after the callback reads it.
+    feed.set_clock(10_000);
+    let guard = feed.hold_writers().unwrap();
+    st.fill(&mut out, 2);
+    drop(guard);
+    feed.receive(0, &[0x90, 62, 100]);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.len(), 1, "the first note is due in this callback");
+
+    feed.set_clock(20_000);
+    st.fill(&mut out, 2);
+    feed.take_recorded(&mut rec);
+    let notes: Vec<_> = rec.iter().map(|e| (e.data1, e.at)).collect();
+    assert_eq!(notes, [(60, 96), (62, 480)], "2 ms and 10 ms at 48 kHz");
+}
+#[test]
+fn pending_midi_stop_does_not_write_the_next_take_at_the_old_playhead() {
+    for busy in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        let mut out = vec![0.0f32; 2048];
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut out, 2);
+        st.shared.playing.store(false, Ordering::Relaxed);
+        tx.send(Cmd::Stop).unwrap();
+        feed.set_clock(2_000);
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(3_000);
+        feed.receive(0, &[0x90, 62, 100]);
+        let guard = busy.then(|| feed.hold_writers().unwrap());
+        st.fill(&mut out, 2);
+        drop(guard);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        assert!(rec.is_empty());
+        let start = 80_000;
+        st.shared.requested.store(1, Ordering::Release);
+        tx.send(Cmd::ProjectPlay(start, None, None, 1)).unwrap();
+        st.fill(&mut out, 2);
+        feed.take_recorded(&mut rec);
+        assert!(rec.iter().any(|e| e.status == 0x90 && e.data1 == 62 && e.at >= start));
+    }
+}
+#[test]
 fn queued_audition_does_not_consume_the_first_project_note() {
     for playing in [false, true] {
         let (mut st, tx, feed, ..) = keyboard_session();
