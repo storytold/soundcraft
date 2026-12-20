@@ -16,7 +16,7 @@ macro_rules! option {
 }
 
 /// Options › MIDI Thru: on unless the session holds [`soundcraft_mix::NO_MIDI_THRU`], so it is
-/// on by default (Pro Tools Reference Guide p.810–811).
+/// on by default.
 fn midi_thru(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let on = p.get("value").and_then(Value::as_bool).unwrap_or(!soundcraft_mix::midi_thru_enabled(s));

@@ -93,7 +93,7 @@ fn only_tracks_that_play_live_input_with_an_output_and_an_accepting_input_thru()
     let off = [ev(0, 0x80, 60, 0)];
     assert_eq!(play(&mut thru, &s, &names, &on), [w("A", &[0x90, 60, 100]), w("B", &[0x91, 60, 100])]);
     play(&mut thru, &s, &names, &off);
-    // Out of record but input-monitored: still thru (Pro Tools p.820).
+    // Out of record but input-monitored: still thru.
     s.track_mut(inst).unwrap().mixer.record_arm = false;
     s.track_mut(inst).unwrap().mixer.input_monitor = true;
     assert_eq!(play(&mut thru, &s, &names, &on).len(), 2);

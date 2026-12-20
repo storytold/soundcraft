@@ -120,7 +120,7 @@ impl MidiPorts {
 pub const NO_MIDI_THRU: &str = "options.no_midi_thru";
 
 /// Whether Options › MIDI Thru is on: live MIDI input plays through the tracks (their instrument
-/// and their MIDI output). Recording does not depend on it (Pro Tools Reference Guide p.810–811).
+/// and their MIDI output). Recording does not depend on it.
 pub fn midi_thru_enabled(s: &Session) -> bool {
     !s.edit.flag(NO_MIDI_THRU)
 }

@@ -1,5 +1,5 @@
 //! Options › MIDI Thru is on by default and the Options menu shows its check mark, which follows
-//! the option (Pro Tools Reference Guide p.811).
+//! the option.
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
