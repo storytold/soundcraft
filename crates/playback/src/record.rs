@@ -541,6 +541,25 @@ mod tests {
     }
 
     #[test]
+    fn take_files_keep_float_headroom_signed_zero_subnormals_and_silence() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-float-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Headroom.wav");
+        // Inputs 2 and 0 of a three-channel device, so the take reorders what it keeps.
+        let mut take = TakeWriter::create(TrackId(1), vec![2, 0], path.clone(), 48_000, ONE_FILE).unwrap();
+        take.write(&[1.25, -2.5, -0.0, f32::from_bits(1), -0.25, 4.0, 0.0, 9.0, 0.0], 3);
+        take.write_header();
+        assert!(take.error.is_none());
+        let expected = [vec![-0.0, 4.0, 0.0], vec![1.25, f32::from_bits(1), 0.0]];
+        let payload: Vec<u8> = (0..3).flat_map(|frame| expected.iter().flat_map(move |channel| channel[frame].to_le_bytes())).collect();
+        assert!(std::fs::read(&path).unwrap().ends_with(&payload), "the stored samples changed");
+        let bits = |channels: &[Vec<f32>]| channels.iter().map(|c| c.iter().map(|s| s.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(bits(&decode(&path)), bits(&expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn nan_and_infinite_input_records_as_silence() {
         let shared = Shared::new(CaptureRing::new(8));
         let (mut owed, mut out) = (0, Vec::new());
@@ -767,6 +786,9 @@ pub struct InputRing {
     rate: u32,
     /// Most samples kept: half a second of input, or 24 000 frames when the rate is unknown.
     cap: usize,
+    /// Tests: `keep_latest` acts as if the input callback held the lock.
+    #[cfg(test)]
+    pub(crate) busy: std::sync::atomic::AtomicBool,
 }
 
 impl InputRing {
@@ -778,6 +800,8 @@ impl InputRing {
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
             cap: frames * ch,
+            #[cfg(test)]
+            busy: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -788,6 +812,34 @@ impl InputRing {
                 s.data.pop_front();
             }
         }
+    }
+
+    /// Drop everything buffered, so monitoring that starts later begins with fresh input instead
+    /// of up to half a second of stale frames. Skipped if the input callback holds the lock.
+    pub fn clear(&self) {
+        if let Ok(mut s) = self.state.try_lock() {
+            s.data.clear();
+            s.phase = 0.0;
+        }
+    }
+
+    /// Drop all but the newest input for `frames` session frames at `session_rate` (rounded up to
+    /// whole input frames), so monitoring that starts again begins with fresh input. Works in place, no
+    /// allocation. False, changing nothing, if the input callback holds the lock.
+    pub fn keep_latest(&self, frames: usize, session_rate: u32) -> bool {
+        #[cfg(test)]
+        if self.busy.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut s) = self.state.try_lock() else { return false };
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
+        let keep = ((frames as f64 * step).ceil() as usize).saturating_mul(ch);
+        let excess = s.data.len().saturating_sub(keep);
+        // Whole frames only, so the channels stay in step.
+        s.data.drain(..excess - excess % ch);
+        s.phase = 0.0;
+        true
     }
 
     /// Fill `out` (planar, at `session_rate`) with up to `frames` frames, converting from the
