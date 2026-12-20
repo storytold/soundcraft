@@ -107,7 +107,19 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Move the transport here (a ruler click, `transport.locate`, Go to End). During the
+    /// count-off of a record pass it cancels the pass (nothing is recorded) and the transport
+    /// plays on from here at once, out of record.
     Locate(Samples),
+    /// Rewind or Fast Forward: a step of the transport to here. During the count-off of a record
+    /// pass it cancels the pass and the transport stops here; otherwise it is a locate.
+    Step(Samples),
+    /// Return to Zero: as [`TransportRequest::Step`] to the session start.
+    ReturnToZero,
+    /// A move of the edit selection (a memory location recall, Next/Previous Marker, Tab): during
+    /// the count-off of a record pass the transport is left alone and the pass goes on from its
+    /// start; otherwise it is a locate.
+    Cue(Samples),
     PlaySelection,
     Pause,
     HalfSpeed,

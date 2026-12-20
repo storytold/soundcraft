@@ -13,6 +13,12 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// The status line after a locate during the count-off of a record pass.
+const LOCATED: &str = "Located during the count-off: nothing was recorded.";
+
+/// The status line after Play Edit or Half-Speed Playback during the count-off of a record pass.
+const RESTARTED: &str = "Restarted during the count-off: nothing was recorded.";
+
 /// The status line in Record Ready.
 const RECORD_READY: &str = "Record Ready: press Play or Space to record. Record again or Stop cancels.";
 
@@ -718,24 +724,81 @@ impl SoundApp {
         if self.record_ready() {
             self.start_recording(Some(at));
         } else if self.is_playing() {
-            // Playing on from `at` drops the end and loop of the earlier selection.
-            if let Some(p) = &self.player {
-                soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                p.play(at, None, None);
-            }
-            if let Some(sim) = &mut self.sim {
-                *sim = (at, None, None);
-            }
-            // Playing on from elsewhere starts the transport there at once.
-            self.sim_countoff = 0;
-            self.end_countoff();
-            self.play_loop = None;
-            self.last_write_at = i64::MIN;
-            self.engine.transport.position = at;
+            // During the count-off of a record pass this is a locate: the pass goes.
+            self.cancel_counted_pass(LOCATED);
+            self.play_on_from(at);
         } else {
             let countoff = self.countoff_for(at, false);
             self.start_play_counted(at, None, None, countoff);
         }
+    }
+
+    /// Play on from `at` at once, while the transport runs: a count-off ends there.
+    fn play_on_from(&mut self, at: Samples) {
+        // Drops the end and loop of the earlier selection.
+        if let Some(p) = &self.player {
+            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+            p.play(at, None, None);
+        }
+        if let Some(sim) = &mut self.sim {
+            *sim = (at, None, None);
+        }
+        // Playing on from elsewhere starts the transport there at once.
+        self.sim_countoff = 0;
+        self.end_countoff();
+        self.play_loop = None;
+        self.last_write_at = i64::MIN;
+        self.engine.transport.position = at;
+    }
+
+    /// Whether a record pass is counting off: the transport has not rolled, so nothing of the
+    /// pass has been recorded yet.
+    fn counting_off_a_pass(&self) -> bool {
+        self.engine.transport.recording && self.is_playing() && self.countoff_left() > 0
+    }
+
+    /// A locate or a restart during the count-off of a record pass cancels the pass, as Stop
+    /// does then: no clip, no undo step, no take file, no MIDI; `why` is the status line. The
+    /// transport is then out of record. Returns whether a pass was cancelled.
+    fn cancel_counted_pass(&mut self, why: &'static str) -> bool {
+        if !self.counting_off_a_pass() {
+            return false;
+        }
+        self.finish_pass(Some(crate::localization::text(why)));
+        true
+    }
+
+    /// Move the transport to `at`: while it runs, it plays on from there (a count-off goes on and
+    /// rolls from there).
+    fn locate(&mut self, at: Samples) {
+        if self.is_playing() {
+            if let Some(p) = &self.player {
+                // One round for both places, so the loop start keeps the destination's cue.
+                match self.play_loop.filter(|looped| looped.start != at) {
+                    Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                    None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                }
+                p.locate(at);
+            }
+            if let Some(sim) = &mut self.sim {
+                sim.0 = at;
+            }
+            self.last_write_at = i64::MIN;
+        }
+        self.engine.transport.position = at;
+    }
+
+    /// Rewind, Fast Forward or Return to Zero to `at`. During the count-off of a record pass they
+    /// stop the transport there and the pass goes, as Stop does then; otherwise a locate.
+    fn step(&mut self, at: Samples) {
+        if !self.counting_off_a_pass() {
+            self.locate(at);
+            return;
+        }
+        // Stopped at `at`: the stop puts the insertion there when it follows playback.
+        self.engine.transport.position = at;
+        self.stop_play();
+        self.engine.transport.position = at;
     }
 
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -785,23 +848,25 @@ impl SoundApp {
                 TransportRequest::Record => self.record(false),
                 TransportRequest::RecordReady => self.record(true),
                 TransportRequest::Locate(at) => {
-                    if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            // One round for both places, so the loop start keeps the destination's cue.
-                            match self.play_loop.filter(|looped| looped.start != at) {
-                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
-                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
-                            }
-                            p.locate(at);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            sim.0 = at;
-                        }
-                        self.last_write_at = i64::MIN;
+                    // During the count-off of a record pass: the pass goes and the transport
+                    // plays on from `at` at once, out of record.
+                    if self.cancel_counted_pass(LOCATED) {
+                        self.play_on_from(at);
+                    } else {
+                        self.locate(at);
                     }
-                    self.engine.transport.position = at;
+                }
+                TransportRequest::Step(at) => self.step(at),
+                TransportRequest::ReturnToZero => self.step(0),
+                // During the count-off of a record pass a cue only moves the selection (done
+                // already): the pass goes on from its own start.
+                TransportRequest::Cue(at) => {
+                    if !self.counting_off_a_pass() {
+                        self.locate(at);
+                    }
                 }
                 TransportRequest::PlaySelection => {
+                    self.cancel_counted_pass(RESTARTED);
                     // A range plays once and stops at its end; an insertion point plays on from
                     // there, as Play does.
                     let sel = self.engine.session().edit.selection;
@@ -809,6 +874,7 @@ impl SoundApp {
                     self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
+                    self.cancel_counted_pass(RESTARTED);
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
                     }
@@ -1456,5 +1522,171 @@ mod tests {
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
         assert!(!exists, "the unused take file is removed");
         assert!(app.ui.status.contains("punch-in"), "the status names the punch-in: {}", app.ui.status);
+    }
+
+    /// A MIDI record pass counting off from 2 s (2 bars at 120 bpm: 4 s), a key held through the
+    /// count-off, a memory location at 10 s, and the undo step before the pass. With `loop_record`
+    /// it is a Loop Record pass round 2–6 s.
+    fn counting_midi_pass(loop_record: bool) -> (SoundApp, Option<String>) {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = armed("instrument");
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("options.countoff", json!({"value": true})).unwrap();
+        app.run("markers.add", json!({"at": 480_000, "number": 1})).unwrap();
+        if loop_record {
+            app.run("edit.select", json!({"start": 96_000, "end": 288_000})).unwrap();
+            app.run("options.loop_record", json!({"value": true})).unwrap();
+        } else {
+            app.run("transport.locate", json!({"at": 96_000})).unwrap();
+        }
+        app.handle_transport(1.0 / 60.0);
+        let undo = app.engine.undo_label().map(str::to_owned);
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording && app.countoff_left() > 0, "counting off");
+        assert_eq!(app.record_start, 96_000);
+        app.midi_take.push(RecordedMidi { at: 95_999, port: 0, status: 0x90, data1: 60, data2: 100 });
+        (app, undo)
+    }
+
+    /// Nothing of a pass cancelled during its count-off is kept: no clip, no undo step, no MIDI,
+    /// and the transport is out of record.
+    fn assert_nothing_recorded(app: &SoundApp, undo: &Option<String>, case: &str) {
+        assert_eq!(app.engine.session().tracks[0].clips().len(), 0, "{case}: {}", app.ui.status);
+        assert_eq!(&app.engine.undo_label().map(str::to_owned), undo, "{case}");
+        assert!(app.midi_take.is_empty() && app.midi_take_inputs.is_empty(), "{case}");
+        assert!(!app.engine.transport.recording && !app.record_ready() && app.take_plan.is_none(), "{case}");
+    }
+
+    /// A ruler click or `transport.locate` during the count-off of a record pass, after its start
+    /// or before it, and during a Loop Record count-off: the pass is cancelled (nothing is kept)
+    /// and the transport plays on from there at once, out of record and in a line. Before, the
+    /// count-off went on from there while the take kept the old start.
+    #[test]
+    fn a_locate_during_a_record_count_off_cancels_the_pass_and_plays_on_from_there() {
+        for (loop_record, at) in [(false, 432_000), (false, 48_000), (true, 432_000)] {
+            let (mut app, undo) = counting_midi_pass(loop_record);
+            let case = format!("loop {loop_record}, at {at}");
+            app.run("transport.locate", json!({"at": at})).unwrap();
+            app.handle_transport(0.0);
+            assert_nothing_recorded(&app, &undo, &case);
+            assert_eq!(app.ui.status, "Located during the count-off: nothing was recorded.", "{case}");
+            assert!(app.is_playing() && app.countoff_left() == 0, "{case}: plays at once");
+            app.handle_transport(1.0);
+            assert_eq!(app.engine.transport.position, at + 48_000, "{case}: plays on from there in a line");
+            assert!(!app.engine.transport.recording, "{case}");
+            assert_nothing_recorded(&app, &undo, &case);
+        }
+    }
+
+    /// The same for an audio pass: its take makes no clip and its file goes.
+    #[test]
+    fn a_locate_during_an_audio_count_off_places_no_take_and_removes_its_file() {
+        let mut app = armed("audio");
+        let undo = app.engine.undo_label().map(str::to_owned);
+        let (track, take) = audio_count_off_pass(&mut app, "countoff-locate-take");
+        assert!(app.countoff_left() > 0, "counting off");
+        app.run("transport.locate", json!({"at": 432_000})).unwrap();
+        app.handle_transport(0.0);
+        let placed = app.engine.session().track(track).unwrap().clips().len();
+        let left = take.exists();
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(placed, 0, "{}", app.ui.status);
+        assert_eq!(app.engine.undo_label().map(str::to_owned), undo);
+        assert!(!left, "the take file is removed");
+        assert!(app.is_playing() && app.countoff_left() == 0 && !app.engine.transport.recording);
+        assert_eq!(app.engine.transport.position, 432_000);
+    }
+
+    /// `transport.play {from}` during the count-off of a record pass: as a locate, the pass is
+    /// cancelled and the transport plays on from there, out of record.
+    #[test]
+    fn play_from_during_a_record_count_off_cancels_the_pass_and_plays_on_from_there() {
+        let (mut app, undo) = counting_midi_pass(false);
+        app.run("transport.play", json!({"from": 432_000})).unwrap();
+        app.handle_transport(0.0);
+        assert_nothing_recorded(&app, &undo, "play from");
+        assert_eq!(app.ui.status, "Located during the count-off: nothing was recorded.");
+        assert!(app.is_playing() && app.countoff_left() == 0);
+        app.handle_transport(1.0);
+        assert_eq!(app.engine.transport.position, 480_000, "plays on from there");
+        assert_nothing_recorded(&app, &undo, "play from");
+    }
+
+    /// Play Edit (and Half-Speed Playback) during the count-off of a record pass: the pass is
+    /// cancelled and the selection plays at once, without a count-off, out of record, and stops
+    /// at its end.
+    #[test]
+    fn play_edit_or_half_speed_during_a_record_count_off_cancels_the_pass_and_plays_the_selection() {
+        for cmd in ["transport.play_selection", "transport.half_speed"] {
+            let (mut app, undo) = counting_midi_pass(false);
+            app.run("edit.select", json!({"start": 288_000, "end": 384_000})).unwrap();
+            app.run(cmd, json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert_nothing_recorded(&app, &undo, cmd);
+            assert_eq!(app.ui.status, "Restarted during the count-off: nothing was recorded.", "{cmd}");
+            assert!(app.is_playing() && app.countoff_left() == 0, "{cmd}: plays at once");
+            assert_eq!(app.engine.transport.position, 288_000, "{cmd}: from the selection");
+            app.handle_transport(1.0);
+            assert!(app.is_playing() && !app.engine.transport.recording, "{cmd}");
+            app.handle_transport(1.5);
+            assert!(!app.is_playing(), "{cmd}: stops at the end of the selection");
+            assert_nothing_recorded(&app, &undo, cmd);
+        }
+    }
+
+    /// Rewind, Fast Forward and Return to Zero during the count-off of a record pass: the pass is
+    /// cancelled and the transport stops where they go.
+    #[test]
+    fn rewind_fast_forward_and_return_to_zero_during_a_record_count_off_cancel_the_pass_and_stop() {
+        for (cmd, to) in [("transport.rewind", 48_000), ("transport.fast_forward", 144_000), ("transport.rtz", 0)] {
+            let (mut app, undo) = counting_midi_pass(false);
+            app.run(cmd, json!({"seconds": 1.0})).unwrap();
+            app.handle_transport(0.0);
+            assert_nothing_recorded(&app, &undo, cmd);
+            assert_eq!(app.ui.status, "Stopped during the count-off: nothing was recorded.", "{cmd}");
+            assert!(!app.is_playing() && app.countoff_left() == 0, "{cmd}: stops");
+            assert_eq!(app.position(), to, "{cmd}");
+            assert_eq!(app.engine.transport.position, to, "{cmd}");
+        }
+    }
+
+    /// A memory location recalled during the count-off of a record pass only moves the selection:
+    /// the count-off goes on and the pass records from its own start.
+    #[test]
+    fn a_marker_recall_during_a_record_count_off_only_moves_the_selection() {
+        let (mut app, _) = counting_midi_pass(false);
+        app.midi_take.clear();
+        app.run("markers.recall", json!({"number": 1})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording && app.is_playing() && app.countoff_left() > 0, "the count-off goes on");
+        assert_eq!(app.engine.session().edit.selection, Range::point(480_000), "the selection moves");
+        assert_eq!(app.engine.transport.position, 96_000, "the transport stays at the start");
+        app.handle_transport(5.0);
+        assert_eq!(app.countoff_left(), 0);
+        assert!(app.engine.transport.recording, "records");
+        assert_eq!(app.record_start, 96_000, "from its own start");
+        let at = app.engine.transport.position;
+        assert!((144_000..146_000).contains(&at), "rolled from its own start: {at}");
+    }
+
+    /// A count-off before playback alone is not a pass: a locate during it moves where the
+    /// transport starts and the count-off goes on, as before.
+    #[test]
+    fn a_locate_during_a_play_count_off_moves_its_start_and_the_count_off_goes_on() {
+        let mut app = armed("instrument");
+        app.run("mix.record_arm", json!({"value": false})).unwrap();
+        app.run("options.countoff", json!({"value": true})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.countoff_left() > 0 && !app.engine.transport.recording);
+        app.run("transport.locate", json!({"at": 432_000})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.is_playing() && app.countoff_left() > 0, "the count-off goes on");
+        assert_eq!(app.engine.transport.position, 432_000);
+        assert!(!app.ui.status.contains("nothing was recorded"), "{}", app.ui.status);
+        app.handle_transport(5.0);
+        let at = app.engine.transport.position;
+        assert!((480_000..482_000).contains(&at), "rolls from there: {at}");
     }
 }

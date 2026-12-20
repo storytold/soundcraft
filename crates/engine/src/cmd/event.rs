@@ -509,7 +509,7 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         MarkerKind::None => {}
     }
     s.edit.playhead = m.start;
-    e.transport_requests.push(crate::TransportRequest::Locate(m.start));
+    e.transport_requests.push(crate::TransportRequest::Cue(m.start));
     Ok(json!({"at": m.start}))
 }
 
@@ -525,7 +525,7 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session_mut();
     s.edit.selection = soundcraft_time::Range::point(t);
     s.edit.playhead = t;
-    e.transport_requests.push(crate::TransportRequest::Locate(t));
+    e.transport_requests.push(crate::TransportRequest::Cue(t));
     Ok(json!({"at": t}))
 }
 

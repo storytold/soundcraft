@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{} — from stop, arms or disarms the transport (Play starts the pass); while playing or recording, as transport.record", always, |e, _| { e.transport_requests.push(TransportRequest::RecordReady); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
-        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| locate(e, 0)),
+        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| move_to(e, 0, TransportRequest::ReturnToZero)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
         cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, false)),
         cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, true)),
@@ -46,7 +46,7 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
         let distance = session.sample_rate.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
         if forward { position + distance } else { (position - distance).max(0) }
     };
-    let result = locate(e, at)?;
+    let result = move_to(e, at, TransportRequest::Step(at))?;
     // A stopped locate can move the playhead while retaining a containing selection.
     // Only continue that step until a new edit or transport action chooses an origin.
     e.stopped_bar_step_revision = (bars && !e.transport.playing && !e.session().edit.selection.is_empty()).then_some(e.revision);
@@ -92,12 +92,17 @@ fn cur(e: &Engine) -> i64 {
 }
 
 fn locate(e: &mut Engine, at: i64) -> Result<Value> {
+    move_to(e, at, TransportRequest::Locate(at))
+}
+
+/// Move the stopped playhead (and an insertion point) to `at` and queue `request` for the host.
+fn move_to(e: &mut Engine, at: i64, request: TransportRequest) -> Result<Value> {
     let s = e.session_mut();
     s.edit.playhead = at;
     if s.edit.selection.is_empty() || !s.edit.selection.contains(at) {
         s.edit.selection = soundcraft_time::Range::point(at);
     }
-    e.transport_requests.push(TransportRequest::Locate(at));
+    e.transport_requests.push(request);
     Ok(json!({"at": at}))
 }
 
@@ -116,7 +121,7 @@ mod tests {
         assert_eq!(e.execute(command, &params).unwrap()["at"], to, "{command}");
         assert_eq!(e.session().edit.playhead, to);
         assert_eq!(e.session().edit.selection, selection);
-        assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Locate(at)] if *at == to));
+        assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Step(at)] if *at == to));
     }
 
     fn quarter_bar_selection() -> Engine {
