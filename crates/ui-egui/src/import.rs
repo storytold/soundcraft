@@ -386,7 +386,7 @@ pub fn cancel_imports(app: &mut SoundApp) {
         let queued = app.imports.queue.iter();
         #[cfg(not(target_arch = "wasm32"))]
         let queued = queued.chain(app.imports.running.iter().map(|r| &r.job));
-        let owner = queued.filter_map(|job| job.params["wave_generation"].as_u64()).find(|n| *n == app.wave_generation);
+        let owner = queued.filter_map(|job| job.params["wave_generation"].as_u64()).max_by_key(|n| *n == app.wave_generation);
         app.imports.cancel();
         app.ui.status = crate::localization::text("Import cancelled").into();
         if owner.is_some() {

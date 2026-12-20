@@ -3,6 +3,8 @@ pub struct Grid {
     pub bpm: f64,
     pub confidence: f32,
     pub beats: Vec<usize>,
+    /// An extra closing boundary after the last supported beat.
+    pub inferred_end: bool,
     /// Index of the first accented beat and number of beats per bar, if clear.
     pub meter: Option<(usize, usize)>,
 }
@@ -108,49 +110,55 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     // Follow nearby attacks and regress their positions to avoid accumulating hop rounding.
     // A peak a few bins before the phase wraps can represent an attack
     // at sample zero when the period is a fractional number of hops.
-    let mut pos = if lag - start <= lag / 8 && x.iter().take(lag / 8 + 1).any(|v| *v > 0.) { 0 } else { start };
+    let phase_start = if lag - start <= lag / 8 && x.iter().take(lag / 8 + 1).any(|v| *v > 0.) { 0 } else { start };
     let first = x.iter().position(|v| *v > 0.)?;
-    // Use the opening attacks to seed a long grid when hop rounding
-    // puts the global phase outside the tracking radius.
-    if (0..5)
-        .filter(|n| {
-            let at = first + n * lag;
-            x.get(at.saturating_sub(lag / 8)..(at + lag / 8 + 1).min(x.len())).is_some_and(|v| v.iter().any(|a| *a > 0.))
-        })
-        .count()
-        >= 4
-    {
-        pos = first;
-    }
-    while pos + lag / 8 < first {
-        pos += lag;
-    }
-    let mut hits = Vec::new();
-    let mut strength = Vec::new();
-    let radius = lag / 8;
-    while pos.saturating_sub(radius) < x.len() {
-        let a = pos.saturating_sub(radius);
-        let b = (pos + radius + 1).min(x.len());
-        let i = (a..b).max_by(|&i, &j| x[i].total_cmp(&x[j]))?;
-        if x[i] > 0. {
-            hits.push((strength.len() as f64, i as f64));
-            pos = i;
+    // Hop rounding can shift the folded pulse away from the opening
+    // downbeat. Compare complete tracks so a weak pickup cannot hide a
+    // sustained pulse with a different phase.
+    let track = |mut pos: usize| {
+        let radius = lag / 8;
+        while pos + radius < first {
+            pos += lag;
         }
-        if !hits.is_empty() {
-            strength.push(x[i]);
+        let mut hits = Vec::new();
+        let mut strength = Vec::new();
+        while pos.saturating_sub(radius) < x.len() {
+            let a = pos.saturating_sub(radius);
+            let b = (pos + radius + 1).min(x.len());
+            let i = (a..b).max_by(|&i, &j| x[i].total_cmp(&x[j]))?;
+            if x[i] > 0. {
+                hits.push((strength.len() as f64, i as f64));
+                pos = i;
+            }
+            if !hits.is_empty() {
+                strength.push(x[i]);
+            }
+            pos += lag;
         }
-        pos += lag;
-    }
-    let supported = hits.last()?.0 as usize + 1;
-    strength.truncate(supported);
-    if hits.len() < 5 || hits.len() * 2 < strength.len() {
-        return None;
-    }
+        strength.truncate(hits.last()?.0 as usize + 1);
+        if hits.len() < 5 || hits.len() * 2 < strength.len() {
+            return None;
+        }
+        Some((strength.iter().sum::<f32>(), hits, strength))
+    };
+    let (_, hits, strength) = [first, phase_start].into_iter().filter_map(track).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let supported = strength.len();
     let count = hits.len() as f64;
     let mean = hits.iter().map(|p| p.0).sum::<f64>() / count;
     let step = hits.iter().map(|(i, t)| (i - mean) * t).sum::<f64>() / hits.iter().map(|(i, _)| (i - mean).powi(2)).sum::<f64>();
     let offset = hits.iter().map(|(i, t)| t - step * i).sum::<f64>() / count;
     let mut beats: Vec<_> = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
+    // A fitted final point can overshoot even when the last measured
+    // onset is inside the clip. Snap only the missing point, never
+    // replace an in-range beat or count this one as synthetic.
+    if beats.len() + 1 == supported {
+        let fit = ((offset + (supported - 1) as f64 * step) * hop as f64).round() as usize;
+        let observed = hits.last()?.1 as usize * hop;
+        let last = if fit.abs_diff(n) <= hop { n } else { observed };
+        if last <= n && beats.last().is_some_and(|b| *b < last) {
+            beats.push(last);
+        }
+    }
     if beats.windows(2).any(|v| v[0] >= v[1]) {
         return None;
     }
@@ -159,11 +167,25 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     if nearest == supported as f64 && boundary.abs_diff(n) <= hop && beats.len() == supported {
         beats.push(boundary.min(n));
     }
-    Some(Grid { bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
+    Some(Grid { inferred_end: beats.len() > supported, bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_pickup_does_not_hide_the_main_pulse() {
+        let mut x = vec![0.; 1650 * 240 + 1];
+        for i in 0..16 {
+            x[(50 + 100 * i) * 240] = 1.;
+        }
+        for i in 0..4 {
+            x[100 * i * 240] = 0.25;
+        }
+        let grid = detect(&[&x], 48000).unwrap();
+        assert!(grid.beats[0].abs_diff(50 * 240) <= 240);
+        assert!(grid.inferred_end);
+        assert_eq!(grid.beats.len() - 1, 16);
+    }
     #[test]
     fn waveform_leading_silence_and_exclusive_bar_end() {
         let mut x = vec![0.; 480000 + 192000];
