@@ -937,6 +937,7 @@ mod tests {
     /// menu asks every frame) don't wait for a slow folder, while another scan does.
     #[test]
     fn a_scan_walks_the_folders_with_the_registry_unlocked() {
+        let _guard = crate::registry_test_guard();
         let (r, _, _) = plan_walked(lock(), false, false, |_, _| {
             let during = registry().try_lock().map(|r| r.scanning);
             assert!(matches!(during, Ok(true)), "the registry is free during the walk, marked as scanning");
@@ -1062,6 +1063,7 @@ mod tests {
     /// A scan for new plugins that finds every file unchanged reports nothing read, however many plugins are listed.
     #[test]
     fn a_scan_that_reads_nothing_says_so() {
+        let _guard = crate::registry_test_guard();
         let dir = std::env::temp_dir().join(format!("sc-clap-read-nothing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Kept.clap");
@@ -1096,6 +1098,7 @@ mod tests {
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.
     #[test]
     fn a_scan_counts_the_files_it_took_in() {
+        let _guard = crate::registry_test_guard();
         let dir = std::env::temp_dir().join(format!("sc-clap-took-in-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("New.clap");
