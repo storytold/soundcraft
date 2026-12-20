@@ -179,7 +179,7 @@ pub struct ClipboardAudio(
 #[derive(Clone, Debug)]
 pub(crate) struct VerifiedStream {
     pub(crate) audio: std::sync::Weak<soundcraft_model::SourceAudio>,
-    pub(crate) stamp: (u64, std::time::SystemTime),
+    pub(crate) digest: blake3::Hash,
 }
 impl ClipboardAudio {
     pub(crate) fn knows(&self, a: &Arc<soundcraft_model::SourceAudio>) -> bool {
