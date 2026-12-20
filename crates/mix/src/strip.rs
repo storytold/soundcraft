@@ -28,9 +28,11 @@ pub(crate) struct PluginSlot {
     pub(crate) plugin: Box<dyn Plugin>,
     /// Last values pushed to the plugin, in the insert's parameter-map order.
     applied: Vec<f32>,
-    /// The plugin's own value of a key before the document first overrode it. Sent back when
-    /// that key leaves the map, so undoing the override does not leave the live plugin there.
-    prior: HashMap<String, f32>,
+    /// The plugin's own value of a key before the host first wrote it, by a stored override or by a
+    /// lane for a key the insert does not store; `None` when it could not be read then. Sent back
+    /// once neither drives the key any more, so undoing the override or clearing the lane does not
+    /// leave the live plugin there, and a value the host wrote is never taken for the plugin's own.
+    prior: HashMap<String, Option<f32>>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -742,7 +744,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     // Automation lanes address insert slots; the instrument (`INSTRUMENT_SLOT`) has none, so it
     // must not pick up slot A's lanes.
     let Ok(slot_u8) = u8::try_from(i) else {
-        return apply_values(slot, ins, |_, v| v);
+        return apply_values(slot, ins, |_| false, |_, v| v);
     };
     let lanes = &t.automation;
     let name = |j: usize| match lanes.get(j).map(|l| &l.param) {
@@ -776,7 +778,9 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         _ => false,
     });
     let mut next = order.iter().copied().peekable();
-    apply_values(slot, ins, |k, val| {
+    // Only keys the host wrote are in `prior`, so this stays a short scan.
+    let driven = |k: &str| unlisted.iter().any(|&j| name(j) == k);
+    apply_values(slot, ins, driven, |k, val| {
         while next.next_if(|&j| name(j) < k).is_some() {}
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| lanes.get(j))
             && !l.points.is_empty()
@@ -800,6 +804,9 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         }
         let val = l.value_at(pos, 0.0);
         if val.to_bits() != last.to_bits() {
+            if !slot.prior.contains_key(param) {
+                slot.prior.insert(param.clone(), slot.plugin.param(param));
+            }
             slot.plugin.set_param(param, val);
             slot.auto_sent[n].1 = val;
         }
@@ -809,17 +816,18 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 }
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
-/// A key that leaves the map is put back to the value the plugin had before the document first
-/// overrode it.
-fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
+/// A key that neither the map nor a lane (`driven`) drives any more is put back to the value the
+/// plugin had before the host first wrote it, when that value could be read.
+fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, driven: impl Fn(&str) -> bool, mut value: impl FnMut(&str, f32) -> f32) {
     let mut prior = std::mem::take(&mut slot.prior);
     prior.retain(|k, v| {
-        if ins.params.contains_key(k) {
-            true
-        } else {
-            slot.plugin.set_param(k, *v);
-            false
+        if ins.params.contains_key(k) || driven(k) {
+            return true;
         }
+        if let Some(v) = v {
+            slot.plugin.set_param(k, *v);
+        }
+        false
     });
     slot.prior = prior;
     if slot.applied.len() != ins.params.len() {
@@ -828,10 +836,9 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
     for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
         let val = value(k, *v);
         if val.to_bits() != last.to_bits() {
-            if !slot.prior.contains_key(k)
-                && let Some(cur) = slot.plugin.param(k)
-            {
-                slot.prior.insert(k.clone(), cur);
+            // The first attempt counts, unreadable included: a later read would see a value the host wrote.
+            if !slot.prior.contains_key(k) {
+                slot.prior.insert(k.clone(), slot.plugin.param(k));
             }
             slot.plugin.set_param(k, val);
             *last = val;
@@ -1035,7 +1042,95 @@ mod apply_params_tests {
         assert!(sent > 0);
         ins.params.clear();
         apply_params(&mut slot, &ins, tr, 0, 0);
-        assert_eq!(sets.lock().unwrap().len(), sent, "no made-up restore: {:?}", sets.lock().unwrap());
+        let log = sets.lock().unwrap().clone();
+        assert_eq!(log.len(), sent, "no made-up restore: {log:?}");
+    }
+
+    /// Like a hosted adapter: a value is unknown until the host writes it, then reads back as written.
+    struct KnownOnceWritten {
+        value: Option<f32>,
+        sets: Arc<Mutex<Vec<f32>>>,
+    }
+
+    impl Plugin for KnownOnceWritten {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _sr: f32, _mb: usize, _ch: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, _id: &str, v: f32) -> bool {
+            self.sets.lock().unwrap().push(v);
+            self.value = Some(v);
+            true
+        }
+        fn param(&self, _id: &str) -> Option<f32> {
+            self.value
+        }
+        fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+    }
+
+    /// Unreadable at the first edit, readable after it: the second edit must not take the first one for the plugin's
+    /// own value, so dropping the override sends nothing back.
+    #[test]
+    fn an_unread_first_value_is_not_replaced_by_a_value_the_host_wrote() {
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let mut slot = PluginSlot::test_instance("gain".into(), 2, Box::new(KnownOnceWritten { value: None, sets: Arc::clone(&sets) }));
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        for edit in [0.3, 0.6] {
+            ins.params.insert("gain".into(), edit);
+            apply_params(&mut slot, &ins, tr, 0, 0);
+        }
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let log = sets.lock().unwrap().clone();
+        assert_eq!(log, [0.3, 0.6], "no restore to a value the host wrote: {log:?}");
+    }
+
+    /// A lane drives a key the insert does not store, an override takes it over, then both go: the plugin is back at its
+    /// own value from before the lane, never at a value the lane or the override wrote.
+    #[test]
+    fn a_key_no_lane_or_override_drives_any_more_goes_back_to_the_plugins_own_value() {
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let own = 0.8f32;
+        let mut slot = PluginSlot::test_instance("gain".into(), 2, Box::new(OwnValue { value: own, sets: Arc::clone(&sets) }));
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        tr.automation = vec![lane(0, "gain", Some(0.3))];
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!((slot.plugin.param("gain").unwrap() - 0.3).abs() < 1e-5, "the lane drives the unstored key");
+        ins.params.insert("gain".into(), 0.5);
+        tr.automation.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!((slot.plugin.param("gain").unwrap() - 0.5).abs() < 1e-5, "the override takes over");
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let now = slot.plugin.param("gain").unwrap();
+        assert!((now - own).abs() < 1e-5, "back at {now}, own {own}");
+    }
+
+    /// Clearing the last lane of an unstored key gives the plugin its own value back.
+    #[test]
+    fn clearing_the_lane_of_an_unstored_key_restores_the_plugins_own_value() {
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let own = 0.8f32;
+        let mut slot = PluginSlot::test_instance("gain".into(), 2, Box::new(OwnValue { value: own, sets: Arc::clone(&sets) }));
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let ins = Insert::new("gain");
+        tr.automation = vec![lane(0, "gain", Some(0.3))];
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().len(), 1, "a steady lane is sent once");
+        tr.automation[0].points.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let now = slot.plugin.param("gain").unwrap();
+        assert!((now - own).abs() < 1e-5, "back at {now}, own {own}");
     }
 
     #[test]
