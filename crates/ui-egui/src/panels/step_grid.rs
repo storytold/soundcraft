@@ -92,14 +92,9 @@ fn playing_step(app: &SoundApp, clip: soundcraft_model::ClipId, steps: i64) -> O
     (0..steps).contains(&step).then_some(step)
 }
 
-/// The MIDI Editor's Step Sequencer view, in `ui`. When the Event menu asked for it
-/// (`window.step_grid`), the first frame puts the keyboard focus on the grid.
-pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let first = std::mem::take(&mut app.ui.focus_step_grid);
-    body(app, ui, first);
-}
-
-fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
+/// The MIDI Editor's Step Sequencer view, in `ui`. `first` (the Event menu's `window.step_grid`) puts the keyboard
+/// focus on the grid.
+pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let t = Tokens::current();
     let Some(clip) = crate::midi_editor::target_clip(app) else { return };
     let ctx = ui.ctx().clone();

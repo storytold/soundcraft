@@ -338,6 +338,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         t.header_text,
     );
     let palette_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    // Taken before the empty state too, so a request made without a clip cannot grab the focus later.
+    let focus_grid = std::mem::take(&mut app.ui.focus_step_grid);
     if MidiEditorView::current(app.engine.session()) == MidiEditorView::StepGrid {
         // The Step Sequencer edits steps, not notes: the note tools and toolbar don't apply to it.
         live_region(app, ui, header);
@@ -346,7 +348,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             return;
         }
         let body = Rect::from_min_max(pos2(full.min.x + 6.0, header.max.y + 4.0), pos2(full.max.x - 4.0, full.max.y - 2.0));
-        super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)));
+        super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)), focus_grid);
         return;
     }
     let info_x = tool_palette(app, ui, header, palette_x);

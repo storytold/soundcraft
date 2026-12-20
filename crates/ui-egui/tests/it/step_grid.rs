@@ -236,6 +236,21 @@ fn with_no_clip_the_step_view_shows_no_grid_and_keeps_the_view() {
     assert_eq!(view(&h), MidiEditorView::StepGrid);
 }
 
+/// Opened with no MIDI clip, the step view does not keep the focus request for later: selecting a clip leaves the focus alone.
+#[test]
+fn opened_without_a_clip_the_grid_takes_no_focus_when_a_clip_is_selected_later() {
+    let mut h = harness_sized(96_000, false, 1600.0);
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [], "tracks": []})).unwrap();
+    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_all_by_role(Role::Cell).next().is_none(), "the editor shows its empty state");
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_all_by_role(Role::Cell).next().is_some(), "the grid is shown");
+    assert_eq!(focused_label(&h), None);
+}
+
 /// A step edit that moves notes leaves the piano roll's selection on the same note, so a later Delete removes that one.
 #[test]
 fn a_step_edit_keeps_the_piano_roll_selection_on_its_note() {
