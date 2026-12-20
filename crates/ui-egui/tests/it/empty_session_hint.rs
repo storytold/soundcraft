@@ -25,15 +25,7 @@ fn harness(engine: Engine) -> Harness<'static, SoundApp> {
     h
 }
 
-const STARTS: [&str; 3] = ["New Track…", "Import Audio…", "Record on a New Track"];
-
-#[test]
-fn an_empty_session_offers_named_ways_to_start_and_a_record_that_cannot_start_leaves_no_track() {
-    let mut h = harness(Engine::default());
-    assert!(h.state().engine.session().tracks.is_empty());
-    for name in STARTS {
-        assert!(h.query_by_role_and_label(Role::Button, name).is_some(), "the empty session offers {name} as a button");
-    }
+fn click_record(h: &mut Harness<'static, SoundApp>) {
     let at = h.get_by_role_and_label(Role::Button, "Record on a New Track").rect().center();
     h.input_mut().events.push(egui::Event::PointerMoved(at));
     h.run_steps(2);
@@ -47,6 +39,18 @@ fn an_empty_session_offers_named_ways_to_start_and_a_record_that_cannot_start_le
         h.run_steps(2);
     }
     h.run_steps(3);
+}
+
+const STARTS: [&str; 3] = ["New Track…", "Import Audio…", "Record on a New Track"];
+
+#[test]
+fn an_empty_session_offers_named_ways_to_start_and_a_record_that_cannot_start_leaves_no_track() {
+    let mut h = harness(Engine::default());
+    assert!(h.state().engine.session().tracks.is_empty());
+    for name in STARTS {
+        assert!(h.query_by_role_and_label(Role::Button, name).is_some(), "the empty session offers {name} as a button");
+    }
+    click_record(&mut h);
     // No audio device here: the take can't start, so nothing is left behind and the status says why.
     assert!(!h.state().engine.transport.recording, "this harness has no input to record from");
     assert!(h.state().engine.session().tracks.is_empty(), "a record that can't start leaves no track: {:?}", h.state().ui.status);
@@ -60,6 +64,25 @@ fn an_empty_session_offers_named_ways_to_start_and_a_record_that_cannot_start_le
     for name in STARTS {
         assert!(h.query_by_role_and_label(Role::Button, name).is_none(), "with a track the hint is gone ({name})");
     }
+}
+
+/// An empty session reached by Undo keeps its Redo list when a record can't start: the attempt is taken back as a
+/// cancelled gesture, not undone on top of the history.
+#[test]
+fn a_record_that_cannot_start_keeps_the_redo_list() {
+    let mut h = harness(Engine::default());
+    h.state_mut().run("track.new", serde_json::json!({"name": "Guitar"})).unwrap();
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    let redo = h.state().engine.redo_label().map(str::to_string);
+    assert!(redo.is_some(), "the undone track is on Redo");
+    click_record(&mut h);
+    assert!(!h.state().engine.transport.recording, "this harness has no input to record from");
+    assert!(h.state().engine.session().tracks.is_empty(), "the attempt leaves no track");
+    assert_eq!(h.state().engine.redo_label().map(str::to_string), redo, "Redo still brings the track back");
+    assert!(!h.state().engine.can_undo(), "and the attempt adds no undo step: {:?}", h.state().engine.undo_label());
+    h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+    assert_eq!(h.state().engine.session().tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Guitar"]);
 }
 
 #[test]

@@ -102,20 +102,34 @@ fn run(app: &mut SoundApp, action: Start) {
 
 /// A mono audio track, record-enabled, then Record: each step is what its own control does. Recording starts here
 /// rather than through the transport queue, so a pass that can't start (no input device, or none ready) is known at
-/// once: the new track is then undone (record-enable is no undo step), the session is as it was, the hint stays and
-/// the status keeps the reason.
+/// once: the new track is then taken back as a cancelled gesture, so the session and its history are as they were
+/// (the Redo list, and an entry the new step pushed past the history limit, come back), the hint stays and the status
+/// keeps the reason.
 fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
-    let made = app.run("track.new", json!({}))?;
+    const GESTURE: &str = "start_hint.record_on_new_track";
+    let made = {
+        let _language = crate::localization::enter(app.ui.language);
+        app.engine.execute_merged("track.new", &json!({}), GESTURE).map_err(|e| e.to_string())?
+    };
+    app.dialogs.session_changed(app.engine.session());
     let tracks = made.get("tracks").cloned().unwrap_or_else(|| json!([]));
-    let started = app.run("mix.record_arm", json!({"tracks": tracks, "value": true})).map(|_| {
-        app.start_recording();
-        app.engine.transport.recording
-    });
+    // Part of the same gesture: record-enable changes the session, which would otherwise end it.
+    let started =
+        app.engine.execute_merged("mix.record_arm", &json!({"tracks": tracks, "value": true}), GESTURE).map_err(|e| e.to_string()).map(|_| {
+            app.start_recording();
+            app.engine.transport.recording
+        });
     if started == Ok(true) {
+        app.engine.end_merge();
         return Ok(());
     }
     let why = started.err().unwrap_or_else(|| app.ui.status.clone());
-    let _ = app.run("edit.undo", json!({}));
+    if !app.engine.cancel_merge(GESTURE) {
+        // Something in between ended the gesture: an ordinary Undo still takes the track away.
+        app.engine.end_merge();
+        let _ = app.run("edit.undo", json!({}));
+    }
+    app.dialogs.session_changed(app.engine.session());
     Err(why)
 }
 
