@@ -1,6 +1,8 @@
 //! Third-party plugin state in the session (`mix.insert_state`): the UI reads each live plugin's
 //! state right before saving and stores it on its insert (base64), from where the mixer restores
-//! it into new instances.
+//! it into new instances. A state read from a live instance names that instance's generation
+//! (see [`Engine::state_generations`]): it records what the instance already holds. Any other
+//! state is a replacement the live instance must take.
 use super::{CommandSpec, bad, has_tracks, track_param};
 use crate::{Engine, Result};
 
@@ -13,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot (required, no default): 0..9 | \"a\"..\"j\" | \"instrument\", state: base64 | null, params?: {id: number}} → {bytes}. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
+        params: "{track, slot (required, no default): 0..9 | \"a\"..\"j\" | \"instrument\", state: base64 | null, generation?: n, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
         enabled: has_tracks,
         run: insert_state,
         journal: false,
@@ -99,12 +101,22 @@ fn param_writes(e: &Engine, track: soundcraft_model::TrackId, slot: Option<usize
 fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
     let slot = slot_param(p)?;
+    let key = (t, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT));
+    let echo = match p.get("generation") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(CMD, "`generation` must be a whole number"))?),
+    };
     let state = match p.get("state") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(b64::decode(s).ok_or_else(|| bad(CMD, "`state` is not valid base64 (or is too large)"))?),
         Some(_) => return Err(bad(CMD, "`state` must be a base64 string or null")),
     };
     let n = state.as_ref().map_or(0, Vec::len);
+    // Read from an instance the slot no longer belongs to (it was given another state since):
+    // storing it would undo that change.
+    if echo.is_some_and(|g| g != e.state_generation(key.0, key.1)) {
+        return Ok(json!({"bytes": n, "stored": false}));
+    }
     let writes = param_writes(e, t, slot, p)?;
     // Plugins report changes that leave their state as it was: don't modify the session for those.
     // A held parameter that actually moved is part of the same edit, so it does not publish a
@@ -115,7 +127,10 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         (state_matches(stored, state.as_deref()) && !params_changed, params_changed)
     };
     if unchanged {
-        return Ok(json!({"bytes": n}));
+        if echo.is_none() {
+            e.replace_plugin_state(key.0, key.1);
+        }
+        return Ok(json!({"bytes": n, "stored": true}));
     }
     let undo = params_changed.then(|| e.session_arc());
     {
@@ -140,7 +155,10 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         e.push_undo("Set Plugin Parameters", before);
     }
-    Ok(json!({"bytes": n}))
+    if echo.is_none() {
+        e.replace_plugin_state(key.0, key.1);
+    }
+    Ok(json!({"bytes": n, "stored": true}))
 }
 
 #[cfg(test)]
