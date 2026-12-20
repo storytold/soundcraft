@@ -847,9 +847,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "To Selection" => "Até a seleção",
         "Toggle Recent Playlist" => "Alternar playlist recente",
         "Track" => "Faixa",
-        "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop" => {
-            "Nenhuma faixa de entrada auxiliar ou pasta de roteamento com um barramento ou sem entrada que possa receber esta faixa sem loop"
-        }
         "Track Lane" => "Faixa de trilhas",
         "Track Lane Color" => "Cor da faixa de trilhas",
         "Track List" => "Lista de faixas",

@@ -1168,7 +1168,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Toggle Mix/Edit" => "切换混音/编辑",
         "Toggle Recent Playlist" => "切换最近的播放列表",
         "Track" => "轨道",
-        "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop" => "没有可接收此轨道且不形成回路的、输入为总线或无输入的辅助输入轨或路由文件夹轨",
         "Track Color" => "轨道颜色",
         "Track Comments" => "轨道注释",
         "Track Height" => "轨道高度",
