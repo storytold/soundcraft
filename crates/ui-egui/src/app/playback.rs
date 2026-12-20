@@ -32,13 +32,11 @@ impl SoundApp {
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // Retrospective Record keeps the last playback only; a relocate while playing goes on with it.
         let fresh = !self.engine.transport.playing && !self.engine.transport.recording;
+        self.collect_retro();
         if fresh {
-            self.collect_retro();
             self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
-        } else {
-            self.collect_retro();
-            self.retro.relocate(looped.filter(|l| soundcraft_playback::loops(*l)));
         }
+        let mut play = None;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -46,13 +44,18 @@ impl SoundApp {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
                 None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
             }
-            let play = p.play(from, end, looped);
-            // What the audio engine took in before it applied this Play is not part of it.
-            if fresh && self.midi_inputs.is_some() {
-                self.retro.filled_by_engine(Some(play));
-            }
+            play = Some(p.play(from, end, looped));
         } else {
             self.sim = Some((from, end, looped));
+        }
+        if fresh {
+            // What the audio engine took in before it applied this Play is not part of it.
+            if play.is_some() && self.midi_inputs.is_some() {
+                self.retro.filled_by_engine(play);
+            }
+        } else {
+            // Nor of where the playback goes on: it was played where the playback was.
+            self.retro.relocate_after(looped.filter(|l| soundcraft_playback::loops(*l)), play);
         }
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
@@ -490,11 +493,13 @@ impl SoundApp {
                     if self.is_playing() {
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         self.collect_retro();
-                        self.retro.relocate(None);
-                        if let Some(p) = &self.player {
+                        let play = self.player.as_ref().map(|p| {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            p.play(at, None, None);
-                        }
+                            p.play(at, None, None)
+                        });
+                        // What the audio engine took in before it applied the Play was played
+                        // round the loop it leaves.
+                        self.retro.relocate_after(None, play);
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);
                         }
