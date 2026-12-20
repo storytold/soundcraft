@@ -725,8 +725,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 let mut offset = app.ui.record_offset;
                 let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
                 let field = ui.add(egui::DragValue::new(&mut offset).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)).on_hover_text(hint);
-                if field.accessible_name(crate::localization::text("Record offset")).changed() {
-                    app.ui.record_offset = offset;
+                // Through the command, as `ui.audio_device` and `setup.playback_engine` set it.
+                if field.accessible_name(crate::localization::text("Record offset")).changed()
+                    && let Err(e) = app.run("ui.audio_device", json!({"record_offset": offset}))
+                {
+                    app.ui.status = e;
                 }
                 ui.label(crate::localization::text("samples"));
             });
