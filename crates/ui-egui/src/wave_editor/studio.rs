@@ -14,10 +14,12 @@ pub(super) struct Studio {
     pub manager: super::manager::Manager,
     pub lab: super::lab::Lab,
     repair: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    hum: Option<HumJob>,
 }
 
 impl Studio {
-    fn manager_running(&self) -> bool {
+    pub(super) fn manager_running(&self) -> bool {
         #[cfg(any(windows, unix))]
         {
             self.manager.running()
@@ -30,6 +32,9 @@ impl Studio {
 }
 impl Editor {
     pub(super) fn studio_window(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_hum(app, ctx);
+
         if self.studio.job.is_some() {
             egui::Window::new(text("Separation progress")).collapsible(false).show(ctx, |ui| {
                 if ui.button(text("Cancel separation")).clicked()
@@ -81,12 +86,16 @@ impl Editor {
                     ui.collapsing(text("Learned separation and remix"), |ui| self.unmix_panel(ui, app));
                     ui.collapsing(text("Automatic separation"), |ui| self.stems_panel(ui, app));
                     ui.collapsing(text("Beat grid"), |ui| self.rhythm_panel(ui, app.engine.session().sample_rate.hz()));
-                    ui.collapsing(text("Studio Voice"), |ui| self.studio_voice(ui, app));
-                    ui.collapsing(text("Transcript editor"), |ui| self.word_cuts(ui, app));
-                    ui.collapsing(text("Music arranger"), |ui| self.arrange(ui, app));
-                    ui.collapsing(text("Pitch graph"), |ui| self.tune(ui, app));
-                    ui.collapsing(text("Essential audio"), |ui| self.essential(ui, app));
-                    ui.collapsing(text("Mastering assistant"), |ui| self.master(ui, app));
+                    if cfg!(any(unix, windows)) {
+                        ui.collapsing(text("Studio Voice"), |ui| self.studio_voice(ui, app));
+                        ui.collapsing(text("Transcript editor"), |ui| self.word_cuts(ui, app));
+                        ui.collapsing(text("Music arranger"), |ui| self.arrange(ui, app));
+                        ui.collapsing(text("Pitch graph"), |ui| self.tune(ui, app));
+                        ui.collapsing(text("Essential audio"), |ui| self.essential(ui, app));
+                        ui.collapsing(text("Mastering assistant"), |ui| self.master(ui, app));
+                    } else {
+                        ui.label(text("Studio Voice and offline processors require the desktop app."));
+                    }
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 self.poll_lab(ui, app);
@@ -111,7 +120,12 @@ impl Editor {
             }
             if ui.button(text("Apply")).clicked() {
                 self.attempts = self.attempts.wrapping_add(1);
-                self.message = match app.run("clip.waveform_edit", p.clone()) {
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(p["operation"].as_str(), Some("hum50" | "hum60")) && self.selection.len() > 32_768 {
+                    self.start_hum(app, ui.ctx(), p);
+                    return;
+                }
+                self.message = match self.edit(app, p.clone()) {
                     Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
                     Ok(_) => text("Applied").to_owned(),
                     Err(e) => e,
@@ -175,5 +189,80 @@ impl Editor {
             ui.radio_value(&mut self.studio.repair, i, text(label));
         }
         self.actions(ui, app, &self.params(ops[self.studio.repair].0));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HumJob {
+    params: Value,
+    roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    result: std::sync::mpsc::Receiver<Result<soundcraft_engine::cmd::waveform::PreparedHum, String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Editor {
+    fn start_hum(&mut self, app: &SoundApp, ctx: &egui::Context, p: &Value) {
+        if self.studio.hum.is_some() {
+            self.message = text("Hum removal is already running").to_owned();
+            return;
+        }
+        let params = p.clone();
+        let serial = app.engine.session_serial();
+        let source = app.engine.session_arc();
+        let (tx, result) = std::sync::mpsc::channel();
+        let roots = soundcraft_engine::file_access::current();
+        let scope = roots.clone();
+        match std::thread::Builder::new().spawn(move || {
+            soundcraft_engine::file_access::confine(scope.as_ref(), || {
+                let repair = soundcraft_engine::cmd::waveform::PreparedHum::prepare(serial, source, params);
+                let _ = tx.send(repair.map_err(|e| e.to_string()));
+            })
+        }) {
+            Ok(_) => {
+                self.studio.hum = Some(HumJob { params: p.clone(), roots, result });
+                self.message = text("Removing hum…").to_owned();
+                ctx.request_repaint();
+            }
+            Err(err) => self.message = err.to_string(),
+        }
+    }
+
+    fn poll_hum(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
+        let Some(job) = self.studio.hum.take() else { return };
+        let result = match job.result.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.studio.hum = Some(job);
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                return;
+            }
+            Err(_) => Err(text("Hum removal interrupted").to_owned()),
+            Ok(v) => v,
+        };
+        let op = match self.studio.repair {
+            2 => "hum50",
+            3 => "hum60",
+            _ => "",
+        };
+        self.message = if !self.studio.visible
+            || self.band.is_some()
+            || self.tools.mode != Mode::Rectangle
+            || self.params(op) != job.params
+            || app.engine.transport.recording
+        {
+            text("Selection changed. Hum removal cancelled.").to_owned()
+        } else {
+            match result.and_then(|worker| {
+                soundcraft_engine::file_access::confine(job.roots.as_ref(), || worker.install(&mut app.engine)).map_err(|e| e.to_string())
+            }) {
+                Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
+                Ok(_) => {
+                    self.remember_edit(app);
+                    text("Applied").to_owned()
+                }
+                Err(e) => e,
+            }
+        };
+        app.ui.status = self.message.clone();
+        app.ui.announce_status();
     }
 }

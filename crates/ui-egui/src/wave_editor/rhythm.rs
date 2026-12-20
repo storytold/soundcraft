@@ -20,11 +20,7 @@ impl Editor {
                     *b += self.selection.start;
                 }
 
-                self.message = crate::localized_format!(
-                    "{} beats · {} BPM",
-                    g.beats.len() - usize::from(g.beats.last() == Some(&self.selection.end)),
-                    g.bpm.round() as usize
-                );
+                self.message = crate::localized_format!("{} beats · {} BPM", g.beats.len() - usize::from(g.inferred_end), g.bpm.round() as usize);
             } else {
                 self.message = text("No stable pulse. Select several bars.").to_string();
             }
@@ -35,7 +31,7 @@ impl Editor {
         } else {
             let lo = g.tempo.iter().copied().fold(f64::INFINITY, f64::min);
             let hi = g.tempo.iter().copied().fold(0., f64::max);
-            ui.label(crate::localized_format!("Variable tempo {} to {} BPM", lo.round() as usize, hi.round() as usize));
+            ui.label(crate::localized_format!("Smoothed tempo {} to {} BPM", lo.round() as usize, hi.round() as usize));
         }
         let count = g.beats.len().saturating_sub(1);
         if count > 0 {
@@ -43,7 +39,7 @@ impl Editor {
             ui.add(egui::DragValue::new(&mut self.rhythm.beat).range(1..=count)).labelled_by(r.id);
             let i = self.rhythm.beat.clamp(1, count) - 1;
             ui.label(crate::localized_format!(
-                "{} BPM at sample {}",
+                "Beat interval {} BPM at sample {}",
                 format!("{:.1}", 60. * rate as f64 / (g.beats[i + 1] - g.beats[i]).max(1) as f64),
                 g.beats[i]
             ));
@@ -54,10 +50,12 @@ impl Editor {
                 self.tools.mode = super::Mode::Rectangle;
                 self.band = None;
                 self.message.clear();
-                self.view = 0..self.audio[0].len();
-                self.column = 0;
-                self.peaks.clear();
-                self.spectrum = None;
+                if self.view != (0..self.audio[0].len()) {
+                    self.view = 0..self.audio[0].len();
+                    self.column = 0;
+                    self.peaks.clear();
+                    self.spectrum = None;
+                }
             }
         }
         if let Some((first, m)) = g.meter {
@@ -75,10 +73,12 @@ impl Editor {
                     self.band = None;
                     self.message = crate::localized_format!("Bar {}, samples {} to {}", self.rhythm.bar, self.selection.start, self.selection.end);
                     self.rhythm.bar_message = Some(self.message.clone());
-                    self.view = 0..self.audio[0].len();
-                    self.column = 0;
-                    self.peaks.clear();
-                    self.spectrum = None;
+                    if self.view != (0..self.audio[0].len()) {
+                        self.view = 0..self.audio[0].len();
+                        self.column = 0;
+                        self.peaks.clear();
+                        self.spectrum = None;
+                    }
                 }
             }
         } else {

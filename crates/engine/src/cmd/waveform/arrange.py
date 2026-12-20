@@ -1,8 +1,8 @@
 """Plan a path through complete bars. Preserve pick-up and tail."""
 def profile(x, rate):
-    frame = x.mean(axis=0)
-    window = min(4096, len(frame))
-    f, spec = signal.welch(frame, rate, nperseg=window)
+    window = min(4096, x.shape[1])
+    f, channels = signal.welch(x, rate, nperseg=window, axis=-1)
+    spec = channels.mean(axis=0)
     ok = (f > 70) & (f < 4500)
     notes = np.rint(12*np.log2(f[ok]/440)).astype(int)%12
     chroma = np.bincount(notes, np.sqrt(spec[ok]), minlength=12)
@@ -36,7 +36,23 @@ def process(x, rate, p):
     if not 3 <= n <= 512 or b[0]<0 or b[-1]>x.shape[1] or np.min(np.diff(b)) < rate//4:
         raise ValueError("Select at least three complete bars")
     target = number(p, "seconds", 10., .25, 3600.)
-    inside = target*rate - (x.shape[1]-b[-1]+b[0])
+    manual = p.get("order","").strip()
+    outside = x.shape[1]-b[-1]+b[0]
+    inside = target*rate-outside
+    lengths = np.diff(b)
+    if manual:
+        entries = manual.split()
+        if not 2 <= len(entries) <= 512:
+            raise ValueError("Invalid bar numbers")
+        order = [int(i)-1 for i in entries]
+        if min(order)<0 or max(order)>=n:
+            raise ValueError("Invalid bar numbers")
+        minimum = outside + lengths[order].sum()
+    else:
+        # Even the two-bar automatic route keeps the first and last bars.
+        minimum = outside + lengths[0] + lengths[-1]
+    if minimum*x.shape[0]>16777216 or target*rate/minimum<=.72:
+        raise ValueError("Adjust bar order or duration to limit stretching")
     count = round(inside/np.mean(np.diff(b)))
     count=max(2,min(count,512))
     if target*rate*x.shape[0]>16777216:
@@ -51,15 +67,13 @@ def process(x, rate, p):
     roles[0], roles[-1] = "Intro", "Outro"
     cost = 1.2-similarity+abs(power[:,None]-power[None,:])
     cost += abs(np.log(np.diff(b)[:,None]/np.diff(b)[None,:]))
-    if p.get("protect"):
+    if not manual and p.get("protect"):
         voice = foreground(x,rate)
         width = rate//8
         activity = np.array([np.mean(abs(voice[:,max(0,i-width):i+width])) for i in b])
         cost += 2*(activity[1:,None]+activity[None,:-1])/(activity.max()+1e-8)
-    manual = p.get("order","").strip()
-    order = [int(i)-1 for i in manual.split()] if manual else plan(cost,count,int(number(p,"variant",0,0,9)))
-    if not 2<=len(order)<=512 or min(order)<0 or max(order)>=n:
-        raise ValueError("Invalid bar numbers")
+    if not manual:
+        order = plan(cost,count,int(number(p,"variant",0,0,9)))
     length = sum(len(bars[i][0]) for i in order)+x.shape[1]-b[-1]+b[0]
     if not manual and (length*x.shape[0]>16777216 or not .72<target*rate/length<1.38):
         # Try nearby counts, then estimate from the observed route, not the global mean.
@@ -76,16 +90,24 @@ def process(x, rate, p):
     parts = [x[:,:b[0]]]
     for k,i in enumerate(order):
         a = bars[i]
-        if k and i!=order[k-1]+1:
+        previous = order[k-1] if k else -1
+        end = b[previous+1]
+        if end and i != previous+1:
             a = a.copy()
-            fade = min(rate//50,b[order[k-1]+1],len(a[0]))
+            fade = min(rate//50,len(a[0]))
             ramp = np.linspace(0,1,fade)
-            end = b[order[k-1]+1]
             # Blend into the outgoing bar's natural continuation where possible.
             if end+fade<=x.shape[1]:
                 a[:,:fade] = x[:,end:end+fade]*(1-ramp)+a[:,:fade]*ramp
             else:
                 a[:,:fade] = x[:,end-1:end]*(1-ramp)+a[:,:fade]*ramp
+        if k == len(order)-1 and i != n-1 and b[-1] < x.shape[1]:
+            # Reach the tail through its natural lead-in, changing only
+            # the end of the last selected bar.
+            a = a.copy()
+            fade = min(rate//50,len(a[0]))
+            ramp = np.linspace(0,1,fade)
+            a[:,-fade:] = a[:,-fade:]*(1-ramp)+x[:,b[-1]-fade:b[-1]]*ramp
         parts.append(a)
     parts.append(x[:,b[-1]:])
     return np.concatenate(parts,axis=1),dict(order=" ".join(str(i+1) for i in order),roles=roles,target=round(target*rate))

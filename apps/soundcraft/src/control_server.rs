@@ -248,9 +248,11 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
             Ok((id, method, params)) => {
                 // Local CPU inference can outlive the default timeout by several
                 // minutes. A premature timeout may prompt a duplicate edit.
-                let timeout = if method == "engine.execute"
-                    && matches!(params.get("command").and_then(|v| v.as_str()), Some("clip.wave_stems" | "clip.wave_analyze" | "clip.wave_process"))
-                {
+                let timeout = if matches!(method.as_str(), "engine.execute" | "command")
+                    && matches!(
+                        params.get("command").or_else(|| params.get("id")).and_then(|v| v.as_str()),
+                        Some("clip.wave_stems" | "clip.wave_analyze" | "clip.wave_process")
+                    ) {
                     Duration::from_secs(3600)
                 } else {
                     Duration::from_secs(90)

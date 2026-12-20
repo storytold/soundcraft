@@ -35,22 +35,25 @@ impl StagedWave {
         let file = stage_bytes(dir, &bytes)?;
         Ok(Self { temp: Some(file), destination: path.to_owned() })
     }
-    pub(crate) fn publish(mut self, path: &Path) -> Result<Option<String>> {
+    pub(crate) fn publish(self, path: &Path) -> Result<Option<String>> {
+        self.publish_to(path).map(|(_, warning)| warning)
+    }
+    pub(crate) fn publish_to(mut self, path: &Path) -> Result<(PathBuf, Option<String>)> {
         if path != self.destination {
             return Err(EngineError::Io("Export destination changed".into()));
         }
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
-        let warning = publish_staged(self.temp.take().ok_or_else(|| EngineError::Io("Missing export".into()))?, path)?;
-        Ok(warning)
+        let result = publish_staged(self.temp.take().ok_or_else(|| EngineError::Io("Missing export".into()))?, path)?;
+        Ok(result)
     }
 }
 
 /// Write a new waveform export, refusing to replace any existing file.
-pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<Option<String>> {
+pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<(PathBuf, Option<String>)> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
     if cfg!(target_arch = "wasm32") {
-        return write_file(&path.to_string_lossy(), &bytes).map(|_| None);
+        return write_file(&path.to_string_lossy(), &bytes).map(|_| (path.to_owned(), None));
     }
     publish_new(path, &bytes)
 }
@@ -158,7 +161,7 @@ fn stage_bytes(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
-fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Option<String>> {
+fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<(PathBuf, Option<String>)> {
     if !matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
         file.disable_cleanup(true);
         return Err(EngineError::Io("Export file changed during publication".into()));
@@ -205,16 +208,28 @@ fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Opti
     {
         warnings.push(format!("Directory sync failed: {err}"));
     }
-    if !matches!(verify_export(&published, &target), Ok(true)) {
-        return Err(EngineError::Io(format!("Export destination changed after publication. Inspect {} before using it.", target.display())));
+    match verify_export(&published, &target) {
+        Ok(false) => {
+            return Err(EngineError::Io(format!("Export destination changed after publication. Inspect {} before using it.", target.display())));
+        }
+        Err(err) => warnings.push(format!("Could not verify the published file. Check it before use. {err}")),
+        Ok(true) => {}
     }
-    if !matches!(verify_export(&published, path), Ok(true)) {
-        warnings.push("The requested path no longer resolves to this recording.".into());
-    }
+    let result_path = match verify_export(&published, path) {
+        Ok(true) => path.to_owned(),
+        Ok(false) => {
+            warnings.push("The requested path no longer resolves to this recording.".into());
+            target.clone()
+        }
+        Err(err) => {
+            warnings.push(format!("Could not verify the requested path. {err}"));
+            target.clone()
+        }
+    };
     if !matches!(std::fs::symlink_metadata(&staging),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
         warnings.push("Check the destination folder for a leftover staging file.".into());
     }
-    Ok((!warnings.is_empty()).then(|| format!("Export published at {}. {}", target.display(), warnings.join(" "))))
+    Ok((result_path, (!warnings.is_empty()).then(|| format!("Export published at {}. {}", target.display(), warnings.join(" ")))))
 }
 
 #[cfg(all(test, any(unix, windows)))]
@@ -237,12 +252,11 @@ fn waveform_publish_checks_the_open_file_and_never_replaces_output() {
 }
 
 // Keep failed writes private. Never unlink the public destination by name.
-fn publish_new(path: &Path, bytes: &[u8]) -> Result<Option<String>> {
+fn publish_new(path: &Path, bytes: &[u8]) -> Result<(PathBuf, Option<String>)> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     check_export_slot(path, dir)?;
     let tmp = stage_bytes(dir, bytes)?;
-    let warning = publish_staged(tmp, path)?;
-    Ok(warning)
+    publish_staged(tmp, path)
 }
 
 pub fn save_subtitles(path: &Path, cues: &str) -> Result<Option<String>> {
@@ -250,7 +264,7 @@ pub fn save_subtitles(path: &Path, cues: &str) -> Result<Option<String>> {
         return Err(EngineError::Io("Use .srt or .vtt".into()));
     }
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    publish_new(path, cues.as_bytes())
+    publish_new(path, cues.as_bytes()).map(|(_, warning)| warning)
 }
 mod bundle;
 mod import;

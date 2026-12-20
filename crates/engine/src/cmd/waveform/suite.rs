@@ -1,7 +1,23 @@
 //! Offline renders. UI jobs use immutable snapshots and install a single undoable edit.
 use super::{AudioBuffer, EDIT, Engine, FileFormat, Result, Session, Value, bad, files, json};
 use std::sync::Arc;
+fn stamp(s: &Session, params: &Value) -> Result<Vec<(u64, std::time::SystemTime)>> {
+    let mut stamps = Vec::new();
+    for id in ["clip", "reference"].iter().filter_map(|&k| params[k].as_u64()).filter(|&v| v > 0) {
+        let audio = s
+            .find_clip(soundcraft_model::ClipId(id))
+            .and_then(|(_, c)| c.source())
+            .and_then(|src| s.pool.get(src))
+            .ok_or_else(|| bad(EDIT, "Missing input recording"))?;
+        if soundcraft_mix::streamed(audio).is_some() {
+            stamps.push(super::stream_stamp(audio).ok_or_else(|| bad(EDIT, "Unable to verify streamed input"))?);
+        }
+    }
+    Ok(stamps)
+}
 pub struct Render {
+    stamps: Vec<(u64, std::time::SystemTime)>,
+    pub(super) staged: Option<crate::io::StagedWave>,
     serial: u64,
     source: Arc<Session>,
     params: Value,
@@ -13,7 +29,7 @@ impl Render {
         self.source.sample_rate.hz()
     }
     pub fn current(&self, e: &Engine) -> bool {
-        if self.serial != e.session_serial() {
+        if self.serial != e.session_serial() || stamp(e.session(), &self.params).ok().as_ref() != Some(&self.stamps) {
             return false;
         }
         if e.transport.recording {
@@ -75,6 +91,7 @@ pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn
     if cancel() {
         return Err(bad(EDIT, "Cancelled"));
     }
+    let stamps = stamp(&source, &params)?;
     let input = files::interval(&source, &params)?;
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
         return Err(bad(EDIT, "Select at least 128 samples at 8 to 192 kHz"));
@@ -101,7 +118,10 @@ pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn
     if cancel() {
         return Err(bad(EDIT, "Cancelled"));
     }
-    Ok(Render { serial, source, params, report, audio })
+    if stamps != stamp(&source, &params)? {
+        return Err(bad(EDIT, "Recording changed during processing"));
+    }
+    Ok(Render { stamps, staged: None, serial, source, params, report, audio })
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -131,7 +151,7 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
         let end = input.channels[0].len();
         if let Some(&last) = bars.last() {
             let step = grid.beats.windows(2).last().map_or(0, |p| p[1] - p[0]);
-            if (end - last).abs_diff(m * step) < step / 4 {
+            if grid.beats.iter().filter(|&&b| b >= last).count() == m && (end - last).abs_diff(m * step) < step / 4 {
                 bars.push(end);
             }
         }
@@ -149,7 +169,7 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
         if !(0.1..=10.).contains(&ratio) {
             return Err(bad(EDIT, "Arrangement outside stretch range"));
         }
-        if p["plan_only"] == true {
+        if p["plan_only"] == true || n == audio[0].len() as u64 {
             return Ok((report, audio));
         }
         let mut fitted =
@@ -196,7 +216,7 @@ pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
         None => prepare(e.session_serial(), e.session_arc(), p.clone(), synchronous_deadline())?,
     };
     if p["tool"] == "studio_voice" && p["amount"].as_f64() == Some(0.) {
-        return Ok(json!({"frames":job.audio[0].len(),"report":job.report,"unchanged":true}));
+        return Ok(json!({"clip":id.0,"frames":job.audio[0].len(),"report":job.report,"unchanged":true}));
     }
     let report = job.report.clone();
     let frames = job.audio[0].len();

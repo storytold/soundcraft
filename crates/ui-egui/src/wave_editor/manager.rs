@@ -7,7 +7,6 @@ use std::sync::{
 };
 
 struct Active {
-    publishing: bool,
     output: Option<std::path::PathBuf>,
     flag: Arc<AtomicBool>,
     percent: Arc<AtomicUsize>,
@@ -77,6 +76,10 @@ impl Manager {
 }
 impl Editor {
     pub(super) fn manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if self.studio.job.is_some() {
+            ui.label(text("Wait for automatic separation to finish."));
+            return;
+        }
         if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local())
             || (crate::control::gesture_pending(app) && std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1"))
         {
@@ -88,8 +91,10 @@ impl Editor {
         if !m.warning.is_empty() {
             ui.label(&m.warning);
         }
-        ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message, app));
-        if m.active.is_some() || app.model_setup.is_some() {
+        ui.add_enabled_ui(!m.running(), |ui| {
+            ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message, app));
+        });
+        if m.running() || app.model_setup.is_some() {
             return;
         }
         ui.checkbox(&mut m.six, text("Six stems including guitar and piano"));
@@ -136,7 +141,7 @@ impl Editor {
         if app.model_setup.is_some() {
             return;
         }
-        if let Some(mut active) = m.active.take() {
+        if let Some(active) = m.active.take() {
             let percent = active.percent.load(Ordering::Relaxed);
             let elapsed = active.started.elapsed().as_secs();
             if percent > 0 {
@@ -149,7 +154,7 @@ impl Editor {
                 ui.label(crate::localized_format!("First segment, {} s elapsed", elapsed));
             }
             ui.label(crate::localized_format!("Clips waiting {}", m.queue.len()));
-            if !active.publishing && ui.button(text("Cancel queue")).clicked() {
+            if ui.button(text("Cancel queue")).clicked() {
                 m.queue.clear();
                 active.flag.store(true, Ordering::Relaxed);
             }
@@ -167,33 +172,9 @@ impl Editor {
                     return;
                 }
                 Err(_) => Err(text("Processor interrupted").to_string()),
-                Ok(Ok(data)) if active.output.is_some() => {
-                    if let Err(err) = data.validate_install(&app.engine) {
-                        m.queue.clear();
-                        self.message = err.to_string();
-                        return;
-                    }
-                    let Some(path) = active.output.take() else { return };
-                    let (tx, rx) = mpsc::channel();
-                    let scope = soundcraft_engine::file_access::current();
-                    match std::thread::Builder::new().spawn(move || {
-                        let published =
-                            soundcraft_engine::file_access::confine(scope.as_ref(), || data.publish_karaoke(&path).map_err(|e| e.to_string()));
-                        if tx.send(published).is_err() {
-                            eprintln!("Check karaoke output after closing: {}", path.display());
-                        }
-                    }) {
-                        Ok(_) => {
-                            active.publishing = true;
-                            active.result = rx;
-                            m.active = Some(active);
-                            ui.ctx().request_repaint();
-                            return;
-                        }
-                        Err(err) => Err(err.to_string()),
-                    }
-                }
-                Ok(result) => result.and_then(|data| data.install(&mut app.engine).map_err(|e| e.to_string())),
+                // Staging and encoding ran on the worker. Validate, publish, and
+                // install in one turn, with no intervening edit or recording start.
+                Ok(result) => result.and_then(|data| data.install_with_export(&mut app.engine, active.output.as_deref()).map_err(|e| e.to_string())),
             };
             match result {
                 Err(e) => {
@@ -262,7 +243,7 @@ impl Editor {
                 })
             }) {
                 Ok(_) => {
-                    m.active = Some(Active { publishing: false, output, flag, percent, started: std::time::Instant::now(), result });
+                    m.active = Some(Active { output, flag, percent, started: std::time::Instant::now(), result });
                     ui.ctx().request_repaint();
                 }
                 Err(e) => {

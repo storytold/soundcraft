@@ -37,6 +37,14 @@ impl Editor {
                 ));
             }
         });
+        #[cfg(any(windows, unix))]
+        let installing = app.model_setup.is_some();
+        #[cfg(not(any(windows, unix)))]
+        let installing = false;
+        if self.studio.manager_running() || installing {
+            ui.label(text("Wait for the stem queue or model setup to finish."));
+            return;
+        }
         if self.studio.job.is_some() {
             if ui.button(text("Cancel separation")).clicked()
                 && let Some(job) = &self.studio.job
@@ -91,6 +99,7 @@ impl Editor {
                     .map_or_else(|e| e, |_| text("Created four muted tracks").to_string())
             }
         }
+        self.attempts = self.attempts.wrapping_add(1);
         self.studio.job = None;
     }
 }

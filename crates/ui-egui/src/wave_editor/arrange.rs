@@ -14,7 +14,15 @@ impl Editor {
         }
         let p = &mut lab.config["arrange"];
         let seconds = self.selection.len() as f64 / app.engine.session().sample_rate.hz() as f64;
-        slider(ui, p, "seconds", "Target seconds", seconds, 0.25, seconds.max(1.) * 4.);
+        slider(
+            ui,
+            p,
+            "seconds",
+            "Target seconds",
+            seconds,
+            0.25,
+            (seconds.max(1.) * 4.).min(16_777_216.0 / self.audio.len() as f64 / app.engine.session().sample_rate.hz() as f64),
+        );
         let mut variant = p["variant"].as_u64().unwrap_or_default();
         ui.add(egui::Slider::new(&mut variant, 0..=9).text(text("Arrangement variant")));
         p["variant"] = json!(variant);

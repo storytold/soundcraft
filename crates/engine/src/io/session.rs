@@ -24,24 +24,30 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     // Save As reopened managed takes. Only follow the exact handle that was saved.
     let rebound = e.session_arc();
     for (id, media) in &mut e.clipboard.retained_audio {
-        // Only the saved open handle, or a verified alias of it, can
-        // supply this entry. Save As already encoded or compared the
-        // complete managed take before rebinding it to the new file.
-        let found = std::iter::once(*id).chain(media.2.iter().map(|(key, _)| *key)).find(|key| {
-            saved.pool.get(*key).is_some_and(|a| {
-                media.knows(a) || (e.clipboard.audio_detached && !Arc::ptr_eq(a, &media.1) && crate::cmd::waveform::matching_audio(a, &media.1))
-            })
+        // In-place Save keeps the same handle. It must not scan unrelated takes or
+        // change the reference used to compare a detached clipboard on the next Open.
+        let found = std::iter::once(*id).chain(media.2.iter().map(|(key, _)| *key)).find_map(|key| {
+            let old = saved.pool.get(key)?;
+            let audio = rebound.pool.get(key)?;
+            if Arc::ptr_eq(old, audio) || Arc::ptr_eq(audio, &media.1) {
+                return None;
+            }
+            let owner = Arc::ptr_eq(old, &media.1);
+            let reopened = e.clipboard.audio_detached
+                && soundcraft_mix::streamed(old).zip(soundcraft_mix::streamed(&media.1)).is_some_and(|(a, b)| super::same_path(a.path(), b.path()));
+            // The new name may have been replaced between writing and reopening.
+            // Compare the open destination with the copied samples before following it.
+            if !(owner || reopened || media.knows(old)) || !crate::cmd::waveform::matching_audio(audio, &media.1) {
+                return None;
+            }
+            Some((key, old, audio, owner || reopened))
         });
-        if let Some(key) = found
-            && let (Some(old), Some(audio)) = (saved.pool.get(key), rebound.pool.get(key))
-            && !Arc::ptr_eq(audio, &media.1)
-            && old.buffer.sample_rate == audio.buffer.sample_rate
-            && soundcraft_mix::source_frames(old) == soundcraft_mix::source_frames(audio)
-            && (Arc::ptr_eq(old, &media.1) || !media.knows(old) || crate::cmd::waveform::matching_audio(old, &media.1))
-        {
+        if let Some((key, old, audio, follows)) = found {
             media.remember(key, old);
             media.remember(key, audio);
-            media.1 = Arc::clone(audio);
+            if follows {
+                media.1 = Arc::clone(audio);
+            }
         }
     }
     e.path = Some(p.to_string_lossy().into_owned());
@@ -624,6 +630,21 @@ mod save_tests {
         }
     }
 
+    #[test]
+    fn ordinary_save_does_not_replace_a_detached_clipboard_reference() {
+        let dir = Scratch::new("save-detached-clipboard");
+        let path = long_takes(&dir, 1, 96 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut first = reopen(&path);
+        let track = first.session().tracks[0].id;
+        let src = first.session().sources[0].id;
+        first.execute("edit.copy", &serde_json::json!({"tracks":[track.0],"start":0,"end":64})).unwrap();
+        let mut second = reopen(&path);
+        second.clipboard = first.clipboard.clone();
+        second.clipboard.audio_detached = true;
+        save_session(&mut second, &path).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&second.clipboard.retained_audio[&src].1, &first.clipboard.retained_audio[&src].1));
+    }
     #[test]
     fn save_as_rebinds_a_reopened_clipboard_without_a_paste() {
         let dir = Scratch::new("reopened-clipboard");

@@ -197,6 +197,9 @@ pub fn extended(serial: u64, source: Arc<Session>, params: Value, cancel: impl F
     let origin = usize::try_from(offset).ok().and_then(|v| v.checked_add(a)).ok_or_else(|| bad(ID, "Invalid offset"))?;
     let start = clip.start.checked_add(a as i64).ok_or_else(|| bad(ID, "Invalid position"))?;
     let mut parts = vec![vec![Vec::<f32>::new(); channels]; n];
+    for ch in parts.iter_mut().flatten() {
+        ch.try_reserve_exact(b - a).map_err(|_| bad(ID, "Insufficient memory for the selected stems"))?;
+    }
     let mut device = String::new();
     let margin = rate as usize / 2;
     let chunk = (rate as usize * 24).min(16777216 / (channels * n) - 2 * margin);
