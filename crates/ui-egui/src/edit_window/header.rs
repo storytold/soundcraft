@@ -992,8 +992,8 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
         if rows > 0 && track.kind == TrackKind::Instrument {
             crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
         }
-        // Pro Tools' Instruments view also holds an instrument track's MIDI output selector
-        // (Reference Guide p320, p368); the I/O column keeps its own.
+        // The Instruments view also holds an instrument track's MIDI output selector; the I/O
+        // column keeps its own.
         if rows > 1 && track.kind == TrackKind::Instrument {
             let output = crate::mix_window::midi_output_selector(app, track);
             let name = crate::localized_format!("MIDI output for {}", track.name);

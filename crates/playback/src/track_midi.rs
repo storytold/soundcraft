@@ -11,9 +11,10 @@
 //! held note, then sustain pedal up where the clips left it down; on Stop, an All Notes Off
 //! (CC 123) on each channel used, as the system is then at rest. A start or locate, after those
 //! releases, sends the last value of each controller, pitch bend, channel pressure and program
-//! change before the play position (Pro Tools Reference Guide p1059), bank select and program
-//! first, and only then the position's notes, in that order at the port. No Reset All Controllers and no default
-//! values: only real events are chased. Routing changes while playing are followed the same way:
+//! change before the play position: bank select and program first (every track's, where tracks
+//! share a channel), then the other controllers, and only then the position's notes, in that
+//! order at the port. No Reset All Controllers, no channel-mode message and no default values:
+//! only real events are chased. Routing changes while playing are followed the same way:
 //! a track that leaves a channel ends its notes there (and the pedal, if it was the last track
 //! there), and a track that arrives is chased.
 use crate::Session;
@@ -250,7 +251,7 @@ impl TrackMidi {
     /// the last routed, unmuted track left gets its sustain pedal up, since the pedal holds notes
     /// over their Note-Offs (MIDI 1.0 p A-5) and no track there will lift it. A track that newly
     /// plays here (routed, unmuted or made active) gets its controllers and program at the play
-    /// position, as a locate does (Pro Tools Reference Guide p1059).
+    /// position, as a locate does.
     fn follow_routing(&mut self, s: &Session, at: i64, send: &mut dyn FnMut(&[u8])) {
         let mut here = std::mem::take(&mut self.arriving);
         unmuted(s, &self.port, at, &mut here);

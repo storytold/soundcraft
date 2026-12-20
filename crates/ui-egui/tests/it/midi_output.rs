@@ -122,8 +122,8 @@ fn the_mix_window_selector_works_from_the_keyboard() {
     assert_eq!(output(&h, "Synth").as_deref(), Some("MIDI:1:UM-ONE"));
 }
 
-/// Pro Tools puts an instrument track's MIDI output selector in the Instruments view too
-/// (Reference Guide p320, p368): with only that view on, the instrument track can be routed there.
+/// An instrument track's MIDI output selector is in the Instruments view too: with only that view
+/// on, the instrument track can be routed there.
 #[test]
 fn the_instruments_view_holds_an_instrument_tracks_midi_output() {
     let mut h = harness(MainWindow::Edit);

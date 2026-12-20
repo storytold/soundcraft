@@ -924,8 +924,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Like Pro Tools' Include Instrument/MIDI output (Reference Guide, "Track Data to Import"),
-    /// an imported track keeps the donor track's MIDI output; one without an output gets none.
+    /// An imported track keeps the donor track's MIDI output; one without an output gets none.
     #[test]
     fn import_session_data_brings_the_tracks_midi_output() {
         use soundcraft_model::MidiOutput;
