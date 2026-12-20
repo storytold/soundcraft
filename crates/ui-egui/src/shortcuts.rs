@@ -448,6 +448,10 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true
         }
+        Key::Enter if mods_match(if mac { Modifiers::ALT } else { Modifiers::COMMAND }, m, mac) => {
+            let _ = app.run("transport.go_to_end", json!({}));
+            true
+        }
         // The add-marker key opens the memory-location dialog; the location is added on its OK.
         Key::Enter if plain => {
             let _ = crate::menus::invoke_shortcut_dialog(app, "markers.add");
