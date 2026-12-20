@@ -4,17 +4,16 @@ use soundcraft_model::Session;
 
 impl SoundApp {
     fn execute_from_project(&mut self, id: &str, params: &Value) -> Result<Value, soundcraft_engine::EngineError> {
-        // Relative navigation uses the running cursor, or the selection if stopped.
-        // Leave transport running for the step but use the parked document cursor.
-        let step = self.wave_origin.filter(|_| matches!(id, "transport.rewind" | "transport.fast_forward"));
-        if let Some(position) = step {
-            self.engine.transport.position = position;
-        }
-        let result = self.engine.execute(id, params);
-        if step.is_some() {
+        if self.wave_origin.is_some() && matches!(id, "transport.rewind" | "transport.fast_forward") {
             self.stop_play();
+            if self.wave_was_running {
+                self.engine.transport.playing = true;
+                let result = self.engine.execute(id, params);
+                self.engine.transport.playing = false;
+                return result;
+            }
         }
-        result
+        self.engine.execute(id, params)
     }
 
     /// Say on the status line, and through its live region, how many clips a move or copy

@@ -305,7 +305,7 @@ impl Batch {
         if !self.stopping && (self.job.is_some() || !self.pending.is_empty()) {
             self.pending.clear();
             self.stopping = true;
-            self.rows.push(announce_stop(app));
+            announce_stop(app);
         }
     }
     fn collect(&mut self, app: &mut SoundApp, ctx: &egui::Context) -> bool {
@@ -329,6 +329,7 @@ impl Batch {
             self.stopping = true;
             self.pending.clear();
             self.job = None;
+            messages.push(crate::localized_format!("Clip {} cancelled. Check the export folder for temporary audio.", self.active));
             messages.push(format!(
                 "{} · {} {} · {} {} · {}",
                 text("Batch stopped"),
@@ -384,12 +385,11 @@ impl Batch {
     }
 }
 
-fn announce_stop(app: &mut SoundApp) -> String {
+fn announce_stop(app: &mut SoundApp) {
     let msg = text("Batch stopped").to_owned();
     app.ui.status.clone_from(&msg);
     app.ui.announcement.clone_from(&msg);
     app.ui.announcements += 1;
-    msg
 }
 
 #[cfg(test)]

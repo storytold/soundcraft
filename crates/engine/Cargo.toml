@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blake3 = "1"
 tempfile = { version = "3", default-features = false }
 craft-aaf.workspace = true
 soundcraft-interchange.workspace = true
@@ -34,7 +35,6 @@ craft-docpath.workspace = true
 [target.'cfg(any(unix, windows))'.dependencies]
 craft-media-catalog.workspace = true
 craft-media = { workspace = true, features = ["mxf"] }
-blake3 = "1"
 same-file.workspace = true
 
 [target.'cfg(windows)'.dependencies]
