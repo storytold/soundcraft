@@ -105,13 +105,14 @@ on the first selected MIDI or instrument track). The notes go where you heard th
 as a record pass would have put them, and the clip spans the playback, from where it started to
 where it stopped. Round a loop, the clip is the loop, and a key held over the loop end goes on from
 the loop start. Playing on from somewhere else leaves the loop: the clip then spans everything
-played.
+played, and a key held over the loop end before that still goes on from the loop start.
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
 Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
-(a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest. A record
-pass empties it, and so does Retrospective Record once it made a clip, so a second Retrospective
-Record adds nothing. Opening or starting another session lets it go. Input Quantize applies, on the
+(a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest
+(Retrospective Record then says that some of what was played was lost). A record pass empties it,
+and so does Retrospective Record once it made a clip, so a second Retrospective Record adds nothing.
+Punching out while the transport plays on starts it over from there. Opening or starting another session lets it go. Input Quantize applies, on the
 session's grid (a note it would move out of the clip stays where it was played), and Event › Restore
 Performance brings back the notes as played. One **Undo** removes the clip.
 

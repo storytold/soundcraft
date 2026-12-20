@@ -10,16 +10,22 @@ use soundcraft_playback::midi::{MidiInputs, RetroMidi};
 /// It holds the last playback only: what was played from one Play to its Stop, with where that
 /// playback started and stopped. Nothing is kept while the transport stands still. A new Play
 /// starts the buffer over, whether or not anything is played in it. At most
-/// [`soundcraft_engine::io::MAX_RETRO_EVENTS`] events, the oldest leaving first. A record pass
-/// empties it, and so do Retrospective Record once it made a clip from it and a new document.
+/// [`soundcraft_engine::io::MAX_RETRO_EVENTS`] events, the oldest leaving first (counted as lost).
+/// A record pass empties it, and so do Retrospective Record once it made a clip from it and a new
+/// document; punching out while the transport plays on starts it over from there.
 #[derive(Debug, Default)]
 pub(crate) struct RetroBuffer {
     events: std::collections::VecDeque<RetroMidi>,
     /// The last playback: where it started, and where it stopped (`None` while it runs).
     pass: Option<(Samples, Option<Samples>)>,
-    /// The loop the playback went round, if any.
+    /// The loop the playback goes round, if any.
     looped: Option<Range>,
-    /// Events that did not reach the buffer (the audio thread's queue was full).
+    /// Where what was played round `looped` starts in `events`.
+    round_from: usize,
+    /// The playback went on from somewhere else, out of the loop it went round or into another:
+    /// the clip spans all of it, read in a line.
+    moved: bool,
+    /// Events that did not reach the buffer (the audio thread's queue was full) or left it at the cap.
     lost: u64,
 }
 
@@ -33,9 +39,31 @@ impl RetroBuffer {
 
     /// The running playback went on from somewhere else, round `looped` (if any). Leaving the loop
     /// it went round, what was played no longer lies within that loop: the clip spans all of it.
+    /// What was played round the loop it left keeps its loop: a key held over the loop end there
+    /// is still two notes.
     pub(crate) fn relocate(&mut self, looped: Option<Range>) {
-        if self.looped != looped {
-            self.looped = None;
+        if self.looped == looped {
+            return;
+        }
+        if let Some(l) = self.looped {
+            let round: Vec<RetroMidi> = self.events.drain(self.round_from.min(self.events.len())..).collect();
+            self.events.extend(unroll(&round, l));
+        }
+        self.looped = looped;
+        self.round_from = self.events.len();
+        self.moved = true;
+    }
+
+    /// What was played, read in a line, and the loop it was played round when it is all within one.
+    fn played(&self) -> (Vec<RetroMidi>, Option<Range>) {
+        match self.looped {
+            Some(l) if self.moved => {
+                let from = self.round_from.min(self.events.len());
+                let mut out: Vec<RetroMidi> = self.events.range(..from).copied().collect();
+                out.extend(unroll(&self.events.range(from..).copied().collect::<Vec<_>>(), l));
+                (out, None)
+            }
+            looped => (self.events.iter().copied().collect(), looped),
         }
     }
 
@@ -55,6 +83,8 @@ impl RetroBuffer {
             self.events.push_back(*e);
             if self.events.len() > soundcraft_engine::io::MAX_RETRO_EVENTS {
                 self.events.pop_front();
+                self.round_from = self.round_from.saturating_sub(1);
+                self.lost = self.lost.saturating_add(1);
             }
         }
     }
@@ -63,6 +93,8 @@ impl RetroBuffer {
         self.events.clear();
         self.pass = None;
         self.looped = None;
+        self.round_from = 0;
+        self.moved = false;
         self.lost = 0;
     }
 
@@ -285,15 +317,16 @@ impl SoundApp {
             };
             inputs = vec![(t, s.track(t).map_or(soundcraft_model::Route::None, |x| x.mixer.input.clone()))];
         }
+        let (played, looped) = self.retro.played();
         let events: Vec<MidiTakeEvent> =
-            self.retro.events.iter().map(|e| MidiTakeEvent { at: e.at, device: e.port, status: e.status, data1: e.data1, data2: e.data2 }).collect();
+            played.iter().map(|e| MidiTakeEvent { at: e.at, device: e.port, status: e.status, data1: e.data1, data2: e.data2 }).collect();
         let lo = events.iter().map(|e| e.at).min().unwrap_or(0);
         let hi = events.iter().map(|e| e.at).max().unwrap_or(0);
         // The clip spans the playback: from where it started to where it stopped (still playing:
         // to the playhead). Round a loop, the loop.
         let (from, stop) = self.retro.pass.unwrap_or((lo, None));
         let stop = stop.unwrap_or(self.engine.transport.position);
-        let (start, end) = match self.retro.looped {
+        let (start, end) = match looped {
             Some(l) => (l.start.min(from), l.end),
             None => (from.min(lo), stop.max(hi.saturating_add(1))),
         };
@@ -307,8 +340,9 @@ impl SoundApp {
                     .collect()
             })
             .unwrap_or_default();
-        let lost = self.retro.lost;
-        let take = soundcraft_engine::io::add_retro_recording(&mut self.engine, range, self.retro.looped.is_some(), &events, &devices, &inputs);
+        // Read in a line, a key held over a loop end is two notes: past the cap, the oldest go.
+        let lost = self.retro.lost.saturating_add(played.len().saturating_sub(soundcraft_engine::io::MAX_RETRO_EVENTS) as u64);
+        let take = soundcraft_engine::io::add_retro_recording(&mut self.engine, range, looped.is_some(), &events, &devices, &inputs);
         let s = self.engine.session();
         let notes: usize = take
             .clips
@@ -369,6 +403,31 @@ impl SoundApp {
         );
         Ok(out)
     }
+}
+
+/// `round`, played round the loop `l`, read in a line: a key released earlier on the timeline than
+/// it was pressed was held over the loop end, so it is released at the loop end and pressed again
+/// at the loop start before its release (as a loop take reads it).
+fn unroll(round: &[RetroMidi], l: Range) -> Vec<RetroMidi> {
+    let mut down: std::collections::HashMap<(u8, u8, u8), (Samples, u8)> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(round.len());
+    for e in round {
+        let channel = e.status & 0x0F;
+        if matches!(e.status & 0xF0, 0x80 | 0x90) {
+            let key = (e.port, channel, e.data1 & 0x7F);
+            if let Some((pressed, velocity)) = down.remove(&key)
+                && e.at < pressed
+            {
+                out.push(RetroMidi { at: l.end, status: 0x80 | channel, data2: 64, ..*e });
+                out.push(RetroMidi { at: l.start, status: 0x90 | channel, data2: velocity, ..*e });
+            }
+            if e.status & 0xF0 == 0x90 && e.data2 & 0x7F != 0 {
+                down.insert(key, (e.at, e.data2 & 0x7F));
+            }
+        }
+        out.push(*e);
+    }
+    out
 }
 
 /// Whether the end of a record pass waits for the audio engine's answer: there is an engine
@@ -579,6 +638,53 @@ mod tests {
             app.stop_play();
             app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(clips(&app, keys), [(0, 240_000, vec![(960, 240), (8000, 240)])]);
+        }
+
+        #[test]
+        fn a_key_held_over_the_loop_end_stays_two_notes_after_playing_on_from_elsewhere() {
+            let (mut app, keys, _) = app();
+            app.retro.begin(0, Some(super::super::Range::new(0, 96_000)));
+            app.engine.transport.playing = true;
+            app.retro.keep(&[ev(84_000, 0x90, 60, 100), ev(12_000, 0x80, 60, 0)]);
+            app.engine.transport_requests.push(soundcraft_engine::TransportRequest::PlayFrom(192_000));
+            app.handle_transport(0.0);
+            app.retro.keep(&[ev(200_000, 0x90, 62, 100), ev(206_000, 0x80, 62, 0)]);
+            app.engine.transport.position = 240_000;
+            app.stop_play();
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(clips(&app, keys), [(0, 240_000, vec![(0, 480), (3360, 480), (8000, 240)])]);
+        }
+
+        #[test]
+        fn events_let_go_at_the_cap_are_reported_as_lost() {
+            let (mut app, keys, _) = app();
+            let max = soundcraft_engine::io::MAX_RETRO_EVENTS;
+            app.retro.begin(0, None);
+            app.retro.keep(&(0..max + 2).map(|i| ev(1_000 + i as i64, 0xB0, 1, 0)).collect::<Vec<_>>());
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(30_000, 0x80, 60, 0)]);
+            app.retro.end(48_000);
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["lost"], 4, "the four oldest left the buffer");
+            assert_eq!(clips(&app, keys)[0].2, [(960, 240)]);
+            assert!(app.ui.status.contains("lost"), "{}", app.ui.status);
+        }
+
+        #[test]
+        fn what_is_played_after_a_punch_out_is_kept() {
+            let (mut app, keys, _) = app();
+            // Record again while recording and playing: the take ends, the playback goes on.
+            app.engine.transport.playing = true;
+            app.engine.transport.recording = true;
+            app.engine.transport.position = 48_000;
+            app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+            app.handle_transport(0.0);
+            assert!(app.is_playing() && !app.engine.transport.recording);
+            app.retro.keep(&[ev(72_000, 0x90, 60, 100), ev(84_000, 0x80, 60, 0)]);
+            app.engine.transport.position = 96_000;
+            app.stop_play();
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 1);
+            assert_eq!(clips(&app, keys), [(48_000, 48_000, vec![(960, 480)])], "from the punch-out to Stop");
         }
 
         #[test]
