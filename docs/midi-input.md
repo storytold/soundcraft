@@ -104,7 +104,7 @@ record-enabled or input-monitored MIDI or instrument track whose input took it (
 on the first selected MIDI or instrument track). The notes go where you heard them on the timeline,
 as a record pass would have put them, and the clip spans the playback, from where it started to
 where it stopped. Round a loop, the clip is the loop, and a key held over the loop end goes on from
-the loop start. Playing on from somewhere else leaves the loop: the clip then spans everything
+the loop start; one held for a whole round or longer covers the loop. Playing on from somewhere else leaves the loop: the clip then spans everything
 played, and a key held over the loop end before that still goes on from the loop start.
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.

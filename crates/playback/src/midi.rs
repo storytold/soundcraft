@@ -47,7 +47,7 @@ const RECORDED: usize = 16_384;
 /// Events played outside a record pass while the transport ran, waiting for the UI thread's
 /// retrospective buffer.
 const RETRO: usize = 4096;
-/// Room in the retrospective queue that played events leave free, for the marks the audio thread
+/// Room in the retrospective queue that played events and round marks leave free, for the marks the audio thread
 /// puts among them ([`RetroMidi::PLAY`], [`RetroMidi::STOP`]): a full queue loses what was played,
 /// never where a playback began or ended.
 const RETRO_MARKS: usize = 8;
@@ -147,8 +147,8 @@ impl RecordedMidi {
 }
 
 /// A MIDI message played outside a record pass while the transport ran, for Retrospective Record;
-/// or, by its `status`, a mark the audio thread put among them: it applied a Play ([`Self::PLAY`])
-/// or a Stop ([`Self::STOP`]).
+/// or, by its `status`, a mark the audio thread put among them: the loop went round
+/// ([`Self::WRAP`]), it applied a Play ([`Self::PLAY`]) or a Stop ([`Self::STOP`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetroMidi {
     /// The timeline position the player was hearing when it arrived. For a mark of Play, the
@@ -162,12 +162,22 @@ pub struct RetroMidi {
 }
 
 impl RetroMidi {
+    /// The `status` of a mark that says the loop went round: what follows was heard in a later
+    /// round. It goes in before the next event, by the round that event was heard in, one for
+    /// each round between, two at most (two say that a key held across them was held for a
+    /// whole round), at the loop end.
+    pub const WRAP: u8 = 0xFE;
     /// The `status` of a mark that says the audio thread applied a Stop (or the transport stopped
     /// at the end of what it played): everything played before it is in the queue ahead of it.
     pub const STOP: u8 = 0xFD;
     /// The `status` of a mark that says the audio thread applied Play number `at`: what follows
     /// was played after it, and what is ahead of it belongs to what played before.
     pub const PLAY: u8 = 0xFC;
+
+    /// Whether this entry marks the loop going round.
+    pub fn is_wrap(&self) -> bool {
+        self.status == Self::WRAP
+    }
 
     /// Whether this entry marks a Stop the audio thread applied.
     pub fn is_stop(&self) -> bool {
@@ -605,11 +615,20 @@ impl MidiFeed {
     }
 
     /// Audio thread: an event played outside a record pass while the transport runs, for
-    /// Retrospective Record, at `at`, the timeline position the player was hearing when it arrived.
-    pub(crate) fn retro(&self, at: Samples, e: &LiveMidi) {
-        if self.retro_played.room() <= RETRO_MARKS || !self.retro_played.push(at, pack(e)) {
+    /// Retrospective Record, at `at`, the timeline position the player was hearing when it arrived;
+    /// after `wraps` marks of the loop going round ([`RetroMidi::WRAP`], at `wrap_at`), for the
+    /// rounds between the last event kept and this one. False when they do not fit: the event is
+    /// counted as lost and no mark is written (the rounds stay owed to the next event).
+    pub(crate) fn retro(&self, at: Samples, e: &LiveMidi, wraps: u8, wrap_at: Samples) -> bool {
+        if self.retro_played.room() <= usize::from(wraps) + RETRO_MARKS {
             self.retro_lost.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
+        let wrap = pack(&LiveMidi { offset: 0, port: 0, status: RetroMidi::WRAP, data1: 0, data2: 0 });
+        for _ in 0..wraps {
+            self.retro_played.push(wrap_at, wrap);
+        }
+        self.retro_played.push(at, pack(e))
     }
 
     /// Audio thread: a mark for Retrospective Record ([`RetroMidi::PLAY`] or
