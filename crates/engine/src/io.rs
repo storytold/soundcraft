@@ -616,7 +616,15 @@ impl Out {
                 builder.permissions(std::fs::Permissions::from_mode(0o700));
             }
             let dir = builder.tempdir_in(parent)?;
-            let file = tempfile::NamedTempFile::new_in(dir.path())?;
+            // Staging remains private because the containing directory is private.
+            // Preserve the normal creation mode (filtered by umask) at publication.
+            let file_builder = &mut tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file_builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            let file = file_builder.tempfile_in(dir.path())?;
             crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
             Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
@@ -770,7 +778,8 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
-        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
+        // Bounce Stems retains its existing replacement behavior; the opt-in applies to Mix.
+        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(true).run()?;
         out.push(path.to_string_lossy().into_owned());
     }
     Ok(out)

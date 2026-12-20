@@ -190,6 +190,40 @@ fn wav_bounces_carry_their_timecode_position_as_a_bwf_time_reference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn stems_can_be_exported_again_to_the_same_folder() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-stems-refresh");
+    let args = serde_json::json!({"dir": dir, "start": 0, "end": 1024});
+    let first = e.execute("file.bounce_stems", &args).unwrap();
+    let files = first["files"].as_array().unwrap();
+    assert!(!files.is_empty());
+    let first_path = files[0].as_str().unwrap();
+    std::fs::write(first_path, b"old stem").unwrap();
+    let second = e.execute("file.bounce_stems", &args).unwrap();
+    assert_eq!(first["files"], second["files"]);
+    assert_ne!(std::fs::read(first_path).unwrap(), b"old stem");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bounced_mix_has_the_normal_file_creation_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-output-mode");
+    let control = dir.join("normal-file");
+    let mix = dir.join("mix.wav");
+    std::fs::write(&control, b"control").unwrap();
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": 0, "end": 1024})).unwrap();
+    assert_eq!(mode(&mix), mode(&control), "new mix");
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": 0, "end": 1024, "replace": true})).unwrap();
+    assert_eq!(mode(&mix), mode(&control), "replaced mix");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pre-fader send keeps sending when its track is soloed out, so a stem must not pick up what
 /// another track sends to a return it shares: a silent track's stem stays silent.
 #[test]

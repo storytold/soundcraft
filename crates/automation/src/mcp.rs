@@ -119,6 +119,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "normalize": {"type": "boolean"},
                 "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
+                "replace": {"type": "boolean", "description": "Explicitly replace an existing mix file (default: false)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
             }),
             &["path"],
