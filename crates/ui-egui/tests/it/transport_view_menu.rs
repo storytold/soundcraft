@@ -9,6 +9,7 @@ use egui_kittest::{
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
+const SHOW_TRANSPORT_SECTIONS: &str = "Show: Transport sections";
 const VIEWS: [&str; 4] = ["Counters", "MIDI Controls", "Output Meters", "Expanded"];
 
 fn click(h: &mut Harness<'_, SoundApp>, pos: Pos2, button: PointerButton) {
@@ -25,11 +26,11 @@ fn choose(h: &mut Harness<'_, SoundApp>, label: &str, role: Role) {
 }
 
 fn show_menu(h: &mut Harness<'_, SoundApp>) {
-    choose(h, "Show", Role::Button);
+    choose(h, SHOW_TRANSPORT_SECTIONS, Role::Button);
 }
 
 fn background_menu(h: &mut Harness<'_, SoundApp>) {
-    let show = h.get_by_role_and_label(Role::Button, "Show").rect();
+    let show = h.get_by_role_and_label(Role::Button, SHOW_TRANSPORT_SECTIONS).rect();
     click(h, pos2(show.left() - 25.0, show.center().y), PointerButton::Secondary);
 }
 
@@ -46,7 +47,7 @@ fn assert_local_menu(h: &Harness<'_, SoundApp>, expected: [bool; 4], forced: &[&
 fn assert_sections(h: &Harness<'_, SoundApp>, counters: bool, midi: bool) {
     let session = h.state().engine.session();
     let position = session.format_position(h.state().position(), session.edit.main_counter);
-    let show = h.get_by_role_and_label(Role::Button, "Show").rect();
+    let show = h.get_by_role_and_label(Role::Button, SHOW_TRANSPORT_SECTIONS).rect();
     // The main counter is the large label below the Transport controls, distinct from the
     // toolbar counter and the smaller Start/End values in the Expanded grid.
     let counter = h.query_all_by_label(&position).any(|node| {

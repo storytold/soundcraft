@@ -76,8 +76,10 @@ mod track_preset_state;
 mod trackpad;
 mod tracks_list_folders;
 mod tracks_scroll_bar;
-mod transport_view_menu;
 mod unloop_dialog;
 mod waveform;
 mod window_shortcuts;
 mod zoom_toggle;
+
+// Transport window menu and MIDI control interactions.
+mod transport_view_menu;

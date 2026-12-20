@@ -13,8 +13,15 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(false)
         .default_pos(pos2(400.0, 500.0))
         .show(ctx, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(crate::localization::text("Show"), |ui| crate::menus::transport_view_menu(app, ui));
+            // Keep the Show row from consuming the height of the Transport window.
+            let show_row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(show_row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let show = crate::localization::text("Show");
+                let response = ui.menu_button(show, |ui| crate::menus::transport_view_menu(app, ui)).response;
+                let _ = ctx.accesskit_node_builder(response.id, |node| {
+                    let sections = crate::localization::text("Transport sections");
+                    node.set_label(format!("{show}: {sections}"));
+                });
             });
             let edit = &app.engine.session().edit;
             let counters = TransportSection::Counters.visible(edit);

@@ -219,6 +219,27 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
 }
 
 #[test]
+fn transport_show_row_keeps_record_close_and_clickable_across_frames() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
+    h.state_mut().midi_inputs.as_mut().unwrap().rescan();
+
+    for _ in 0..4 {
+        let show = h.get_by_role_and_label(Role::Button, "Show: Transport sections").rect();
+        let record = h.get_by_label("transport.record").rect();
+        let gap = record.top() - show.bottom();
+        assert!((0.0..=record.height()).contains(&gap), "Transport Show/Record gap {gap}: {show:?} {record:?}");
+        h.run_steps(1);
+    }
+
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(!h.state().engine.transport.recording);
+    assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
+}
+
+#[test]
 fn a_midi_pass_without_a_connected_device_says_so() {
     let (mut h, synth, _) = recording_harness();
     arm(&mut h, synth, true);
