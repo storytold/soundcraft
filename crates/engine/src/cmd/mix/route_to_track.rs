@@ -33,19 +33,22 @@ pub fn route_to_track_destinations(s: &Session, source: TrackId) -> Vec<TrackId>
 }
 
 /// A bus name built on `base` (the destination track's name) that no bus, other track or output
-/// path uses: `base`, then `base 2`, ….
+/// path uses and routing does not read as a built-in route: `base`, then `base 2`, ….
 fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
     let taken = |name: &str| {
         s.bus_by_name(name).is_some()
             || s.track_by_name(name).is_some_and(|t| t.id != destination)
             || s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
+            // Routing reads `Main`, `None` and the like as built-in routes, not as this bus.
+            || crate::cmd::track::built_in_route(name).is_some()
     };
     std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
 }
 
 /// `track.route_to_track {track?, destination, slot?, level_db?}`: the destination's input bus
-/// takes the track's output (no `slot`) or the send in `slot`. A destination on no input gets a new
-/// bus named after it, in its own width. One undo step.
+/// takes the track's output (no `slot`) or the send in `slot`. A send already in `slot` keeps its
+/// level, pan, mute and pre/post; a new one starts at `level_db`. A destination on no input gets a
+/// new bus named after it, in its own width. One undo step.
 pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.route_to_track";
     let source = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
@@ -81,7 +84,8 @@ pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         Some(slot) => {
             let mut sp = json!({"track": source.0, "slot": slot, "bus": bus_name});
-            if let Some(level) = p.get("level_db") {
+            let new_send = s.track(source).is_some_and(|t| t.mixer.sends.get(slot).is_some_and(Option::is_none));
+            if new_send && let Some(level) = p.get("level_db") {
                 sp["level_db"] = level.clone();
             }
             send(e, &sp)?;
@@ -158,7 +162,28 @@ mod tests {
         e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": room.0, "slot": 0, "level_db": -3.0})).unwrap();
         let send = e.session().track(gtr).unwrap().mixer.sends[0].clone().unwrap();
         assert_eq!((send.target, send.level_db), (before, -3.0));
+        // `level_db` is only a new send's starting level: an existing one keeps its own.
+        e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": room.0, "slot": "c", "level_db": -3.0})).unwrap();
+        assert_eq!(e.session().track(gtr).unwrap().mixer.sends[2].as_ref().unwrap().level_db, -7.0);
         assert_eq!(e.session().track(gtr).unwrap().mixer.output, Route::Main, "a send leaves the output alone");
+    }
+
+    /// A destination named like a built-in route gets a numbered bus, so routing by name finds it.
+    #[test]
+    fn a_destination_named_like_a_built_in_route_gets_a_numbered_bus() {
+        let mut e = engine();
+        let gtr = id(&e, "Gtr");
+        e.execute("track.new", &json!({"name": "Main", "kind": "aux", "format": "stereo"})).unwrap();
+        let main = id(&e, "Main");
+        e.execute("track.input", &json!({"tracks": [main.0], "input": "none"})).unwrap();
+        let r = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": main.0, "slot": 0})).unwrap();
+        assert_eq!(r["bus"], "Main 2");
+        let bus = e.session().bus_by_name("Main 2").unwrap().id;
+        assert_eq!(input(&e, "Main"), Route::Bus(bus));
+        assert_eq!(e.session().track(gtr).unwrap().mixer.sends[0].as_ref().unwrap().target, Route::Bus(bus));
+        let keys = id(&e, "Keys");
+        e.execute("track.output", &json!({"tracks": [keys.0], "output": r["bus"]})).unwrap();
+        assert_eq!(e.session().track(keys).unwrap().mixer.output, Route::Bus(bus), "the name the Output menu sends");
     }
 
     #[test]
