@@ -122,6 +122,10 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if let Some(old) = app.wave_editor.as_mut() {
         editor.studio.rack = std::mem::take(&mut old.studio.rack);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(old) = app.wave_editor.as_mut() {
+        editor.studio.hum = old.studio.hum.take();
+    }
     let n = editor.view.end;
     app.wave_generation = app.wave_generation.wrapping_add(1);
     app.wave_editor = Some(editor);

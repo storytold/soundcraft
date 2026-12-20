@@ -43,7 +43,14 @@ impl PreparedHum {
     }
 
     pub fn install(self, e: &mut Engine) -> Result<Value> {
-        if self.serial != e.session_serial() || !std::sync::Arc::ptr_eq(&self.source, &e.session_arc()) {
+        let id = clip_id(&self.params, EDIT)?;
+        let now = e.session();
+        let same = self.source.find_clip(id).zip(now.find_clip(id)).is_some_and(|((t, a), (u, b))| {
+            t == u
+                && a == b
+                && a.source().is_some_and(|src| self.source.pool.get(src).zip(now.pool.get(src)).is_some_and(|(x, y)| std::sync::Arc::ptr_eq(x, y)))
+        });
+        if self.serial != e.session_serial() || self.source.sample_rate != now.sample_rate || !same {
             return Err(bad(EDIT, "Session changed during hum removal"));
         }
         e.hum_fit = Some(self.fit);
@@ -326,13 +333,27 @@ fn touches_fade(s: &Session, id: ClipId, left: bool, right: bool) -> bool {
         })
     })
 }
-fn disturbs_fade(s: &Session, id: ClipId, from: i64, trim: bool, right: bool) -> bool {
+fn disturbs_fade(s: &Session, id: ClipId, from: i64, end: Option<i64>, right: bool) -> bool {
+    let trim = end.is_some();
     if touches_fade(s, id, trim && from > 0, right) {
         return true;
     }
     let Some((tid, c)) = s.find_clip(id) else { return false };
-    !trim
-        && touches_fade(s, id, true, false)
+    if let Some(to) = end {
+        let shorter = to - from < c.fade_in.len.saturating_add(c.fade_out.len);
+        return (right
+            && touches_fade(s, id, true, false)
+            && (shorter
+                || s.track(tid)
+                    .is_some_and(|t| t.clips().iter().any(|o| o.id != id && o.start <= c.start && o.end() > c.start.saturating_add(to)))))
+            || (from > 0
+                && touches_fade(s, id, false, true)
+                && (shorter
+                    || s.track(tid).is_some_and(|t| {
+                        t.clips().iter().any(|o| o.id != id && o.start >= c.start && o.start < c.start.saturating_add(from) && o.end() > o.start)
+                    })));
+    }
+    touches_fade(s, id, true, false)
         && s.track(tid).is_some_and(|t| t.clips().iter().any(|o| o.id != id && o.start <= c.start && o.end() > c.start.saturating_add(from)))
 }
 fn preserve_warp_original(s: &mut Session, id: ClipId) {
@@ -432,7 +453,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         if a == 0 && b == clip.length {
             return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
         }
-        if disturbs_fade(s, id, a, true, b < clip.length) {
+        if disturbs_fade(s, id, a, Some(b), b < clip.length) {
             return Err(bad(EDIT, "Resolve overlapping crossfade before trimming"));
         }
         super::clip::normalize_legacy(&mut staged, id, clip.length)?;
@@ -440,11 +461,19 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         let ClipContent::Audio { source, offset } = clip.content else {
             return Err(bad(EDIT, "Missing source"));
         };
-        let (base, delta) = super::clip::trim_origin(s, clip).unwrap_or((offset, 0));
+        let origin = super::clip::trim_origin(s, clip);
+        let (base, delta) = origin.unwrap_or((offset, 0));
         let at = |x: i64| base.saturating_add(soundcraft_time::to_samples(delta.saturating_add(x) as f64 / clip.stretch));
         let left = at(a);
         let end_source = offset.saturating_add(total);
-        let right = if b == clip.length { end_source } else { at(b).min(end_source) };
+        let (stop, frame) = origin.and_then(|_| super::clip::trim_endpoint(s, id)).unwrap_or((delta.saturating_add(clip.length), end_source));
+        let right = if b == clip.length {
+            end_source
+        } else if delta.saturating_add(b) == stop {
+            frame.min(end_source)
+        } else {
+            at(b).min(end_source)
+        };
         let frames = right.saturating_sub(left);
         if frames <= 0 {
             return Err(bad(EDIT, "Trim has no source samples"));
@@ -464,6 +493,8 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
                 ("rate", piece.stretch),
                 ("base", base as f64),
                 ("delta", delta.saturating_add(a) as f64),
+                ("end", stop as f64),
+                ("frame", frame as f64),
             ] {
                 staged.edit.values.insert(format!("wave_trim.{}.{k}", id.0), x);
             }
@@ -532,7 +563,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     let name = format!("{}-edit", clip.name);
     let previous = clip.length;
     let has_gain = !clip.gain_env.is_empty();
-    let crossfade = disturbs_fade(s, id, a, false, true);
+    let crossfade = disturbs_fade(s, id, a, None, true);
     let (track, _) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let room = s
         .track(track)
@@ -697,6 +728,7 @@ fn process_area(
         };
         let audio = original.pool.get(source).ok_or_else(|| bad(EDIT, "Offline audio"))?;
         let start = offset as usize + base;
+        let suffix = suffix.min(soundcraft_mix::source_frames(audio).saturating_sub(start.saturating_add(ch.len())));
         let mut padded = Vec::with_capacity(prefix + ch.len() + suffix);
         for (at, n) in [(start - prefix, prefix), (start + ch.len(), suffix)] {
             if at == start + ch.len() {
@@ -810,15 +842,52 @@ pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_m
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn stream_stamp(_: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
-    None
+// The digest comes from decoded samples on the open handle. A file can
+// change in place without its length, timestamp or identity changing.
+pub(crate) fn audio_digest(a: &soundcraft_model::SourceAudio) -> Option<blake3::Hash> {
+    let n = soundcraft_mix::source_frames(a);
+    let channels = soundcraft_mix::streamed(a).map_or_else(|| a.buffer.channels.len(), |st| st.channels());
+    if n == 0 || channels == 0 {
+        return None;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&a.buffer.sample_rate.to_le_bytes());
+    h.update(&channels.to_le_bytes());
+    h.update(&n.to_le_bytes());
+    for at in (0..n).step_by(65536) {
+        let len = (n - at).min(65536);
+        let block = soundcraft_mix::source_span(a, at, len).ok()?;
+        if block.len() != channels {
+            return None;
+        }
+        for ch in block {
+            if ch.len() != len {
+                return None;
+            }
+            let bytes: Vec<_> = ch.into_iter().flat_map(f32::to_le_bytes).collect();
+            h.update(&bytes);
+        }
+    }
+    Some(h.finalize())
 }
-#[cfg(any(unix, windows))]
-fn stream_stamp(audio: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
-    let st = soundcraft_mix::streamed(audio)?;
-    let meta = st.backing_file()?.metadata().ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+pub(crate) fn verified_copy(
+    original: &soundcraft_model::SourceAudio,
+    a: &std::sync::Arc<soundcraft_model::SourceAudio>,
+) -> Option<crate::VerifiedStream> {
+    if let Some(st) = soundcraft_mix::streamed(original) {
+        // Personal Save As can compare a handle it already owns after a rename.
+        // Scoped automation must still prove the path and the backing identity.
+        if crate::file_access::current().is_some_and(|r| r.is_local()) {
+            crate::file_access::check_read(st.path()).ok()?;
+        } else {
+            authorize_stream(&st).ok()?;
+        }
+    }
+    if let Some(st) = soundcraft_mix::streamed(a) {
+        authorize_stream(&st).ok()?;
+    }
+    let digest = audio_digest(original)?;
+    (audio_digest(a) == Some(digest)).then(|| crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest })
 }
 fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
@@ -845,7 +914,7 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
             || media.5.as_ref().is_some_and(|known| {
                 std::ptr::eq(known.audio.as_ptr(), std::sync::Arc::as_ptr(a))
                     && soundcraft_mix::streamed(a).is_some_and(|st| authorize_stream(&st).is_ok())
-                    && stream_stamp(a) == Some(known.stamp)
+                    && audio_digest(a) == Some(known.digest)
             })
             || (media.knows(a) && soundcraft_mix::streamed(a).is_none() && soundcraft_mix::streamed(&media.1).is_none())
     }) {
@@ -856,18 +925,12 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
             authorize_stream(&st)?;
         }
         let mut tried = std::collections::BTreeSet::new();
-        let audio = ids()
+        let (audio, proof) = ids()
             .filter(|key| tried.insert(*key))
             .filter_map(|key| s.pool.get(key))
-            .find(|a| {
-                if let Some(st) = soundcraft_mix::streamed(a)
-                    && authorize_stream(&st).is_err()
-                {
-                    return false;
-                }
-                matching_audio(&media.1, a)
-            })
+            .find_map(|a| verified_copy(&media.1, a).map(|proof| (a, proof)))
             .ok_or_else(mismatch)?;
+        media.5 = Some(proof);
         media.1 = audio.clone();
     }
     if let Some(stream) = soundcraft_mix::streamed(&media.1) {
@@ -887,7 +950,10 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         }
         if let Some(media) = cb.retained_audio.get_mut(&source) {
             resolve_audio(e.session(), source, media, cb.audio_detached)?;
-        } else if cb.audio_detached || crate::file_access::current().is_some() {
+        } else if cb.audio_detached
+            || crate::file_access::current()
+                .is_some_and(|roots| !roots.is_local() || e.session().source(source).is_none() || e.session().pool.get(source).is_some())
+        {
             return Err(bad("edit.paste", "Missing clipboard audio"));
         }
         if let Some(media) = clip.source().and_then(|id| cb.retained_audio.get(&id))
@@ -911,11 +977,10 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
             s.edit.values.insert(format!("wave_private.{}", id.0), 1.);
             id
         };
-        // Preserve the original lane IDs. A weak alias avoids decoding a reopened
-        // take again without pinning a previous document or its undo history.
+        // Keep the proof established during comparison, never a later file stamp.
         if let Some(entry) = e.clipboard.retained_audio.get_mut(&old) {
             entry.remember(id, &media.1);
-            entry.5 = stream_stamp(&media.1).map(|stamp| crate::VerifiedStream { audio: std::sync::Arc::downgrade(&media.1), stamp });
+            entry.5 = media.5.clone();
         }
         remap.insert(old, id);
         cb.retained_audio.insert(id, media);
@@ -975,6 +1040,19 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    #[test]
+    fn tail_trim_cannot_cut_incoming_crossfade() {
+        let (mut e, first, second) = fixture();
+        let a = e.session_mut().find_clip_mut(first).unwrap();
+        a.length = 6;
+        a.fade_out.len = 3;
+        let b = e.session_mut().find_clip_mut(second).unwrap();
+        b.start = 103;
+        b.fade_in.len = 3;
+        let revision = e.revision;
+        assert!(e.execute(EDIT, &json!({"clip":second.0,"operation":"trim","start":0,"end":2})).is_err());
+        assert_eq!(e.revision, revision);
+    }
     #[test]
     fn tail_trim_preserves_an_unrelated_fade_in() {
         let (mut e, first, second) = fixture();
