@@ -107,9 +107,10 @@ refresh that format's results with
 `soundcraft-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
 The rescan returns the fresh results for that call. If another scan finishes writing
 later or the cache cannot be saved, the next call may still see older results.
-For example, a plugin path that is not valid Unicode can prevent saving the cache.
-In that case, wait for other scans to finish, check the settings folder is writable
-and repeat the rescan.
+Wait for other scans to finish, check that the settings folder is writable and
+repeat the rescan. A separate limitation affects plugin paths that are not valid
+Unicode. One such path can prevent saving the entire cache for that format,
+even after a successful rescan.
 
 `SOUNDCRAFT_CONFIG_DIR` selects the settings folder. An empty value or `SOUNDCRAFT_NO_PREFS=1`
 disables persistence. Without an override, Stable uses the user profile or a writable
