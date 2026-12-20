@@ -25,7 +25,7 @@ fn import_audio_places_audio_offered_by_a_worker() {
     let rate = e.session().sample_rate.hz();
     let decoded = std::thread::spawn({
         let wav = wav.clone();
-        move || crate::io::decode_import(&wav, rate)
+        move || crate::io::decode_import(&wav, rate, crate::SrcQuality::Better)
     })
     .join()
     .unwrap()
@@ -44,7 +44,7 @@ fn import_audio_places_audio_offered_by_a_worker() {
 
     // Decoded for another rate: ignored, so the broken file is read and refused.
     let good = tone_wav(&dir, "good.wav");
-    let other = crate::io::decode_import(&good, rate / 2).unwrap();
+    let other = crate::io::decode_import(&good, rate / 2, crate::SrcQuality::Better).unwrap();
     std::fs::write(&good, b"not audio").unwrap();
     e.offer_import(other);
     assert!(e.execute("file.import_audio", &json!({"path": good})).is_err());
@@ -560,12 +560,12 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
     let dir = fresh_dir("import-large");
     let flac = tone_flac(&dir, "long.flac");
     let rate = 48_000;
-    let whole = crate::io::decode_import(&flac, rate).unwrap();
+    let whole = crate::io::decode_import(&flac, rate, crate::SrcQuality::Better).unwrap();
     let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
     // Refused as before when there is nowhere to convert it to.
-    assert!(crate::io::decode_import(&flac, rate).is_err());
-    let d = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    assert!(crate::io::decode_import(&flac, rate, crate::SrcQuality::Better).is_err());
+    let d = crate::io::decode_import_into(&flac, rate, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert_eq!(d.frames(), whole.frames());
     assert_eq!(files_in(&large.dir), 1);
 
@@ -595,7 +595,7 @@ fn a_short_compressed_import_stays_in_memory() {
     let dir = fresh_dir("import-short");
     let flac = tone_flac(&dir, "short.flac");
     let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert!(!large.dir.exists());
     assert!(soundcraft_mix::streamed(&d.audio).is_none());
     assert!(d.audio.frames() > 0);
@@ -657,16 +657,16 @@ fn a_compressed_import_of_unknown_length_moves_to_a_file_once_it_outgrows_memory
     let dir = fresh_dir("import-unknown");
     let flac = unknown_length_flac(&dir, "stream.flac");
     let rate = 48_000;
-    let whole = crate::io::decode_import(&flac, rate).unwrap();
+    let whole = crate::io::decode_import(&flac, rate, crate::SrcQuality::Better).unwrap();
     let large = large_in(&dir);
 
-    let held = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    let held = crate::io::decode_import_into(&flac, rate, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert!(!large.dir.exists(), "a file that fits is not written");
     assert!(soundcraft_mix::streamed(&held.audio).is_none());
     assert!(same_samples(&held.audio.buffer, &whole.audio.buffer), "held in memory as an in-memory import is");
 
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 3);
-    let d = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, rate, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert_eq!(files_in(&large.dir), 1);
     assert!(soundcraft_mix::streamed(&d.audio).is_some(), "played from disk");
     let played = soundcraft_mix::whole(&d.audio).unwrap();
@@ -684,7 +684,7 @@ fn a_converted_file_that_is_never_placed_is_removed() {
     let flac = tone_flac(&dir, "long.flac");
     let large = large_in(&dir);
     let _limit = crate::io::ImportLimit::set(10_000);
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert_eq!(files_in(&large.dir), 1);
     let copy = d.clone();
     drop(d);
@@ -695,7 +695,7 @@ fn a_converted_file_that_is_never_placed_is_removed() {
     assert_eq!(files_in(&large.dir), 0, "dropped unplaced, it is removed");
 
     // Placed, it stays.
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     e.drop_offered_imports();
@@ -733,12 +733,12 @@ fn a_failed_import_removes_the_files_it_converted() {
 fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
     let dir = fresh_dir("import-save-elsewhere");
     let flac = tone_flac(&dir, "long.flac");
-    let held = crate::io::decode_import(&flac, 48_000).unwrap();
+    let held = crate::io::decode_import(&flac, 48_000, crate::SrcQuality::Better).unwrap();
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let unsaved = dir.join("unsaved");
     let large = crate::io::LargeImport::for_session(&e, Some(&unsaved)).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let id = e.session().sources[0].id;
@@ -773,7 +773,7 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
@@ -818,7 +818,7 @@ fn a_copy_of_a_long_import_under_a_later_name_is_reused() {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
@@ -848,7 +848,7 @@ fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
@@ -885,7 +885,7 @@ fn a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted() {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
@@ -919,7 +919,7 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
@@ -970,7 +970,7 @@ fn a_copy_of_a_long_import_spelt_decomposed_on_disk_is_reused() {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
@@ -1016,7 +1016,7 @@ fn a_copy_of_a_long_import_named_with_a_sigma_is_reused() {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
@@ -1053,7 +1053,7 @@ fn copy_beside_a_dangling_link(tag: &str, confined: bool) {
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
     let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     // The name the take is saved under, from a first copy elsewhere.
@@ -1094,7 +1094,7 @@ fn a_cancelled_conversion_leaves_nothing_behind() {
     let _limit = crate::io::ImportLimit::set(10_000);
     large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     for flac in [tone_flac(&dir, "long.flac"), unknown_length_flac(&dir, "stream.flac")] {
-        let err = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap_err().to_string();
+        let err = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap_err().to_string();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(files_in(&large.dir), 0);
     }
@@ -1112,7 +1112,8 @@ fn importing_a_pipe_is_refused_without_waiting() {
     if !std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
         return;
     }
-    let err = crate::io::decode_import_into(&pipe.to_string_lossy(), 48_000, Some(&large_in(&dir))).unwrap_err().to_string();
+    let err =
+        crate::io::decode_import_into(&pipe.to_string_lossy(), 48_000, crate::SrcQuality::Better, Some(&large_in(&dir))).unwrap_err().to_string();
     assert!(err.contains("not a regular file"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1124,16 +1125,16 @@ fn importing_a_pipe_is_refused_without_waiting() {
 fn an_import_longer_than_an_in_memory_conversion_is_never_cut_short() {
     let dir = fresh_dir("import-cap");
     let flac = tone_flac(&dir, "long.flac");
-    let whole = crate::io::decode_import(&flac, 48_000).unwrap();
+    let whole = crate::io::decode_import(&flac, 48_000, crate::SrcQuality::Better).unwrap();
     let large = large_in(&dir);
     let _cap = crate::io::ImportLimit::set(usize::MAX).with_resample_cap(whole.frames() / 2);
-    let err = crate::io::decode_import(&flac, 48_000).unwrap_err().to_string();
+    let err = crate::io::decode_import(&flac, 48_000, crate::SrcQuality::Better).unwrap_err().to_string();
     assert!(err.contains("too large"), "{err}");
-    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert_eq!(d.frames(), whole.frames(), "the whole file, not the first part");
     assert!(soundcraft_mix::streamed(&d.audio).is_some());
     // At its own rate nothing is converted, so it still fits in memory.
-    let same = crate::io::decode_import_into(&flac, 44_100, Some(&large)).unwrap();
+    let same = crate::io::decode_import_into(&flac, 44_100, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert!(soundcraft_mix::streamed(&same.audio).is_none());
     assert_eq!(same.frames(), 88_200);
     drop(_cap);
@@ -1167,7 +1168,7 @@ fn a_file_too_long_at_its_own_rate_is_never_read_whole() {
     // 88,200 stereo frames: 176,400 samples at 44.1 kHz, 88,200 at 22.05 kHz.
     let _limit = crate::io::ImportLimit::set(100_000);
     let before = crate::io::WHOLE_READS.with(std::cell::Cell::get);
-    let d = crate::io::decode_import_into(&flac, 22_050, Some(&large)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 22_050, crate::SrcQuality::Better, Some(&large)).unwrap();
     assert_eq!(crate::io::WHOLE_READS.with(std::cell::Cell::get), before, "the file was read whole before decoding");
     assert_eq!(d.frames(), 44_100);
     assert!(soundcraft_mix::streamed(&d.audio).is_some());

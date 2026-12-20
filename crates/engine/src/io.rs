@@ -21,6 +21,8 @@ mod record;
 mod render;
 mod session;
 mod strip;
+#[cfg(test)]
+mod tests_src_quality;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};

@@ -36,6 +36,7 @@ use std::sync::Arc;
 use dirty::same_document;
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
+pub use soundcraft_dsp::offline::SrcQuality;
 pub use soundcraft_model as model;
 
 /// Upper bound on journaled commands, so a long session cannot grow memory without limit.
@@ -246,6 +247,10 @@ pub struct Engine {
     /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
     pub defer_catalog: bool,
+    /// How audio at another sample rate is converted to the session's as it comes in (imports,
+    /// opened sessions, sampler loads, recorded takes): this computer's preference, not saved in
+    /// the session. See [`Engine::set_src_quality`].
+    src_quality: SrcQuality,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -410,6 +415,7 @@ impl Engine {
             catalog_index: None,
             #[cfg(any(unix, windows))]
             defer_catalog: false,
+            src_quality: SrcQuality::default(),
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -674,6 +680,17 @@ impl Engine {
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted));
         self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
+    }
+
+    /// The quality audio at another sample rate is converted at as it comes in.
+    pub fn src_quality(&self) -> SrcQuality {
+        self.src_quality
+    }
+
+    /// Converts audio that comes in at another sample rate at `quality` from now on (`setup.src_quality`).
+    /// A conversion already running keeps the quality it started with. The session is not changed.
+    pub fn set_src_quality(&mut self, quality: SrcQuality) {
+        self.src_quality = quality;
     }
 
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.

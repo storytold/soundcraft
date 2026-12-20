@@ -370,7 +370,7 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
 /// The audio of `path`, to play from where it is.
 #[cfg(any(unix, windows))]
 fn link_audio(e: &Engine, path: &str) -> Result<crate::io::DecodedImport> {
-    crate::io::decode_link(path, e.session().sample_rate.hz(), &e.media_catalog)
+    crate::io::decode_link(path, e.session().sample_rate.hz(), e.src_quality(), &e.media_catalog)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -412,7 +412,7 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
             // a session never saved has none here, so such a file is refused as before.
             None => {
                 let large = crate::io::LargeImport::for_session(e, None);
-                let d = crate::io::decode_import_into(path, e.session().sample_rate.hz(), large.as_ref())?;
+                let d = crate::io::decode_import_into(path, e.session().sample_rate.hz(), e.src_quality(), large.as_ref())?;
                 crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?
             }
         };

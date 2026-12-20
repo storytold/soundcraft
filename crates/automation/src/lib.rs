@@ -569,6 +569,44 @@ mod tests {
         assert!(e.contains("unknown command"), "{e}");
     }
 
+    /// Headless (plain `mcp` with no window), the conversion quality is the engine's own
+    /// `setup.src_quality`, and an import after it converts at that quality.
+    #[test]
+    fn headless_sets_the_conversion_quality_an_import_uses() {
+        use soundcraft_engine::SrcQuality;
+        let dir = std::env::temp_dir().join(format!("sc-headless-src-quality-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone: Vec<f32> = (0..8_820).map(|i| ((i as f32 * 2.9).sin() + (i as f32 * 0.37).sin()) * 0.2).collect();
+        let buf = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![tone] };
+        let opts = craft_audio::EncodeOptions::default().with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+        let wav = dir.join("bright.wav");
+        std::fs::write(&wav, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
+        let wav = wav.to_string_lossy().into_owned();
+
+        let mut h = Headless::new(Engine::default()).without_window();
+        assert!(h.call("ui.src_quality", json!({"quality": "best"})).unwrap_err().contains("needs the open SoundCraft window"));
+        let r = h.call("engine.execute", json!({"command": "setup.src_quality", "params": {"quality": "best"}})).unwrap();
+        assert_eq!(r["quality"], "best");
+        h.call("engine.execute", json!({"command": "file.import_audio", "params": {"path": wav}})).unwrap();
+        let imported = |e: &Engine| {
+            let src = e.session().sources[0].id;
+            e.session().pool.get(src).unwrap().buffer.channels.clone()
+        };
+        // What an engine set to each quality directly imports (checked against the converter in
+        // the engine's own tests).
+        let at = |q| {
+            let mut e = Engine::default();
+            e.set_src_quality(q);
+            e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+            imported(&e)
+        };
+        let got = imported(&h.engine);
+        assert!(got == at(SrcQuality::Best), "converted at Best");
+        assert!(got != at(SrcQuality::Better), "not at the default");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn remote_reports_unreachable() {
         let mut r = Remote::new(&ControlTarget { host: Some("127.0.0.1".into()), port: 1 });

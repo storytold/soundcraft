@@ -86,6 +86,7 @@ fn decode_group_audio(
     audio_entries: &BTreeMap<u64, String>,
     dir: &Path,
     rate: u32,
+    quality: crate::SrcQuality,
     cmd_id: &str,
 ) -> Result<(Vec<(String, craft_audio::AudioBuffer)>, BTreeMap<u64, usize>)> {
     let (mut decoded, mut index, mut file_of) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
@@ -111,7 +112,7 @@ fn decode_group_audio(
             None => {
                 let bytes = crate::io::read_file_inside(&full, &root)?;
                 let (_, buf) = craft_audio::decode(&bytes, Some("wav")).map_err(|err| EngineError::Io(format!("{rel}: {err}")))?;
-                let buf = crate::io::at_rate(buf, rate, crate::io::MAX_IMPORT_SAMPLES)
+                let buf = crate::io::at_rate(buf, rate, quality, crate::io::MAX_IMPORT_SAMPLES)
                     .map_err(|r| EngineError::Io(format!("{rel}: {}", r.message("too large to import"))))?;
                 decoded.push((rel.clone(), buf));
                 index.insert(key, decoded.len() - 1);
@@ -138,7 +139,7 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
     let rate = e.session().sample_rate.hz();
-    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
+    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, e.src_quality(), id)?;
     let src_rate = f64::from(file.sample_rate.max(1));
     let s = e.session_mut();
     let ratio = f64::from(s.sample_rate.hz()) / src_rate;

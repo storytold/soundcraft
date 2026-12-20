@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use soundcraft_model::{FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
 
 use super::import::{MAX_IMPORT_SAMPLES, at_rate};
-use crate::{Engine, EngineError, Result, file_access};
+use crate::{Engine, EngineError, Result, SrcQuality, file_access};
 
 /// This computer's Media Folders. Off by default: nothing is searched until it is turned on.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +117,8 @@ pub(crate) struct Finder {
     catalog: Option<std::result::Result<Catalog, String>>,
     scanned: bool,
     import_root: Option<PathBuf>,
+    /// What a recording at another rate is converted at ([`Engine::src_quality`]).
+    quality: SrcQuality,
 }
 
 impl Finder {
@@ -133,7 +135,14 @@ impl Finder {
     }
 
     fn base(e: &Engine) -> Self {
-        Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), catalog: None, scanned: false, import_root: None }
+        Self {
+            settings: e.media_catalog.clone(),
+            index: e.catalog_index.clone(),
+            catalog: None,
+            scanned: false,
+            import_root: None,
+            quality: e.src_quality(),
+        }
     }
 
     /// Check the selected folder on the opened file, then keep that handle.
@@ -164,13 +173,15 @@ impl Finder {
     /// allocating a decoded buffer or building a streamed waveform overview.
     pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, false, Some(src.frames))?;
+        let at = Target { rate, quality: self.quality };
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), at, false, Some(src.frames))?;
         check_source(src, path, rate, loaded)
     }
 
     pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, whole, None)?;
+        let at = Target { rate, quality: self.quality };
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), at, whole, None)?;
         check_source(src, path, rate, loaded)
     }
 
@@ -203,6 +214,7 @@ impl Finder {
                     catalog: None,
                     scanned: false,
                     import_root: Some(super::canonical_path(parent)?),
+                    quality: self.quality,
                 };
                 let file = hint.open_candidate(saved)?;
                 let mxf = mxf::open(&file).map_err(error)?;
@@ -350,9 +362,24 @@ pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
 
 /// Verify and decode from one handle. A linked file always has a digest after import,
 /// even when there is no embedded identity to check or look up in the catalog.
-pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
+pub(crate) fn load(
+    path: &Path,
+    identity: Option<&MediaIdentity>,
+    expected: Option<[u8; 32]>,
+    rate: u32,
+    quality: SrcQuality,
+    whole: bool,
+) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    load_open(super::open_regular(path)?, path, identity, expected, rate, whole, None)
+    load_open(super::open_regular(path)?, path, identity, expected, Target { rate, quality }, whole, None)
+}
+
+/// The session rate a recording is loaded at, and the quality a recording at another rate is
+/// converted at.
+#[derive(Clone, Copy)]
+struct Target {
+    rate: u32,
+    quality: SrcQuality,
 }
 
 fn load_open(
@@ -360,7 +387,7 @@ fn load_open(
     path: &Path,
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
-    rate: u32,
+    Target { rate, quality }: Target,
     whole: bool,
     aaf_frames: Option<u64>,
 ) -> Result<Loaded> {
@@ -443,7 +470,7 @@ fn load_open(
             (audio, metadata)
         }
     };
-    let audio = at_rate(audio, rate, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
+    let audio = at_rate(audio, rate, quality, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
@@ -452,8 +479,8 @@ fn load_open(
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
 /// one the session used.
-pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
-    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole)?;
+pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, quality: SrcQuality, whole: bool) -> Result<Loaded> {
+    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, quality, whole)?;
     check_source(src, path, rate, loaded)
 }
 
@@ -481,6 +508,7 @@ pub struct Refresh {
     settings: Settings,
     index: Option<PathBuf>,
     rate: u32,
+    quality: SrcQuality,
     missing: Vec<Source>,
     samples: std::collections::HashSet<SourceId>,
     roots: Option<Arc<file_access::AutomationRoots>>,
@@ -515,6 +543,7 @@ impl Refresh {
             settings: e.media_catalog.clone(),
             index: e.catalog_index.clone(),
             rate: s.sample_rate.hz(),
+            quality: e.src_quality(),
             missing,
             samples,
             roots: file_access::current(),
@@ -532,7 +561,14 @@ impl Refresh {
         let report = catalog.scan(&self.settings.folders, ScanMode::Incremental, &mut cancelled).map_err(error)?;
         let files = catalog.inventory().map_err(error)?;
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
-        let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)), scanned: true, import_root: None };
+        let mut finder = Finder {
+            settings: self.settings,
+            index: self.index,
+            catalog: Some(Ok(catalog)),
+            scanned: true,
+            import_root: None,
+            quality: self.quality,
+        };
         let mut found = Vec::new();
         let mut cache = HashMap::new();
         for src in self.missing {

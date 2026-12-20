@@ -6,6 +6,7 @@ use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
     write_session,
 };
+use crate::SrcQuality;
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
 /// as 32-bit float WAV into `Audio Files/` next to it. Returns how many audio files were written.
@@ -19,13 +20,14 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     let (fresh, written, p) = write_session(e.session(), path, false)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
-    rebind_streams(e.session_mut(), &p);
+    let quality = e.src_quality();
+    rebind_streams(e.session_mut(), &p, quality);
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
 }
 
-fn rebind_streams(s: &mut Session, saved: &Path) {
+fn rebind_streams(s: &mut Session, saved: &Path, quality: SrcQuality) {
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
     for src in s.sources.clone() {
@@ -39,7 +41,7 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
         if super::same_path(st.path(), &abs) {
             continue;
         }
-        if let Ok(audio) = decode_file(&mut files, &abs, rate, false) {
+        if let Ok(audio) = decode_file(&mut files, &abs, rate, quality, false) {
             s.pool.insert(src.id, audio);
         }
     }
@@ -92,10 +94,10 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     Ok(missing)
 }
 
-/// Decode one source's audio file at the session rate.
-pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::result::Result<Arc<SourceAudio>, String> {
+/// Decode one source's audio file at the session rate, converting at `quality`.
+pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32, quality: SrcQuality) -> std::result::Result<Arc<SourceAudio>, String> {
     let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
-    let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
+    let buf = at_rate(buf, rate, quality, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
     Ok(Arc::new(SourceAudio::new(buf)))
 }
 
@@ -107,6 +109,8 @@ pub(crate) fn linked(src: &Source) -> bool {
 /// Reads the audio files a session names.
 pub(crate) struct SourceReader {
     rate: u32,
+    /// What a file at another rate is converted at ([`Engine::src_quality`]).
+    quality: SrcQuality,
     files: DecodedFiles,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
@@ -121,9 +125,9 @@ type Found = std::result::Result<(PathBuf, Arc<SourceAudio>, Option<[u8; 32]>), 
 impl SourceReader {
     /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
     pub(crate) fn new(e: &Engine, rate: u32) -> Self {
-        let _ = e;
         Self {
             rate,
+            quality: e.src_quality(),
             files: DecodedFiles::new(),
             #[cfg(any(unix, windows))]
             finder: super::managed::Finder::new(e),
@@ -161,7 +165,7 @@ impl SourceReader {
         }
         // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
-        let audio = decode_file(&mut self.files, &path, self.rate, whole)?;
+        let audio = decode_file(&mut self.files, &path, self.rate, self.quality, whole)?;
         Ok((path, audio, None))
     }
 
@@ -179,7 +183,7 @@ impl SourceReader {
             Ok(path) => match if unresolved {
                 self.finder.load_candidate(src, path, None, self.rate, whole)
             } else {
-                load_source(src, path, self.rate, whole)
+                load_source(src, path, self.rate, self.quality, whole)
             } {
                 Ok(loaded) => {
                     if unresolved && let Some(identity) = &src.media_identity {
@@ -203,12 +207,12 @@ impl SourceReader {
 
 type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<SourceAudio>, String>>;
 
-/// The audio of the file at `p` at `rate`, decoded the first time it is asked for. The error
+/// The audio of the file at `p` at `rate` (converted at `quality`), decoded the first time it is asked for. The error
 /// names the file.
 /// With `whole` the file is always decoded into memory (a sampler reads its sample directly); a file
 /// first asked for that way stays in memory for every source sharing it, so ask for those first.
 /// A file named in a session is hostile input too: a path that leaves the read root is not read.
-fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
+fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32, quality: SrcQuality, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     files
         .entry(file_key(p))
@@ -217,7 +221,7 @@ fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32, whole: bool) -> st
                 return Ok(audio);
             }
             let bytes = read_file(p).map_err(|_| p.display().to_string())?;
-            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate).map_err(|err| format!("{}: {err}", p.display()))
+            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate, quality).map_err(|err| format!("{}: {err}", p.display()))
         })
         .clone()
 }

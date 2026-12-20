@@ -182,6 +182,8 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = file_name(&path);
     let rate = app.engine.session().sample_rate.hz();
+    // Taken now: the worker converts at the quality set when the import started.
+    let quality = app.engine.src_quality();
     let session = app.engine.session_serial();
     // A file too long to hold in memory is converted into the session's media folder (#675).
     // When that folder can't be made, a file that fits in memory still imports; one that doesn't
@@ -206,9 +208,9 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
         let r = file_access::confine(roots.as_ref(), || {
             #[cfg(any(unix, windows))]
             if let Some(folders) = &folders {
-                return soundcraft_engine::io::decode_link(&path, rate, folders);
+                return soundcraft_engine::io::decode_link(&path, rate, quality, folders);
             }
-            soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref())
+            soundcraft_engine::io::decode_import_into(&path, rate, quality, large.as_ref())
         });
         let r = r.map_err(|e| match (&no_folder, e.to_string()) {
             (Some(why), e) if e.contains("too large") => format!("{e} (nowhere to convert it to: {why})"),
