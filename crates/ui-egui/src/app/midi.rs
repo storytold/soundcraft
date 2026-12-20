@@ -43,6 +43,20 @@ impl SoundApp {
         }
     }
 
+    /// Where the MIDI take of the pass ending now starts. A pass from stop starts where the
+    /// transport started (`record_start`). A pass punched in while playing starts where the player
+    /// was hearing as Record was pressed, as the audio engine says at its first callback of the
+    /// pass: what was played from the press on is placed from there, which is before that
+    /// callback's playhead, where the audio takes start. When the engine has not said (no callback
+    /// of the pass ran, so nothing was played into it), one output latency before the audio takes.
+    pub(crate) fn midi_take_start(&mut self) -> Samples {
+        let start = match self.record_heard_lag.take() {
+            None => self.record_start,
+            Some(lag) => self.midi_inputs.as_ref().and_then(|m| m.feed().heard_at_begin()).unwrap_or_else(|| self.record_start.saturating_sub(lag)),
+        };
+        start.max(0)
+    }
+
     /// A record pass is about to be stopped: its number on the MIDI feed, when there is MIDI to
     /// wait for. The audio engine is told to stop recording with it
     /// (`Player::end_recording`) and answers for that pass alone ([`Self::await_midi_capture`]).

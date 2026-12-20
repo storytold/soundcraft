@@ -631,6 +631,12 @@ impl AudioState {
             let owed = take.flush();
             self.midi_wraps = self.midi_wraps.saturating_add(owed);
         }
+        // Where the player was hearing as the pass was begun: what was played from then on is
+        // placed from there, so a MIDI take punched in while playing starts there.
+        let begin = feed.record_from();
+        if begin != i64::MIN && take.writing() && !feed.heard_begin_known(begin) {
+            feed.set_heard_begin(begin, take.heard_at(take_frames(begin)));
+        }
         let heard = take.heard();
         self.midi_reach = take.reach;
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
@@ -974,8 +980,19 @@ impl TakeWriter<'_> {
     fn within(&self, stamp: i64) -> bool {
         // Whether a pass was begun first, then when: the time is stored before the pass counts
         // as begun, so a pass seen as begun here has its own start time.
-        let on = self.running || (self.playing && (self.begun || self.feed.begin_pending()));
-        on && stamp >= self.feed.record_from() && stamp <= self.until.min(self.feed.record_until())
+        self.writing() && stamp >= self.feed.record_from() && stamp <= self.until.min(self.feed.record_until())
+    }
+
+    /// Whether a pass is being written: one runs, or the UI has begun one while playing.
+    fn writing(&self) -> bool {
+        self.running || (self.playing && (self.begun || self.feed.begin_pending()))
+    }
+
+    /// Where an entry `age` session frames old goes, in a pass that does not loop, at the
+    /// earliest ([`Self::at`] also keeps it after what was written ahead of it): where the
+    /// player was hearing then, and never before the floor nor at the playhead itself.
+    fn heard_at(&self, age: i64) -> Samples {
+        self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).max(self.floor).min(self.pos.saturating_sub(1))
     }
 
     /// Write down the event `e`, stamped `stamp`, that arrived `age` session frames ago.

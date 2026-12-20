@@ -161,13 +161,14 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
-        self.record_heard_lag = 0;
+        self.record_heard_lag = None;
         if already_playing {
-            // Punch in on the fly at the current playhead. The player hears it one output
-            // latency later: MIDI played from the press on is heard from that much before it.
+            // Punch in on the fly at the audio engine's playhead. The player hears it one output
+            // latency later, and what is played before the engine's next callback is placed
+            // before it: the MIDI take starts where the player was hearing (`midi_take_start`).
             self.record_start = self.punch_in_at();
             let rate = self.engine.session().sample_rate.hz();
-            self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
+            self.record_heard_lag = Some(self.player.as_ref().map_or(0, |p| p.heard_lag(rate)));
             self.punch = None;
             self.plan_recording(takes, None);
             return;
@@ -310,7 +311,7 @@ impl SoundApp {
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
         // keys still down are held to the end of the loop (the take is reported as incomplete).
-        let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
+        let midi_start = self.midi_take_start();
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
@@ -711,6 +712,48 @@ mod tests {
         assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
         assert_eq!(app.record_start, 100_256, "the punch-in is the audio engine's playhead");
         assert_eq!(app.take_plan.as_ref().map(|r| r.start), Some(100_256), "the take is planned from there");
+    }
+
+    /// A note played right after a punch on the fly is in the MIDI take, where it was played. The
+    /// audio engine reads the pass at its next callback, whose playhead is the punch-in, and places
+    /// what was played since the press where the player was hearing it: before that playhead. A
+    /// short note there was dropped, and a held one started late at the punch-in.
+    #[test]
+    fn a_note_played_right_after_a_punch_on_the_fly_is_in_the_midi_take() {
+        use soundcraft_model::ClipContent;
+        for held in [false, true] {
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("track.new", json!({"kind": "midi"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+            // Playing; the audio engine is at 102_048 as Record is pressed.
+            app.engine.transport.playing = true;
+            app.engine.transport.position = 101_024;
+            app.player.as_ref().unwrap().locate(102_048);
+            app.start_recording();
+            assert_eq!(app.record_start, 102_048, "the audio takes start at the audio engine's playhead");
+            // Its next callback: the press was heard at 101_600, a note at 101_700 (and released at 101_800).
+            app.midi_inputs.as_ref().unwrap().feed().set_heard_at_begin(101_600);
+            let key = |at, status| soundcraft_playback::midi::RecordedMidi { at, port: 0, status, data1: 60, data2: 100 };
+            app.midi_take.push(key(101_700, 0x90));
+            if !held {
+                app.midi_take.push(key(101_800, 0x80));
+            }
+            app.engine.transport.position = 120_000;
+            app.player.as_ref().unwrap().locate(120_000);
+            app.engine.transport_requests.push(TransportRequest::Stop);
+            app.handle_transport(1.0 / 60.0);
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            assert_eq!(clips.len(), 1, "held: {held}: the note makes a clip: {}", app.ui.status);
+            let ClipContent::Midi { sequence } = &clips[0].content else { panic!("not a MIDI clip") };
+            // A tick is 25 samples at 120 BPM and 48 kHz.
+            let notes: Vec<(u8, Samples, Samples)> = sequence.notes.iter().map(|n| (n.pitch, clips[0].start + n.start * 25, n.length * 25)).collect();
+            let length = if held { 120_000 - 101_700 } else { 100 };
+            assert_eq!(notes, [(60, 101_700, length)], "held: {held}: the note is where it was played");
+        }
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)

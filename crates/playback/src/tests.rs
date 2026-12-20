@@ -1649,6 +1649,54 @@ fn a_note_played_before_the_transport_stop_is_in_the_take_when_the_end_of_the_pa
     assert_eq!(feed.stopped_at(pass), Some(1024), "the key is inside the range that ends at the stop");
 }
 
+/// A pass punched in on the fly: what is played from the Record press on is placed where the
+/// player heard it, before the playhead of the callback that first reads the pass, which is where
+/// the audio takes start. The audio thread says where the player was hearing as Record was
+/// pressed, and the MIDI take starts there: a short note played right after the press is inside
+/// it, where it was played.
+#[test]
+fn a_note_played_right_after_a_punch_on_the_fly_is_inside_the_midi_take() {
+    // (when Record is pressed, the key press, its release, the next callback), in microseconds:
+    // all at once (the audio thread places them a frame before its playhead), or 2 and 4 ms
+    // after the press with the callback 10 ms after it.
+    for (press, on, off, callback) in [(30_000, 30_000, 30_000, 30_000), (30_000, 32_000, 34_000, 40_000)] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { from: 100_000, end: None, looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        // Where the audio takes of a punch now start: the audio engine's playhead.
+        let punch = st.shared.position.load(Ordering::Relaxed);
+        assert_eq!(punch, 102_048);
+        feed.set_clock(press);
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        assert_eq!(feed.heard_at_begin(), None, "not known before the audio thread reads the pass");
+        feed.set_clock(on);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(off);
+        feed.receive(0, &[0x80, 60, 0]);
+        feed.set_clock(callback);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let at: Vec<(u8, Samples)> = rec.iter().map(|e| (e.status, e.at)).collect();
+        // 48 frames a millisecond, and never at the playhead itself.
+        let heard = |t: i64| (punch - (callback - t) * 48 / 1_000).min(punch - 1);
+        assert_eq!(at, [(0x90, heard(on)), (0x80, heard(off))], "where the player heard them, before the punch-in");
+        let start = feed.heard_at_begin().expect("the audio thread says where the pass began");
+        assert_eq!(start, heard(press), "where the player was hearing as Record was pressed");
+        assert!(at.iter().all(|(_, a)| *a >= start), "the note is inside the MIDI take: {at:?} from {start}");
+        // A later callback does not move it, and the next pass has its own.
+        feed.set_clock(callback + 30_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(start));
+        feed.begin_pass();
+        assert_eq!(feed.heard_at_begin(), None, "the next pass is not known yet");
+    }
+}
+
 #[test]
 fn what_is_played_after_record_is_in_the_take_before_the_audio_thread_hears_of_the_pass() {
     let (mut st, tx, feed, ..) = keyboard_session();

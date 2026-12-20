@@ -434,9 +434,10 @@ pub struct SoundApp {
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
-    /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
-    record_heard_lag: Samples,
+    /// fly (the output latency, see `Player::heard_lag`); `None` for a pass started from stop.
+    /// The MIDI take of such a pass starts earlier: MIDI is placed where it was heard
+    /// (`SoundApp::midi_take_start`).
+    record_heard_lag: Option<Samples>,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,

@@ -182,6 +182,11 @@ pub struct MidiFeed {
     pass_begin: AtomicI64,
     /// A pass was begun whose start command the audio thread has not read yet.
     begin_pending: AtomicBool,
+    /// Where the player was hearing as a record pass was begun ([`Self::heard_at_begin`]), and
+    /// the time that pass was begun at (`pass_begin`; `i64::MIN`: none yet). The audio thread
+    /// writes the place first.
+    heard_at_begin: AtomicI64,
+    heard_begin_of: AtomicI64,
     /// When each port last had an event dropped by the full queue, by the place of its bit in
     /// `lost`; `i64::MIN` before the first time. Kept apart from `lost_at`, which a later close
     /// of the port moves on.
@@ -215,6 +220,8 @@ impl Default for MidiFeed {
             pass_end: AtomicI64::new(i64::MAX),
             pass_begin: AtomicI64::new(i64::MIN),
             begin_pending: AtomicBool::new(false),
+            heard_at_begin: AtomicI64::new(0),
+            heard_begin_of: AtomicI64::new(i64::MIN),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_pass: AtomicU64::new(0),
@@ -460,6 +467,37 @@ impl MidiFeed {
     /// Audio thread: whether a pass was begun whose start command has not been read yet.
     pub(crate) fn begin_pending(&self) -> bool {
         self.begin_pending.load(Ordering::Acquire)
+    }
+
+    /// UI thread: where the player was hearing as the last record pass was begun, once the audio
+    /// thread has read the queue for that pass (`None` before that: nothing was played into it
+    /// yet). A pass punched in while playing is read by the audio engine at its next callback,
+    /// and what was played from the press on is placed where the player heard it, before that
+    /// callback's playhead: from here on.
+    pub fn heard_at_begin(&self) -> Option<Samples> {
+        let of = self.heard_begin_of.load(Ordering::Acquire);
+        let at = self.heard_at_begin.load(Ordering::Acquire);
+        let current = of != i64::MIN && of == self.pass_begin.load(Ordering::Acquire);
+        (current && self.heard_begin_of.load(Ordering::Acquire) == of).then_some(at)
+    }
+
+    /// Audio thread: whether the place the player was hearing as the pass begun at `begin` began
+    /// is written down ([`Self::heard_at_begin`]).
+    pub(crate) fn heard_begin_known(&self, begin: i64) -> bool {
+        self.heard_begin_of.load(Ordering::Acquire) == begin
+    }
+
+    /// Audio thread: the player was hearing `at` as the pass begun at `begin` began.
+    pub(crate) fn set_heard_begin(&self, begin: i64, at: Samples) {
+        self.heard_at_begin.store(at, Ordering::Release);
+        self.heard_begin_of.store(begin, Ordering::Release);
+    }
+
+    /// For tests driving the UI without an audio engine: the player was hearing `at` as the last
+    /// pass was begun.
+    #[doc(hidden)]
+    pub fn set_heard_at_begin(&self, at: Samples) {
+        self.set_heard_begin(self.pass_begin.load(Ordering::Acquire), at);
     }
 
     /// Audio thread: the command that starts the pass was read.
