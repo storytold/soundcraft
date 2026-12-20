@@ -214,6 +214,92 @@ fn a_click_tracks_send_age_leaves_the_bus_age_when_no_click_is_heard() {
     assert_eq!(age(off, block, pos), SignalAge::Known(500), "the held click has played out");
 }
 
+/// The click held back when the click goes off still passes the Click track's inserts and its
+/// alignment with the other aux returns after it leaves the line: each send tap reads its
+/// automation as far back as the click is held until the click has passed that tap.
+#[test]
+fn a_click_tracks_send_age_keeps_the_held_click_until_it_has_passed_each_tap() {
+    struct Latent {
+        inner: Box<dyn Plugin>,
+        latency: usize,
+    }
+    impl Plugin for Latent {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.inner.info()
+        }
+        fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+            self.inner.prepare(rate, block, channels);
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn set_param(&mut self, id: &str, value: f32) -> bool {
+            self.inner.set_param(id, value)
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.inner.param(id)
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            self.inner.process(io, frames);
+        }
+        fn latency(&self) -> usize {
+            self.latency
+        }
+    }
+    let (delay, insert, align) = (300usize, 40usize, 50usize);
+    let mut s = Session::default();
+    s.edit.click = true;
+    let bus = s.add_bus("Into the click", ChannelFormat::Mono);
+    let click = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
+    let t = s.track_mut(click).unwrap();
+    t.comments = crate::CLICK_TRACK_COMMENT.into();
+    t.mixer.input = Route::Bus(bus);
+    t.mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
+    let mut pre = soundcraft_model::SendSlot::new(Route::None);
+    pre.pre_fader = true;
+    t.mixer.sends[0] = Some(pre);
+    let busses = HashMap::from([(bus, BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.0; 16]], age: SignalAge::Known(500) })]);
+    let live = |click, block| LiveInput {
+        input: &[],
+        midi: &[],
+        ports: None,
+        midi_lost: 0,
+        monitor_only: false,
+        recording: false,
+        click,
+        click_delay: delay,
+        armed_input: ArmedInput::Clips,
+        block,
+    };
+    let mut strip = Strip::new();
+    strip.buf = vec![vec![0.0; 16]];
+    strip.scratch = vec![0.0; 16];
+    let mut inner = soundcraft_dsp::create("gain").unwrap();
+    inner.prepare(48_000.0, 16, 1);
+    strip.plugins = vec![Some(PluginSlot::test_instance("gain".into(), 1, Box::new(Latent { inner, latency: insert })))];
+    // The Click track's alignment with the slowest aux return, as the last block set it.
+    strip.align.set(align, 1);
+    let mut ages = |click, block, pos| {
+        process_strip(&s, s.track(click_id(&s)).unwrap(), &mut strip, &busses, &live(click, block), Block { pos, frames: 16, any_solo: false });
+        (strip.send_pre_age, strip.send_post_age)
+    };
+    let (off, on) = (crate::click::Click::Off, crate::click::Click::Metronome);
+    let bus_only = SignalAge::Known(500 + insert as u64);
+    assert_eq!(ages(off, 1, 0), (bus_only, bus_only), "no click yet: the bus's age");
+    assert_eq!(ages(on, 2, 16), (SignalAge::Mixed, SignalAge::Mixed), "the click with the bus held back longer");
+    // The click goes off: the line plays out what it holds for `delay` frames, the insert holds
+    // it `insert` frames more, and the alignment after the pre-fader tap `align` more.
+    let mut block = 3;
+    let mut since = 0;
+    while since < delay + insert + align + 32 {
+        let want_pre = if since < delay + insert { SignalAge::Mixed } else { bus_only };
+        let want_post = if since < delay + insert + align { SignalAge::Mixed } else { bus_only };
+        assert_eq!(ages(off, block, 32 + since as i64), (want_pre, want_post), "{since} frames after the click went off");
+        block += 1;
+        since += 16;
+    }
+}
+
 fn click_id(s: &Session) -> soundcraft_model::TrackId {
     s.tracks.iter().find(|t| crate::is_click_track(t)).map(|t| t.id).unwrap()
 }

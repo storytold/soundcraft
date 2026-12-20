@@ -94,7 +94,8 @@ pub(crate) struct Strip {
     /// The block ([`LiveInput::block`]) in which this strip last played the click: a gap (the
     /// track inactive, or no longer a Click track) leaves what the line holds stale.
     click_block: u64,
-    /// Frames for which the line may still play a click generated before the click went off.
+    /// Frames for which a click generated before the click went off may still reach the
+    /// post-fader send tap: held in the line, then the inserts, then the aux alignment.
     click_tail: usize,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
@@ -431,9 +432,10 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
 /// or where the count-off is, and held back through a delay line rather than generated for an
 /// earlier position, so what the line still holds when the count-off ends, or the loop goes
 /// round, plays out: the count-off's last beat and the end of each round are heard, and nothing
-/// from before where the transport starts is. True when a click can be heard in the block:
-/// generated now, or still held back from before the click went off.
-fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples, frames: usize) -> bool {
+/// from before where the transport starts is. Whether a click can be heard in the block at the
+/// pre- and post-fader send taps: generated now, or held back from before the click went off and
+/// not yet past the tap.
+fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples, frames: usize) -> (bool, bool) {
     // What the line holds is stale when the block before did not play the click through it (the
     // track was inactive or not a Click track), or when the delay drops to zero: the line then
     // stops without moving on, and would play its old clicks again once the delay comes back.
@@ -441,8 +443,12 @@ fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples
         strip.forget_click();
     }
     strip.click_block = live.block;
-    let heard = live.click != Click::Off || strip.click_tail > 0;
-    strip.click_tail = if live.click == Click::Off { strip.click_tail.saturating_sub(frames) } else { live.click_delay };
+    // After the line, the click passes the inserts (their latency) and, after the pre-fader tap,
+    // the alignment with the slowest aux return (as the last block set it).
+    let on = live.click != Click::Off;
+    let heard = (on || strip.click_tail > strip.align.len, on || strip.click_tail > 0);
+    strip.click_tail =
+        if on { live.click_delay.saturating_add(strip.latency).saturating_add(strip.align.len) } else { strip.click_tail.saturating_sub(frames) };
     let ch = strip.buf.len();
     if strip.click_buf.len() != ch {
         strip.click_buf.resize_with(ch, Vec::new);
@@ -546,13 +552,14 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
     }
 }
 
-/// Run the active inserts in order; records their latency and the first gain reduction.
-fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
+/// Run the active inserts in order; records their latency and the first gain reduction, and the
+/// sample ages of the send taps from those of the strip's source at each tap (`pre_age`, `post_age`).
+fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, pre_age: SignalAge, post_age: SignalAge) {
     let Block { pos, frames, .. } = blk;
     let mut gr = 0.0f32;
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
     let mut latency = inst_latency;
-    let mut send_age = input_age.delayed(inst_latency);
+    let mut send_age = (pre_age.delayed(inst_latency), post_age.delayed(inst_latency));
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
@@ -567,15 +574,14 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
         let declared_latency = slot.plugin.latency();
         latency = latency.saturating_add(declared_latency);
-        send_age = send_age.delayed(declared_latency);
+        send_age = (send_age.0.delayed(declared_latency), send_age.1.delayed(declared_latency));
         if gr == 0.0 {
             gr = slot.plugin.gain_reduction_db();
         }
     }
     strip.gr = gr;
     strip.latency = latency.min(MAX_LATENCY);
-    strip.send_pre_age = send_age;
-    strip.send_post_age = send_age;
+    (strip.send_pre_age, strip.send_post_age) = send_age;
 }
 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block. A static
@@ -665,6 +671,8 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // Whether this block ends on live input, set by the arm that feeds it.
     let mut ends_on_input = false;
     let mut input_age = SignalAge::Known(0);
+    // The age at the pre-fader tap, when it differs from the post-fader one's (`input_age`).
+    let mut pre_age = None;
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
@@ -703,11 +711,21 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
-            let mut age = read_aux_bus(t, strip, busses, frames);
-            // A Click track's source: the click, ahead of its inserts and fader. While a click can
-            // be heard, its sends read their automation as far back as the click is held.
-            if is_click_track(t) && play_click(s, strip, live, pos, frames) {
-                age.include(SignalAge::Known(u64::try_from(live.click_delay).unwrap_or(u64::MAX)));
+            let bus = read_aux_bus(t, strip, busses, frames);
+            let mut age = bus;
+            // A Click track's source: the click, ahead of its inserts and fader. Until a click has
+            // passed a send tap, that tap reads its automation as far back as the click is held.
+            if is_click_track(t) {
+                let (pre, post) = play_click(s, strip, live, pos, frames);
+                let click = SignalAge::Known(u64::try_from(live.click_delay).unwrap_or(u64::MAX));
+                let mut at_pre = bus;
+                if pre {
+                    at_pre.include(click);
+                }
+                if post {
+                    age.include(click);
+                }
+                pre_age = Some(at_pre.input());
             }
             input_age = age.input();
         }
@@ -721,7 +739,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             c.iter_mut().take(frames).for_each(|x| *x *= trim);
         }
     }
-    run_inserts(t, strip, blk, &transport, input_age);
+    run_inserts(t, strip, blk, &transport, pre_age.unwrap_or(input_age), input_age);
     let soloed_out = solo_muted(s, t, any_solo);
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
