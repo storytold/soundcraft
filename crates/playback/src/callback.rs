@@ -635,6 +635,9 @@ impl AudioState {
     /// is later than that (the port overflowed, played on and was then closed), that later loss
     /// keeps its own mark.
     fn capture_midi(&mut self, callback: i64, speed: f64, pass: Pass) -> Samples {
+        self.capture_midi_prefix(callback, speed, pass, usize::MAX)
+    }
+    fn capture_midi_prefix(&mut self, callback: i64, speed: f64, pass: Pass, limit: usize) -> Samples {
         let lag = self.heard_lag(pass.rate, speed);
         let Some(feed) = &self.midi else { return pass.pos };
         // The loss flags first, then the time they stand for: see `MidiFeed::take_lost`.
@@ -700,7 +703,8 @@ impl AudioState {
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
         let mut marks = if record { input_lost } else { 0 };
         let mut unplayed = 0u64;
-        while let Some((stamp, e)) = feed.next() {
+        for _ in 0..limit {
+            let Some((stamp, e)) = feed.next() else { break };
             let age = frames(stamp);
             let take_age = take_frames(stamp);
             if e.status == midi::RecordedMidi::LOST {
@@ -974,23 +978,20 @@ impl AudioState {
         if running {
             let _ = self.capture_midi(callback, age_speed, pass);
         } else if let Some(feed) = self.midi.clone() {
-            if let Some(_writers) = feed.hold_writers() {
-                let pending = feed.begin_pending();
-                let moving = self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire);
-                if pending && (!pass.playing || moving) {
-                    self.deferred_take = true;
-                } else if !self.deferred_take || (self.audition && !self.recording && !pending) {
-                    // A punch-in on the same transport keeps its original timing.
-                    let pass = Pass { record: pass.record || (pending && pass.playing), begun: pending || pass.begun, ..pass };
-                    let _ = self.capture_midi(callback, age_speed, pass);
-                }
-            } else if !pass.playing || self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire) {
-                // A producer is still writing. Do not consume with a stale pass.
+            // Even if a device owns the writer lock, capture the already
+            // published prefix promptly. A new pass cannot append a note
+            // to that prefix after we check the transport.
+            let writers = feed.hold_writers();
+            let limit = feed.queued_input();
+            let pending = feed.begin_pending();
+            let moving = self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire);
+            // Stop publishes playing=false without a request number.
+            let stopped = !pass.playing || !self.shared.playing.load(Ordering::Acquire);
+            if (pending || writers.is_none()) && (moving || stopped) {
                 self.deferred_take = true;
-            } else if !self.deferred_take {
-                let pending = feed.begin_pending();
-                let pass = Pass { record: pass.record || pending, begun: pending || pass.begun, ..pass };
-                let _ = self.capture_midi(callback, age_speed, pass);
+            } else if !self.deferred_take || (self.audition && !self.recording && !pending) {
+                let pass = Pass { record: pass.record || (pending && pass.playing), begun: pending || pass.begun, ..pass };
+                let _ = self.capture_midi_prefix(callback, age_speed, pass, limit);
             }
         }
         let (owed, reach) = (self.midi_wraps, self.midi_reach);

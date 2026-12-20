@@ -273,6 +273,7 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
 
         let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(c.start, s.sample_rate));
         let src_bpm = given.unwrap_or_else(|| s.edit.value(&bpm_key, now));
+        super::clip::detach_baked_warp(s, cid);
         super::clip::normalize_legacy(s, cid, c.length)?;
         // Preserve explicit source units before writing the rendered playback baseline.
         if s.edit.values.contains_key(&format!("elastic.{}.render", cid.0))
