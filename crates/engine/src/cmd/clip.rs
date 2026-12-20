@@ -255,21 +255,18 @@ fn apply_elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         if elastic.is_none() || !base.is_audio() {
             if s.edit.values.contains_key(&key("src")) || s.edit.values.contains_key(&format!("clip.len0.{}", id.0)) {
                 // Keep the baked source and change its timeline duration consistently.
-                if normalize_legacy(s, *id, c.length).is_err() {
-                    // A playback rate change does not require the original. Leave
-                    // unresolved units intact for a later explicit restoration.
-                    if !c.stretch.is_finite() || c.stretch <= 0. {
-                        return Err(bad("clip.elastic_properties", "Invalid render rate"));
-                    }
-                    if let Some(cm) = s.find_clip_mut(*id) {
-                        cm.length = soundcraft_time::to_samples((c.length as f64 / c.stretch) * ratio).max(1);
-                        cm.clamp_fades();
-                        cm.stretch = ratio;
-                    }
-                    continue;
-                }
+                let unresolved = normalize_legacy(s, *id, c.length).is_err();
                 let k = format!("clip.len0.{}", id.0);
                 let frames = baseline(s, &c)?;
+                // A legacy len0 may describe the unwarped input, not playback.
+                // Retain that candidate independently before reusing len0, so a
+                // rate change cannot make ambiguous original units look certain.
+                if unresolved
+                    && let Some(&legacy) = s.edit.values.get(&k)
+                    && legacy != frames
+                {
+                    s.edit.values.entry(key("legacy_input")).or_insert(legacy);
+                }
                 s.edit.values.insert(k, frames);
                 if let Some(cm) = s.find_clip_mut(*id) {
                     cm.length = soundcraft_time::to_samples(frames * ratio).max(1);
@@ -303,7 +300,7 @@ fn apply_elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             s.edit.values.insert(key("len"), source_len as f64);
         }
         // A re-render starts a fresh, complete source-to-render mapping.
-        for part in ["anchor", "base_off", "base_len"] {
+        for part in ["anchor", "base_off", "base_len", "legacy_input"] {
             s.edit.values.remove(&key(part));
         }
         s.edit.values.insert(key("render"), src.0 as f64);
@@ -407,7 +404,7 @@ pub(super) fn detach_baked_warp(s: &mut soundcraft_model::Session, id: ClipId) {
 }
 
 pub(super) fn clear_warp(s: &mut soundcraft_model::Session, id: ClipId) {
-    for k in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len"] {
+    for k in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len", "legacy_input"] {
         s.edit.values.remove(&format!("elastic.{}.{k}", id.0));
     }
 }
@@ -523,7 +520,10 @@ impl WarpMap {
 
         if get("render").is_none()
             && get("base_len").is_none()
-            && let (Some(&input), Some(&bpm)) = (s.edit.values.get(&format!("clip.len0.{}", id.0)), s.edit.values.get(&format!("clip.bpm.{}", id.0)))
+            && let (Some(input), Some(&bpm)) = (
+                get("legacy_input").or_else(|| s.edit.values.get(&format!("clip.len0.{}", id.0)).copied()),
+                s.edit.values.get(&format!("clip.bpm.{}", id.0)),
+            )
             && input >= 1.
             && input.fract() == 0.
             && input != length as f64
@@ -1018,7 +1018,73 @@ mod tests {
         assert_eq!((c.start, c.source_offset(), c.length), (0, 500, 9000));
     }
     #[test]
-    fn waveform_legacy_post_render_conform_uses_the_render_baseline() {
+    fn waveform_true_legacy_warp_needs_unique_source_units() {
+        for available in [12000, 48000] {
+            let (mut e, _, id) = elastic_clip(available, 500, 12000);
+            let args = json!({"clips":[id.0],"ratio":2.});
+            e.execute("clip.elastic_properties", &args).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":60})).unwrap();
+            for field in ["render", "base_len", "base_off"] {
+                e.session_mut().edit.values.remove(&format!("elastic.{}.{field}", id.0));
+            }
+            let rendered = e.session().find_clip(id).unwrap().1.source();
+            let result = e.execute("clip.remove_warp", &args);
+            if available == 12000 {
+                result.unwrap();
+                assert_ne!(e.session().find_clip(id).unwrap().1.source(), rendered);
+                assert_eq!(e.session().find_clip(id).unwrap().1.length, 12000);
+            } else {
+                // A previous 24000-frame clip conformed before rendering
+                // can yield the same saved lengths and ratios.
+                assert!(result.is_err());
+                assert_eq!(e.session().find_clip(id).unwrap().1.source(), rendered);
+            }
+        }
+    }
+    #[test]
+    fn waveform_ambiguous_varispeed_preserves_both_baselines() {
+        for playback in [true, false] {
+            let (mut e, t, id) = elastic_clip(48000, 500, 12001);
+            let args = json!({"clips":[id.0],"ratio":2.});
+            e.execute("clip.elastic_properties", &args).unwrap();
+            let key = format!("clip.len0.{}", id.0);
+            if playback {
+                e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":36})).unwrap();
+            } else {
+                // The old layout can keep the pre-render input in len0.
+                let v = &mut e.session_mut().edit.values;
+                v.insert(format!("elastic.{}.len", id.0), 24002.);
+                v.insert(format!("elastic.{}.ratio", id.0), 1.);
+                v.insert(format!("clip.bpm.{}", id.0), 240.);
+                v.insert(key.clone(), 12001.);
+            }
+            for field in ["render", "base_len", "base_off"] {
+                e.session_mut().edit.values.remove(&format!("elastic.{}.{field}", id.0));
+            }
+            e.execute("track.elastic", &json!({"track":t.0,"algorithm":"varispeed"})).unwrap();
+            for ratio in [0.05, 1.] {
+                e.execute("clip.elastic_properties", &json!({"clips":[id.0],"ratio":ratio})).unwrap();
+                assert_eq!(e.session().edit.values[&key], 24002.);
+                assert!(e.execute("clip.remove_warp", &args).is_err());
+            }
+            assert_eq!(e.session().find_clip(id).unwrap().1.length, 24002);
+        }
+    }
+    #[test]
+    fn waveform_conform_detaches_the_previous_baked_render() {
+        let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+        let args = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &args).unwrap();
+        let old = e.session().edit.values.clone();
+        e.execute("clip.gain_render", &args).unwrap();
+        let baked = e.session().find_clip(id).unwrap().1.source();
+        e.session_mut().edit.values.extend(old);
+        e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":60})).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.source(), baked);
+        assert!(!e.session().edit.values.contains_key(&format!("elastic.{}.src", id.0)));
+    }
+    #[test]
+    fn waveform_post_render_conform_keeps_explicit_units_without_render_marker() {
         let (mut e, _, id) = elastic_clip(48000, 500, 12000);
         let args = json!({"clips":[id.0],"ratio":2.});
         e.execute("clip.elastic_properties", &args).unwrap();

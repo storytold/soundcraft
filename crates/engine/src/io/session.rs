@@ -16,7 +16,8 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
     }
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let mut copies: super::CopyDigests = e.clipboard.retained_audio.values().map(|m| (Arc::as_ptr(&m.1), super::SavedSamples::default())).collect();
+    let (fresh, written, p) = write_session(e.session(), path, false, &mut copies)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     let saved = e.session_arc();
@@ -40,7 +41,16 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
             if !(owner || reopened || media.knows(old)) {
                 return None;
             }
-            let proof = crate::cmd::waveform::verified_copy(&media.1, audio)?;
+            let proof = if let Some(h) = media.5.as_ref().map(|known| known.digest).or_else(|| copies.get(&Arc::as_ptr(&media.1))?.digest) {
+                crate::cmd::waveform::check_saved_copy(audio, h)?
+            } else {
+                // A detached predecessor is a separate open handle, not the
+                // recording just encoded. It still needs an independent comparison.
+                crate::cmd::waveform::verified_copy(&media.1, audio)?
+            };
+            if media.5.as_ref().is_some_and(|prior| prior.digest != proof.digest) {
+                return None;
+            }
             Some((key, old, audio, owner || reopened, proof))
         });
         if let Some((key, old, audio, follows, proof)) = found {
@@ -80,13 +90,13 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, &mut super::CopyDigests::new()).map(|(_, n, _)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    write_session(e.session(), path, false, &mut super::CopyDigests::new()).map(|(_, n, _)| n)
 }
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
@@ -664,6 +674,20 @@ mod save_tests {
         current.clipboard = first.clipboard.clone();
         current.clipboard.audio_detached = true;
         let paste = serde_json::json!({"tracks":[track.0],"at":n});
+        let delayed = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &paste).unwrap().unwrap().recv().unwrap();
+        current.session_mut().edit.selection = Range::point(42);
+        assert!(delayed.install(&mut current).is_err());
+        let held = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &paste).unwrap().unwrap().recv().unwrap();
+        let st = soundcraft_mix::streamed(current.session().pool.get(src).unwrap()).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(st.path()).unwrap();
+        let old = f.metadata().unwrap().modified().unwrap();
+        f.set_modified(old - std::time::Duration::from_secs(60)).unwrap();
+        drop(f);
+        let rev = current.revision;
+        assert!(held.install(&mut current).is_err());
+        assert_eq!(current.revision, rev);
+        let job = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &paste).unwrap().unwrap().recv().unwrap();
+        job.install(&mut current).unwrap();
         current.execute("edit.paste", &paste).unwrap();
         let st = soundcraft_mix::streamed(current.session().pool.get(src).unwrap()).unwrap();
         let mut file = std::fs::OpenOptions::new().write(true).open(st.path()).unwrap();
@@ -676,6 +700,29 @@ mod save_tests {
         let revision = current.revision;
         assert!(current.execute("edit.paste", &paste).is_err());
         assert_eq!(current.revision, revision);
+    }
+    #[test]
+    fn save_as_rechecks_the_promoted_handle() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = Scratch::new("alias-promoted");
+        let n = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, n);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut e = reopen(&path);
+        let track = e.session().tracks[0].id;
+        let src = e.session().sources[0].id;
+        e.execute("edit.copy", &serde_json::json!({"tracks":[track.0],"start":0,"end":64})).unwrap();
+        save_session(&mut e, &dir.0.join("Copy/Copy.scraft").to_string_lossy()).unwrap();
+        let st = soundcraft_mix::streamed(e.session().pool.get(src).unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(st.path()).unwrap();
+        let meta = file.metadata().unwrap();
+        file.seek(SeekFrom::Start(meta.len() / 2)).unwrap();
+        file.write_all(&[0; 32]).unwrap();
+        file.sync_all().unwrap();
+        file.set_modified(meta.modified().unwrap()).unwrap();
+        drop(file);
+        assert!(e.execute("edit.paste", &serde_json::json!({"tracks":[track.0],"at":n})).is_err());
+        assert!(!e.is_dirty());
     }
     #[test]
     fn save_as_rebinds_a_reopened_clipboard_without_a_paste() {
@@ -715,6 +762,9 @@ mod save_tests {
         again.execute("edit.paste", &serde_json::json!({"tracks":[track.0],"at":frames})).unwrap();
         assert_eq!(again.session().sources.len(), count);
         assert!(again.clipboard.retained_audio[&src].knows(again.session().pool.get(src).unwrap()));
+        let proof = e.clipboard.retained_audio[&src].5.as_ref().unwrap();
+        assert!(crate::cmd::waveform::check_saved_copy(again.session().pool.get(src).unwrap(), proof.digest).is_some());
+        assert!(crate::cmd::waveform::check_saved_copy(again.session().pool.get(src).unwrap(), blake3::hash(b"different take")).is_none());
         let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
