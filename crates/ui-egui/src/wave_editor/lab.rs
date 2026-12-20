@@ -6,6 +6,27 @@ use std::sync::{
     mpsc,
 };
 
+fn render_settings(tool: &str, config: &Value) -> Value {
+    let mut settings = config[tool].clone();
+    // Detect notes is a request, never a render parameter.
+    if tool == "tune"
+        && let Some(map) = settings.as_object_mut()
+    {
+        map.remove("inspect");
+    }
+    settings
+}
+
+#[test]
+fn tune_detection_does_not_invalidate_render_parameters() {
+    let mut cfg = json!({"tune":{"inspect":false,"mix":0.5}});
+    let first = render_settings("tune", &cfg);
+    cfg["tune"]["inspect"] = json!(true);
+    assert_eq!(first, render_settings("tune", &cfg));
+    cfg["tune"]["mix"] = json!(0.9);
+    assert_ne!(first, render_settings("tune", &cfg));
+}
+
 struct Job {
     settings: Value,
     channel: String,
@@ -147,9 +168,12 @@ impl Editor {
             })
         }) {
             Ok(_) => {
+                if matches!(action, Action::Preview) {
+                    app.wave_transport = app.wave_transport.wrapping_add(1);
+                }
                 self.message.clear();
                 self.studio.lab.job = Some(Job {
-                    settings: self.studio.lab.config[tool].clone(),
+                    settings: render_settings(tool, &self.studio.lab.config),
                     channel: self.tools.channel.to_string(),
                     transport: app.wave_transport,
                     roots: soundcraft_engine::file_access::current(),
@@ -204,7 +228,7 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if !(tool == "tune" && matches!(&job.action, Action::Analyze)) && job.settings != self.studio.lab.config[tool] {
+        if !(tool == "tune" && matches!(&job.action, Action::Analyze)) && job.settings != render_settings(tool, &self.studio.lab.config) {
             self.message = text("Processor settings changed").to_owned();
             return;
         }
@@ -234,22 +258,16 @@ impl Editor {
                         return;
                     }
                 };
-                let (tx, rx) = mpsc::channel();
-                match std::thread::Builder::new().spawn(move || {
-                    let result =
-                        soundcraft_engine::file_access::confine(roots.as_ref(), || render.verify_master(&path, warning)).map_err(|e| e.to_string());
-                    if let Err(lost) = tx.send(result) {
-                        eprintln!("Master export to {} completed after editor closed: {:?}", path.display(), lost.0);
-                    }
-                }) {
-                    Ok(_) => {
-                        app.master_delivery = Some((app.wave_generation, rx));
-                        self.studio.lab.export = Some(());
-                        ui.ctx().request_repaint();
-                        text("Verifying WAV").to_owned()
-                    }
-                    Err(err) => crate::localized_format!("WAV published, verification could not start. {}", err),
-                }
+                let published = Published {
+                    path,
+                    verify: Box::new(move |actual| {
+                        soundcraft_engine::file_access::confine(roots.as_ref(), || render.verify_master(actual, warning)).map_err(|e| e.to_string())
+                    }),
+                };
+                let (delivery, message) = published.start(ui.ctx());
+                app.master_delivery = Some((app.wave_generation, delivery));
+                self.studio.lab.export = Some(());
+                message
             }
             Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
             Action::Apply => match render.install(&mut app.engine) {
@@ -261,5 +279,112 @@ impl Editor {
                 Err(e) => e.to_string(),
             },
         };
+    }
+}
+
+type VerificationResult = Result<Value, String>;
+type Worker = Box<dyn FnOnce() + Send>;
+type Verify = Box<dyn FnOnce(&std::path::Path) -> VerificationResult + Send>;
+
+// Publication has already completed. Only verification of that specific WAV
+// may be retried, even if the wave editor closes or the selection changes.
+struct Published {
+    path: std::path::PathBuf,
+    verify: Verify,
+}
+impl Published {
+    fn dispatch(self, spawn: impl FnOnce(Worker) -> std::io::Result<()>) -> Result<mpsc::Receiver<VerificationResult>, (Self, std::io::Error)> {
+        let (send, ready) = mpsc::channel::<Self>();
+        let (tx, rx) = mpsc::channel();
+        // Keep ownership on the UI thread until the worker has started.
+        if let Err(err) = spawn(Box::new(move || {
+            let Ok(job) = ready.recv() else { return };
+            let result = (job.verify)(&job.path);
+            if let Err(lost) = tx.send(result) {
+                eprintln!("Master export to {} completed after editor closed: {:?}", job.path.display(), lost.0);
+            }
+        })) {
+            return Err((self, err));
+        }
+        if let Err(lost) = send.send(self) {
+            return Err((lost.0, std::io::Error::other("Verification worker stopped")));
+        }
+        Ok(rx)
+    }
+    fn start(self, ctx: &egui::Context) -> (MasterDelivery, String) {
+        ctx.request_repaint();
+        match self.dispatch(|worker| std::thread::Builder::new().spawn(worker).map(|_| ())) {
+            Ok(rx) => (MasterDelivery(Ok(rx)), text("Verifying WAV").to_owned()),
+            Err((job, err)) => {
+                let msg = crate::localized_format!("WAV published to {}. Verification could not start. {}", job.path.display(), err);
+                (MasterDelivery(Err(job)), msg)
+            }
+        }
+    }
+}
+
+pub(crate) struct MasterDelivery(Result<mpsc::Receiver<VerificationResult>, Published>);
+impl MasterDelivery {
+    pub(super) fn poll(self, ctx: &egui::Context) -> (Option<Self>, Option<String>) {
+        match self.0 {
+            Ok(rx) => match rx.try_recv() {
+                Ok(Ok(r)) => (
+                    None,
+                    Some(crate::localized_format!(
+                        "Verified WAV, {} LUFS and {} dBTP",
+                        format!("{:.2}", r["lufs"].as_f64().unwrap_or_default()),
+                        format!("{:.2}", r["true_peak"].as_f64().unwrap_or_default())
+                    )),
+                ),
+                Ok(Err(e)) => (None, Some(e)),
+                Err(mpsc::TryRecvError::Disconnected) => (None, Some(text("Check the output before retrying").to_string())),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    (Some(Self(Ok(rx))), None)
+                }
+            },
+            Err(job) => {
+                let mut retry = false;
+                let mut skip = false;
+                egui::Window::new(text("WAV verification")).id(egui::Id::unique("master-verification-retry")).collapsible(false).show(ctx, |ui| {
+                    ui.label(crate::localized_format!("WAV published to {}. Verification is pending.", job.path.display()));
+                    retry = ui.button(text("Retry verification")).clicked();
+                    skip = ui.button(text("Leave WAV unverified")).clicked();
+                });
+                if retry {
+                    let (next, msg) = job.start(ctx);
+                    (Some(next), Some(msg))
+                } else if skip {
+                    (None, Some(crate::localized_format!("WAV left unverified at {}", job.path.display())))
+                } else {
+                    (Some(Self(Err(job))), None)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+    #[test]
+    fn failed_worker_start_retains_the_published_wav_for_one_verification() {
+        let path = std::path::PathBuf::from("published.wav");
+        let (called, observed) = mpsc::channel();
+        let pending = Published {
+            path: path.clone(),
+            verify: Box::new(move |actual| {
+                called.send(actual.to_owned()).unwrap();
+                Ok(json!({"frames":128}))
+            }),
+        };
+        let Err((retry, _)) = pending.dispatch(|_| Err(std::io::Error::other("No worker available"))) else {
+            panic!("Failed launch lost the verification request")
+        };
+        assert!(matches!(observed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let Ok(result) = retry.dispatch(|worker| std::thread::Builder::new().spawn(worker).map(|_| ())) else { panic!("Verification retry failed") };
+        assert_eq!(result.recv().unwrap().unwrap()["frames"], 128);
+        assert_eq!(observed.recv().unwrap(), path);
+        assert!(matches!(observed.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     }
 }

@@ -425,6 +425,28 @@ fn a_very_long_screenshot_path_is_refused_before_it_is_retained() {
     assert_eq!(pending_shot_count(&a), 0);
 }
 
+#[test]
+fn spot_deadline_distinguishes_an_applied_click_from_undelivered_input() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    let (req, reply) = ControlRequest::new("ui.click", json!({"x":10.0,"y":10.0}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let delivered = a.synthetic.len();
+    a.synthetic.clear();
+    let key = egui::Id::unique("audio_spot");
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique("audio_spot_delivery"), delivered);
+        d.insert_temp(key, (1.0_f64, 1_u64, 0_u64));
+    });
+    a.advance_test_clock(Duration::from_secs(16));
+    expire_gestures(&mut a, &ctx);
+    let v = reply.try_recv().unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("click was delivered"));
+    assert!(ctx.data(|d| d.get_temp::<(f64, u64, u64)>(key)).is_none());
+    assert!(!gesture_pending(&a));
+}
+
 /// An expired undelivered gesture is canceled with one reply, drops its events and does not block the next
 /// request.
 #[test]

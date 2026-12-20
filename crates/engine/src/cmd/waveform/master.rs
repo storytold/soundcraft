@@ -58,6 +58,7 @@ impl super::suite::Render {
         Ok(self)
     }
     pub fn commit_master(&mut self, path: &std::path::Path) -> Result<(std::path::PathBuf, Option<String>)> {
+        self.check_master_inputs()?;
         self.staged.take().ok_or_else(|| bad(EDIT, "Missing staged master"))?.publish_to(path)
     }
     pub fn verify_master(self, path: &std::path::Path, warning: Option<String>) -> Result<Value> {

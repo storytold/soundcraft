@@ -550,12 +550,15 @@ pub struct SoundApp {
     wave_transport: u64,
     wave_generation: u64,
     wave_picker: bool,
-    master_delivery: Option<(u64, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
+    master_delivery: Option<(u64, wave_editor::MasterDelivery)>,
     wave_origin: Option<i64>,
     wave_was_running: bool,
     pub(crate) wave_editor: Option<wave_editor::Editor>,
+    #[cfg(any(unix, windows))]
+    pending_paste: Option<std::sync::mpsc::Receiver<soundcraft_engine::cmd::waveform::PendingPaste>>,
     rack_audition: bool,
     batch_deliveries: Vec<wave_editor::Delivery>,
+    local_batch_status: String,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
