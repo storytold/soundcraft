@@ -283,6 +283,10 @@ pub struct MidiRecordInput {
 
 /// The MIDI inputs of the record-enabled MIDI and instrument tracks, to keep from the start of a
 /// record pass and hand to [`add_midi_recording_from`] at its end.
+///
+/// Rust callers that stored or unpacked `(TrackId, Route)` pairs should keep the returned
+/// `Vec<MidiRecordInput>` intact and pass it by slice. The pairs alone cannot recover the filter
+/// in effect at pass start. The `setup.midi_input_filter` command still accepts `filter` and `allow`.
 pub fn midi_record_inputs(e: &Engine) -> Vec<MidiRecordInput> {
     let filter = midi_filter(e.session());
     e.session().tracks.iter().filter(|t| records_midi_on(t)).map(|t| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter }).collect()

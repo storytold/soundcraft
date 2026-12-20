@@ -31,17 +31,19 @@ pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog, id
 
 /// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one), a
 /// rename form is the one for its track or clips as they were when it opened (`ids_epoch`, which counts the session's
-/// replacements and Undo/Redo steps: either can reuse the ids). The MIDI filter belongs to the document, which survives Undo/Redo.
+/// replacements and Undo/Redo steps: either can reuse the ids). Reopening MIDI Input Filter after a policy change
+/// must not pair the old host's draft with the new selection. Unrelated Undo/Redo keeps the same form.
 fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
+    fn identity(value: impl std::hash::Hash) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::hash::DefaultHasher::new();
+        value.hash(&mut h);
+        h.finish()
+    }
     match d {
         Dialog::MemoryLocation(l) => l.serial(),
-        Dialog::MidiInputFilter { document_epoch, .. } => *document_epoch,
-        d if rename_forms::handles(d) => {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            (rename_forms::instance(d), ids_epoch).hash(&mut h);
-            h.finish()
-        }
+        Dialog::MidiInputFilter { document_epoch, opened, .. } => identity((document_epoch, opened)),
+        d if rename_forms::handles(d) => identity((rename_forms::instance(d), ids_epoch)),
         _ => 0,
     }
 }
@@ -418,6 +420,13 @@ pub(crate) fn finish(app: &mut SoundApp) {
     }
     let Some(mut d) = app.dialogs.open.take_if(|d| answered(d)) else { return };
     let Some(DialogResult::Ok(result)) = answer else { return };
+    if let Dialog::MidiInputFilter { opened, .. } = &d
+        && *opened != super::midi_filter_selection(app.engine.session())
+    {
+        app.ui.status = crate::localization::text("MIDI Input Filter changed. Reopen it to edit the current settings.").to_owned();
+        app.ui.announce_status();
+        return;
+    }
     store(&mut d, &result.fields);
     let Some((cmd, params)) = action(&d) else { return };
     if super::ask_to_save(app, &cmd, &params) {

@@ -141,6 +141,7 @@ pub enum Dialog {
     MidiInputFilter {
         mode: String,
         kinds: [bool; 8],
+        opened: (&'static str, [bool; 8]),
         document_epoch: u64,
     },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
@@ -224,6 +225,20 @@ pub(crate) const MIDI_FILTER_CHOICES: [(&str, &str); 8] = [
     ("sysex", "System Exclusive"),
     ("realtime", "System Realtime"),
 ];
+
+/// The mode and checkboxes shown for the current recording policy, including legacy per-kind edits.
+fn midi_filter_selection(s: &Session) -> (&'static str, [bool; 8]) {
+    let filtered = MIDI_FILTER_CHOICES.map(|(key, _)| s.edit.flag(&format!("midi.filter.{key}")));
+    if s.edit.flag("midi.filter.only") {
+        ("only", filtered.map(|blocked| !blocked))
+    } else if s.edit.flag("midi.filter.all") {
+        ("all", filtered)
+    } else if s.edit.flag("midi.filter.mode.all_except") || filtered.contains(&true) {
+        ("all_except", filtered)
+    } else {
+        ("all", filtered)
+    }
+}
 
 #[derive(Default)]
 pub struct Dialogs {
@@ -573,24 +588,8 @@ impl Dialogs {
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
             "setup.midi_input_filter" => {
-                let any_filtered = MIDI_FILTER_CHOICES.iter().any(|(key, _)| e.session().edit.flag(&format!("midi.filter.{key}")));
-                let mode = if e.session().edit.flag("midi.filter.only") {
-                    "only"
-                } else if e.session().edit.flag("midi.filter.all") {
-                    "all"
-                } else if e.session().edit.flag("midi.filter.mode.all_except") || any_filtered {
-                    "all_except"
-                } else {
-                    "all"
-                };
-                Dialog::MidiInputFilter {
-                    mode: mode.into(),
-                    document_epoch: self.document_epoch,
-                    kinds: std::array::from_fn(|i| {
-                        let filtered = e.session().edit.flag(&format!("midi.filter.{}", MIDI_FILTER_CHOICES[i].0));
-                        if mode == "only" { !filtered } else { filtered }
-                    }),
-                }
+                let (mode, kinds) = midi_filter_selection(e.session());
+                Dialog::MidiInputFilter { mode: mode.into(), kinds, opened: (mode, kinds), document_epoch: self.document_epoch }
             }
             "file.score_setup" => {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());

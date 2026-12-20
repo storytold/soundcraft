@@ -169,6 +169,30 @@ fn midi_input_filter_reopens_the_keyboard_confirmed_mode_after_an_empty_legacy_u
 }
 
 #[test]
+fn midi_input_filter_ok_preserves_a_newer_legacy_edit_in_the_same_session() {
+    const COMMAND: &str = "setup.midi_input_filter";
+    const MENU: &str = "Setup > MIDI > MIDI Input Filter...";
+    let mut h = harness(|app| {
+        app.run(COMMAND, json!({"mode": "all_except", "kinds": ["notes"]})).unwrap();
+        menus::invoke_menu(app, COMMAND, MENU);
+    });
+    h.get_by_role_and_label(Role::Button, "OK").focus();
+    h.run_steps(3);
+    // A control client blocks another kind without changing the mode shown in the open form.
+    h.state_mut().run(COMMAND, json!({"filter": ["cc"]})).unwrap();
+    assert!(h.state().engine.session().edit.flag("midi.filter.cc"));
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().edit.flag("midi.filter.cc"), "the old form cannot undo the client's edit");
+    let status = h.get_by_role_and_label(Role::Status, "MIDI Input Filter changed. Reopen it to edit the current settings.");
+    assert_eq!(status.accesskit_node().live(), egui::accesskit::Live::Polite);
+
+    menus::invoke_menu(h.state_mut(), COMMAND, MENU);
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Control Change").accesskit_node().toggled(), Some(Toggled::True));
+}
+
+#[test]
 fn midi_input_filter_confirmation_survives_undo_but_not_session_replacement() {
     const COMMAND: &str = "setup.midi_input_filter";
     let mut h = harness(|app| {
