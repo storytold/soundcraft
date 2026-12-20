@@ -1928,7 +1928,30 @@ fn panel_edits_show_only_the_value_the_command_accepted() {
 }
 
 #[test]
+fn a_source_editor_can_revisit_a_recent_panel_value() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    for value in [-3.0, -6.0] {
+        app.edit_insert_param(kick, 1, "gain", value, "drag", true).unwrap();
+    }
+    // The same report is a late link on Snare, but a new edit on Kick.
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-3.0, -3.0));
+    assert_eq!(app.editor_corrections.as_ref().unwrap().last(), Some(&(snare, 1, "gain".into(), -3.0)));
+}
+
+#[test]
 fn a_panel_scrub_and_its_cancel_reach_each_linked_editor() {
+    check_panel_scrub_cancel(false);
+}
+
+#[test]
+fn cancelling_after_the_merge_ended_shows_what_the_engine_accepted() {
+    check_panel_scrub_cancel(true);
+}
+
+fn check_panel_scrub_cancel(end_merge: bool) {
     use egui::{Event, Key, Modifiers, accesskit::Role, vec2};
     use egui_kittest::kittest::Queryable;
 
@@ -1964,6 +1987,10 @@ fn a_panel_scrub_and_its_cancel_reach_each_linked_editor() {
         assert!(shown.contains(&(t, 1, "gain".into(), moved)));
     }
     shown.clear();
+    if end_merge {
+        // With no open step to roll back, the field sends a compensating edit instead.
+        h.state_mut().engine.end_merge();
+    }
     for pressed in [true, false] {
         h.event(Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
     }
@@ -1972,16 +1999,21 @@ fn a_panel_scrub_and_its_cancel_reach_each_linked_editor() {
     h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(2);
     let app = h.state_mut();
-    assert_eq!((linked_gain(app, kick), linked_gain(app, snare)), before);
-    assert_eq!(app.engine.undo_history().len(), steps);
+    let held = (linked_gain(app, kick), linked_gain(app, snare));
+    if end_merge {
+        assert_eq!(held.0, before.0);
+    } else {
+        assert_eq!(held, before);
+        assert_eq!(app.engine.undo_history().len(), steps);
+    }
     let shown = app.editor_corrections.as_ref().unwrap();
-    assert!(shown.contains(&(kick, 1, "gain".into(), before.0)));
-    assert!(shown.contains(&(snare, 1, "gain".into(), before.1)));
+    assert!(shown.contains(&(kick, 1, "gain".into(), held.0)));
+    assert!(shown.contains(&(snare, 1, "gain".into(), held.1)));
     // The scrub's last value arrives late, after Escape. It cannot relink the pair.
     let revision = app.engine.revision;
     gain_report(app, snare, moved);
     assert_eq!(app.engine.revision, revision);
-    assert_eq!(app.editor_corrections.as_ref().unwrap().last(), Some(&(snare, 1, "gain".into(), before.1)));
+    assert_eq!(app.editor_corrections.as_ref().unwrap().last(), Some(&(snare, 1, "gain".into(), held.1)));
 }
 
 /// An editor that can't be shown a value (CLAP) keeps what it reports, so a report the guard

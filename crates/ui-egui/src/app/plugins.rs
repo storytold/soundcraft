@@ -219,9 +219,14 @@ impl SoundApp {
         let held = reply["value"].as_f64()? as f32;
         let linked = reply["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
         let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
+        // Only a sibling received a link. Guarding the source would discard a fresh edit
+        // in its own editor back to a value the panel just passed through.
+        if from_panel {
+            self.correct_editor(t, slot, param, held);
+        }
         let mut shown = Vec::new();
-        for track in from_panel.then_some(t).into_iter().chain(siblings) {
-            self.show_insert_value(track, slot, param, held);
+        for track in siblings {
+            self.show_linked_value(track, slot, param, held);
             if from_panel {
                 shown.push(track);
             }
@@ -231,24 +236,24 @@ impl SoundApp {
 
     /// Cancelling a scrub can restore a different value on each member. Read them back without
     /// issuing another command, which would link them again and change the undo history.
-    pub(crate) fn restore_insert_editors(&mut self, tracks: Vec<TrackId>, slot: usize, param: &soundcraft_dsp::ParamInfo) {
-        for track in tracks {
+    pub(crate) fn restore_linked_editors(&mut self, siblings: Vec<TrackId>, slot: usize, param: &soundcraft_dsp::ParamInfo) {
+        for track in siblings {
             if let Some(i) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()) {
                 let held = i.params.get(param.id).copied().unwrap_or(param.default);
-                self.show_insert_value(track, slot, param.id, held);
+                self.show_linked_value(track, slot, param.id, held);
             }
         }
     }
 
     /// Setting a plugin's value doesn't reach a VST3 editor's controls by itself. Its report of
     /// the value we show it is an echo, including when Escape restores a scrubbed parameter.
-    fn show_insert_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
+    fn show_linked_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
         self.linked_echoes.record((t, slot, param.to_string()), held, self.clock_now());
         self.correct_editor(t, slot, param, held);
     }
 
     /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
-    fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
+    pub(crate) fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
         #[cfg(test)]
         if let Some(log) = self.editor_corrections.as_mut() {
             log.push((t, slot, param.to_string(), held));

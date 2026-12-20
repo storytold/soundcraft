@@ -5,7 +5,7 @@ use std::io::Write as _;
 #[derive(Clone, Default)]
 struct Scrub {
     values: Vec<f32>,
-    editors: Vec<TrackId>,
+    siblings: Vec<TrackId>,
 }
 
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
@@ -299,8 +299,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 if (now - before).abs() > f32::EPSILON && ours {
                                     x = before;
                                     fence = true;
-                                } else {
-                                    app.restore_insert_editors(wrote.editors, slot, p);
+                                } else if !instrument {
+                                    app.correct_editor(tid, slot, p.id, now);
+                                    app.restore_linked_editors(wrote.siblings, slot, p);
                                 }
                             } else {
                                 x = before;
@@ -317,11 +318,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             } else {
                                 app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
                             };
-                            if scrubbing && let Some((value, editors)) = applied {
+                            if scrubbing && let Some((value, siblings)) = applied {
                                 ui.data_mut(|d| {
                                     let wrote = d.get_temp_mut_or_default::<Scrub>(wrote_id);
                                     wrote.values.push(value);
-                                    wrote.editors = editors;
+                                    wrote.siblings = siblings;
                                 });
                             }
                         }
