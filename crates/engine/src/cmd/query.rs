@@ -54,7 +54,8 @@ fn templates(folder: &std::path::Path) -> crate::Result<Vec<Value>> {
         .filter_map(|p| Some((p.file_stem()?.to_str()?.to_owned(), p.to_str()?.to_owned())))
         .filter(|(name, _)| !name.starts_with('.'))
         .collect();
-    files.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    // The path breaks ties, so names that differ only in case keep one order on case-sensitive file systems.
+    files.sort_by_cached_key(|(name, path)| (name.to_lowercase(), path.clone()));
     Ok(files.into_iter().map(|(name, path)| template_summary(name, path)).collect())
 }
 

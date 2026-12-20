@@ -172,6 +172,8 @@ pub struct Dialogs {
     /// The user's session templates folder (native apps set it): New Session lists the templates in it, and Save As
     /// Template starts there.
     pub template_dir: Option<std::path::PathBuf>,
+    /// The folders in force when New Session opened, which its template list keeps to.
+    template_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
 }
 
 impl Dialogs {
@@ -403,7 +405,10 @@ impl Dialogs {
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
-            "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() },
+            "session.new" => {
+                self.template_roots = soundcraft_engine::file_access::current();
+                Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() }
+            }
             "file.bounce_mix" => {
                 let dir = e
                     .path
@@ -636,10 +641,11 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             picked = files.pop();
         }
     }
+    // Save As Template saves a session too, so its Browse asks where to save.
+    let saves = matches!(cmd, "session.save_as" | "session.save_copy" | "session.save_template");
     if let Some(pick) = &app.services.pick_open
         && !multi
-        && cmd != "session.save_as"
-        && cmd != "session.save_copy"
+        && !saves
         && key != "dir"
         && ui.button(crate::localization::text("Browse…")).clicked()
         && let Some(p) = pick(cmd, &[])
@@ -654,7 +660,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         picked = Some(p);
     }
     if let Some(pick) = &app.services.pick_save
-        && (cmd == "session.save_as" || cmd == "session.save_copy")
+        && saves
         && ui.button(crate::localization::text("Browse…")).clicked()
         && let Some(p) = pick(cmd, std::path::Path::new(path.as_str()))
     {

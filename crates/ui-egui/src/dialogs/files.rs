@@ -150,11 +150,13 @@ pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
 /// The templates folder `dir` as text, made when it isn't there yet and the write root allows it; `None` when it can't
 /// be made or its name isn't Unicode, so Save As Template starts where it did before.
 pub(super) fn templates_folder(dir: &std::path::Path) -> Option<String> {
+    // Before making it: a folder whose name isn't Unicode would be made and then not used.
+    let text = dir.to_str()?.to_owned();
     if !soundcraft_engine::io::folder_found(dir) {
         soundcraft_engine::file_access::check_write(dir).ok()?;
         std::fs::create_dir_all(dir).ok()?;
     }
-    dir.to_str().map(str::to_owned)
+    Some(text)
 }
 
 pub(super) fn default_dir() -> String {

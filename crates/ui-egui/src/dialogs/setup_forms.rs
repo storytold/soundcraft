@@ -382,19 +382,23 @@ type Templates = Option<Arc<OnceLock<Listed>>>;
 type Listed = (Arc<Vec<Value>>, Option<String>);
 
 /// Starts reading the templates in [`Dialogs::template_dir`](super::Dialogs::template_dir) for New Session's list, off
-/// the UI thread ([`Services::list_templates`](crate::Services::list_templates) stands in for the engine in tests).
+/// the UI thread ([`Services::list_templates`](crate::Services::list_templates) stands in for the engine in tests). The
+/// read stays inside the folders New Session was opened in: an agent's `ui.menu.invoke` opens it under the agent's
+/// folders, but the form is drawn in a later, unconfined pass.
 fn template_list(app: &SoundApp, ctx: &egui::Context) -> Templates {
     let folder = app.dialogs.template_dir.as_deref()?.to_str()?.to_owned();
     let slot = Arc::new(OnceLock::new());
-    let (filled, ctx, list, roots) = (slot.clone(), ctx.clone(), app.services.list_templates.clone(), soundcraft_engine::file_access::current());
+    let roots = app.dialogs.template_roots.clone().or_else(soundcraft_engine::file_access::current);
+    let (filled, ctx, list) = (slot.clone(), ctx.clone(), app.services.list_templates.clone());
     let read = move || {
-        let listed = match list {
+        // By reference: `list` lives until this closure ends, after the result is published.
+        let listed = soundcraft_engine::file_access::confine(roots.as_ref(), || match &list {
             Some(list) => list(&folder),
-            None => soundcraft_engine::file_access::confine(roots.as_ref(), || {
+            None => {
                 let r = soundcraft_engine::Engine::default().execute("session.templates", &json!({"folder": folder}));
                 r.map(|r| r["templates"].as_array().cloned().unwrap_or_default()).map_err(|err| err.to_string())
-            }),
-        };
+            }
+        });
         let _ = filled.set(listed.map_or_else(|err| (Arc::default(), Some(err)), |t| (Arc::new(t), None)));
         ctx.request_repaint();
     };
@@ -645,4 +649,35 @@ fn take_closed(app: &mut SoundApp) {
     app.dialogs
         .closing
         .retain(|&id| Some(id) != current && host.take_by_id::<HostedParamDialog>(id).is_none() && host.get_by_id::<HostedParamDialog>(id).is_some());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_engine::file_access;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// An agent's `ui.menu.invoke` opens New Session inside the agent's folders, and a later, unconfined pass draws the
+    /// form: its template list still keeps to those folders.
+    #[test]
+    fn new_session_reads_its_templates_inside_the_folders_it_was_opened_in() {
+        let confined = Arc::new(AtomicBool::new(false));
+        let seen = confined.clone();
+        let list: crate::services::ListTemplatesFn = Arc::new(move |_| {
+            seen.store(file_access::current().is_some(), Ordering::SeqCst);
+            Ok(Vec::new())
+        });
+        let services = crate::Services { list_templates: Some(list), ..crate::Services::default() };
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+        app.dialogs.template_dir = Some("Templates".into());
+        let agent = file_access::AutomationRoots::none();
+        file_access::confine(Some(&agent), || assert!(app.dialogs.open_for_command(&app.engine, "session.new")));
+        let Some(slot) = template_list(&app, &egui::Context::default()) else { panic!("no templates folder") };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while slot.get().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the templates folder was not read in time");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(confined.load(Ordering::SeqCst), "the template list was read outside the agent's folders");
+    }
 }

@@ -106,6 +106,19 @@ fn enter_on_a_focused_browse_in_bounce_mix_does_not_bounce() {
 }
 
 #[test]
+fn browse_in_save_as_template_asks_where_to_save() {
+    let picked = "picked/Mine.scraft";
+    let pick_save: Box<dyn Fn(&str, &std::path::Path) -> Option<PathBuf>> =
+        Box::new(move |purpose, _| (purpose == "session.save_template").then(|| PathBuf::from(picked)));
+    let services = Services { pick_save: Some(pick_save), ..Services::default() };
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    menus::invoke_menu(&mut app, "session.save_template", "File > Save As Template...");
+    let mut h = harness(app);
+    enter_on(&mut h, "Browse…");
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { path, .. }) if path == picked));
+}
+
+#[test]
 fn enter_on_a_focused_default_button_runs_its_action_once() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let tracks = app.engine.session().tracks.len();
