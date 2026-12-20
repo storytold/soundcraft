@@ -1043,8 +1043,6 @@ fn create_click(e: &mut Engine, _: &Value) -> Result<Value> {
     let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
     if let Some(t) = s.track_mut(id) {
         t.comments = "click".into();
-        // Solo Safe like every new Aux, so a solo doesn't silence the click.
-        t.mixer.solo_safe = true;
     }
     s.edit.click = true;
     Ok(json!({"track": id}))
@@ -1174,7 +1172,7 @@ mod tests {
     }
 
     /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.
-    /// Other kinds, the Folder included, do not. The Click track is an Aux like any other.
+    /// Other kinds, the Folder included, do not.
     #[test]
     fn new_aux_tracks_start_solo_safe() {
         let mut e = Engine::default();
@@ -1185,8 +1183,6 @@ mod tests {
                 assert_eq!(safe(&e, id.as_u64().unwrap()), expected, "{kind}");
             }
         }
-        let click = e.execute("track.create_click", &json!({})).unwrap()["track"].as_u64().unwrap();
-        assert!(safe(&e, click), "the Click track");
         // Still a plain setting: Solo Safe can be turned off.
         let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap();
         e.execute("mix.solo_safe", &json!({"tracks": [aux], "value": false})).unwrap();
