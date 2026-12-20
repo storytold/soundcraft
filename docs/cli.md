@@ -89,10 +89,17 @@ link stays. An existing file that is not an input is replaced without asking.
   variable grants file access.
 
 `run` and `script` use the same settings folder for plugin preferences and the CLI's own
-`cli-plugin-scan` cache. When a command requests VST3 or CLAP discovery, the helper scans
-reuse results for unchanged binaries across runs. To scan again, use
-`--cmd 'engine.vst3_plugins={"rescan":true}'` or `--cmd 'engine.clap_plugins={"rescan":true}'`.
+`cli-plugin-scan` cache. When a command requests VST3 or CLAP discovery, the CLI reuses
+scan results when the bundle path and the binary's size and modification time match.
 The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CLI cache.
+
+A plugin that crashes the scanner or times out stays skipped across runs until one of
+those values changes or you force a rescan. If the helper reports a load error or
+cannot start, the next run that requests discovery retries the plugin. If you fixed a
+dependency or replaced a binary without changing its size or modification time,
+refresh that format's results with
+`soundcraft-cli run --cmd 'engine.vst3_plugins={"rescan":true}'` or
+`soundcraft-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
 
 `SOUNDCRAFT_CONFIG_DIR` selects the settings folder. An empty value or `SOUNDCRAFT_NO_PREFS=1`
 disables persistence. Without an override, Stable uses the user profile or a writable

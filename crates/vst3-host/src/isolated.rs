@@ -465,17 +465,24 @@ fn reaped(_pid: u32) -> bool {
     true
 }
 
+impl Outcome {
+    /// Only the bundle we found on disk determines what gets loaded. Neither the helper's
+    /// answer nor the cached descriptors may point the host at a different binary.
+    fn for_bundle(mut self, bundle: &Path) -> Self {
+        if let Self::Found(found) = &mut self {
+            for d in found {
+                bundle.clone_into(&mut d.path);
+            }
+        }
+        self
+    }
+}
+
 /// What the helper's marked line says.
 fn decode(answer: &str, status: Option<ExitStatus>, bundle: &Path) -> Outcome {
     match serde_json::from_str::<Outcome>(answer) {
-        Ok(Outcome::Found(mut found)) => {
-            for d in &mut found {
-                d.path = bundle.to_path_buf();
-            }
-            Outcome::Found(found)
-        }
         Ok(Outcome::NotStarted(_)) => Outcome::Crashed("unreadable answer".to_string()),
-        Ok(o) => o,
+        Ok(o) => o.for_bundle(bundle),
         Err(e) => Outcome::Crashed(format!("unreadable answer ({e}){}", status.map_or(String::new(), |s| format!(", {}", describe(s))))),
     }
 }
@@ -739,7 +746,7 @@ fn from_cache(bundles: &[PathBuf], cache: &HashMap<PathBuf, CacheEntry>, stamps:
         match (cache.get(b), stamps.get(i).copied().flatten()) {
             (Some(e), Some(s)) if e.stamp == s => {
                 if let Some(slot) = outcomes.get_mut(i) {
-                    *slot = Some(e.outcome.clone());
+                    *slot = Some(e.outcome.clone().for_bundle(b));
                 }
             }
             _ => todo.push(i),
@@ -751,6 +758,43 @@ fn from_cache(bundles: &[PathBuf], cache: &HashMap<PathBuf, CacheEntry>, stamps:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descriptor(id: &str, path: &Path) -> Vst3Descriptor {
+        Vst3Descriptor {
+            id: id.into(),
+            class_id: id.into(),
+            sdk_version: String::new(),
+            sub_categories: Vec::new(),
+            name: id.into(),
+            vendor: String::new(),
+            version: String::new(),
+            category: soundcraft_dsp::Category::Other,
+            is_instrument: false,
+            path: path.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn a_cache_hit_binds_every_descriptor_to_the_discovered_bundle() {
+        // A native bundle path must survive even if a JSON descriptor cannot spell it.
+        #[cfg(unix)]
+        let bundle = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"scanned/\xff/Bundle.vst3"))
+        };
+        #[cfg(not(unix))]
+        let bundle = PathBuf::from("scanned/Bundle.vst3");
+        let stamp = Stamp { size: 5, modified_ns: 7 };
+        let outcome = Outcome::Found(vec![descriptor("first", &bundle), descriptor("second", Path::new("elsewhere/Other.vst3"))]);
+        let entry = CacheEntry { path: NativePath(bundle.clone()), stamp, outcome };
+        let cache = HashMap::from([(bundle.clone(), entry)]);
+        let (hits, todo) = from_cache(std::slice::from_ref(&bundle), &cache, &[Some(stamp)]);
+        assert!(todo.is_empty());
+        let expected = vec![descriptor("first", &bundle), descriptor("second", &bundle)];
+        assert!(matches!(&hits[..], [Some(Outcome::Found(ds))] if ds == &expected), "{hits:?}");
+        let (hits, todo) = from_cache(&[bundle], &cache, &[Some(Stamp { size: 6, ..stamp })]);
+        assert!(matches!(&hits[..], [None]) && todo == [0]);
+    }
 
     /// A file the cache answers (unchanged since) is not read again; one it doesn't is.
     #[test]
