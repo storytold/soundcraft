@@ -478,7 +478,9 @@ impl VideoPool {
     /// Collect finished work (call once per frame before drawing).
     pub fn poll(&mut self, ctx: &egui::Context) {
         let Some(b) = self.backend.as_mut() else { return };
-        let queued: std::collections::HashSet<(ThumbKey, u64)> = b.queued_thumbs().into_iter().collect();
+        let now = ctx.input(|i| i.time);
+        // Snapshot before draining completions so work finishing between these reads stays live.
+        let queued = thumb_cleanup_due(&self.thumbs, now).then(|| b.queued_thumbs().into_iter().collect());
         let done = b.poll();
         for d in done {
             match d {
@@ -492,13 +494,14 @@ impl VideoPool {
         }
         // Pending slots whose jobs were dropped from both the queue and active worker may be
         // asked for again after a short grace period.
-        let now = ctx.input(|i| i.time);
-        self.thumbs.retain(|k, slots| {
-            if slots.pending.as_ref().is_some_and(|(since, _, request_id)| pending_thumb_expired(*k, *request_id, *since, now, &queued)) {
-                slots.pending = None;
-            }
-            slots.ready.is_some() || slots.pending.is_some() || slots.failed.is_some()
-        });
+        if let Some(queued) = queued {
+            self.thumbs.retain(|k, slots| {
+                if slots.pending.as_ref().is_some_and(|(since, _, request_id)| pending_thumb_expired(*k, *request_id, *since, now, &queued)) {
+                    slots.pending = None;
+                }
+                slots.ready.is_some() || slots.pending.is_some() || slots.failed.is_some()
+            });
+        }
     }
 
     fn complete_frame(&mut self, ctx: &egui::Context, movie: MovieKey, scope: &ReadScope, result: Result<Arc<Frame>, String>) {
@@ -718,8 +721,16 @@ impl VideoPool {
     }
 }
 
+fn thumb_cleanup_due(thumbs: &HashMap<ThumbKey, ThumbSlots>, now: f64) -> bool {
+    thumbs.values().any(|slots| slots.pending.as_ref().is_some_and(|(since, _, _)| thumb_expiry_due(*since, now)))
+}
+
+fn thumb_expiry_due(since: f64, now: f64) -> bool {
+    now - since > 2.0
+}
+
 fn pending_thumb_expired(key: ThumbKey, request_id: u64, since: f64, now: f64, live: &HashSet<(ThumbKey, u64)>) -> bool {
-    now - since > 2.0 && !live.contains(&(key, request_id))
+    thumb_expiry_due(since, now) && !live.contains(&(key, request_id))
 }
 
 fn color_image(f: &Frame) -> egui::ColorImage {
@@ -1107,6 +1118,19 @@ mod tests {
         assert!(matches!(video.admit_thumb(ready_thumb, &denied_scope, 3.0), ThumbAdmission::Denied));
         assert!(matches!(video.admit_thumb(ready_thumb, &allowed_scope, 3.0), ThumbAdmission::Ready(_)));
         assert!(!video.infos.contains_key(&key), "thumbnail access denial must not populate movie info");
+        Ok(())
+    }
+
+    #[test]
+    fn thumbnail_expiry_only_needs_the_worker_queue_after_the_grace_period() -> Result<(), &'static str> {
+        let mut video = VideoPool::default();
+        let thumb = (MovieKey::new(SourceId(2), "movie.mp4"), 0, 128);
+        let scope = ReadScope(None);
+        assert!(!thumb_cleanup_due(&video.thumbs, 60.0));
+        submitted_request_id(video.admit_thumb(thumb, &scope, 10.0))?;
+        assert!(!thumb_cleanup_due(&video.thumbs, 11.0));
+        assert!(!thumb_cleanup_due(&video.thumbs, 12.0));
+        assert!(thumb_cleanup_due(&video.thumbs, 12.25));
         Ok(())
     }
 
