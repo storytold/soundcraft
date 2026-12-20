@@ -21,7 +21,7 @@ mod strip_silence;
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
-use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog};
+use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
 pub use strip_silence::{StripRects, strip_silence_rectangles};
 
@@ -263,6 +263,12 @@ pub struct Dialogs {
     /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
     /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
     ids_epoch: u64,
+    /// The user's session templates folder (native apps set it): New Session lists the templates in it, and Save As
+    /// Template starts there.
+    pub template_dir: Option<std::path::PathBuf>,
+    /// The folders in force when New Session opened, which its template list keeps to: `Some(None)` when it opened
+    /// unconfined, `None` when it did not open through [`Dialogs::open_for_command`].
+    template_roots: Option<Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>>,
 }
 
 impl Dialogs {
@@ -505,7 +511,13 @@ impl Dialogs {
         }
         self.after_save = None;
         self.link_audio = false;
-        let home = default_dir();
+        let mut home = default_dir();
+        // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
+        if id == "session.save_template"
+            && let Some(dir) = self.template_dir.as_deref().and_then(templates_folder)
+        {
+            home = dir;
+        }
         let name = e.session().name.clone();
         let d = match id {
             "clip.clear" => {
@@ -516,7 +528,10 @@ impl Dialogs {
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
-            "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() },
+            "session.new" => {
+                self.template_roots = Some(soundcraft_engine::file_access::current());
+                Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() }
+            }
             "file.bounce_mix" => {
                 let dir = e
                     .path
@@ -749,10 +764,11 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             picked = files.pop();
         }
     }
+    // Save As Template saves a session too, so its Browse asks where to save.
+    let saves = matches!(cmd, "session.save_as" | "session.save_copy" | "session.save_template");
     if let Some(pick) = &app.services.pick_open
         && !multi
-        && cmd != "session.save_as"
-        && cmd != "session.save_copy"
+        && !saves
         && key != "dir"
         && ui.button(crate::localization::text("Browse…")).clicked()
         && let Some(p) = pick(cmd, &[])
@@ -767,7 +783,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         picked = Some(p);
     }
     if let Some(pick) = &app.services.pick_save
-        && (cmd == "session.save_as" || cmd == "session.save_copy")
+        && saves
         && ui.button(crate::localization::text("Browse…")).clicked()
         && let Some(p) = pick(cmd, std::path::Path::new(path.as_str()))
     {
