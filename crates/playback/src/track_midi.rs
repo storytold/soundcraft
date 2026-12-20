@@ -11,9 +11,10 @@
 //! held note, then sustain pedal up where the clips left it down; on Stop, an All Notes Off
 //! (CC 123) on each channel used, as the system is then at rest. A start or locate, after those
 //! releases, sends the last value of each controller, pitch bend, channel pressure and program
-//! change before the play position (Pro Tools Reference Guide p1059), bank select and program
-//! first, and only then the position's notes, in that order at the port. No Reset All Controllers and no default
-//! values: only real events are chased. Routing changes while playing are followed the same way:
+//! change before the play position: bank select and program first (every track's, where tracks
+//! share a channel), then the other controllers, and only then the position's notes, in that
+//! order at the port. No Reset All Controllers, no channel-mode message and no default values:
+//! only real events are chased. Routing changes while playing are followed the same way:
 //! a track that leaves a channel ends its notes there (and the pedal, if it was the last track
 //! there), and a track that arrives is chased.
 use crate::Session;
@@ -41,21 +42,28 @@ struct Held {
 }
 
 /// One event of an update, in presentation samples. At equal positions they go out in rank
-/// order: a retriggered key is let go before it is struck again, bank select (a control change)
-/// comes before its program change (Pro Tools Reference Guide p1052), and controllers and
-/// program reach the device before the notes they shape.
+/// order: a retriggered key is let go before it is struck again, bank select comes before its
+/// program change, the program before the other controllers (a program change can reset them),
+/// and controllers and program reach the device before the notes they shape.
 const RELEASE: u8 = 0;
-const CONTROL: u8 = 1;
+const BANK: u8 = 1;
 const PROGRAM: u8 = 2;
-const BEND_OR_PRESSURE: u8 = 3;
-const STRIKE: u8 = 4;
-const KEY_PRESSURE: u8 = 5;
+const CONTROL: u8 = 3;
+const BEND_OR_PRESSURE: u8 = 4;
+const STRIKE: u8 = 5;
+const KEY_PRESSURE: u8 = 6;
 /// The end of a note too short to outlast its own start: right after it.
-const LATE_RELEASE: u8 = 6;
+const LATE_RELEASE: u8 = 7;
+
+/// Bank select (CC 0 and 32), which must reach the device before the program it chooses from.
+fn bank_select(message: &[u8; 3]) -> bool {
+    message[0] & 0xf0 == 0xb0 && matches!(message[1], 0 | 32)
+}
 
 /// The rank of a controller-type message at a position, see [`Pending`].
-fn rank(status: u8) -> u8 {
-    match status & 0xf0 {
+fn rank(message: &[u8; 3]) -> u8 {
+    match message[0] & 0xf0 {
+        0xb0 if bank_select(message) => BANK,
         0xb0 => CONTROL,
         0xc0 => PROGRAM,
         0xa0 => KEY_PRESSURE,
@@ -216,33 +224,33 @@ impl TrackMidi {
         self.used = 0;
     }
 
-    /// Send `t`'s last values before `at` on `channel`: bank select, then the program, then the
-    /// other controllers, pitch bend and pressure ([`chase_events`] values). A program change can
-    /// reset a synth's controllers, so they follow it; bank select must precede it (Pro Tools
-    /// Reference Guide p1052).
-    fn chase(&mut self, s: &Session, t: &Track, channel: u8, at: i64, send: &mut dyn FnMut(&[u8])) {
+    /// Send the last values before `at` of each of `tracks` on its channel ([`chase_events`]
+    /// values): first every track's bank select and program, then every track's other
+    /// controllers, pitch bend and pressure. A program change can reset a synth's controllers, so
+    /// they follow it, also when another track on the same channel set them; bank select must
+    /// precede it.
+    fn chase(&mut self, s: &Session, tracks: &[(TrackId, u8)], at: i64, send: &mut dyn FnMut(&[u8])) {
         let mut values = Vec::new();
-        chase_events(s, t, at.saturating_sub(midi_offset(s, t)), |message| values.push(message));
-        let bank = |m: &[u8; 3]| m[0] & 0xf0 == 0xb0 && matches!(m[1], 0 | 32);
+        for &(id, channel) in tracks {
+            if let Some(t) = s.track(id) {
+                chase_events(s, t, at.saturating_sub(midi_offset(s, t)), |message| values.push((channel, message)));
+            }
+        }
         let program = |m: &[u8; 3]| m[0] & 0xf0 == 0xc0;
-        let order =
-            values.iter().filter(|m| bank(m)).chain(values.iter().filter(|m| program(m))).chain(values.iter().filter(|m| !bank(m) && !program(m)));
-        for &message in order {
+        // Within a track, `chase_events` gives bank select before the program.
+        let first = |m: &[u8; 3]| bank_select(m) || program(m);
+        let order = values.iter().filter(|(_, m)| first(m)).chain(values.iter().filter(|(_, m)| !first(m)));
+        for &(channel, message) in order {
             self.send_on(channel, message, send);
         }
     }
 
     /// Begin a pass at `start`: the chased controllers of every routed, unmuted track.
     fn begin(&mut self, s: &Session, start: i64, send: &mut dyn FnMut(&[u8])) {
-        let port = std::mem::take(&mut self.port);
-        for (t, channel) in routed(s, &port) {
-            if midi_output_muted(s, t, start) {
-                continue;
-            }
-            self.chase(s, t, channel, start, send);
-        }
-        unmuted(s, &port, start, &mut self.present);
-        self.port = port;
+        let mut present = std::mem::take(&mut self.present);
+        unmuted(s, &self.port, start, &mut present);
+        self.chase(s, &present, start, send);
+        self.present = present;
         self.cursor = Some(start);
     }
 
@@ -250,8 +258,7 @@ impl TrackMidi {
     /// the last routed, unmuted track left gets its sustain pedal up, since the pedal holds notes
     /// over their Note-Offs (MIDI 1.0 p A-5) and no track there will lift it. A track that newly
     /// plays here (routed, unmuted or made active) gets its controllers and program at the play
-    /// position, as a locate does (Pro Tools Reference Guide p1059), and plays from there
-    /// ([`TrackMidi::arrived`]).
+    /// position, as a locate does, and plays from there ([`TrackMidi::arrived`]).
     fn follow_routing(&mut self, s: &Session, at: i64, send: &mut dyn FnMut(&[u8])) {
         self.arrived.clear();
         let mut here = std::mem::take(&mut self.arriving);
@@ -261,14 +268,16 @@ impl TrackMidi {
                 self.send_on(channel, [0xb0, 64, 0], send);
             }
         }
+        let mut newcomers = Vec::new();
         for &(id, channel) in &here {
             if self.present.contains(&(id, channel)) {
                 continue;
             }
             self.arrived.push((id, at));
-            if let Some(t) = s.track(id) {
-                self.chase(s, t, channel, at, send);
-            }
+            newcomers.push((id, channel));
+        }
+        if !newcomers.is_empty() {
+            self.chase(s, &newcomers, at, send);
         }
         self.arriving = std::mem::replace(&mut self.present, here);
     }
@@ -298,7 +307,7 @@ impl TrackMidi {
                     if !midi_output_muted(s, t, at) {
                         events.push(Pending {
                             at,
-                            rank: rank(message[0]),
+                            rank: rank(&message),
                             track: t.id,
                             message: [(message[0] & 0xf0) | channel, message[1], message[2]],
                             off: at,

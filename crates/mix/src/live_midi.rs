@@ -138,6 +138,19 @@ pub fn own_echo(own: Option<MidiOutput<'_>>, input: Option<&str>, channel: u8) -
     own.is_some_and(|o| o.channel == channel && input.is_some_and(|i| same_midi_device(i, o.device)))
 }
 
+/// Session flag behind Options > Monitor Input on Record-Enabled Tracks. On: a record-enabled audio
+/// track hears its input while stopped and while recording, without its input-monitor switch. Off
+/// (the default, and every session as it opens: the engine ignores a saved "on"): only the
+/// input-monitor switch makes the input heard, so arming a track never feeds the microphone back to
+/// the speakers (#42). With it off, an armed track is silent wherever it is recording (inside a punch, or the whole
+/// pass with no punch range): never the take it replaces.
+pub const MONITOR_ARMED_INPUT: &str = "options.monitor_record_enabled_input";
+
+/// Whether record-enabled audio tracks hear their input without the input-monitor switch.
+pub fn monitors_armed_input(s: &soundcraft_model::Session) -> bool {
+    s.edit.flag(MONITOR_ARMED_INPUT)
+}
+
 /// The bit of `port` in [`crate::MixEngine::midi_lost`]. Ports without an index of their own
 /// (`u8::MAX`) share the top bit.
 pub fn midi_port_bit(port: u8) -> u64 {

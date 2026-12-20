@@ -37,6 +37,8 @@ asio = ["cpal/asio"]
 [dev-dependencies]
 serde_json.workspace = true
 soundcraft-midi.workspace = true
+# The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
+soundcraft-clap-host.workspace = true
 
 [lints]
 workspace = true

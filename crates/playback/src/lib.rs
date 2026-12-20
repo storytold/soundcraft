@@ -61,6 +61,29 @@ pub fn midi_sync_output_ids(saved: &BTreeMap<String, String>) -> Result<BTreeMap
         Err("MIDI output is not available on this system".into())
     }
 }
+
+/// Lists the MIDI output ports as [`midi_sync_output_ids`] does, with one MIDI client made when
+/// first needed and kept for the scanner's life, so repeated listings do not make a client each.
+#[derive(Default)]
+pub struct MidiOutputScanner {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    inner: sync_output::Scanner,
+}
+
+impl MidiOutputScanner {
+    /// Each port's label and its native port; `saved` keeps the labels of known devices.
+    pub fn ids(&mut self, saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.inner.ids(saved)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = saved;
+            Err("MIDI output is not available on this system".into())
+        }
+    }
+}
 pub mod devices;
 pub mod midi;
 pub mod record;
@@ -156,6 +179,11 @@ impl MeterSnapshot {
 /// Plugin states read from the live instances: `(track, slot or INSTRUMENT_SLOT, state)`.
 pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 
+/// Per plugin slot `(track, slot or INSTRUMENT_SLOT)`, the generation of the state the session
+/// holds for it (absent = 0), as the engine keeps them: a slot whose generation is not the one its
+/// live instance was made for gets a new instance from the stored state.
+pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
+
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
 
@@ -172,6 +200,8 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    /// The range a recording punches into ([`Player::set_punch`]).
+    Punch(Option<Range>),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -181,6 +211,8 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Slots given a new state whose new instance could not be made: their old one goes.
+    Unload(Vec<(TrackId, usize)>),
 }
 
 struct Shared {
@@ -288,10 +320,16 @@ impl Player {
     /// Open the output device `cfg` chooses (system, device, rate, buffer size), falling back to the
     /// defaults for whatever is unavailable. Never fails: without a device it runs a silent clock.
     pub fn with_config(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+        Player::with_generations(session, &StateGenerations::new(), cfg)
+    }
+
+    /// [`Player::with_config`] for a session whose plugin slots have state generations already
+    /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
+    pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
         let p = Player::open(Arc::clone(&session), cfg);
         p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
-        p.update_session(session);
+        p.update_session(session, gens);
         p
     }
 
@@ -510,25 +548,44 @@ impl Player {
     }
 
     /// Sends a new session snapshot to the audio thread, with freshly created (state-restored,
-    /// prepared) instances of any third-party plugin it newly needs. Call on the UI thread.
-    pub fn update_session(&self, s: Arc<Session>) {
+    /// prepared) instances of any third-party plugin it newly needs: a new plugin, or a state
+    /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
+    /// state read back. Call on the UI thread.
+    pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let generation = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let generation = 0;
-        let (instances, gone) = {
+        let (instances, failed, gone) = {
             let mut side = self.side();
-            (side.prepare(&s), side.gone_tracks(&s))
+            let instances = side.prepare(&s, gens);
+            (instances, side.take_failed(), side.gone_tracks(&s))
         };
         let _ = self.tx.send(Cmd::Session(generation, s, instances));
+        if !failed.is_empty() {
+            let _ = self.tx.send(Cmd::Unload(failed));
+        }
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }
     }
 
+    /// The state generation the live instance in this slot was made for (`None` when it has
+    /// none). A state read from it is that generation's: store it with this number
+    /// (`mix.insert_state`'s `generation`), so it can't replace a state given to the slot since.
+    pub fn state_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
+        self.side().generation((track, slot))
+    }
+
     /// Reads the state of every live third-party plugin, for saving the session.
     pub fn capture_states(&self) -> PluginStates {
         self.side().capture_states()
+    }
+
+    /// As [`Player::capture_states`], also naming the slots whose live instance failed to give
+    /// its state (their stored state may be out of date).
+    pub fn capture_states_checked(&self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.side().capture_states_checked()
     }
 
     /// The plugins that said their state changed since the last call, so the session can keep
@@ -561,6 +618,20 @@ impl Player {
         self.side().editors.contains_key(&(track, slot))
     }
 
+    /// Gives a slot this editor in place of its instance's own, for tests driving a fake one (an
+    /// editor that can't open here, say). Main thread only.
+    #[doc(hidden)]
+    pub fn set_editor(&self, track: TrackId, slot: usize, editor: Box<dyn PluginEditor>) {
+        self.side().add_editor((track, slot), editor);
+    }
+
+    /// Gives a slot this state reader in place of its instance's own, for tests driving a fake one
+    /// (a plugin that can't give its state now, say). Main thread only.
+    #[doc(hidden)]
+    pub fn set_state_reader(&self, track: TrackId, slot: usize, reader: Box<dyn PluginStateReader>) {
+        self.side().states.insert((track, slot), reader);
+    }
+
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
         self.side().open_editor((track, slot))
@@ -588,11 +659,10 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
-    /// Shows a parameter change made elsewhere in the plugin's open editor.
-    pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
-        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
-            e.set_param(id, value);
-        }
+    /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
+    /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
+    pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
+        self.side().editor_set_param((track, slot), id, value)
     }
 
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
@@ -737,6 +807,14 @@ impl Player {
     /// ([`midi::MidiFeed::captured`]).
     pub fn end_recording(&self, pass: u64) {
         let _ = self.tx.send(Cmd::Recording(false, pass));
+    }
+
+    /// The range the recording under way punches into (after [`Player::set_recording`], which
+    /// clears it, and before Play): record-armed tracks play their clips through the pre- and
+    /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
+    /// Tracks on, or nothing with it off. The whole pass is still captured.
+    pub fn set_punch(&self, punch: Option<Range>) {
+        let _ = self.tx.send(Cmd::Punch(punch));
     }
 
     pub fn stop(&self) {

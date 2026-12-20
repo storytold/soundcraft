@@ -348,12 +348,12 @@ fn a_port_that_leaves_the_list_is_named_unavailable_and_reopened_with_a_reset_wh
         wire: Sender<Vec<u8>>,
     }
     impl ports::Connect<Link> for Registry {
-        fn open(&mut self, label: &str) -> Result<(Link, Option<String>), String> {
+        fn open(&mut self, label: &str) -> Option<Result<(Link, Option<String>), String>> {
             if !self.listed.lock().unwrap().contains(label) {
-                return Err(format!("MIDI output {label} unavailable"));
+                return Some(Err(format!("MIDI output {label} unavailable")));
             }
             self.opens.fetch_add(1, Relaxed);
-            Ok((Link(self.wire.clone()), None))
+            Some(Ok((Link(self.wire.clone()), None)))
         }
         fn lists(&self) -> bool {
             true
@@ -398,6 +398,46 @@ fn a_port_that_leaves_the_list_is_named_unavailable_and_reopened_with_a_reset_wh
     assert!(wait_for(&|| trouble.lock().unwrap().is_none()));
     assert!(stats.connected().contains("DIN"));
     assert_eq!(opens.load(Relaxed), 2);
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
+/// Opening a port can keep the MIDI system busy for a while (a device still starting up). The
+/// worker that times every port hands the opening to another thread and keeps sending to the
+/// ports already open.
+#[test]
+fn a_port_that_is_slow_to_open_does_not_hold_up_the_open_ones() {
+    struct Link(String, Sender<(String, Vec<u8>)>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.1.send((self.0.clone(), bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (wire, got) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opener = ports::Opener::new(move |label: &str| {
+        if label == "A slow" {
+            let _ = gate.lock().unwrap().recv();
+        }
+        Ok((Link(label.to_owned(), wire.clone()), None))
+    });
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    tx.send(routes(&[("A slow", 0), ("B", 0)], false)).unwrap();
+    let first = got.recv_timeout(Duration::from_secs(3));
+    assert_eq!(first.ok(), Some(("B".to_owned(), tick(0).to_vec())), "the open port plays while the other one is still opening");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut slow_played = false;
+    while !slow_played && Instant::now() < deadline {
+        slow_played = got.recv_timeout(Duration::from_millis(100)).is_ok_and(|(port, _)| port == "A slow");
+    }
+    assert!(slow_played, "and the slow port plays once it is open");
     drop(tx);
     handle.thread().unpark();
     handle.join().unwrap();
@@ -1377,9 +1417,9 @@ fn a_port_closed_because_its_label_moved_ends_what_thru_holds_there_first() {
         opens: usize,
     }
     impl ports::Connect<Link> for Moving {
-        fn open(&mut self, _: &str) -> Result<(Link, Option<String>), String> {
+        fn open(&mut self, _: &str) -> Option<Result<(Link, Option<String>), String>> {
             self.opens += 1;
-            Ok((Link(self.opens, self.wire.clone()), None))
+            Some(Ok((Link(self.opens, self.wire.clone()), None)))
         }
         fn lists(&self) -> bool {
             true

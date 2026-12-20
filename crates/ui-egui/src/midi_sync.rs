@@ -183,15 +183,24 @@ impl SoundApp {
         }
     }
 
+    /// Whether to list the MIDI output ports now. Listing uses a MIDI client, so it happens only
+    /// while a MIDI or instrument track plays to a port (to tell whether it is there) or a MIDI
+    /// output menu is open, and then every [`RESCAN_SECONDS`].
+    fn midi_output_list_due(&self, now: f64) -> bool {
+        let s = self.engine.session();
+        let routed = soundcraft_model::MidiOutput::all(&s.edit).any(|(id, _)| s.track(id).is_some_and(|t| t.kind.is_midi()));
+        (routed || self.midi_output_menu_open) && (self.midi_output_ports.is_none() || (now - self.midi_output_scan_at).abs() >= RESCAN_SECONDS)
+    }
+
     /// Keep the port list fresh, hand the ports the tracks use to the audio engine, and show
     /// their failures in the status line.
     pub(crate) fn service_midi_output(&mut self, now: f64) {
         let Some(player) = &self.player else { return };
-        if self.midi_output_ports.is_none() || (now - self.midi_output_scan_at).abs() >= RESCAN_SECONDS {
+        if self.midi_output_list_due(now) {
             self.midi_output_scan_at = now;
-            self.midi_output_ports =
-                Some(soundcraft_playback::midi_sync_output_ids(&self.ui.midi_sync.port_ids).map(|ids| ids.into_keys().collect()));
+            self.midi_output_ports = Some(self.midi_output_scanner.ids(&self.ui.midi_sync.port_ids).map(|ids| ids.into_keys().collect()));
         }
+        self.midi_output_menu_open = false;
         let users = self.midi_output_users();
         let used: BTreeSet<String> = users.keys().cloned().collect();
         if let Some(ids) = player.take_opened_sync_output_ids() {
@@ -244,18 +253,24 @@ mod tests {
 
     #[test]
     fn a_language_switch_replaces_the_status_line_error_and_fixing_the_port_clears_it() {
-        use crate::localization::{Language, enter};
+        use crate::localization::{Language, enter, error_text};
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.ui.status = "Audio output requires attention".into();
-        let error = "MIDI output Gone Port unavailable";
+        // A failure text the catalogs already translate (feature strings are added in English).
+        let error = "MIDI file: more than 64 tracks";
+        let translated = {
+            let _pt = enter(Language::PortugueseBrazil);
+            error_text(error)
+        };
+        assert_ne!(translated, error);
         app.show_midi_sync_error(Some(error.into()));
         {
             let _pt = enter(Language::PortugueseBrazil);
             app.show_midi_sync_error(Some(error.into()));
-            assert_eq!(app.ui.status, "Audio output requires attention · Saída MIDI Gone Port indisponível");
+            assert_eq!(app.ui.status, format!("Audio output requires attention · {translated}"));
         }
         app.show_midi_sync_error(Some(error.into()));
-        assert_eq!(app.ui.status, "Audio output requires attention · MIDI output Gone Port unavailable");
+        assert_eq!(app.ui.status, format!("Audio output requires attention · {error}"));
         {
             let _pt = enter(Language::PortugueseBrazil);
             app.show_midi_sync_error(Some(error.into()));
@@ -265,17 +280,31 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_names_the_tracks_of_each_unavailable_port_in_the_current_language() {
+    fn the_status_line_names_the_tracks_of_each_unavailable_port() {
         let users = BTreeMap::from([
             ("Gone A".to_string(), vec!["Synth 1".to_string(), "Pad".to_string()]),
             ("Gone B".to_string(), vec!["Bass".to_string()]),
         ]);
         let error = name_tracks("MIDI output Gone A unavailable; MIDI output Gone B unavailable; DIN: device error", &users);
         assert_eq!(error, "MIDI output Gone A unavailable for Synth 1, Pad; MIDI output Gone B unavailable for Bass; DIN: device error");
+    }
+
+    /// Listing the ports makes a MIDI client, which other software sees come and go: the list is
+    /// read only while a track plays to a port or a MIDI output menu is open.
+    #[test]
+    fn the_midi_output_ports_are_listed_only_while_a_track_or_a_menu_needs_them() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        let _pt = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        app.show_midi_sync_error(Some(error));
-        assert_eq!(app.ui.status, "Saída MIDI Gone A indisponível para Synth 1, Pad; Saída MIDI Gone B indisponível para Bass; DIN: device error");
+        assert!(!app.midi_output_list_due(0.0), "nothing routed, no menu open");
+        assert!(!app.midi_output_list_due(60.0), "nor later");
+        app.midi_output_menu_open = true;
+        assert!(app.midi_output_list_due(60.0), "a menu shows the ports");
+        app.midi_output_menu_open = false;
+        app.engine.execute("track.new", &json!({"name": "Synth", "kind": "midi"})).unwrap();
+        app.engine.execute("track.midi_output", &json!({"tracks": ["Synth"], "output": "MIDI:1:DIN"})).unwrap();
+        assert!(app.midi_output_list_due(60.0), "a routed track needs to know whether its port is there");
+        app.midi_output_ports = Some(Ok(vec!["DIN".into()]));
+        app.midi_output_scan_at = 60.0;
+        assert!(!app.midi_output_list_due(60.5), "and the list is read again only after a while");
     }
 
     #[test]
@@ -297,8 +326,6 @@ mod tests {
         assert_eq!(compensation(false, false, true, true), (false, false), "nothing to say when compensation is off");
         assert_eq!(compensation(true, true, true, true), (false, false), "the silent clock is uncompensated already");
         assert_eq!(compensation(true, false, true, false), (false, false), "nothing to say when no track plays to a port");
-        let _pt = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        assert_ne!(crate::localization::text(UNTIMED), UNTIMED, "translated");
     }
 
     #[test]

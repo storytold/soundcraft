@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 pub(crate) fn output_ids(saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
     ports::available(saved)
 }
+pub(crate) use ports::Scanner;
 
 /// Extension point for OS-timestamped MIDI backends. The native midir backend
 /// sends immediately; each port retains future messages until their deadline.
@@ -212,7 +213,7 @@ impl Output {
             let registry = self.port_registry.clone();
             match std::thread::Builder::new()
                 .name("MIDI output".into())
-                .spawn(move || drive_ports(view, s, rx, trouble, stats, ports::Native { registry, scanner: None }))
+                .spawn(move || drive_ports(view, s, rx, trouble, stats, ports::Native::new(registry)))
             {
                 Ok(thread) => {
                     let tx = WorkerSender { tx, worker: thread.thread().clone() };
@@ -881,6 +882,9 @@ fn join_failures<'a, C>(ports: &BTreeMap<String, Port<C>>, buffer: &'a mut Strin
     (!buffer.is_empty()).then_some(buffer.as_str())
 }
 
+/// How often the worker looks for a port that is being opened.
+const OPENING_POLL: Duration = Duration::from_millis(2);
+
 /// Once a second, close an open port that is no longer `listed` (when the list is known); open a
 /// closed one when its retry is due, resetting its encoders. A port closed because its label is
 /// now bound to another port may still be there: its encoders release their notes on it first
@@ -909,7 +913,12 @@ fn keep_open<C: SyncPort>(
         }
     }
     if p.link.is_none() && now >= p.retry {
-        match open.open(name) {
+        let Some(opened) = open.open(name) else {
+            // Still being opened: look again shortly.
+            p.retry = now + OPENING_POLL;
+            return;
+        };
+        match opened {
             Ok((out, warn)) => {
                 if p.opened {
                     log::info!("MIDI output {name}: reconnected");

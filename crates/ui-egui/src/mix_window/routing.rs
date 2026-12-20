@@ -110,7 +110,12 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let now = soundcraft_model::MidiOutput::of(&session.edit, id);
     let (device, channel) = (now.map(|o| o.device.to_string()), now.map(|o| o.channel));
     let mut pick: Option<Option<(String, u8)>> = None;
+    // The ports are listed while a menu is open; the first list comes on the next frame.
+    app.midi_output_menu_open = true;
     let listed = app.midi_output_ports.clone();
+    if listed.is_none() {
+        ui.ctx().request_repaint();
+    }
     let mut ports: Vec<(String, bool)> =
         listed.as_ref().and_then(|l| l.as_ref().ok()).map(|l| l.iter().map(|n| (n.clone(), true)).collect()).unwrap_or_default();
     // A port the track plays to stays in the list while it is unplugged.
@@ -133,7 +138,7 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         Some(Err(why)) => {
             ui.weak(crate::localization::error_text(why));
         }
-        _ if ports.is_empty() => {
+        Some(Ok(_)) if ports.is_empty() => {
             ui.weak(crate::localization::text("No MIDI output port found"));
         }
         _ => {}
@@ -203,7 +208,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     // (label, the route the command is given)
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
     if input {
-        fixed.extend((1..=8).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
+        fixed.extend((1..=soundcraft_engine::no_input::NUMBERED_INPUT_COUNT).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
     } else {
         fixed.push((main_name, "main".to_string()));
     }

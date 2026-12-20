@@ -1,12 +1,24 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "AAF with embedded audio" => "AAF com áudio incorporado",
+        "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
+        "Cannot import: {}" => "Não é possível importar: {}",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} novas faixas • {sources} fontes de áudio",
+        "Multichannel" => "Multicanal",
+        "Unspecified" => "Não especificado",
+        "Copy full sources when saving" => "Copiar as fontes completas ao salvar",
+        "Clips retain all available audio before and after each edit." => "Os clipes mantêm todo o áudio disponível antes e depois de cada corte.",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "O ganho estático dos clipes e as durações das transições são importados. Consulte os avisos de importação sobre efeitos e aproximações."
+        }
         "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
         "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
         "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
         "{name} clip preview" => "{name}, prévia dos clipes",
+        "{} track name" => "{}, nome da faixa",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
@@ -32,7 +44,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "An open-source digital audio workstation from the ArtCraft team." => {
             "Uma estação de trabalho de áudio digital de código aberto da equipe ArtCraft."
         }
+        "Analyses the captured range on the selected tracks." => "Analisa o intervalo capturado nas faixas selecionadas.",
         "Analyses the edit selection on the selected tracks." => "Analisa a seleção de edição nas faixas selecionadas.",
+        "Analyze at most {minutes} minutes at a time." => "Analise no máximo {minutes} minutos por vez.",
         "Analyze" => "Analisar",
         "Appearance" => "Aparência",
         "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end)." => {
@@ -436,6 +450,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Calibration Mode" => "Modo de calibração",
         "Can't Redo" => "Não é possível refazer",
         "Can't Undo" => "Não é possível desfazer",
+        "Capture Selection" => "Capturar seleção",
+        "Captured analysis range from {start} to {end} samples." => "Intervalo de análise capturado de {start} a {end} amostras.",
         "Capture..." => "Capturar...",
         "Cascade" => "Em cascata",
         "Center Playhead" => "Centralizar cursor de reprodução",
@@ -622,6 +638,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Machine Track Arming" => "Armar faixa da máquina",
         "Machine Track Arming Profiles..." => "Perfis de armação de faixa da máquina...",
         "Main Counter" => "Contador principal",
+        "Make Active" => "Ativar",
         "Make Inactive" => "Desativar",
         "Marker Controls" => "Controles de marcadores",
         "Marker Displays" => "Exibições de marcadores",
@@ -1094,6 +1111,28 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Deselect All" => "Desmarcar tudo",
         "Duplicate Playlist" => "Duplicar playlist",
         "Edit Memory Location" => "Editar localização de memória",
+        "Marker" => "Marcador",
+        "Color" => "Cor",
+        "No color" => "Sem cor",
+        "Original color" => "Cor original",
+        "Ruler" => "Régua",
+        "Red" => "Vermelho",
+        "Orange" => "Laranja",
+        "Yellow" => "Amarelo",
+        "Green" => "Verde",
+        "Teal" => "Verde-azulado",
+        "Blue" => "Azul",
+        "Purple" => "Roxo",
+        "Pink" => "Rosa",
+        "Another memory location already has this number." => "Outra localização de memória já tem este número.",
+        "Enter a start and an end in samples, with the end after the start." => {
+            "Informe o início e o fim em amostras. O fim deve ser posterior ao início."
+        }
+        "The start cannot be negative." => "O início não pode ser negativo.",
+        "The end cannot be beyond {max} samples." => "O fim não pode passar de {max} amostras.",
+        "The start is not a position." => "O início não é uma posição.",
+        "The end is not a position." => "O fim não é uma posição.",
+        "The end is before the start." => "O fim está antes do início.",
         "Edit Mode" => "Modo de edição",
         "Edit Note" => "Editar nota",
         "Edit Tool" => "Ferramenta de edição",
@@ -1212,8 +1251,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Track Comments" => "Comentários da faixa",
         "Track Input" => "Entrada da faixa",
         "Track Output" => "Saída da faixa",
-        "Track MIDI Output" => "Saída MIDI da faixa",
-        "Delay Compensation for External MIDI Notes" => "Compensação de atraso para notas MIDI externas",
         "Track Timebase" => "Base de tempo da faixa",
         "Track View" => "Visualização da faixa",
         "Transport Status" => "Status do transporte",
@@ -1593,22 +1630,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI input" => "Entrada MIDI",
         "All devices" => "Todos os dispositivos",
         "No MIDI input device found" => "Nenhum dispositivo de entrada MIDI encontrado",
-        "{name} (unavailable)" => "{name} (indisponível)",
-        "MIDI output" => "Saída MIDI",
-        "No MIDI output" => "Sem saída MIDI",
-        "No MIDI output port found" => "Nenhuma porta de saída MIDI encontrada",
-        "{n} (in use)" => "{n} (em uso)",
-        "MIDI output for {}" => "Saída MIDI de {}",
-        "MIDI output: {output}" => "Saída MIDI: {output}",
-        "Delay what the clips of MIDI and instrument tracks play to external MIDI outputs by the audio output latency and the mixer's plug-in delay, so it sounds with the audio. MIDI Thru is never delayed." => {
-            "Atrasa o que os clipes das faixas MIDI e de instrumento tocam nas saídas MIDI externas pela latência da saída de áudio e pelo atraso dos plug-ins do mixer, para que soe junto com o áudio. O MIDI Thru nunca é atrasado."
-        }
-        "MIDI output is not delay-compensated: the audio device reports no output timing." => {
-            "A saída MIDI não tem compensação de atraso: o dispositivo de áudio não informa a temporização da saída."
-        }
-        "The audio driver stopped reporting output timing. Compensated MIDI outputs use the last measured lead ({ms} ms)." => {
-            "O driver de áudio parou de informar a temporização da saída. As saídas MIDI compensadas usam a última antecipação medida ({ms} ms)."
-        }
+        "{name} (not connected)" => "{name} (não conectado)",
         "Click to add a MIDI clip to {name} at the insertion point." => "Clique para adicionar um clipe MIDI a {name} no ponto de inserção.",
         "Could not open {path}: {e}" => "Não foi possível abrir {path}: {e}",
         "Couldn't recover “{name}”: {e}" => "Não foi possível recuperar “{name}”: {e}",
@@ -2152,9 +2174,6 @@ macro_rules! error_templates {
 }
 
 error_templates! {
-    "MIDI output {name} unavailable" => "Saída MIDI {name} indisponível",
-    "MIDI output {name} unavailable for {tracks}" => "Saída MIDI {name} indisponível para {tracks}",
-    "MIDI output is not available on this system" => "A saída MIDI não está disponível neste sistema",
     "{path} is not valid Unicode" => "{path} não é Unicode válido",
     "unknown command `{c}`" => "comando desconhecido `{c}`",
     "`{c}` is not available: {why}" => "`{c}` não está disponível: {why}",
