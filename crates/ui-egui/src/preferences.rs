@@ -1528,10 +1528,28 @@ mod tests {
             if legacy {
                 saved.as_object_mut().unwrap().remove("src_quality");
             }
-            app.ui.src_quality = "best".into();
+            app.run("ui.src_quality", json!({"quality": "best"})).unwrap();
             crate::windows::recall_configuration(&mut app, &saved).unwrap();
             assert_eq!(app.ui.src_quality, "best");
+            assert_eq!(app.engine.src_quality(), soundcraft_dsp::offline::SrcQuality::Best, "the engine keeps it too");
         }
+    }
+
+    /// Two windows in one process (two test harnesses) each keep their own quality while both
+    /// draw frames: nothing is shared between their engines.
+    #[test]
+    fn two_apps_keep_their_own_src_quality() {
+        use soundcraft_dsp::offline::SrcQuality;
+        let mut low = preferences_harness(egui::vec2(800.0, 600.0));
+        let mut best = preferences_harness(egui::vec2(800.0, 600.0));
+        low.state_mut().run("ui.src_quality", json!({"quality": "low"})).unwrap();
+        best.state_mut().run("ui.src_quality", json!({"quality": "best"})).unwrap();
+        for _ in 0..3 {
+            low.run_steps(1);
+            best.run_steps(1);
+        }
+        assert_eq!(low.state().engine.src_quality(), SrcQuality::Low);
+        assert_eq!(best.state().engine.src_quality(), SrcQuality::Best);
     }
 
     /// Window-layout recall preserves live preferences and drafts, including with legacy snapshots.
@@ -1669,11 +1687,23 @@ mod tests {
         }
     }
 
-    /// Sample Rate Conversion Quality is a working choice, applied on OK to the conversion itself.
+    /// Sample Rate Conversion Quality is a working choice, applied on OK to this app's engine,
+    /// which converts at it; Cancel leaves both as they were.
     #[test]
     fn src_quality_applies_on_ok_and_sets_the_conversion() {
-        use soundcraft_dsp::offline::{SrcQuality, src_quality as current};
+        use soundcraft_dsp::offline::SrcQuality;
         let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Processing;
+        harness.run_steps(4);
+        harness.get_by_value("Better").click();
+        harness.run_steps(2);
+        harness.get_by_label("Low (Fastest)").click();
+        harness.run_steps(2);
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.src_quality, "better", "Cancel keeps the preference");
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Better, "Cancel keeps the engine's");
+        harness.state_mut().ui.show_preferences = true;
         harness.state_mut().ui.preferences_page = PreferencesPage::Processing;
         harness.run_steps(4);
         harness.get_by_value("Better").click();
@@ -1681,13 +1711,16 @@ mod tests {
         harness.get_by_label("Best (Slowest)").click();
         harness.run_steps(2);
         assert_eq!(harness.state().ui.src_quality, "better", "staged until OK");
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Better, "staged until OK");
         harness.get_by_label("OK").click();
         harness.run_steps(2);
         assert_eq!(harness.state().ui.src_quality, "best");
-        assert_eq!(current(), SrcQuality::Best, "imports convert at it");
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Best, "imports convert at it");
         assert!(harness.state_mut().run("ui.src_quality", json!({"quality": "fastest"})).is_err());
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Best, "a refused quality changes nothing");
         assert_eq!(harness.state_mut().run("ui.src_quality", json!({"quality": "better"})).unwrap()["quality"], "better");
-        assert_eq!(current(), SrcQuality::Better);
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Better);
+        assert!(!harness.state().engine.is_dirty(), "a preference doesn't modify the session");
     }
 
     /// Escape closes an open choice popup before it can cancel the complete window.

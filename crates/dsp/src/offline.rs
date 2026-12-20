@@ -171,9 +171,10 @@ fn bessel_i0(x: f64) -> f64 {
 const SINC_ZC: f64 = 32.0;
 const SINC_RES: usize = 512;
 
-/// How carefully offline sample-rate conversion ([`resample`]) works: a longer kernel and a
-/// stronger window keep more of the top of the band and let less alias through, and take longer.
-/// [`SrcQuality::Better`] is the kernel `resample` always used.
+/// How carefully offline sample-rate conversion ([`resample_with`], [`StreamResampler::with_quality`])
+/// works: a longer kernel and a stronger window keep more of the top of the band and let less alias
+/// through, and take longer. The caller chooses it for each conversion; nothing here remembers one.
+/// [`SrcQuality::Better`] is the kernel [`resample`] always uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SrcQuality {
     Low,
@@ -211,30 +212,6 @@ impl SrcQuality {
             SrcQuality::Best => (64.0, 12.0),
         }
     }
-
-    const fn index(self) -> u8 {
-        match self {
-            SrcQuality::Low => 0,
-            SrcQuality::Medium => 1,
-            SrcQuality::Good => 2,
-            SrcQuality::Better => 3,
-            SrcQuality::Best => 4,
-        }
-    }
-}
-
-/// The quality [`resample`] converts at, for the whole process (the app's Processing preference).
-static SRC_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SrcQuality::Better.index());
-
-/// Set the quality [`resample`] converts at from now on, on every thread.
-pub fn set_src_quality(q: SrcQuality) {
-    SRC_QUALITY.store(q.index(), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The quality [`resample`] converts at.
-pub fn src_quality() -> SrcQuality {
-    let i = SRC_QUALITY.load(std::sync::atomic::Ordering::Relaxed);
-    SrcQuality::ALL.into_iter().find(|q| q.index() == i).unwrap_or_default()
 }
 
 /// Precomputed one-sided windowed-sinc kernel for a given cutoff (fraction of input Nyquist).
@@ -398,10 +375,9 @@ pub fn resampled_len(len: usize, from: u32, to: u32) -> usize {
     ((len as f64 * (f64::from(to) / f64::from(from))).round() as usize).min(MAX_OFFLINE_SAMPLES)
 }
 
-/// Windowed-sinc sample-rate conversion from `from` Hz to `to` Hz, at the quality set with
-/// [`set_src_quality`].
+/// Windowed-sinc sample-rate conversion from `from` Hz to `to` Hz at [`SrcQuality::Better`].
 pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
-    resample_with(ch, from, to, src_quality())
+    resample_with(ch, from, to, SrcQuality::Better)
 }
 
 /// Windowed-sinc sample-rate conversion from `from` Hz to `to` Hz at `quality`.
@@ -451,10 +427,9 @@ pub struct StreamResampler {
 }
 
 impl StreamResampler {
-    /// Converts `channels` channels from `from` Hz to `to` Hz, at the quality set with
-    /// [`set_src_quality`].
+    /// Converts `channels` channels from `from` Hz to `to` Hz at [`SrcQuality::Better`].
     pub fn new(channels: usize, from: u32, to: u32) -> StreamResampler {
-        StreamResampler::with_quality(channels, from, to, src_quality())
+        StreamResampler::with_quality(channels, from, to, SrcQuality::Better)
     }
 
     /// Converts `channels` channels from `from` Hz to `to` Hz at `quality`.

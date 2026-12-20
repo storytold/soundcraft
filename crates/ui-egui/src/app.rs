@@ -195,6 +195,22 @@ impl SoundApp {
         }
     }
 
+    /// Takes the saved preferences (`ui.json`) at start, and gives the engine the ones it keeps
+    /// itself: the Sample Rate Conversion Quality.
+    pub fn set_ui_state(&mut self, ui: UiState) {
+        self.ui = ui;
+        self.sync_src_quality();
+    }
+
+    /// Gives the engine the saved Sample Rate Conversion Quality (the default for an unknown one),
+    /// when it differs. Called when the preference is loaded or changed, not every frame.
+    pub(crate) fn sync_src_quality(&mut self) {
+        let q = preferences::src_quality(&self.ui.src_quality);
+        if q != self.engine.src_quality() {
+            self.engine.set_src_quality(q);
+        }
+    }
+
     /// Per-frame logic: control channel, transport, document sync.
     ///
     /// eframe calls this once per layout pass and also on logic-only ticks while hidden. Consumed
@@ -222,7 +238,6 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
-        soundcraft_dsp::offline::set_src_quality(preferences::src_quality(&self.ui.src_quality));
         // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
         // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow
         // System.

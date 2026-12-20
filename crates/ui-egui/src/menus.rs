@@ -1059,13 +1059,18 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.src_quality" => {
-            // `{quality}` sets it; without, it is read back.
+            // `{quality}` sets it, through the engine's `setup.src_quality` when the engine's
+            // differs (`app.run` mirrors it into this saved preference); without, it is read back.
             if let Some(v) = p.get("quality") {
                 let Some(q) = v.as_str().and_then(soundcraft_dsp::offline::SrcQuality::parse) else {
                     return Some(Err("`quality` is low, medium, good, better or best".into()));
                 };
+                if q != app.engine.src_quality()
+                    && let Err(e) = app.run("setup.src_quality", json!({"quality": q.id()}))
+                {
+                    return Some(Err(e));
+                }
                 app.ui.src_quality = q.id().into();
-                soundcraft_dsp::offline::set_src_quality(q);
             }
             json!({"quality": crate::preferences::src_quality(&app.ui.src_quality).id()})
         }
@@ -1125,7 +1130,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // At once, so a sampler load later in the same batch converts at it.
-                        soundcraft_dsp::offline::set_src_quality(crate::preferences::src_quality(&app.ui.src_quality));
+                        app.sync_src_quality();
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
                         app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {
@@ -1296,6 +1301,38 @@ mod tests {
         app.ui.src_quality = "ultra".into();
         app.run("ui.set", json!({"undo_levels": 7})).unwrap();
         assert_eq!((app.ui.src_quality.as_str(), app.ui.undo_levels), ("ultra", 7));
+    }
+
+    /// `ui.src_quality` and `ui.set` set this app's engine, which imports convert at, without
+    /// modifying the session; `setup.src_quality` run by an agent or script is kept in the saved
+    /// preference too.
+    #[test]
+    fn src_quality_commands_set_the_engine_and_the_preference_together() {
+        use soundcraft_dsp::offline::SrcQuality;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert_eq!(app.engine.src_quality(), SrcQuality::Better);
+        assert_eq!(app.run("ui.src_quality", json!({"quality": "low"})).unwrap()["quality"], "low");
+        assert_eq!((app.ui.src_quality.as_str(), app.engine.src_quality()), ("low", SrcQuality::Low));
+        app.run("ui.set", json!({"src_quality": "best"})).unwrap();
+        assert_eq!((app.ui.src_quality.as_str(), app.engine.src_quality()), ("best", SrcQuality::Best));
+        assert!(app.run("ui.set", json!({"src_quality": "fastest"})).is_err());
+        assert_eq!(app.engine.src_quality(), SrcQuality::Best, "a refused quality changes nothing");
+        assert_eq!(app.run("setup.src_quality", json!({"quality": "good"})).unwrap()["quality"], "good");
+        assert_eq!((app.ui.src_quality.as_str(), app.engine.src_quality()), ("good", SrcQuality::Good));
+        assert!(!app.engine.is_dirty() && !app.engine.can_undo(), "a preference is not an edit of the session");
+    }
+
+    /// An app given saved preferences at start converts at their quality from the first import;
+    /// a quality this build doesn't know converts at the default.
+    #[test]
+    fn an_app_started_from_saved_preferences_converts_at_their_quality() {
+        use soundcraft_dsp::offline::SrcQuality;
+        for (saved, engine) in [("low", SrcQuality::Low), ("best", SrcQuality::Best), ("ultra", SrcQuality::Better)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.set_ui_state(serde_json::from_value(json!({"src_quality": saved})).unwrap());
+            assert_eq!(app.ui.src_quality, saved);
+            assert_eq!(app.engine.src_quality(), engine, "{saved}");
+        }
     }
 
     fn recent_paths(count: usize) -> Vec<String> {
