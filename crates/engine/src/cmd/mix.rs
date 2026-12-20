@@ -1,11 +1,12 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, tracks_required,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    tracks_required,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -60,11 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             e,
             p,
             "mix.input_monitor",
-            |s, t, v| {
-                if let Some(tr) = s.track_mut(t) {
-                    tr.mixer.input_monitor = v
-                }
-            },
+            |s, t, v| set_grouped(s, t, "input_monitor", |tr| tr.mixer.input_monitor = v),
             |tr| tr.mixer.input_monitor
         )),
         cmd!("mix.phase_invert", "Phase Invert", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
@@ -129,6 +126,24 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_params
         ),
         cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
+        cmd!(
+            "mix.insert_transfer",
+            "Move or Copy Insert",
+            [],
+            None,
+            "{track?, slot, to_track?, to_slot, copy?: false}: moves (or copies) an insert with its settings, plugin state and automation, replacing whatever `to_slot` holds",
+            has_selection,
+            insert_transfer
+        ),
+        cmd!(
+            "mix.send_transfer",
+            "Move or Copy Send",
+            [],
+            None,
+            "{track?, slot, to_track?, to_slot, copy?: false}: moves (or copies) a send with its bus, level, pan, pre/post, mute and automation, replacing whatever `to_slot` holds; refused when the receiving track would feed itself",
+            has_selection,
+            send_transfer::send_transfer
+        ),
         cmd!(
             "mix.send",
             "Assign Send",
@@ -218,6 +233,114 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// A control a mix group can link: its id in a group's `attributes`, the section of the group
+/// dialog it is shown in, and its label there, which names the section and the control
+/// ("Main volume", "Send C level"). A per-slot control has its `slot`, and its label
+/// has a `{}` for the slot's letter.
+pub struct GroupAttribute {
+    pub id: &'static str,
+    pub section: &'static str,
+    pub label: &'static str,
+    pub slot: Option<usize>,
+}
+
+const fn attr(id: &'static str, section: &'static str, label: &'static str, slot: Option<usize>) -> GroupAttribute {
+    GroupAttribute { id, section, label, slot }
+}
+
+/// Every control a mix group can link, in dialog order. Insert and send controls are linked per
+/// slot: with `insert_c_controls`, a change in insert C moves insert C on the other members.
+pub const GROUP_ATTRIBUTES: &[GroupAttribute] = &[
+    attr("volume", "Main", "Main volume", None),
+    attr("mute", "Main", "Main mute", None),
+    attr("pan", "Main", "Main pan", None),
+    attr("insert_a_controls", "Inserts A–J", "Insert {} controls", Some(0)),
+    attr("insert_a_bypass", "Inserts A–J", "Insert {} bypass", Some(0)),
+    attr("insert_b_controls", "Inserts A–J", "Insert {} controls", Some(1)),
+    attr("insert_b_bypass", "Inserts A–J", "Insert {} bypass", Some(1)),
+    attr("insert_c_controls", "Inserts A–J", "Insert {} controls", Some(2)),
+    attr("insert_c_bypass", "Inserts A–J", "Insert {} bypass", Some(2)),
+    attr("insert_d_controls", "Inserts A–J", "Insert {} controls", Some(3)),
+    attr("insert_d_bypass", "Inserts A–J", "Insert {} bypass", Some(3)),
+    attr("insert_e_controls", "Inserts A–J", "Insert {} controls", Some(4)),
+    attr("insert_e_bypass", "Inserts A–J", "Insert {} bypass", Some(4)),
+    attr("insert_f_controls", "Inserts A–J", "Insert {} controls", Some(5)),
+    attr("insert_f_bypass", "Inserts A–J", "Insert {} bypass", Some(5)),
+    attr("insert_g_controls", "Inserts A–J", "Insert {} controls", Some(6)),
+    attr("insert_g_bypass", "Inserts A–J", "Insert {} bypass", Some(6)),
+    attr("insert_h_controls", "Inserts A–J", "Insert {} controls", Some(7)),
+    attr("insert_h_bypass", "Inserts A–J", "Insert {} bypass", Some(7)),
+    attr("insert_i_controls", "Inserts A–J", "Insert {} controls", Some(8)),
+    attr("insert_i_bypass", "Inserts A–J", "Insert {} bypass", Some(8)),
+    attr("insert_j_controls", "Inserts A–J", "Insert {} controls", Some(9)),
+    attr("insert_j_bypass", "Inserts A–J", "Insert {} bypass", Some(9)),
+    attr("send_a_level", "Sends A–J", "Send {} level", Some(0)),
+    attr("send_a_mute", "Sends A–J", "Send {} mute", Some(0)),
+    attr("send_a_pan", "Sends A–J", "Send {} pan", Some(0)),
+    attr("send_b_level", "Sends A–J", "Send {} level", Some(1)),
+    attr("send_b_mute", "Sends A–J", "Send {} mute", Some(1)),
+    attr("send_b_pan", "Sends A–J", "Send {} pan", Some(1)),
+    attr("send_c_level", "Sends A–J", "Send {} level", Some(2)),
+    attr("send_c_mute", "Sends A–J", "Send {} mute", Some(2)),
+    attr("send_c_pan", "Sends A–J", "Send {} pan", Some(2)),
+    attr("send_d_level", "Sends A–J", "Send {} level", Some(3)),
+    attr("send_d_mute", "Sends A–J", "Send {} mute", Some(3)),
+    attr("send_d_pan", "Sends A–J", "Send {} pan", Some(3)),
+    attr("send_e_level", "Sends A–J", "Send {} level", Some(4)),
+    attr("send_e_mute", "Sends A–J", "Send {} mute", Some(4)),
+    attr("send_e_pan", "Sends A–J", "Send {} pan", Some(4)),
+    attr("send_f_level", "Sends A–J", "Send {} level", Some(5)),
+    attr("send_f_mute", "Sends A–J", "Send {} mute", Some(5)),
+    attr("send_f_pan", "Sends A–J", "Send {} pan", Some(5)),
+    attr("send_g_level", "Sends A–J", "Send {} level", Some(6)),
+    attr("send_g_mute", "Sends A–J", "Send {} mute", Some(6)),
+    attr("send_g_pan", "Sends A–J", "Send {} pan", Some(6)),
+    attr("send_h_level", "Sends A–J", "Send {} level", Some(7)),
+    attr("send_h_mute", "Sends A–J", "Send {} mute", Some(7)),
+    attr("send_h_pan", "Sends A–J", "Send {} pan", Some(7)),
+    attr("send_i_level", "Sends A–J", "Send {} level", Some(8)),
+    attr("send_i_mute", "Sends A–J", "Send {} mute", Some(8)),
+    attr("send_i_pan", "Sends A–J", "Send {} pan", Some(8)),
+    attr("send_j_level", "Sends A–J", "Send {} level", Some(9)),
+    attr("send_j_mute", "Sends A–J", "Send {} mute", Some(9)),
+    attr("send_j_pan", "Sends A–J", "Send {} pan", Some(9)),
+    attr("record", "Mix", "Mix record enable", None),
+    attr("input_monitor", "Mix", "Mix input monitoring", None),
+    attr("solo", "Mix", "Mix solo", None),
+    attr("automation_mode", "Mix", "Mix automation mode", None),
+];
+
+/// The attribute id of a per-slot control: `slot_attribute("send", 2, "level")` is `send_c_level`.
+fn slot_attribute(kind: &str, slot: usize, control: &str) -> String {
+    format!("{kind}_{}_{control}", char::from(b'a' + slot as u8))
+}
+
+/// What a new group links when `attributes` is not given.
+pub const DEFAULT_GROUP_ATTRIBUTES: &[&str] = &["volume", "mute", "solo", "record"];
+
+/// The optional `attributes` parameter of `track.group` and `track.group_modify`: absent means
+/// "not given"; present, it must be an array of known attribute ids. Unknown names are an error
+/// that names them, never dropped. The result is deduplicated, in `GROUP_ATTRIBUTES` order.
+pub(crate) fn attributes_param(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
+    let list = match p.get("attributes") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad(cmd, "`attributes` must be an array of attribute names")),
+    };
+    let mut names = Vec::with_capacity(list.len());
+    for v in list {
+        names.push(v.as_str().ok_or_else(|| bad(cmd, "`attributes` must be an array of attribute names"))?);
+    }
+    let mut unknown: Vec<&str> = names.iter().copied().filter(|n| !GROUP_ATTRIBUTES.iter().any(|a| a.id == *n)).collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        unknown.dedup();
+        let known: Vec<&str> = GROUP_ATTRIBUTES.iter().map(|a| a.id).collect();
+        return Err(bad(cmd, format!("unknown group attribute(s): {}; a group can link: {}", unknown.join(", "), known.join(", "))));
+    }
+    Ok(Some(GROUP_ATTRIBUTES.iter().filter(|a| names.contains(&a.id)).map(|a| a.id.to_string()).collect()))
+}
+
 /// `t` plus the members of its active mix groups that share `attr`.
 fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
     let mut ids = vec![t];
@@ -237,6 +360,17 @@ fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
 fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcraft_model::Track)) {
     for id in grouped_ids(s, t, attr) {
         if let Some(tr) = s.track_mut(id) {
+            f(tr);
+        }
+    }
+}
+
+/// Apply a change to `t`'s active mix-group siblings only, for a change `t` already took.
+fn set_siblings(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcraft_model::Track)) {
+    for id in grouped_ids(s, t, attr) {
+        if id != t
+            && let Some(tr) = s.track_mut(id)
+        {
             f(tr);
         }
     }
@@ -286,22 +420,40 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         db.clamp(-144.0, 12.0)
     };
-    // Tracks already moved as a group sibling of an earlier target must not move again.
+    // Each target moves its group siblings by its own move, so offsets inside a group are kept.
+    // A track moves once: a target already moved as an earlier target's sibling keeps that move,
+    // but its own siblings in other groups still follow it ({A, B} and {B, C}: targets A and B
+    // move C too, in either order).
+    let starts: Vec<(TrackId, f32)> = s.tracks.iter().map(|tr| (tr.id, tr.mixer.volume_db)).collect();
+    let start = |id: TrackId| starts.iter().find(|(t, _)| *t == id).map(|(_, v)| *v);
     let mut done: Vec<TrackId> = Vec::new();
     for t in &tracks {
-        if done.contains(t) {
-            continue;
-        }
-        done.extend(grouped_ids(s, *t, "volume"));
-        let cur = s.track(*t).map_or(0.0, |tr| tr.mixer.volume_db);
-        let new = match (abs, delta) {
-            (Some(a), _) => a as f32,
-            (None, Some(d)) => cur + d as f32,
-            _ => cur,
+        let Some(cur) = start(*t) else { continue };
+        let new = if done.contains(t) {
+            s.track(*t).map_or(cur, |tr| tr.mixer.volume_db)
+        } else {
+            let new = match (abs, delta) {
+                (Some(a), _) => a as f32,
+                (None, Some(d)) => cur + d as f32,
+                _ => cur,
+            };
+            let new = if new.is_finite() { fader(new) } else { cur };
+            if let Some(tr) = s.track_mut(*t) {
+                tr.mixer.volume_db = new;
+            }
+            done.push(*t);
+            new
         };
-        let new = if new.is_finite() { fader(new) } else { cur };
         let d = new - cur;
-        set_grouped(s, *t, "volume", |tr| tr.mixer.volume_db = if tr.id == *t { new } else { fader(tr.mixer.volume_db + d) });
+        for id in grouped_ids(s, *t, "volume") {
+            if done.contains(&id) {
+                continue;
+            }
+            if let Some(tr) = s.track_mut(id) {
+                tr.mixer.volume_db = fader(tr.mixer.volume_db + d);
+            }
+            done.push(id);
+        }
     }
     // Every requested track at its final volume, also one that moved as a group sibling of an
     // earlier target and was skipped above.
@@ -332,14 +484,43 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let idx = idx.unwrap_or(0);
+    // A linked pan moves each sibling by the same amount, as linked faders do, and only siblings
+    // with as many panners as the moved track: a mono pan says nothing about a stereo pair.
+    // As for volume, a track moves once, and a target already moved as an earlier target's
+    // sibling keeps that move while its own siblings in other groups follow it.
+    let starts: Vec<(TrackId, Option<f32>)> = s.tracks.iter().map(|tr| (tr.id, tr.mixer.pan.get(idx).copied())).collect();
+    let start = |id: TrackId| starts.iter().find(|(t, _)| *t == id).and_then(|(_, v)| *v);
+    let mut done: Vec<TrackId> = Vec::new();
     for t in &tracks {
-        if let Some(tr) = s.track_mut(*t)
-            && let Some(slot) = tr.mixer.pan.get_mut(idx)
-        {
-            *slot = v;
+        let (Some(cur), Some(width)) = (start(*t), s.track(*t).map(|tr| tr.mixer.pan.len())) else { continue };
+        let new = if done.contains(t) {
+            s.track(*t).and_then(|tr| tr.mixer.pan.get(idx).copied()).unwrap_or(cur)
+        } else {
+            if let Some(slot) = s.track_mut(*t).and_then(|tr| tr.mixer.pan.get_mut(idx)) {
+                *slot = v;
+            }
+            done.push(*t);
+            v
+        };
+        let d = new - cur;
+        for id in grouped_ids(s, *t, "pan") {
+            if done.contains(&id) {
+                continue;
+            }
+            if let Some(tr) = s.track_mut(id)
+                && tr.mixer.pan.len() == width
+                && let Some(slot) = tr.mixer.pan.get_mut(idx)
+            {
+                *slot = (*slot + d).clamp(-1.0, 1.0);
+                done.push(id);
+            }
         }
     }
-    Ok(json!({"pan": v}))
+    // Each requested track where it ended: one in the same group as an earlier target keeps its
+    // offset, so it can end away from `pan`.
+    let pans: Vec<Value> =
+        tracks.iter().filter_map(|t| s.track(*t)).filter_map(|tr| tr.mixer.pan.get(idx).map(|p| json!({"track": tr.id.0, "pan": p}))).collect();
+    Ok(json!({"pan": v, "pans": pans}))
 }
 
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -363,9 +544,7 @@ fn automation_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     let m = str_param(p, "mode").and_then(AutomationMode::from_id).ok_or_else(|| bad("mix.automation_mode", "unknown mode"))?;
     let s = e.session_mut();
     for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            tr.mixer.automation_mode = m;
-        }
+        set_grouped(s, *t, "automation_mode", |tr| tr.mixer.automation_mode = m);
     }
     Ok(json!({"mode": m}))
 }
@@ -501,13 +680,19 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         InsertTargets::One(t) => {
             let s = e.session_mut();
             let tr = s.track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
+            // As for many tracks: a track that can't take the plugin is refused, not given an insert that does nothing.
+            if let Some(reason) = insert_unsuitable(tr, info) {
+                return Err(bad("mix.insert", reason));
+            }
             let slot = explicit
                 .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
                 .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 *sl = Some(ins);
             }
-            return Ok(json!({"track": t, "slot": slot, "plugin": info.id}));
+            // A new insert is a new instance, even of the plugin the slot held.
+            e.replace_plugin_state(t, slot);
+            return Ok(with_recent(e, info.id, json!({"track": t, "slot": slot, "plugin": info.id})));
         }
         InsertTargets::Many(ids) => ids,
     };
@@ -535,14 +720,27 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let (false, Some(slot)) = (fill.is_empty(), slot) {
-        let s = e.session_mut();
         for t in fill {
-            if let Some(sl) = s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)) {
+            if let Some(sl) = e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)) {
                 *sl = Some(ins.clone());
+                // As on one track: each new insert is a new instance.
+                e.replace_plugin_state(t, slot);
             }
         }
     }
-    Ok(json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped}))
+    let took = !inserted.is_empty();
+    let reply = json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped});
+    // Recent only when a track took it.
+    Ok(if took { with_recent(e, info.id, reply) } else { reply })
+}
+
+/// Notes an inserted plugin in the plugin windows' Recent list; a save that fails keeps it for this run and says so
+/// in the reply's `warnings`.
+fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
+    if let Some(warning) = super::plugins::note_recent(e, plugin) {
+        reply["warnings"] = json!([warning]);
+    }
+    reply
 }
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -598,8 +796,46 @@ fn bypass_slots(p: &Value) -> Result<Vec<usize>> {
     Ok(out)
 }
 
+/// The bypass state of the plugin in `slot` on `t`, or `None` for an empty slot.
+fn bypass_state(s: &Session, t: TrackId, slot: usize) -> Option<bool> {
+    s.track(t)?.mixer.inserts.get(slot)?.as_ref().map(|i| i.bypass)
+}
+
+/// Whether `plan` already holds the plugin in `slot` on `t`.
+fn planned(plan: &[(TrackId, usize, bool)], t: TrackId, slot: usize) -> bool {
+    plan.iter().any(|&(pt, ps, _)| pt == t && ps == slot)
+}
+
+/// Union, then set: every requested plugin flips on its own (or takes `value`), then each linked
+/// group partner holding a plugin in the same slot takes the state of the first requested plugin
+/// that reaches it. Each plugin is worked out once, so two grouped tracks in one call never undo
+/// each other. Returns the plan and how many of its entries were requested (they come first).
+fn bypass_plan(s: &Session, tracks: &[TrackId], slots: &[usize], value: Option<bool>) -> (Vec<(TrackId, usize, bool)>, usize) {
+    let mut plan: Vec<(TrackId, usize, bool)> = Vec::new();
+    for &t in tracks {
+        for &slot in slots {
+            if let Some(b) = bypass_state(s, t, slot)
+                && !planned(&plan, t, slot)
+            {
+                plan.push((t, slot, value.unwrap_or(!b)));
+            }
+        }
+    }
+    let requested = plan.len();
+    for i in 0..requested {
+        let (t, slot, bypass) = plan[i];
+        for id in grouped_ids(s, t, &slot_attribute("insert", slot, "bypass")) {
+            if bypass_state(s, id, slot).is_some() && !planned(&plan, id, slot) {
+                plan.push((id, slot, bypass));
+            }
+        }
+    }
+    (plan, requested)
+}
+
 /// Bypass the plugins in `slots` on `tracks` as one change: `value` sets them all alike, and no
 /// `value` flips each on its own, so a chain of mixed states swaps them. Empty slots are skipped.
+/// Linked group partners follow, and every plugin changes once (see the body).
 fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = bypass_tracks(e, p)?;
     let slots = bypass_slots(p)?;
@@ -610,23 +846,22 @@ fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let single = tracks.len() == 1 && slots.len() == 1;
     let s = e.session_mut();
-    let mut changed = Vec::new();
-    for t in tracks {
-        let Some(tr) = s.track_mut(t) else { continue };
-        for &slot in &slots {
-            if let Some(ins) = tr.mixer.inserts.get_mut(slot).and_then(Option::as_mut) {
-                ins.bypass = value.unwrap_or(!ins.bypass);
-                changed.push(json!({"track": t, "slot": slot, "bypass": ins.bypass}));
-            }
-        }
-    }
-    if changed.is_empty() {
+    let (plan, requested) = bypass_plan(s, &tracks, &slots, value);
+    if plan.is_empty() {
         return Err(bad(BYPASS, if single { "empty slot" } else { "no plugins in those slots" }));
+    }
+    let mut changed = Vec::with_capacity(plan.len());
+    for &(t, slot, bypass) in &plan {
+        if let Some(ins) = s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
+            ins.bypass = bypass;
+            changed.push(json!({"track": t, "slot": slot, "bypass": bypass}));
+        }
     }
     let bypassed = changed.iter().filter(|c| c["bypass"] == true).count();
     let mut r = json!({"bypassed": bypassed, "active": changed.len() - bypassed});
-    if let [only] = changed.as_slice() {
-        r["bypass"] = only["bypass"].clone();
+    // One requested plugin reports its state, whatever its group partners took along with it.
+    if requested == 1 {
+        r["bypass"] = json!(plan[0].2);
     }
     r["changed"] = Value::Array(changed);
     Ok(r)
@@ -644,8 +879,43 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let pi =
         info.params.iter().find(|x| x.id == param).ok_or_else(|| bad("mix.insert_param", format!("`{}` has no parameter `{param}`", info.id)))?;
     let v = value.clamp(pi.min, pi.max);
-    ins.params.insert(param, v);
-    Ok(json!({"value": v}))
+    ins.params.insert(param.clone(), v);
+    let plugin = ins.plugin.clone();
+    let (linked, skipped) = link_plugin_controls(s, t, slot, &plugin, &[(param, v)], None);
+    Ok(json!({"value": v, "linked": linked, "skipped": skipped}))
+}
+
+/// Linked plugin controls: siblings holding the same plugin in the same slot take the same values,
+/// by parameter id. An empty slot or a different plugin there is skipped. Returns how many
+/// siblings were linked and how many skipped. The siblings' values are set here, in this one
+/// command, so they share its undo step and nothing re-propagates from them.
+fn link_plugin_controls(
+    s: &mut Session,
+    t: TrackId,
+    slot: usize,
+    plugin: &str,
+    values: &[(String, f32)],
+    preset: Option<&str>,
+) -> (Vec<TrackId>, usize) {
+    let (mut linked, mut skipped) = (Vec::new(), 0);
+    for id in grouped_ids(s, t, &slot_attribute("insert", slot, "controls")) {
+        if id == t {
+            continue;
+        }
+        match s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
+            Some(i) if i.plugin == plugin => {
+                for (k, v) in values {
+                    i.params.insert(k.clone(), *v);
+                }
+                if let Some(p) = preset {
+                    i.preset = p.to_string();
+                }
+                linked.push(id);
+            }
+            _ => skipped += 1,
+        }
+    }
+    (linked, skipped)
 }
 
 /// Apply many parameters at once (preset recall); values are clamped. Unknown ids and
@@ -678,27 +948,164 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
         non_numeric.sort_unstable();
         return Err(bad("mix.insert_params", format!("parameter(s) need a numeric value: {}", non_numeric.join(", "))));
     }
-    let mut n = 0;
+    let mut set: Vec<(String, f32)> = Vec::new();
     for (k, v) in obj {
         if let (Some(pi), Some(f)) = (info.params.iter().find(|x| x.id == k), v.as_f64().filter(|f| f.is_finite())) {
-            ins.params.insert(k, (f as f32).clamp(pi.min, pi.max));
-            n += 1;
+            let v = (f as f32).clamp(pi.min, pi.max);
+            ins.params.insert(k.clone(), v);
+            set.push((k, v));
         }
     }
-    if let Some(name) = preset {
-        ins.preset = name;
+    if let Some(name) = &preset {
+        ins.preset = name.clone();
     }
-    Ok(json!({"set": n}))
+    let plugin = ins.plugin.clone();
+    // Naming a preset without setting values (a save) stays on this insert: a linked member may hold
+    // other settings, and the name must not be put on them.
+    let (linked, skipped) = if set.is_empty() { (Vec::new(), 0) } else { link_plugin_controls(s, t, slot, &plugin, &set, preset.as_deref()) };
+    Ok(json!({"set": set.len(), "linked": linked, "skipped": skipped}))
+}
+
+/// The used plugin slots `mix.insert_transfer` or `mix.insert_move` (both insert slots of either)
+/// or `mix.instrument_transfer` (both tracks' instrument slots) would take plugins from or replace
+/// (see [`Engine::plugin_slots_moved`]). A replaced plugin's live state is what Undo brings back,
+/// so it must be stored first too. A move the command would refuse names none.
+pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    let slots = match id {
+        "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),
+        "mix.insert_move" => {
+            match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
+            {
+                (Some(t), Some(from), Some(to)) if from != to => vec![(t, from), (t, to)],
+                _ => Vec::new(),
+            }
+        }
+        "mix.instrument_transfer" => {
+            let from = tracks_required(e, id, p).ok().and_then(|t| t.first().copied());
+            let to = track_param(e, id, p, "to_track").ok().flatten();
+            let instrument_track = |t| e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::Instrument);
+            let has_instrument = |t| e.session().track(t).is_some_and(|tr| tr.instrument.is_some());
+            match (from, to) {
+                // The instrument it replaces is named too: Undo brings that one back with the state
+                // it last stored, so a host must store its live state first or refuse.
+                (Some(from), Some(to))
+                    if from != to
+                        && instrument_track(from)
+                        && instrument_track(to)
+                        && has_instrument(from)
+                        && super::flag_param(p, id, "copy").is_ok() =>
+                {
+                    vec![(from, soundcraft_mix::INSTRUMENT_SLOT), (to, soundcraft_mix::INSTRUMENT_SLOT)]
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    let used = |&(t, k): &(TrackId, usize)| {
+        e.session().track(t).is_some_and(|tr| {
+            if k == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
+        })
+    };
+    slots.into_iter().filter(used).collect()
 }
 
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;
     let to = slot_of(p, "to", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`to` slot"))?;
+    if from == to {
+        return Ok(json!({}));
+    }
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.mixer.inserts.swap(from, to);
     }
+    // Two instances of one plugin swapped must swap their live settings too.
+    e.replace_plugin_state(t, from);
+    e.replace_plugin_state(t, to);
     Ok(json!({}))
+}
+
+/// Drag (or Option-drag) of an insert onto another slot. Plugin automation lanes are keyed by
+/// slot, so they go with the insert, and the replaced plugin's lanes go with it. The destination's
+/// state is replaced on purpose, so its live instance takes the stored one even when the plugin
+/// there once held the same bytes.
+/// Every refusal of `mix.insert_transfer`, checked before anything changes: its source and
+/// destination slots and whether it copies. [`plugin_slots_moved`] names slots only when this
+/// passes, so a host never reads a plugin's state for a transfer the command would refuse.
+fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (TrackId, usize), bool)> {
+    const CMD: &str = "mix.insert_transfer";
+    let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
+    let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
+    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`to_slot` must be 0..9 or a..j"))?;
+    let copy = super::flag_param(p, CMD, "copy")?;
+    if (t, from) == (to_t, to) {
+        return Err(bad(CMD, "the insert is already in that slot"));
+    }
+    let s = e.session();
+    let ins = s.track(t).ok_or_else(|| bad(CMD, "no track"))?.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
+    let to_track = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    // The same rule as `mix.insert`: only audio-path tracks have inserts, and those get audio only,
+    // so an instrument plugin there would play nothing.
+    let reason = match super::clap::plugin_info(&ins.plugin) {
+        Some(info) => insert_unsuitable(to_track, info),
+        None => (!to_track.kind.is_audio_path()).then_some("no inserts on this kind of track"),
+    };
+    if let Some(reason) = reason {
+        return Err(bad(CMD, reason));
+    }
+    Ok(((t, from), (to_t, to), copy))
+}
+
+fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.insert_transfer";
+    let ((t, from), (to_t, to), copy) = insert_transfer_checked(e, p)?;
+    let (from8, to8) = (u8::try_from(from).map_err(|_| bad(CMD, "slot"))?, u8::try_from(to).map_err(|_| bad(CMD, "slot"))?);
+    let is_slot = |l: &AutomationLane, k: u8| matches!(&l.param, AutoParam::Plugin { slot, .. } if *slot == k);
+    let s = e.session();
+    let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
+    let ins = src.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
+    let lanes: Vec<AutomationLane> = src.automation.iter().filter(|l| is_slot(l, from8)).cloned().collect();
+    // A lane left on show for the emptied slot would take Pencil points for whatever goes there next.
+    let shown = match AutoParam::parse(&src.view) {
+        Some(AutoParam::Plugin { slot, param }) if slot == from8 && !copy => Some(param),
+        _ => None,
+    };
+    // Whether the plugin moved in has a parameter (a hosted plugin's are known only while it runs).
+    let info = super::clap::plugin_info(&ins.plugin);
+    let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
+    let s = e.session_mut();
+    if !copy && let Some(tr) = s.track_mut(t) {
+        if let Some(sl) = tr.mixer.inserts.get_mut(from) {
+            *sl = None;
+        }
+        tr.automation.retain(|l| !is_slot(l, from8));
+        if shown.is_some() {
+            tr.view = "volume".into();
+        }
+    }
+    let tr = s.track_mut(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    if let Some(sl) = tr.mixer.inserts.get_mut(to) {
+        *sl = Some(ins);
+    }
+    tr.automation.retain(|l| !is_slot(l, to8));
+    for mut l in lanes {
+        if let AutoParam::Plugin { slot, .. } = &mut l.param {
+            *slot = to8;
+        }
+        tr.automation.push(l);
+    }
+    if let Some(param) = shown {
+        tr.view = format!("plugin:{}:{param}", char::from(b'a' + to8));
+    } else if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&tr.view)
+        && slot == to8
+        && !new_has(&param)
+    {
+        // The replaced plugin's lane was on show: the plugin now there may not have it.
+        tr.view = "volume".into();
+    }
+    e.replace_plugin_state(to_t, to);
+    Ok(json!({"track": to_t, "slot": to}))
 }
 
 /// Resolve the track and optional explicit slot used by `mix.send`. No slot means first free.
@@ -715,14 +1122,24 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
     let slot = explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?;
     // Re-targeting an existing send keeps its level, pan, mute and pre/post setting.
+    let old_level = tr.mixer.sends.get(slot).and_then(Option::as_ref).map(|old| old.level_db);
     let mut sl = match tr.mixer.sends.get(slot).cloned().flatten() {
         Some(old) => SendSlot { target: soundcraft_model::Route::Bus(bid), ..old },
         None => SendSlot::new(soundcraft_model::Route::Bus(bid)),
     };
     sl.level_db = f32_or(p, "level_db", sl.level_db).clamp(-144.0, 12.0);
     sl.pre_fader = bool_or(p, "pre_fader", sl.pre_fader);
+    let level = sl.level_db;
     if let Some(x) = tr.mixer.sends.get_mut(slot) {
         *x = Some(sl);
+    }
+    // A level set on an existing send moves linked sends in the same slot by the same amount, as `mix.send_level` does.
+    if let Some(dl) = old_level.map(|old| level - old).filter(|dl| *dl != 0.0) {
+        set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
+            if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
+                x.level_db = (x.level_db + dl).clamp(-144.0, 12.0)
+            }
+        });
     }
     Ok(json!({"slot": slot, "bus": bid}))
 }
@@ -740,19 +1157,46 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
         .and_then(|tr| tr.mixer.sends.get_mut(slot))
         .and_then(Option::as_mut)
         .ok_or_else(|| bad("mix.send_level", "empty send slot"))?;
+    let (old_level, old_pan) = (sl.level_db, sl.pan);
     if let Some(db) = p.get("db").and_then(Value::as_f64) {
         sl.level_db = (db as f32).clamp(-144.0, 12.0);
     }
     if let Some(v) = p.get("pan").and_then(Value::as_f64) {
         sl.pan = (v as f32).clamp(-1.0, 1.0);
     }
-    if let Some(m) = p.get("mute").and_then(Value::as_bool) {
+    let mute = p.get("mute").and_then(Value::as_bool);
+    if let Some(m) = mute {
         sl.mute = m;
     }
     if let Some(m) = p.get("pre_fader").and_then(Value::as_bool) {
         sl.pre_fader = m;
     }
-    Ok(json!({"send": sl.clone()}))
+    let out = sl.clone();
+    // Linked send level and pan move the siblings' sends in the same slot by the same amount, as
+    // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
+    let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
+    if dl != 0.0 {
+        set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
+            if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
+                x.level_db = (x.level_db + dl).clamp(-144.0, 12.0)
+            }
+        });
+    }
+    if dp != 0.0 {
+        set_siblings(s, t, &slot_attribute("send", slot, "pan"), |tr| {
+            if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
+                x.pan = (x.pan + dp).clamp(-1.0, 1.0)
+            }
+        });
+    }
+    if let Some(m) = mute {
+        set_siblings(s, t, &slot_attribute("send", slot, "mute"), |tr| {
+            if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
+                x.mute = m
+            }
+        });
+    }
+    Ok(json!({"send": out}))
 }
 
 fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
@@ -1080,6 +1524,8 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     Ok(json!({}))
 }
+
+mod send_transfer;
 
 #[cfg(test)]
 mod tests;

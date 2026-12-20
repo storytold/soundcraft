@@ -135,6 +135,20 @@ fn strip_silence_strip_removes_the_silence() {
     assert!(covered(&strip) < covered(&before));
 }
 
+/// A Strip that fails (no track selected any more) says why on the status line and leaves the floating window open,
+/// so the selection or the settings can be put right and Strip pressed again.
+#[test]
+fn a_failed_strip_keeps_the_window_open_and_says_why() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    let status = h.state().ui.status.clone();
+    h.get_by_role_and_label(Role::Button, "Strip Silence").click();
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "with no track selected, Strip changes nothing");
+    assert_ne!(h.state().ui.status, status, "the status line says why Strip failed");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open after the failure");
+}
+
 /// Values other than the ones Strip Silence first opens with.
 const CHANGED: [f64; 4] = [-30.0, 120.0, 12.0, 40.0];
 
