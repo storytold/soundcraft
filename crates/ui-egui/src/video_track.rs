@@ -876,7 +876,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 mod tests {
     use super::{
         AccessDenial, Arc, Color32, Done, Frame, Job, MovieKey, ReadScope, SourceId, ThumbAdmission, ThumbSlots, VideoPool, Worker, open_movie,
-        read_scope,
+        read_scope, thumb_cleanup_due,
     };
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
