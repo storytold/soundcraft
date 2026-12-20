@@ -434,13 +434,15 @@ fn live_output(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>)
 fn waveform_live_loop_updates_inserts_without_seeking() {
     use soundcraft_model::{ChannelFormat, Insert};
     let (mut st, tx, shared, mut s) = live_output(ChannelFormat::Stereo, vec![vec![0.25; 4096]; 2]);
-    tx.send(Cmd::Play { from: 0, end: Some(4096), looped: Some(Range::new(0, 4096)) }).unwrap();
+    let range = Range::new(0, 4096);
+    shared.requested.store(1, Ordering::Relaxed);
+    tx.send(Cmd::StartAudition(Arc::new(s.clone()), range, Some(range), 1, Vec::new())).unwrap();
     let mut out = vec![0f32; 1024];
     for i in 1..=10 {
         let mut fx = Insert::new("invert");
         fx.bypass = i % 2 == 0;
         s.tracks[0].mixer.inserts[0] = Some(fx);
-        tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+        tx.send(Cmd::Audition(Arc::new(s.clone()), Vec::new())).unwrap();
         st.fill(&mut out, 2);
         assert_eq!(shared.position.load(Ordering::Relaxed) % 4096, (512 * i) % 4096);
         assert!(out[1000] * if i % 2 == 0 { 1. } else { -1. } > 0.1, "block {i} sample {}", out[1000]);
@@ -2341,6 +2343,37 @@ fn what_is_played_as_playback_runs_to_its_end_is_in_the_take_and_what_follows_is
     // It was played as playback ran out, and that is where it is: the time the audio thread
     // stood still after that does not move it back.
     assert_eq!(rec[0].at, 1535);
+}
+
+#[test]
+fn queued_audition_does_not_consume_the_first_project_note() {
+    for playing in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        if playing {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        let mut out = vec![0.0f32; 2048];
+        st.fill(&mut out, 2);
+        let f = feed.clone();
+        let shared = st.shared.clone();
+        let start = 80_000;
+        st.before_capture = Some(Box::new(move || {
+            shared.requested.store(1, Ordering::Release);
+            tx.send(Cmd::StartAudition(Arc::new(soundcraft_model::Session::default()), Range::new(0, 1024), None, 1, vec![])).unwrap();
+            tx.send(Cmd::Stop).unwrap();
+            f.set_clock(2_000);
+            f.begin_pass();
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            shared.requested.store(2, Ordering::Release);
+            tx.send(Cmd::ProjectPlay(start, None, None, 2)).unwrap();
+            f.set_clock(3_000);
+            f.receive(0, &[0x90, 62, 100]);
+        }));
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        assert!(rec.iter().any(|e| e.status == 0x90 && e.data1 == 62 && e.at >= start));
+    }
 }
 
 #[test]

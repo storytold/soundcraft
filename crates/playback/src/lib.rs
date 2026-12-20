@@ -658,6 +658,7 @@ impl Player {
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.fault.stall_reported.store(false, Ordering::Release);
         self.requested_position.store(from, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Release);
         self.shared.position.store(from, Ordering::Relaxed);

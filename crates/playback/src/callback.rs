@@ -18,6 +18,8 @@ pub(crate) struct Fault {
     /// The UI has been told.
     reported: AtomicBool,
     pub(super) inactive: AtomicBool,
+    /// A new project play request is watched even if output has not recovered yet.
+    pub(super) stall_reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -51,7 +53,8 @@ impl Fault {
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
         } else if stalled {
-            return (!self.inactive.swap(true, Ordering::AcqRel)).then_some(OutputTrouble::Stalled);
+            self.inactive.store(true, Ordering::Release);
+            return (!self.stall_reported.swap(true, Ordering::AcqRel)).then_some(OutputTrouble::Stalled);
         } else {
             return None;
         };
@@ -123,6 +126,7 @@ pub(crate) fn stalled(seen: &mut Option<(u64, std::time::Instant)>, beats: u64, 
 /// Fill one block with `fill`. If it panics, the block and every later one are silent and the
 /// transport stops, rather than the panic taking the app down.
 pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fill: impl FnOnce(&mut [f32])) {
+    fault.stall_reported.store(false, Ordering::Release);
     fault.inactive.store(false, Ordering::Release);
     fault.beats.fetch_add(1, Ordering::Relaxed);
     if fault.failed.load(Ordering::Relaxed) || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(out))).is_err() {
@@ -326,20 +330,33 @@ impl AudioState {
         self.mix.reset();
     }
     fn return_session(&mut self, old: Arc<Session>) {
-        if let Some(tx) = &self.old_sessions
-            && let Err(std::sync::mpsc::TrySendError::Full(doc)) = tx.try_send(old)
-        {
-            self.retired_projects.push(doc);
+        if let Some(tx) = &self.old_sessions {
+            if !self.retired_projects.is_empty() {
+                self.retired_projects.push(old);
+            } else if let Err(std::sync::mpsc::TrySendError::Full(doc) | std::sync::mpsc::TrySendError::Disconnected(doc)) = tx.try_send(old) {
+                self.retired_projects.push(doc);
+            }
+        }
+    }
+    fn flush_retired(&mut self) {
+        if let Some(tx) = &self.old_sessions {
+            // Transfer ownership: the receiver may drop the last reference immediately.
+            while let Some(doc) = self.retired_projects.pop() {
+                if let Err(std::sync::mpsc::TrySendError::Full(doc) | std::sync::mpsc::TrySendError::Disconnected(doc)) = tx.try_send(doc) {
+                    self.retired_projects.push(doc);
+                    break;
+                }
+            }
         }
     }
     fn drain(&mut self) {
         let mut changed = false;
         let mut accepted = None;
-        if let Some(tx) = &self.old_sessions {
-            self.retired_projects.retain(|doc| tx.try_send(doc.clone()).is_err());
-        }
-        let mut automatic = std::mem::take(&mut self.restore_after_end).then_some(Cmd::Stop);
-        while let Some(c) = automatic.take().or_else(|| self.rx.try_recv().ok()) {
+        self.flush_retired();
+        // Replacing an audition may retire both the parked and the playing snapshot.
+        // Leave commands in FIFO order until the UI has room for their snapshots.
+        while self.retired_projects.len() + 2 <= OLD_SESSIONS {
+            let Some(c) = std::mem::take(&mut self.restore_after_end).then_some(Cmd::Stop).or_else(|| self.rx.try_recv().ok()) else { break };
             let restore = match &c {
                 Cmd::ProjectPlay(from, end, looped, id) if self.audition => Some((*from, *end, *looped, *id)),
                 _ => None,
@@ -945,25 +962,29 @@ impl AudioState {
         if let Some(hook) = &mut self.before_capture {
             hook();
         }
-        // Never pop notes against preview timing once a project pass may
-        // own them. Serialize the empty-pass check with MIDI producers.
-        // A pending take may already own the first note even before the
-        // queued preview and project start have reached this callback.
-        if begun && !running && (!self.playing || self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire)) {
-            self.deferred_take = true;
-        }
+        // A project pass can begin after the transport snapshot, even before a
+        // queued audition is installed. Check again with MIDI producers held
+        // so no note from a new pass can enter an idle queue drain.
         if self.audition {
             self.deferred_take = true;
-            let feed = self.midi.clone();
-            if let Some(f) = &feed
-                && let Some(_writers) = f.hold_writers()
-                && !f.begin_pending()
-                && !self.recording
-            {
-                let _ = self.capture_midi(callback, age_speed, pass);
-            }
-        } else if !self.deferred_take {
+        }
+        if running {
             let _ = self.capture_midi(callback, age_speed, pass);
+        } else if let Some(feed) = self.midi.clone() {
+            if let Some(_writers) = feed.hold_writers() {
+                let pending = feed.begin_pending();
+                let moving = self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire);
+                if pending && (!pass.playing || moving) {
+                    self.deferred_take = true;
+                } else if !self.deferred_take || (self.audition && !self.recording && !pending) {
+                    // A punch-in on the same transport keeps its original timing.
+                    let pass = Pass { record: pass.record || (pending && pass.playing), begun: pending || pass.begun, ..pass };
+                    let _ = self.capture_midi(callback, age_speed, pass);
+                }
+            } else if !pass.playing || self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire) {
+                // A producer is still writing. Do not consume with a stale pass.
+                self.deferred_take = true;
+            }
         }
         let (owed, reach) = (self.midi_wraps, self.midi_reach);
         #[cfg(test)]
