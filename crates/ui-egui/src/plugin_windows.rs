@@ -69,8 +69,8 @@ impl FocusRequests {
     }
 }
 
-/// How long a window's announcement stays in its control row: long enough for a screen reader to
-/// speak it and for a sighted user to read it (#2635).
+/// How long a window's announcement shows as its Keep toggle's tooltip: long enough for a screen
+/// reader to speak it and for a sighted user to read it (#2635).
 pub(crate) const ANNOUNCEMENT_SECS: f64 = 6.0;
 
 /// The egui id of a slot's plugin window. It stays with the slot, whatever the window's role.
