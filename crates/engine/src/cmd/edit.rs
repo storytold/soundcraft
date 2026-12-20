@@ -284,7 +284,11 @@ fn capture_audio_spans(s: &Session, track: TrackId, start: Samples, clips: &mut 
             let bound = offset.saturating_add(soundcraft_time::to_samples(frames).max(1));
             let at = |x: Samples| base.saturating_add(soundcraft_time::to_samples(delta.saturating_add(x) as f64 / old.stretch)).clamp(offset, bound);
             let left = at(from);
-            let right = if to == old.length { bound } else { at(to) };
+            let right = if to == old.length {
+                bound
+            } else {
+                original_end.filter(|(stop, _)| *stop == delta.saturating_add(to)).map_or_else(|| at(to), |(_, frame)| frame.min(bound))
+            };
             if right <= left {
                 continue;
             }
@@ -309,7 +313,10 @@ pub(super) fn paste_span(s: &mut Session, cb: &Clipboard, clip: &Clip, id: ClipI
     if clip.length != saved.length {
         let (base, delta) = trim.unwrap_or((offset, 0));
         let end = delta.saturating_add(clip.length);
-        let n = base.saturating_add(soundcraft_time::to_samples(end as f64 / clip.stretch)).saturating_sub(offset);
+        let n = original_end
+            .filter(|(stop, _)| *stop == end)
+            .map_or_else(|| base.saturating_add(soundcraft_time::to_samples(end as f64 / clip.stretch)), |(_, frame)| frame)
+            .saturating_sub(offset);
         if n <= 0 {
             return;
         }
@@ -402,9 +409,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     e.clipboard = cb;
     let snapshot = e.session_arc();
     super::waveform::carry_clipboard(e, &snapshot);
-    if cut {
-        super::waveform::collect_private(e);
-    }
+    super::waveform::collect_private(e);
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
@@ -954,10 +959,14 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "edit.copy_to_new_playlist", p)?;
     let s = e.session_mut();
     for t in &tracks {
-        let clips = ops::copy_range(s, *t, r);
+        let mut clips = ops::copy_range(s, *t, r);
+        let mut cb = Clipboard::default();
+        capture_audio_spans(s, *t, r.start, &mut clips, &mut cb);
         let mut fresh = Vec::new();
         for mut c in clips {
-            c.id = s.new_clip_id();
+            let id = s.new_clip_id();
+            paste_span(s, &cb, &c, id);
+            c.id = id;
             c.start += r.start;
             fresh.push(c);
         }

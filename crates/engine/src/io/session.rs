@@ -37,12 +37,14 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
                 && soundcraft_mix::streamed(old).zip(soundcraft_mix::streamed(&media.1)).is_some_and(|(a, b)| super::same_path(a.path(), b.path()));
             // The new name may have been replaced between writing and reopening.
             // Compare the open destination with the copied samples before following it.
-            if !(owner || reopened || media.knows(old)) || !crate::cmd::waveform::matching_audio(audio, &media.1) {
+            if !(owner || reopened || media.knows(old)) {
                 return None;
             }
-            Some((key, old, audio, owner || reopened))
+            let proof = crate::cmd::waveform::verified_copy(&media.1, audio)?;
+            Some((key, old, audio, owner || reopened, proof))
         });
-        if let Some((key, old, audio, follows)) = found {
+        if let Some((key, old, audio, follows, proof)) = found {
+            media.5 = Some(proof);
             media.remember(key, old);
             media.remember(key, audio);
             if follows {
@@ -644,6 +646,36 @@ mod save_tests {
         second.clipboard.audio_detached = true;
         save_session(&mut second, &path).unwrap();
         assert!(std::sync::Arc::ptr_eq(&second.clipboard.retained_audio[&src].1, &first.clipboard.retained_audio[&src].1));
+    }
+    #[test]
+    fn changed_stream_alias_is_rejected_even_when_the_stamp_matches() {
+        use std::io::{Seek, SeekFrom, Write};
+        let original = Scratch::new("alias-original");
+        let other = Scratch::new("alias-current");
+        let n = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&original, 1, n);
+        let copy = long_takes(&other, 1, n);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut first = reopen(&path);
+        let mut current = reopen(&copy);
+        let track = first.session().tracks[0].id;
+        let src = first.session().sources[0].id;
+        first.execute("edit.copy", &serde_json::json!({"tracks":[track.0],"start":0,"end":64})).unwrap();
+        current.clipboard = first.clipboard.clone();
+        current.clipboard.audio_detached = true;
+        let paste = serde_json::json!({"tracks":[track.0],"at":n});
+        current.execute("edit.paste", &paste).unwrap();
+        let st = soundcraft_mix::streamed(current.session().pool.get(src).unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(st.path()).unwrap();
+        let meta = file.metadata().unwrap();
+        file.seek(SeekFrom::Start(meta.len() / 2)).unwrap();
+        file.write_all(&[0; 32]).unwrap();
+        file.sync_all().unwrap();
+        file.set_modified(meta.modified().unwrap()).unwrap();
+        drop(file);
+        let revision = current.revision;
+        assert!(current.execute("edit.paste", &paste).is_err());
+        assert_eq!(current.revision, revision);
     }
     #[test]
     fn save_as_rebinds_a_reopened_clipboard_without_a_paste() {
