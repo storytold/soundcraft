@@ -476,7 +476,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
-    let prev = crossfade_partner(cl.clips, clip);
+    let prev = crossfade_partner(cl.clips, clip, cl.sorted);
     let pitches = midi_pitch_span(clip);
     let (body, wave) = paint(selected);
     let mut g =
@@ -1004,8 +1004,11 @@ pub(super) fn clip_cuts<C: Borrow<Clip>>(clips: &[C]) -> impl Fn(&Clip) -> ClipC
     }
 }
 
-/// The earlier clip of a crossfade pair: the one before `clip` in its playlist, overlapping its start.
-fn crossfade_partner<'a>(clips: &[&'a Clip], clip: &Clip) -> Option<&'a Clip> {
+/// Find the preceding overlap in time without rearranging the drawing layers.
+fn crossfade_partner<'a>(clips: &[&'a Clip], clip: &Clip, sorted: bool) -> Option<&'a Clip> {
+    if !sorted {
+        return clips.iter().copied().filter(|c| c.start < clip.start && c.end() > clip.start).max_by_key(|c| c.start);
+    }
     let i = clips.partition_point(|c| c.start < clip.start);
     clips.get(i).filter(|c| c.id == clip.id)?;
     clips.get(i.checked_sub(1)?).copied().filter(|c| c.end() > clip.start)
