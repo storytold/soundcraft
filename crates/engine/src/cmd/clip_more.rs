@@ -274,6 +274,14 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(c.start, s.sample_rate));
         let src_bpm = given.unwrap_or_else(|| s.edit.value(&bpm_key, now));
         super::clip::normalize_legacy(s, cid, c.length)?;
+        // Preserve explicit source units before writing the rendered playback baseline.
+        if s.edit.values.contains_key(&format!("elastic.{}.render", cid.0))
+            && let Some(map) = super::clip::WarpMap::read(s, cid, c.length)?
+        {
+            for (k, v) in [("base_len", map.length), ("base_off", map.offset)] {
+                s.edit.values.insert(format!("elastic.{}.{k}", cid.0), v as f64);
+            }
+        }
         let len0 = super::clip::baseline(s, &c)?;
         s.edit.values.insert(bpm_key, src_bpm);
         s.edit.values.insert(len_key, len0);
