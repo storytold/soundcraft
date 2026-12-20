@@ -547,6 +547,7 @@ pub struct SoundApp {
     pub ops: ops_windows::OpsState,
     pub extra: extra_windows::ExtraState,
     wave_origin: Option<i64>,
+    wave_was_running: bool,
     pub(crate) wave_editor: Option<wave_editor::Editor>,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,

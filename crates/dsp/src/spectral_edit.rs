@@ -74,9 +74,9 @@ impl Shape {
                 let vertices = corners(points);
                 let mut cuts: Vec<_> = vertices.iter().map(|p| p.0).collect();
                 for sample in crossing_samples(&vertices) {
-                    if self.spans(sample).is_empty() {
-                        cuts.extend([sample, sample.saturating_add(1)]);
-                    }
+                    // A second frequency band may survive this crossing. Give the
+                    // crossing its own exact slice, then rejoin only the bins present there.
+                    cuts.extend([sample, sample.saturating_add(1)]);
                 }
                 cuts.sort_unstable();
                 cuts.dedup();
@@ -87,24 +87,9 @@ impl Shape {
                     }
                 }
             }
-            Self::Brush { points, .. } => {
-                let radius = if let Self::Brush { samples, .. } = self { *samples } else { 0 };
-                if !points.is_empty() {
-                    let (lo, hi) = points.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.0)));
-                    let mut cuts = vec![lo.saturating_sub(radius), hi.saturating_add(radius)];
-                    for pair in points.windows(2) {
-                        if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
-                            cuts.extend([pair[0].0.saturating_sub(radius), pair[0].0.saturating_add(radius)]);
-                        }
-                    }
-                    cuts.sort_unstable();
-                    cuts.dedup();
-                    if cuts.len() == 1 {
-                        out.push((self, cuts[0], cuts[0]));
-                    }
-                    for pair in cuts.windows(2) {
-                        out.push((self, pair[0], pair[1]));
-                    }
+            Self::Brush { points, samples, .. } => {
+                if let (Some(lo), Some(hi)) = (points.iter().map(|p| p.0).min(), points.iter().map(|p| p.0).max()) {
+                    out.push((self, lo.saturating_sub(*samples), hi.saturating_add(*samples)));
                 }
             }
         }
@@ -361,17 +346,107 @@ fn replacement(refs: &[Reference], k: usize, at: usize, old: Complex32) -> Compl
     }
 }
 
+// Project a swept rectangular brush onto each frequency bin. Interpolate
+// on the same square-root scale as edge(), rounding inward to samples.
+fn brush_support(points: &[(usize, f32)], samples: usize, hz: f32, f: f32, bin: f32, first: usize, last: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for (&a, &b) in points.iter().zip(points.iter().skip(1).chain(points.last())) {
+        let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        if a.0.saturating_sub(samples) > last || b.0.saturating_add(samples) < first {
+            continue;
+        }
+        let low = f - hz - bin;
+        let high = f + hz + bin;
+        if a.1.min(b.1) >= high || a.1.max(b.1) <= low {
+            continue;
+        }
+        let (mut l, mut r) = (a.0, b.0);
+        if l < r && a.1 != b.1 {
+            let increasing = b.1 > a.1;
+            let search = |before: bool| {
+                let (mut lo, mut hi) = (a.0, b.0.saturating_add(1));
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let v = edge(a, b, mid);
+                    let skip = match (increasing, before) {
+                        (true, true) => v <= low,
+                        (true, false) => v < high,
+                        (false, true) => v >= high,
+                        (false, false) => v > low,
+                    };
+                    if skip { lo = mid + 1 } else { hi = mid }
+                }
+                lo
+            };
+            l = search(true);
+            let end = search(false);
+            if l >= end {
+                continue;
+            }
+            r = end - 1;
+        }
+        ranges.push((l.saturating_sub(samples), r.saturating_add(samples)));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (l, r) in ranges {
+        if let Some(prev) = merged.last_mut()
+            && l <= prev.1.saturating_add(1)
+        {
+            prev.1 = prev.1.max(r)
+        } else {
+            merged.push((l, r))
+        }
+    }
+    merged
+}
+
 pub fn band_gain(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, hz: (f32, f32), gain: f32) {
     let _ = process(input, range, rate, &Shape::Band(hz.0, hz.1), Change::Gain(gain));
 }
 
-/// Process only the selected interval. No writes occur on validation failure.
-pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shape: &Shape, change: Change) -> Result<(), &'static str> {
-    if range.is_empty() || range.end > input.len() || rate == 0 {
-        return Err("Invalid spectral range");
+type Envelope = (usize, usize, u32, bool, usize);
+fn join_intervals(ids: &[(usize, u32)], active: &[(&Shape, usize, usize)]) -> Vec<Envelope> {
+    let mut intervals: Vec<_> = ids
+        .iter()
+        .map(|&(i, b)| {
+            let (part, l, h) = active[i];
+            (l, h, b, matches!(part, Shape::Lasso(_)), i)
+        })
+        .collect();
+    intervals.sort_unstable_by_key(|x| (x.2, x.3, x.0));
+    let mut joined: Vec<(usize, usize, u32, bool, usize)> = Vec::new();
+    for (l, h, b, half_open, i) in intervals {
+        // A contained selection can sort between consecutive pieces. Match
+        // the actual edge and reject unrelated bands sharing a fractional bin.
+        let previous = joined.iter_mut().rev().find(|prev| {
+            if prev.2 != b || prev.3 != half_open {
+                return false;
+            }
+            if !half_open {
+                return l <= prev.1;
+            }
+            if l != prev.1 {
+                return false;
+            }
+            let left = active[prev.4].0;
+            let right = active[i].0;
+            if std::ptr::eq(left, right) {
+                return true;
+            }
+            let rhs = right.spans(l);
+            left.spans(l.saturating_sub(1)).iter().any(|&(a, b)| rhs.iter().any(|&(c, d)| a.max(c) < b.min(d)))
+        });
+        if let Some(last) = previous {
+            last.1 = last.1.max(h);
+            last.4 = i;
+        } else {
+            joined.push((l, h, b, half_open, i));
+        }
     }
-    let bin = rate as f32 / SIZE as f32;
-    let mut analysis = Analysis::default();
+    joined
+}
+fn reference_frames(analysis: &mut Analysis, input: &[f32], range: &std::ops::Range<usize>, change: Change) -> Result<Vec<Reference>, &'static str> {
     let mut refs = Vec::new();
     match change {
         Change::Repair(strength) => {
@@ -379,10 +454,10 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
                 return Err("Invalid repair strength");
             }
             if range.start >= SIZE {
-                refs.push(Reference::new(&mut analysis, input, range.start - HOP));
+                refs.push(Reference::new(analysis, input, range.start - HOP));
             }
             if input.len() - range.end >= SIZE {
-                refs.push(Reference::new(&mut analysis, input, range.end + HOP));
+                refs.push(Reference::new(analysis, input, range.end + HOP));
             }
             if refs.is_empty() {
                 return Err("Leave at least 2048 unselected samples before or after the repair");
@@ -391,6 +466,26 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
         Change::Gain(g) if !g.is_finite() => return Err("Invalid spectral gain"),
         _ => {}
     }
+    Ok(refs)
+}
+/// Process only the selected interval. No writes occur on validation failure.
+pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shape: &Shape, change: Change) -> Result<(), &'static str> {
+    process_padded(input, range, rate, shape, change, 0)
+}
+pub fn process_padded(
+    input: &mut [f32],
+    range: std::ops::Range<usize>,
+    rate: u32,
+    shape: &Shape,
+    change: Change,
+    pad: usize,
+) -> Result<(), &'static str> {
+    if range.is_empty() || range.end > input.len() || rate == 0 {
+        return Err("Invalid spectral range");
+    }
+    let bin = rate as f32 / SIZE as f32;
+    let mut analysis = Analysis::default();
+    let refs = reference_frames(&mut analysis, input, &range, change)?;
     let mut covered = false;
     let inv = FftPlanner::new().plan_fft_inverse(SIZE);
     let mut scratch = vec![Complex32::default(); inv.get_inplace_scratch_len()];
@@ -406,7 +501,7 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
         return Err("Draw a wider spectral selection");
     }
     let mut work = vec![Complex32::default(); SIZE];
-    let pad = 0usize;
+
     for center in (range.start / HOP * HOP..range.end.saturating_add(HOP)).step_by(HOP) {
         analysis.frame(input, center);
         let left = range.start.max(center.saturating_sub(HOP));
@@ -416,6 +511,8 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
         }
         let mut owners = vec![Vec::<(usize, u32)>::new(); HOP + 1];
 
+        let mut active = spans.clone();
+        let mut brush_keys = std::collections::BTreeMap::new();
         let mut envelopes = std::collections::BTreeMap::new();
         for (index, &(part, start, end)) in spans.iter().enumerate() {
             let first = left.saturating_sub(pad).max(start);
@@ -430,12 +527,12 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
             } else {
                 center.saturating_sub(pad)
             };
-            let bands = part.analysis_spans(pos, first, last, start, end);
+            let bands =
+                if matches!(part, Shape::Brush { .. }) { part.column_spans(first, last) } else { part.analysis_spans(pos, first, last, start, end) };
             // Shapes with identical tapers share one owner. In interior
             // windows even differently sized shapes share the outer ramp.
             let flat = left.saturating_sub(pad) >= start.saturating_add(ramp) && right.saturating_sub(pad).saturating_add(ramp) <= end;
-            let key = if flat { None } else { Some((start, end, matches!(part, Shape::Lasso(_)))) };
-            let index = *envelopes.entry(key).or_insert(index);
+            let index = if flat && !matches!(part, Shape::Brush { .. }) { *envelopes.entry(()).or_insert(index) } else { index };
             for (lo, hi) in bands {
                 let low = (lo / bin).floor() as usize;
                 let high = ((hi / bin).ceil() as usize).min(HOP);
@@ -443,6 +540,16 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
                     let f = k as f32 * bin;
                     let weight = 1.0 - (lo - f).max(f - hi).max(0.0) / bin;
                     if weight > 0. {
+                        if let Shape::Brush { points, samples, hz } = part {
+                            for (l, h) in brush_support(points, *samples, *hz, f, bin, first, last) {
+                                let owner = *brush_keys.entry((l, h)).or_insert_with(|| {
+                                    active.push((part, l, h));
+                                    active.len() - 1
+                                });
+                                owners_at_bin.push((owner, weight.to_bits()));
+                            }
+                            continue;
+                        }
                         if let Some((_, bits)) = owners_at_bin.last_mut().filter(|(owner, _)| *owner == index) {
                             *bits = f32::from_bits(*bits).max(weight).to_bits();
                         } else {
@@ -490,33 +597,12 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
                 }
             }
             inv.process_with_scratch(&mut work, &mut scratch);
-            let mut intervals: Vec<_> = ids
-                .iter()
-                .map(|&(i, b)| {
-                    let (part, l, h) = spans[i];
-                    (l, h, b, matches!(part, Shape::Lasso(_)))
-                })
-                .collect();
-            intervals.sort_unstable_by_key(|x| (x.2, x.3, x.0));
-            let mut joined: Vec<(usize, usize, u32, bool)> = Vec::new();
-            for (l, h, b, half_open) in intervals {
-                if let Some(last) = joined.last_mut()
-                    && last.2 == b
-                    && last.3 == half_open
-                    // A shared half-open edge is continuous. Overlapping
-                    // lassos still need the maximum of their own tapers.
-                    && (l == last.1 || (!half_open && l < last.1))
-                {
-                    last.1 = last.1.max(h);
-                } else {
-                    joined.push((l, h, b, half_open));
-                }
-            }
+            let joined = join_intervals(&ids, &active);
             for pos in left..right {
                 let at = pos.saturating_sub(pad);
                 let mut envelope = 0.0_f32;
                 let outer = (pos - range.start + 1).min(range.end - pos) as f32 / ramp as f32;
-                for &(lo, hi, bits, half_open) in &joined {
+                for &(lo, hi, bits, half_open, _) in &joined {
                     if at == hi && half_open {
                         continue;
                     }
@@ -577,6 +663,8 @@ mod tests {
         };
         let joined = render(Shape::Union(vec![area(3000, 4096), area(4096, 5200)]));
         assert!(joined[4096].abs() < 0.001);
+        let extra = render(Shape::Union(vec![area(3000, 4000), area(3999, 4100), area(4000, 5000)]));
+        assert!(extra[4000].abs() < 0.001);
         let short = render(area(3000, 3024));
         let overlap = render(Shape::Union(vec![area(3000, 3024), area(3023, 3400)]));
         assert!((short[3012] - overlap[3012]).abs() < 0.001);
@@ -669,6 +757,17 @@ mod tests {
         process(&mut b, 2048..6144, 48000, &high(), Change::Gain(0.)).unwrap();
         assert_eq!(&a[4600..5400], &b[4600..5400]);
         assert!(a[4096] < 0.15);
+    }
+    #[test]
+    fn brush_sweep_cannot_repair_a_tone_before_reaching_it() {
+        let mut x = vec![0.; 8192];
+        for (i, v) in x[2048..6144].iter_mut().enumerate() {
+            *v = (std::f32::consts::TAU * ((i * 44) % SIZE) as f32 / SIZE as f32).sin();
+        }
+        let before = x[3800];
+        let shape = Shape::Brush { points: vec![(3000, 0.), (4000, 0.), (4200, 4000.), (4400, 0.), (6000, 0.)], samples: 48, hz: 120. };
+        process(&mut x, 2048..6144, 48000, &shape, Change::Repair(1.)).unwrap();
+        assert!((x[3800] - before).abs() < 0.0001);
     }
     #[test]
     fn waveform_dab_between_hops() {
