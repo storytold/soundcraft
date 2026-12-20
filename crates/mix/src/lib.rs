@@ -143,6 +143,8 @@ pub struct MixEngine {
     pub pan_law: PanLaw,
     /// Last rendered position end (to detect seeks).
     last_end: Samples,
+    /// Blocks rendered so far ([`LiveInput::block`]).
+    blocks: u64,
     /// Snapshot key of the session the strips/order were synced to.
     synced: (usize, usize, usize),
     order: Vec<usize>,
@@ -218,6 +220,7 @@ impl MixEngine {
             main_meter: StripMeter::default(),
             pan_law: PanLaw::Minus3,
             last_end: 0,
+            blocks: 0,
             synced: (0, 0, 0),
             order: Vec::new(),
             latency: 0,
@@ -324,7 +327,7 @@ impl MixEngine {
             s.align.clear();
             s.align_pre.clear();
             s.out_extra.clear();
-            s.click_line.clear();
+            s.forget_click();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -475,6 +478,7 @@ impl MixEngine {
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);
+        self.blocks = self.blocks.wrapping_add(1);
         self.begin_block(s, pos, frames);
         self.click = self.click_now(s);
         stream::next_render_round();
@@ -525,6 +529,7 @@ impl MixEngine {
             recording: self.recording,
             click: self.click,
             click_delay: self.track_latency,
+            block: self.blocks,
             armed_input,
         }
     }

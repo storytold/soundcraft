@@ -3263,3 +3263,54 @@ fn a_click_held_back_at_a_stop_is_not_heard_at_the_next_play() {
     let again = run(&mut eng, from, len);
     assert_eq!(click_onsets(&again), vec![(beat / 2) as usize + delay + 1], "only the new run's first beat");
 }
+
+/// What the line holding the Click track's click back kept while it was not running is never
+/// heard: the delay compensation turned off for a while, the Click track made inactive, or its
+/// comment taken away and put back. A click still held when the click is turned off, with nothing
+/// in between, plays out.
+#[test]
+fn a_click_held_back_before_a_break_in_the_click_track_is_not_heard_after_it() {
+    let delay: usize = 30_000;
+    for brk in ["none", "delay compensation off", "inactive", "not a click track"] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let click = add_click_track(&mut s);
+        let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lookahead"));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.metronome = true;
+        let gain = soundcraft_dsp::create("gain").unwrap();
+        eng.adopt(vec![PreparedInstance {
+            track: latent,
+            slot: 0,
+            id: "clap:test.lookahead".into(),
+            ch: 1,
+            plugin: Box::new(Lookahead(gain, delay)),
+        }]);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        // The beat at 0 goes into the line.
+        eng.render(&s, 0, 512, &mut out);
+        let mut broken = s.clone();
+        match brk {
+            "delay compensation off" => broken.edit.delay_compensation = false,
+            "inactive" => broken.track_mut(click).unwrap().inactive = true,
+            "not a click track" => broken.track_mut(click).unwrap().comments.clear(),
+            _ => {}
+        }
+        eng.render(&broken, 512, 512, &mut out);
+        s.edit.click = false;
+        let mut peak = 0.0f32;
+        let mut pos = 1024;
+        while pos < 1024 + delay as i64 + 2_048 {
+            eng.render(&s, pos, 512, &mut out);
+            peak = peak.max(peak_of(&out));
+            pos += 512;
+        }
+        if brk == "none" {
+            assert!(peak > 0.01, "the click held when it was turned off plays out");
+        } else {
+            assert_eq!(peak, 0.0, "{brk}: nothing held back before the break is heard after it");
+        }
+    }
+}

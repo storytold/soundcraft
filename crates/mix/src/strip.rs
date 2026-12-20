@@ -88,9 +88,14 @@ pub(crate) struct Strip {
     /// A Click track's click as it is generated, and the line that holds it back by the delay
     /// compensation ([`LiveInput::click_delay`]). Zeroed at play, stop and locate
     /// ([`crate::MixEngine::reset`]), so a click held back when the transport stops or moves is
-    /// not heard when it starts again.
+    /// not heard when it starts again, and after a break in the click ([`play_click`]).
     click_buf: Vec<Vec<f32>>,
     pub(crate) click_line: DelayLine,
+    /// The block ([`LiveInput::block`]) in which this strip last played the click: a gap (the
+    /// track inactive, or no longer a Click track) leaves what the line holds stale.
+    click_block: u64,
+    /// Frames for which the line may still play a click generated before the click went off.
+    click_tail: usize,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -179,6 +184,12 @@ impl Strip {
         self.out_extra.clear();
     }
 
+    /// Zero the line holding the click back in place (no allocation): nothing it holds is heard.
+    pub(crate) fn forget_click(&mut self) {
+        self.click_line.clear();
+        self.click_tail = 0;
+    }
+
     pub(crate) fn new() -> Self {
         Strip {
             buf: Vec::new(),
@@ -205,6 +216,8 @@ impl Strip {
             out_extra: DelayLine::default(),
             click_buf: Vec::new(),
             click_line: DelayLine::default(),
+            click_block: 0,
+            click_tail: 0,
             listening: false,
             outbuf: Vec::new(),
             failures: PluginFailures::default(),
@@ -273,6 +286,8 @@ pub(crate) struct LiveInput<'a> {
     /// How far the busses an aux reads are held back by delay compensation: a Click track's
     /// click waits as long, so it stays in time with what reaches it from the tracks.
     pub(crate) click_delay: usize,
+    /// The engine's count of rendered blocks: one more than the block before this one.
+    pub(crate) block: u64,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
 }
@@ -416,8 +431,18 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
 /// or where the count-off is, and held back through a delay line rather than generated for an
 /// earlier position, so what the line still holds when the count-off ends, or the loop goes
 /// round, plays out: the count-off's last beat and the end of each round are heard, and nothing
-/// from before where the transport starts is.
-fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples, frames: usize) {
+/// from before where the transport starts is. True when a click can be heard in the block:
+/// generated now, or still held back from before the click went off.
+fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples, frames: usize) -> bool {
+    // What the line holds is stale when the block before did not play the click through it (the
+    // track was inactive or not a Click track), or when the delay drops to zero: the line then
+    // stops without moving on, and would play its old clicks again once the delay comes back.
+    if strip.click_block.wrapping_add(1) != live.block || (live.click_delay == 0 && strip.click_line.len != 0) {
+        strip.forget_click();
+    }
+    strip.click_block = live.block;
+    let heard = live.click != Click::Off || strip.click_tail > 0;
+    strip.click_tail = if live.click == Click::Off { strip.click_tail.saturating_sub(frames) } else { live.click_delay };
     let ch = strip.buf.len();
     if strip.click_buf.len() != ch {
         strip.click_buf.resize_with(ch, Vec::new);
@@ -434,6 +459,7 @@ fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples
             *d += *x;
         }
     }
+    heard
 }
 
 /// Render the track's instrument into the strip.
@@ -678,9 +704,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
             let mut age = read_aux_bus(t, strip, busses, frames);
-            // A Click track's source: the click, ahead of its inserts and fader.
-            if is_click_track(t) {
-                play_click(s, strip, live, pos, frames);
+            // A Click track's source: the click, ahead of its inserts and fader. While a click can
+            // be heard, its sends read their automation as far back as the click is held.
+            if is_click_track(t) && play_click(s, strip, live, pos, frames) {
                 age.include(SignalAge::Known(u64::try_from(live.click_delay).unwrap_or(u64::MAX)));
             }
             input_age = age.input();
