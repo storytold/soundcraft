@@ -111,8 +111,17 @@ pub(crate) fn dropped(app: &mut SoundApp) {
 
 /// A Stop or Locate cancelled the auditions that were still waiting to go to the player: the
 /// note shown as sounding (pending) never sounds, so its key goes dark. Nothing to release.
-pub(crate) fn cancelled(app: &mut SoundApp) {
-    app.midi.audition.held = None;
+/// Unless its note-on is among `later`, the requests asked for after that Stop or Locate: it
+/// still reaches the player, so it stays held, to be released in its turn.
+pub(crate) fn cancelled(app: &mut SoundApp, later: &[soundcraft_engine::TransportRequest]) {
+    let Some(h) = app.midi.audition.held else { return };
+    let still_asked = later.iter().any(|r| {
+        matches!(*r, soundcraft_engine::TransportRequest::Audition { track, note, velocity }
+            if track == h.track && note == Some(h.pitch) && velocity > 0)
+    });
+    if !still_asked {
+        app.midi.audition.held = None;
+    }
 }
 
 /// Release the note that sounds, if any.
@@ -401,5 +410,28 @@ mod tests {
         app.forward_auditions_in_frame();
         assert!(app.engine.transport_requests.is_empty(), "the second Stop cancelled the note");
         assert_eq!(app.midi.audition.sounding(a), None, "so its key is not lit");
+    }
+
+    #[test]
+    fn a_note_tapped_after_a_second_stop_still_sounds_and_is_released() {
+        let (mut app, a, _) = app();
+        with_player(&mut app);
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        // Stop, tap C4, Stop, tap E4, all before the frame sends them: the second Stop cancels
+        // C4, asked for before it, but not E4, asked for after it.
+        app.run("transport.stop", json!({})).unwrap();
+        pass(&mut app, &ctx, true, |app| tap(app, a, 60, 100));
+        app.run("transport.stop", json!({})).unwrap();
+        pass(&mut app, &ctx, true, |app| tap(app, a, 64, 100));
+        app.handle_transport(0.0);
+        app.forward_auditions_in_frame();
+        assert!(app.engine.transport_requests.is_empty(), "E4 went to the player");
+        assert_eq!(app.midi.audition.sounding(a), Some(64), "E4 sounds, so its key is lit");
+        app.uptime += TAP_SECS * 2.0;
+        tick(&mut app, false);
+        assert_eq!(app.midi.audition.sounding(a), None);
+        assert_eq!(calls(&app).last(), Some(&(a.0, Some(64), false)), "E4's tap ends with a release: {:?}", calls(&app));
     }
 }

@@ -129,9 +129,10 @@ pub(crate) fn tick_audition(app: &mut SoundApp, hidden: bool) {
     audition::tick(app, hidden);
 }
 
-/// A Stop or Locate cancelled the auditions still waiting (see [`audition`]).
-pub(crate) fn audition_cancelled(app: &mut SoundApp) {
-    audition::cancelled(app);
+/// A Stop or Locate cancelled the auditions still waiting; `later` were asked for after it (see
+/// [`audition`]).
+pub(crate) fn audition_cancelled(app: &mut SoundApp, later: &[soundcraft_engine::TransportRequest]) {
+    audition::cancelled(app, later);
 }
 
 /// The frame's waiting auditions did not fit in the player's queue (see [`audition`]).

@@ -495,11 +495,12 @@ impl SoundApp {
 
     /// The player cancelled the auditions sent before a Stop or Locate since it had `cuts`: the
     /// ones still waiting (asked for before that command) go too, and the note the editor shows
-    /// as sounding (pending) with them.
-    fn drop_cut_auditions(&mut self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>) {
+    /// as sounding (pending) with them, unless its note-on is among the `later` requests, asked
+    /// for after that command: that one still reaches the player and has to be released.
+    fn drop_cut_auditions(&mut self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>, later: &[TransportRequest]) {
         if self.audition_cuts() != cuts && !waiting.is_empty() {
             waiting.clear();
-            crate::panels::midi_editor::audition_cancelled(self);
+            crate::panels::midi_editor::audition_cancelled(self, later);
         }
     }
 
@@ -521,12 +522,12 @@ impl SoundApp {
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         self.sync_live_audio();
-        let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
+        let mut reqs = std::mem::take(&mut self.engine.transport_requests).into_iter();
         // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
         // track they sound on may be new in it. A Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
-        for r in reqs {
+        while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
             match r {
                 TransportRequest::ResetSession => {
@@ -627,7 +628,7 @@ impl SoundApp {
                 TransportRequest::AllNotesOff => {}
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
             }
-            self.drop_cut_auditions(cuts, &mut auditions);
+            self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
         }
         auditions.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = auditions;
