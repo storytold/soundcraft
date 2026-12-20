@@ -3222,3 +3222,44 @@ fn a_click_held_back_past_the_count_off_keeps_every_beat_once() {
         assert_eq!(click_onsets(&heard), want, "from {from}, loop {looped:?}: one click a beat, each held back as long");
     }
 }
+
+/// The click a Click track still holds back when the transport stops, or moves, is not played
+/// when it starts again: the first click heard is the first beat of the new run.
+#[test]
+fn a_click_held_back_at_a_stop_is_not_heard_at_the_next_play() {
+    let delay: usize = 12_010;
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    add_click_track(&mut s);
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lookahead"));
+    let beat = CountOff::at(&s, 0, 1).beat_at(1);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.metronome = true;
+    let gain = soundcraft_dsp::create("gain").unwrap();
+    eng.adopt(vec![PreparedInstance { track: latent, slot: 0, id: "clap:test.lookahead".into(), ch: 1, plugin: Box::new(Lookahead(gain, delay)) }]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // The callback resets the mix at Play, Stop and Locate.
+    let mut run = |eng: &mut MixEngine, from: Samples, len: usize| {
+        eng.reset();
+        let mut heard = Vec::with_capacity(len + 512);
+        let mut pos = from;
+        while heard.len() < len {
+            eng.render(&s, pos, 512, &mut out);
+            heard.extend_from_slice(&out[0][..512]);
+            pos += 512;
+        }
+        heard.truncate(len);
+        heard
+    };
+    // Stopped just after a beat, so its click is still held back.
+    let first = run(&mut eng, 0, beat as usize + 2_000);
+    assert_eq!(eng.track_latency, delay, "the fixture holds every track back");
+    assert_eq!(click_onsets(&first), vec![delay + 1], "the first run hears its first beat");
+    // Played again from between two beats: nothing is heard before the next beat.
+    let from = 4 * beat + beat / 2;
+    let len = (beat / 2) as usize + delay + 2_000;
+    let again = run(&mut eng, from, len);
+    assert_eq!(click_onsets(&again), vec![(beat / 2) as usize + delay + 1], "only the new run's first beat");
+}

@@ -86,9 +86,11 @@ pub(crate) struct Strip {
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
     /// A Click track's click as it is generated, and the line that holds it back by the delay
-    /// compensation ([`LiveInput::click_delay`]).
+    /// compensation ([`LiveInput::click_delay`]). Zeroed at play, stop and locate
+    /// ([`crate::MixEngine::reset`]), so a click held back when the transport stops or moves is
+    /// not heard when it starts again.
     click_buf: Vec<Vec<f32>>,
-    click_line: DelayLine,
+    pub(crate) click_line: DelayLine,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.

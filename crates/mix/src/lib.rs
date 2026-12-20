@@ -324,6 +324,7 @@ impl MixEngine {
             s.align.clear();
             s.align_pre.clear();
             s.out_extra.clear();
+            s.click_line.clear();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
