@@ -82,7 +82,9 @@ track itself (p740, step 2) is not available.
   program change that has an event before the play position is sent with its last value: bank
   select, then the program, then the other controllers, so a program change cannot reset them.
   Only then come the notes at the new position. Controllers without an event are left alone, and
-  no Reset All Controllers is sent, so the device keeps its own setup.
+  no Reset All Controllers is sent, so the device keeps its own setup. Channel-mode messages
+  recorded in a clip (CC 120-127, such as Reset All Controllers) play where they are, but are
+  never chased: sent again at a locate they would wipe the controllers chased with them.
 - Notes that started before the play position do not sound (no note chasing yet).
 - At one position, releases go first, then control changes, program changes, bend and pressure,
   then new notes.

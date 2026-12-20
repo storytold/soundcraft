@@ -178,8 +178,9 @@ fn ctrl_message(kind: CtrlKind, value: i32, transpose: i64) -> [u8; 3] {
 /// The last value each control change, pitch bend, channel pressure and program change had on
 /// `t` before the clip-time position `pos`, as channel-1 messages: control changes in number
 /// order (so bank select, CC 0 and 32, comes before the program), then bend, pressure and
-/// program. A controller with no event before `pos` sends nothing. Returns the control changes
-/// that were given a value, bit `n` for CC `n`.
+/// program. A controller with no event before `pos` sends nothing, and the channel-mode
+/// messages (CC 120-127) are never chased. Returns the control changes that were given a value,
+/// bit `n` for CC `n`.
 pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8; 3])) -> u128 {
     const BEND: usize = 128;
     const PRESSURE: usize = 129;
@@ -199,6 +200,9 @@ pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8;
         let until = pos.min(clip.end());
         for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
             let slot = match c.kind {
+                // Channel-mode messages (All Sound Off, Reset All Controllers, All Notes Off…)
+                // are not values to restore, and sent in number order they would wipe the rest.
+                CtrlKind::Cc(n) if n & 0x7F >= 120 => continue,
                 CtrlKind::Cc(n) => usize::from(n & 0x7F),
                 CtrlKind::PitchBend => BEND,
                 CtrlKind::ChannelPressure => PRESSURE,
