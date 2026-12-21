@@ -728,6 +728,12 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     lock().scanned.clone()
 }
 
+/// Progress of a scan already running, without starting one.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    let r = lock();
+    (r.scanning || r.background).then(crate::isolated::progress)
+}
+
 pub fn published_version() -> u64 {
     lock().published
 }
@@ -908,7 +914,10 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let desc = {
-        let r = ensure_scanned(lock());
+        let mut r = lock();
+        if copy_for(&r, id).is_none() {
+            r = ensure_scanned(r);
+        }
         let desc = copy_for(&r, id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
@@ -985,6 +994,52 @@ mod tests {
             Walk::default()
         });
         assert!(!r.scanning, "and no longer scanning after it");
+    }
+
+    /// Whether `work` answers while the scan state around it stays busy. A probe that times out is
+    /// released when the scan state ends, rather than joined here.
+    fn probe_answered(work: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            work();
+            let _ = tx.send(true);
+        });
+        let answered = rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+        if answered {
+            let _ = probe.join();
+        }
+        answered
+    }
+
+    /// Interactive insertion asks `plugin_info`, then the live insert is made through `instantiate`.
+    /// For a plugin already running (whose copy and info are cached), both answer while a scan owns
+    /// the scanning state: only a plugin not yet known may wait for the scan.
+    #[test]
+    fn interactive_insertion_answers_while_a_scan_is_busy() {
+        const ID: &str = "vst3:11111111111111111111111111111111";
+        let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
+            id: ID,
+            name: "Scan During Insert",
+            short_name: "ScanIns",
+            category: soundcraft_dsp::Category::Other,
+            params: &[],
+            is_instrument: false,
+            audiosuite: false,
+        }));
+        lock().infos.insert(ID.into(), (desc(ID, Path::new("Scanning.vst3")), info));
+        let (r, (info_answered, instantiate_answered)) = unlocked(wait_idle(lock()), false, || {
+            (
+                probe_answered(move || {
+                    assert!(plugin_info(ID).is_some_and(|i| std::ptr::eq(i, info)));
+                }),
+                probe_answered(move || {
+                    drop(instantiate(ID));
+                }),
+            )
+        });
+        drop(r);
+        assert!(info_answered, "a running insert's cached plugin info does not wait for the scan");
+        assert!(instantiate_answered, "making another instance of a running insert does not wait for the scan");
     }
 
     #[test]
