@@ -161,6 +161,28 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
+        let u = crate::system_usage::usage(app.engine.session());
+        use crate::system_usage::mib;
+        let process =
+            u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
+        ui.label(crate::localized_format!(
+            "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB",
+            process,
+            mib(u.audio_bytes),
+            mib(u.disk_cache_bytes)
+        ));
+        let late = u.late_samples > 0 || u.failed_reads > 0;
+        let disk = crate::localized_format!(
+            "Disk: {} files played from disk; {} samples read late, {} reads failed",
+            u.streamed_files,
+            u.late_samples,
+            u.failed_reads
+        );
+        if late {
+            ui.label(egui::RichText::new(disk).color(ui.visuals().warn_fg_color));
+        } else {
+            ui.label(disk);
+        }
     });
     app.ui.show_system_usage = open;
 }

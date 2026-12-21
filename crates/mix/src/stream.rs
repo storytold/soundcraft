@@ -111,6 +111,7 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    background_failed: AtomicU64,
     whole_reads: AtomicU64,
     playback_error: AtomicBool,
     overview: Vec<Vec<(f32, f32)>>,
@@ -190,6 +191,12 @@ impl StreamedAudio {
 
     pub fn read_failures(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Background (read-ahead) block reads that failed since this stream opened, each retry
+    /// counted. Not part of [`read_failures`](Self::read_failures), which exports charge.
+    pub fn background_failures(&self) -> u64 {
+        self.background_failed.load(Ordering::Relaxed)
     }
 
     /// Times the whole file was decoded into memory ([`decode_whole`](Self::decode_whole)).
@@ -753,6 +760,7 @@ fn worker_step() {
                 st.store(idx, b);
             } else {
                 st.playback_error.store(true, Ordering::Relaxed);
+                st.background_failed.fetch_add(1, Ordering::Relaxed);
             }
         }
         if !read_any {
@@ -920,6 +928,7 @@ fn register(
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        background_failed: AtomicU64::new(0),
         whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
         overview,
@@ -1280,6 +1289,7 @@ mod tests {
         stream.hint(0, true);
         worker_step();
         assert!(stream.playback_error());
+        assert!(stream.background_failures() >= 1, "counted for System Usage");
         assert_eq!(stream.read_failures(), 0);
     }
 
