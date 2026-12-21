@@ -85,6 +85,21 @@ fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: 
     drag.delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
 }
 
+/// A clip move's last steer on release: see `drive_drag`.
+fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: u64, to_track: Option<TrackId>, tl: Rect, p: Option<Pos2>) {
+    let at = p.map_or(drag.at, |p| sample_at(s, tl, p.x).max(0));
+    if drag.plan_rev == revision {
+        steer_clips(drag, ctx, s, revision, to_track, at);
+    } else {
+        let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
+        if drag.copy != alt {
+            let delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
+            drag.stale_turn = move_landings(&drag.plan, delta, alt) != move_landings(&drag.plan, drag.delta, drag.copy);
+            (drag.copy, drag.delta) = (alt, delta);
+        }
+    }
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -104,17 +119,8 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         // stands only if copying or not lands the clips where the ghost was drawn. A release with
         // no pointer position keeps the last one, and still reads Alt.
         if let Some(Gesture::MoveClips(drag)) = &mut app.gesture {
-            let at = p.map_or(drag.at, |p| sample_at(&s, tl, p.x).max(0));
-            if drag.plan_rev == app.engine.revision {
-                steer_clips(drag, ctx, &s, app.engine.revision, p.and_then(|p| track_under(&app.edit_layout.rows, tl, p)), at);
-            } else {
-                let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
-                if drag.copy != alt {
-                    let delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, flip, alt);
-                    drag.stale_turn = move_landings(&drag.plan, delta, alt) != move_landings(&drag.plan, drag.delta, drag.copy);
-                    (drag.copy, drag.delta) = (alt, delta);
-                }
-            }
+            let to_track = p.and_then(|p| track_under(&app.edit_layout.rows, tl, p));
+            steer_released_clips(drag, ctx, &s, app.engine.revision, to_track, tl, p);
         }
         finish_drag(app, &s, tl, p);
         return;

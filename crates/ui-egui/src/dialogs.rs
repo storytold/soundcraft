@@ -145,6 +145,12 @@ pub enum Dialog {
         frame_rate: String,
         bit_depth: String,
     },
+    MidiInputFilter {
+        mode: String,
+        kinds: [bool; 8],
+        opened: (&'static str, [bool; 8]),
+        document_epoch: u64,
+    },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop {
@@ -216,6 +222,31 @@ pub enum LoopBy {
     Fill,
 }
 
+pub(crate) const MIDI_FILTER_CHOICES: [(&str, &str); 8] = [
+    ("notes", "Notes"),
+    ("pitch_bend", "Pitch Bend"),
+    ("mono_aftertouch", "Mono Aftertouch"),
+    ("poly_aftertouch", "Poly Aftertouch"),
+    ("program", "Program Change"),
+    ("cc", "Control Change"),
+    ("sysex", "System Exclusive"),
+    ("realtime", "System Realtime"),
+];
+
+/// The mode and checkboxes shown for the current recording policy, including legacy per-kind edits.
+fn midi_filter_selection(s: &Session) -> (&'static str, [bool; 8]) {
+    let filtered = MIDI_FILTER_CHOICES.map(|(key, _)| s.edit.flag(&format!("midi.filter.{key}")));
+    if s.edit.flag("midi.filter.only") {
+        ("only", filtered.map(|blocked| !blocked))
+    } else if s.edit.flag("midi.filter.all") {
+        ("all", filtered)
+    } else if s.edit.flag("midi.filter.mode.all_except") || filtered.contains(&true) {
+        ("all_except", filtered)
+    } else {
+        ("all", filtered)
+    }
+}
+
 #[derive(Default)]
 pub struct Dialogs {
     pub open: Option<Dialog>,
@@ -263,6 +294,8 @@ pub struct Dialogs {
     /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
     /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
     ids_epoch: u64,
+    /// The current document's epoch, supplied by the app when it replaces the session.
+    document_epoch: u64,
     /// The user's session templates folder (native apps set it): New Session lists the templates in it, and Save As
     /// Template starts there.
     pub template_dir: Option<std::path::PathBuf>,
@@ -298,6 +331,7 @@ impl Dialogs {
             Dialog::Group { id: None, .. } => "group",
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
+            Dialog::MidiInputFilter { .. } => "midi_input_filter",
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
@@ -318,7 +352,8 @@ impl Dialogs {
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
     /// session can reuse those ids for other objects.
-    pub(crate) fn session_replaced(&mut self) {
+    pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
+        self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
@@ -334,6 +369,7 @@ impl Dialogs {
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
+                    | Dialog::MidiInputFilter { .. }
             )
         ) {
             self.open = None;
@@ -582,6 +618,10 @@ impl Dialogs {
                 return true;
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
+            "setup.midi_input_filter" => {
+                let (mode, kinds) = midi_filter_selection(e.session());
+                Dialog::MidiInputFilter { mode: mode.into(), kinds, opened: (mode, kinds), document_epoch: self.document_epoch }
+            }
             "file.score_setup" => {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
@@ -1002,6 +1042,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Group { id: None, .. } => "Create Group",
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
+        Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
@@ -1177,6 +1218,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::TempoChange { .. }
                 | Dialog::Fades { .. }
                 | Dialog::Session { .. }
+                | Dialog::MidiInputFilter { .. }
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
                 | Dialog::MemoryLocation(_)
@@ -1826,6 +1868,17 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
 mod tests {
     use super::*;
     use crate::dialogs::new_tracks::set_new_track_kind;
+
+    #[test]
+    fn midi_filter_only_mode_reopens_the_selected_kinds() {
+        let mut engine = Engine::default();
+        engine.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes", "cc"]})).unwrap();
+        let mut dialogs = Dialogs::default();
+        assert!(dialogs.open_for_command(&engine, "setup.midi_input_filter"));
+        assert!(
+            matches!(&dialogs.open, Some(Dialog::MidiInputFilter { mode, kinds, .. }) if mode == "only" && kinds[0] && kinds[5] && kinds.iter().enumerate().all(|(i, selected)| *selected == (i == 0 || i == 5)))
+        );
+    }
 
     #[test]
     fn the_repeat_dialog_sends_a_whole_count_in_range() {
