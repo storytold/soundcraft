@@ -637,7 +637,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
-                    crate::menus::invoke_menu(app, &id, path);
+                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                        if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
+                            return Some(err(message));
+                        }
+                    } else {
+                        crate::menus::invoke_menu(app, &id, path);
+                    }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 None => err(format!("menu item `{path}` is not implemented yet")),
