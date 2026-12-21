@@ -1809,12 +1809,13 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 /// [`write_file`] for a small document that must never be left half written: the bytes go to a
 /// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
-/// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
-/// is refused. A file it replaces keeps its permissions: on Unix its group and mode (a new file is
-/// created private), and on Linux its access control list and security label; on Windows its
-/// access list and attributes. If they can't be kept, the old file stays. Other Unix systems keep
-/// access lists where no safe interface reaches them, so there a file is replaced in place by
-/// [`write_in_place`], which keeps it the same file.
+/// A link at `path` is followed, as [`write_file`] follows it; a folder there, a file this user may
+/// not write or a hard-linked file is refused, as [`write_file`] refuses it. A file it replaces
+/// keeps its permissions: on Unix its group and mode (a new file is created private), and on Linux
+/// its access control list and security label; on Windows its access list and attributes. If they
+/// can't be kept, the old file stays. Other Unix systems keep access lists where no safe interface
+/// reaches them, so there a file is replaced in place by [`write_in_place`], which keeps it the
+/// same file.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -1837,6 +1838,8 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     // goes before a new file could take the old one's place.
     if replaced.is_none() {
         discard_saving_copy(&file)?;
+    } else {
+        check_replaceable(&file).map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
     }
     for tmp in temp_names(&file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
@@ -2272,6 +2275,28 @@ fn write_export_checked(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// Opens the existing `file` for writing, changing nothing, and refuses a hard link, as
+/// [`write_export_checked`] does. Putting another file in its place needs rights over the folder
+/// (on Windows, or to delete the file) but none to write the file, so that alone would replace one
+/// this user may not write, and leave a hard link's other name with the old contents.
+#[cfg(unix)]
+fn check_replaceable(file: &Path) -> std::io::Result<()> {
+    let opened = std::fs::OpenOptions::new().write(true).open(file)?.metadata()?;
+    if std::os::unix::fs::MetadataExt::nlink(&opened) > 1 { Err(hard_link_export_error()) } else { Ok(()) }
+}
+
+#[cfg(windows)]
+fn check_replaceable(file: &Path) -> std::io::Result<()> {
+    // Opened with std first, whose error for a file that can't be written is the one exports give.
+    std::fs::OpenOptions::new().write(true).open(file)?;
+    open_single_file(file).map(drop)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn check_replaceable(_file: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(any(unix, windows))]
 fn hard_link_export_error() -> std::io::Error {
     std::io::Error::other("refusing to overwrite a hard-linked file; choose a new export path")
@@ -2282,18 +2307,20 @@ fn write_export_checked(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Windows' stable std metadata API does not expose the link count. Use a safe kernel wrapper
-/// and the same handle for the check and write; no replacement means the destination DACL stays.
 #[cfg(windows)]
-fn write_export_checked(path: &Path, mut bytes: &[u8]) -> std::io::Result<()> {
+fn win_error(err: winsafe::co::ERROR) -> std::io::Error {
+    std::io::Error::other(err.to_string())
+}
+
+/// Opens the existing file at `path` for writing without changing it, and refuses anything but a
+/// regular file with one name. Windows' stable std metadata API does not expose the link count, so
+/// this uses a safe kernel wrapper. Canonicalization supplies a verbatim path to it, including long
+/// and UNC paths.
+#[cfg(windows)]
+fn open_single_file(path: &Path) -> std::io::Result<winsafe::guard::CloseHandleGuard<winsafe::HFILE>> {
     use winsafe::{HFILE, co};
-    // Let std retain its Windows filename normalization and create missing destinations without
-    // truncation. Canonicalization then supplies a verbatim path, including long and UNC paths,
-    // to the raw Win32 wrapper. The handle below is checked before any existing bytes change.
-    let _opened = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
     let absolute = std::fs::canonicalize(path)?;
     let path = absolute.to_str().filter(|p| !p.contains('\0')).ok_or(std::io::ErrorKind::InvalidInput)?;
-    let io_error = |err: winsafe::co::ERROR| std::io::Error::other(err.to_string());
     let (file, _) = HFILE::CreateFile(
         path,
         co::GENERIC::WRITE,
@@ -2305,19 +2332,29 @@ fn write_export_checked(path: &Path, mut bytes: &[u8]) -> std::io::Result<()> {
         None,
         None,
     )
-    .map_err(io_error)?;
-    if file.GetFileType().map_err(io_error)? != co::FILE_TYPE::DISK {
+    .map_err(win_error)?;
+    if file.GetFileType().map_err(win_error)? != co::FILE_TYPE::DISK {
         return Err(std::io::Error::other("not a regular file"));
     }
-    match file.GetFileInformationByHandle().map_err(io_error)?.nNumberOfLinks {
+    match file.GetFileInformationByHandle().map_err(win_error)?.nNumberOfLinks {
         1 => {}
         0 => return Err(std::io::ErrorKind::Unsupported.into()),
         _ => return Err(hard_link_export_error()),
     }
-    file.SetEndOfFile().map_err(io_error)?;
+    Ok(file)
+}
+
+/// The same handle serves the check and the write; no replacement means the destination DACL stays.
+#[cfg(windows)]
+fn write_export_checked(path: &Path, mut bytes: &[u8]) -> std::io::Result<()> {
+    // Let std retain its Windows filename normalization and create missing destinations without
+    // truncation. The handle below is checked before any existing bytes change.
+    let _opened = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let file = open_single_file(path)?;
+    file.SetEndOfFile().map_err(win_error)?;
     while !bytes.is_empty() {
         // Win32 takes a DWORD length. Small bounded writes also handle short writes correctly.
-        let count = file.WriteFile(&bytes[..bytes.len().min(64 * 1024)]).map_err(io_error)? as usize;
+        let count = file.WriteFile(&bytes[..bytes.len().min(64 * 1024)]).map_err(win_error)? as usize;
         if count == 0 {
             return Err(std::io::ErrorKind::WriteZero.into());
         }
@@ -3481,6 +3518,56 @@ mod export_replacement_tests {
         let copied = crate::file_access::confine(roots.as_ref(), || write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)));
         assert!(copied.is_err(), "a file outside the read root is not read to keep a copy");
         assert_eq!(std::fs::read(&file).unwrap(), b"short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replacing needs the same right as writing: a file the user may read and delete but not write
+    /// is refused, though its folder would let another take its place.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn replacing_refuses_a_file_the_user_may_not_write() {
+        let dir = scratch("write-denied");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"old").unwrap();
+        // Everyone (S-1-1-0) is denied writing and appending; the read-only attribute stays off.
+        #[cfg(windows)]
+        let deny = |on: bool| {
+            let args: &[&str] = if on { &["/deny", "*S-1-1-0:(WD,AD)"] } else { &["/remove:d", "*S-1-1-0"] };
+            let out = std::process::Command::new("icacls").arg(&file).args(args).output().unwrap();
+            assert!(out.status.success(), "icacls could not change the access list");
+        };
+        // The group may write, so the file doesn't count as read-only, but its owner may not.
+        #[cfg(unix)]
+        let deny = |on: bool| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(if on { 0o460 } else { 0o600 })).unwrap();
+        deny(true);
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+        let writable = std::fs::OpenOptions::new().write(true).open(&file).is_ok();
+        let result = write_file_replacing(file.to_str().unwrap(), b"new");
+        deny(false);
+        // Root may write any file on Unix, so there is nothing to refuse.
+        if !(cfg!(unix) && writable) {
+            assert!(!writable, "the test file can't be opened for writing");
+            assert!(result.is_err(), "a file that can't be written was replaced");
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was left beside the preset");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hard-linked preset is refused, as every other export refuses one: replacing it would leave
+    /// its other name with the old contents.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn replacing_refuses_a_hard_linked_file() {
+        let dir = scratch("replace-hard-link");
+        let (file, other) = (dir.join("vox.json"), dir.join("other.json"));
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::hard_link(&file, &other).unwrap();
+        let result = write_file_replacing(file.to_str().unwrap(), b"new");
+        assert!(result.is_err_and(|err| err.to_string().contains("hard-linked")));
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read(&other).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing was left beside the preset");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
