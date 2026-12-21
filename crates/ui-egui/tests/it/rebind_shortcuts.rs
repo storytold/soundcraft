@@ -231,3 +231,40 @@ fn the_search_finds_a_command_by_name_or_by_keys_and_lists_those_without_a_short
     let h = window("no command is called this");
     assert!(h.query_by_label("No command matches the search.").is_some());
 }
+
+#[test]
+fn the_list_is_under_menu_headings_and_can_be_narrowed_to_one_menu_or_to_what_was_changed() {
+    let mut app = demo();
+    app.ui.show_shortcuts = true;
+    let mut h = harness(app);
+    assert_eq!(h.query_all_by_label("File").count(), 2, "the menu bar's File and the heading of its commands");
+    assert!(h.query_by_label(&keys_button(&h, "session.save")).is_some());
+
+    // One menu: a command of another menu is not listed.
+    h.state_mut().ui.shortcut_edit.search = "Keyboard Shortcuts".to_owned();
+    h.state_mut().ui.shortcut_edit.area = "Setup".to_owned();
+    h.run_steps(3);
+    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_some());
+    h.state_mut().ui.shortcut_edit.area = "File".to_owned();
+    h.run_steps(3);
+    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_none());
+    h.state_mut().ui.shortcut_edit.search.clear();
+
+    // Changed only: nothing until a shortcut is changed, then that command.
+    h.state_mut().ui.shortcut_edit.area.clear();
+    h.state_mut().ui.shortcut_edit.changed_only = true;
+    h.run_steps(3);
+    assert!(h.query_by_label("No command matches the search.").is_some());
+    let button = "Changed";
+    click(&mut h, button);
+    let keys = keys_button(&h, "window.shortcuts");
+    h.state_mut().ui.shortcut_edit.search = "Keyboard Shortcuts".to_owned();
+    h.run_steps(3);
+    click(&mut h, &keys);
+    press(&mut h, CMD_ALT, Key::K);
+    h.state_mut().ui.shortcut_edit.search.clear();
+    click(&mut h, button);
+    assert!(h.state().ui.shortcut_edit.changed_only);
+    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_some());
+    assert!(h.query_by_label(&keys_button(&h, "session.save")).is_none());
+}

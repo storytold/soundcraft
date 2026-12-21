@@ -214,6 +214,10 @@ pub struct Editing {
     pub conflict: Option<Conflict>,
     /// The question about a conflict was just put: its first answer takes the keyboard.
     pub conflict_asked: bool,
+    /// Only the commands whose shortcut was changed are listed.
+    pub changed_only: bool,
+    /// The menu whose commands are listed, as it is shown; empty for every menu.
+    pub area: String,
 }
 
 /// Keys offered to `command` that `holder` runs now.
