@@ -31,8 +31,8 @@ struct Command {
 /// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) are left out.
 fn commands() -> Vec<Command> {
     let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
-    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
-    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
+    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec() });
+    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, _)| Command { id, label, path: path.split(" > ").collect() });
     engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
 }
 
