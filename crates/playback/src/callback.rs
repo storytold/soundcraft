@@ -229,6 +229,9 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// Simulate a device publishing more input just after the queue bound was read.
+    #[cfg(test)]
+    pub(crate) after_prefix: Option<Box<dyn FnOnce() + Send>>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     garbage: Sender<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<SyncSender<Arc<Session>>>,
@@ -310,6 +313,8 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
+            #[cfg(test)]
+            after_prefix: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
         }
@@ -635,13 +640,13 @@ impl AudioState {
     /// is later than that (the port overflowed, played on and was then closed), that later loss
     /// keeps its own mark.
     fn capture_midi(&mut self, callback: i64, speed: f64, pass: Pass) -> Samples {
-        self.capture_midi_prefix(callback, speed, pass, usize::MAX)
+        let Some(feed) = &self.midi else { return pass.pos };
+        self.capture_midi_prefix(callback, speed, pass, usize::MAX, MidiLosses::take(feed))
     }
-    fn capture_midi_prefix(&mut self, callback: i64, speed: f64, pass: Pass, limit: usize) -> Samples {
+    fn capture_midi_prefix(&mut self, callback: i64, speed: f64, pass: Pass, limit: usize, losses: MidiLosses) -> Samples {
         let lag = self.heard_lag(pass.rate, speed);
         let Some(feed) = &self.midi else { return pass.pos };
-        // The loss flags first, then the time they stand for: see `MidiFeed::take_lost`.
-        let mut input_lost = feed.take_lost();
+        let mut input_lost = losses.ports;
         let now = feed.clock();
         // A flag for a loss that was already met at its mark in the queue is not a new loss.
         // Losses are followed whenever a pass runs or may begin while the queue is read (the
@@ -653,7 +658,7 @@ impl AudioState {
         let flagged = input_lost;
         for bit in (0..64u8).filter(|b| flagged & (1u64 << b) != 0) {
             let seen = self.midi_loss_seen.get(usize::from(bit)).copied().unwrap_or(i64::MIN);
-            let at = feed.lost_at(bit_port(bit));
+            let at = losses.latest(bit_port(bit));
             // Nor is one for a loss that was dealt with from an earlier flag: a port closed
             // while the callback was reading the queue is met there through the mark of its
             // overflow, and its own flag comes a callback later.
@@ -666,7 +671,7 @@ impl AudioState {
             // later. The overflow comes first when nothing has told of it yet (not its mark in
             // the queue, not an earlier flag): it has its own time, and nothing of the port got
             // into the queue between the two.
-            let overflow = feed.overflow_at(bit_port(bit));
+            let overflow = losses.overflow.get(usize::from(bit)).copied().unwrap_or(i64::MIN);
             let at = if overflow > told { overflow.min(at) } else { at };
             if let Some(t) = lost_time.get_mut(usize::from(bit)) {
                 *t = at;
@@ -718,7 +723,7 @@ impl AudioState {
                 // The port lost its input again later (it was closed after it played on): the
                 // flag stands for that loss too, whose mark stays owed and goes in at its own
                 // time.
-                let again = feed.lost_at(e.port);
+                let again = losses.latest(e.port);
                 if again <= stamp {
                     marks &= !bit;
                 } else if input_lost & bit != 0
@@ -757,7 +762,7 @@ impl AudioState {
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
             // From before its port's loss: its release may be among what was lost.
-            if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
+            if input_lost & midi_port_bit(e.port) != 0 && stamp <= losses.latest(e.port) {
                 continue;
             }
             if self.midi_pending.len() < self.midi_pending.capacity() {
@@ -982,16 +987,25 @@ impl AudioState {
             // published prefix promptly. A new pass cannot append a note
             // to that prefix after we check the transport.
             let writers = feed.hold_writers();
+            let losses = MidiLosses::take(&feed);
             let limit = feed.queued_input();
+            #[cfg(test)]
+            if let Some(hook) = self.after_prefix.take() {
+                hook();
+            }
             let pending = feed.begin_pending();
             let moving = self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire);
             // Stop publishes playing=false without a request number.
             let stopped = !pass.playing || !self.shared.playing.load(Ordering::Acquire);
-            if (pending || writers.is_none()) && (moving || stopped) {
+            let defer = (pending || writers.is_none()) && (moving || stopped);
+            if defer {
                 self.deferred_take = true;
-            } else if !self.deferred_take || (self.audition && !self.recording && !pending) {
+            }
+            if !defer && (!self.deferred_take || (self.audition && !self.recording && !pending)) {
                 let pass = Pass { record: pass.record || (pending && pass.playing), begun: pending || pass.begun, ..pass };
-                let _ = self.capture_midi_prefix(callback, age_speed, pass, limit);
+                let _ = self.capture_midi_prefix(callback, age_speed, pass, limit, losses);
+            } else if losses.ports != 0 {
+                feed.put_back_lost(losses.ports);
             }
         }
         let (owed, reach) = (self.midi_wraps, self.midi_reach);
@@ -1123,6 +1137,34 @@ impl AudioState {
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
         }
+    }
+}
+
+/// Read both the loss flags and their timestamps before bounding the queue. A device
+/// publishes events before marking a loss, so the prefix includes their predecessors.
+/// A later close of the same port must not move this prefix's release past its end.
+struct MidiLosses {
+    ports: u64,
+    at: [i64; 64],
+    overflow: [i64; 64],
+}
+
+impl MidiLosses {
+    fn take(feed: &midi::MidiFeed) -> Self {
+        let ports = feed.take_lost();
+        let mut losses = Self { ports, at: [i64::MIN; 64], overflow: [i64::MIN; 64] };
+        for (bit, (at, overflow)) in (0u8..64).zip(losses.at.iter_mut().zip(&mut losses.overflow)) {
+            if ports & (1u64 << bit) != 0 {
+                let port = bit_port(bit);
+                *at = feed.lost_at(port);
+                *overflow = feed.overflow_at(port);
+            }
+        }
+        losses
+    }
+
+    fn latest(&self, port: u8) -> i64 {
+        self.at.get(usize::from(port).min(63)).copied().unwrap_or(i64::MIN)
     }
 }
 
