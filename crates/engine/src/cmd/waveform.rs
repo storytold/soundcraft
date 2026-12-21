@@ -662,6 +662,7 @@ impl Drop for PendingPasteReceiver {
 pub struct PendingPaste {
     source: std::sync::Arc<Session>,
     clipboard: crate::Clipboard,
+    path: Option<String>,
     serial: u64,
     revision: u64,
     command: String,
@@ -698,6 +699,7 @@ impl PendingPaste {
         let mut job = Self {
             source: e.session_arc(),
             clipboard: e.clipboard.clone(),
+            path: e.path.clone(),
             serial: e.session_serial(),
             revision: e.paste_revision(),
             command: command.to_owned(),
@@ -721,10 +723,36 @@ impl PendingPaste {
             .map_err(|err| err.to_string())?;
         Ok(Some(rx))
     }
+
+    /// Only a fully specified placement is independent of the current selection.
+    /// Compare borrowed document data on revision mismatch, never decode media.
+    fn selection_change_is_safe(&self, current: &Session) -> bool {
+        let p = &self.params;
+        if !p["tracks"].is_array() && p["track"].is_null() {
+            return false;
+        }
+        let explicit = match self.command.as_str() {
+            "edit.paste" | "edit.paste_merge_midi" => !p["at"].is_null(),
+            "edit.paste_repeat_to_fill" => !p["start"].is_null() && (!p["end"].is_null() || !p["length"].is_null()),
+            _ => false,
+        };
+        let (old, new) = (&self.source.edit, &current.edit);
+        explicit
+            && (old.selection != new.selection
+                || old.timeline_selection != new.timeline_selection
+                || old.selected_tracks != new.selected_tracks
+                || old.selected_clips != new.selected_clips
+                || old.selected_sources != new.selected_sources)
+            && crate::dirty::same_except_navigation(&self.source, current)
+    }
+
     pub fn install(self, e: &mut Engine) -> Result<Value> {
         if e.transport.recording
-            || e.paste_revision() != self.revision
+            || crate::file_access::current().is_some()
             || e.session_serial() != self.serial
+            || e.path != self.path
+            || e.clipboard != self.clipboard
+            || (e.paste_revision() != self.revision && !self.selection_change_is_safe(e.session()))
             // View changes copy the session without changing its revision.
             // Check the audio handles themselves, independent of zoom/scroll.
             || self.checked.keys().any(|id| {
@@ -737,8 +765,6 @@ impl PendingPaste {
                     }
                 })
             })
-            || e.clipboard != self.clipboard
-            || crate::file_access::current().is_some()
         {
             return Err(bad("edit.paste", "Session or clipboard changed. Paste again."));
         }
