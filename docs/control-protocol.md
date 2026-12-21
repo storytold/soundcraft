@@ -14,6 +14,15 @@ input), and every command is reachable from:
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 
+## Pasting from streamed recordings
+
+The desktop can verify a local paste in the background. When a recording needs a
+private copy, allow temporary space for the full recording at four bytes per
+sample per channel, plus the file header. Keeping the full take lets you extend
+the clip beyond the pasted region. Switching projects cancels pending verification.
+Paste commands from the control channel return their own result synchronously,
+even while a local paste is pending.
+
 ## The agents channel
 
 While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
@@ -70,7 +79,7 @@ channel; `soundcraft-cli app` and `mcp --connect` use it, reading the token file
 Anything else before signing in is answered `authentication required` and the connection closes,
 except a line over 1 MiB, which is answered with a line-length error and the same close.
 A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
-connection that sends nothing for 10 minutes is closed, without a reply line.
+connection idle between requests for 10 minutes is closed, without a reply line.
 
 `soundcraft-cli app` reads the file `--token-file` names, else `SOUNDCRAFT_CONTROL_TOKEN_FILE`'s.
 Without either it looks in its own settings folder and the temp folder, newest file first, and
@@ -305,12 +314,22 @@ portable publication step uses filenames and assumes that no other process
 can substitute entries in the directory. Inspect any unverified output
 before retrying. An uncertain destination is never deleted automatically.
 
-Queued waveform commands expire if the revision changes before admission.
-On the desktop, `engine.execute` and `command` accept either `command` or `id`.
-The server waits up to 90 seconds for a reply. If it has already admitted
-the operation, it waits up to another 90 seconds. For `clip.wave_stems`,
-`clip.wave_analyze` and `clip.wave_process` the first interval is 3,600 seconds
-and the extra interval is 5 seconds. An unconfirmed write can still finish.
-Check the session and destination before retrying.
+On the personal desktop channel, `engine.execute` and `command` accept either
+`command` or `id`. The server withdraws a waveform command still in the queue
+after 90 seconds. A change to the document revision before admission also
+invalidates the request.
+
+Once admitted, `clip.wave_stems`, `clip.wave_analyze` and `clip.wave_process`
+keep their reply channel until the operation returns or the channel closes.
+Every 90 seconds without a result the server sends a space before the JSON
+object. Read the entire line including the final newline. These spaces keep
+socket reads active and are part of the one reply. The desktop CLI still
+limits a silent connection to 3,610 seconds for these commands to support
+older servers.
+
+Other admitted waveform commands get one extra 90-second interval. For
+non-waveform commands the server stops waiting after 90 seconds and the
+command can still run. If a result is unconfirmed or the connection closes,
+check the session and destination before retrying a write.
 
 For synchronous stem separation through desktop control, select at most 30 seconds and supply both endpoints. Use the editor queue for longer recordings.
