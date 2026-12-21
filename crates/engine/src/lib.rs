@@ -180,6 +180,9 @@ pub struct ClipboardAudio(
 pub(crate) struct VerifiedStream {
     pub(crate) audio: std::sync::Weak<soundcraft_model::SourceAudio>,
     pub(crate) digest: blake3::Hash,
+    // Reuse a private queue snapshot while the document still owns it.
+    // Never use it to authenticate a mutable destination on a later paste.
+    pub(crate) snapshot: std::sync::Weak<soundcraft_model::SourceAudio>,
 }
 impl ClipboardAudio {
     pub(crate) fn knows(&self, a: &Arc<soundcraft_model::SourceAudio>) -> bool {
