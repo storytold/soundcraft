@@ -383,6 +383,7 @@ fn configurations(app: &mut SoundApp, ctx: &egui::Context) {
             let n = app.ui.configurations.len() + 1;
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.status.clear();
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             if let Ok(v) = serde_json::to_value(&snap) {
                 app.ui.configurations.push((format!("Configuration {n}"), v));
@@ -414,6 +415,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     let mut st = serde_json::from_value::<crate::UiState>(saved).map_err(|error| error.to_string())?;
     crate::docking::validate(&st.docking).and_then(|()| crate::docking::validate_mix(&st.mix_docking))?;
     st.configurations = app.ui.configurations.clone();
+    // Messages describe current activity, even when an older layout saved one.
+    st.status.clone_from(&app.ui.status);
+    st.announcement.clone_from(&app.ui.announcement);
+    st.announcements = app.ui.announcements;
     st.theme = app.ui.theme;
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
