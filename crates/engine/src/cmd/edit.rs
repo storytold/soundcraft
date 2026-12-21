@@ -551,13 +551,24 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => {}
     }
     if let Some(c) = clips {
-        // Active edit groups select the members' clips in the span too, and the members.
+        // Active edit groups select the members' clips in the span too, and the members. Both go
+        // one step from the clips given, as a grouped trim does: a member's other group doesn't
+        // chain on. The shown members only: a hidden one stays out of later edits on the selection.
+        let mut given = Vec::new();
+        for (t, _) in c.iter().filter_map(|id| s.find_clip(*id)) {
+            if !given.contains(&t) {
+                given.push(t);
+            }
+        }
+        let partners = if exact { Vec::new() } else { edit_group_partners(s, &given) };
         let c = if exact { c } else { with_group_clips(s, c) };
         select_clip_ids(s, &mut ed, c);
         if !exact {
-            // The shown members only: a hidden one stays out of later edits on the selection.
-            let partners = edit_group_partners(s, &ed.selected_tracks);
-            ed.selected_tracks.extend(partners);
+            for t in partners {
+                if !ed.selected_tracks.contains(&t) {
+                    ed.selected_tracks.push(t);
+                }
+            }
             let order: Vec<TrackId> = s.tracks.iter().map(|x| x.id).collect();
             ed.selected_tracks.sort_by_key(|x| order.iter().position(|o| o == x).unwrap_or(usize::MAX));
         }
@@ -1682,6 +1693,115 @@ mod tests {
         let edge = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| (c.start, c.end())).unwrap();
         assert_eq!([edge(&e, ids[0]), edge(&e, ids[2])], [(0, 26_000); 2]);
         assert_eq!(r["grouped"], json!([ids[2].0]));
+    }
+
+    /// `n` audio tracks, each with a clip at 0–24,000 and one at 30,000–40,000, and one Edit group
+    /// per entry of `groups` (track indexes). The clip ids are `ids[track][0 or 1]`.
+    fn overlapping_groups(n: usize, groups: &[&[usize]]) -> (Engine, Vec<TrackId>, Vec<[ClipId; 2]>) {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut s = Session::default();
+        let ts: Vec<TrackId> = (0..n).map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None)).collect();
+        let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 60_000]] };
+        let src = crate::io::add_source(&mut s, "src", buf, None, soundcraft_model::FileFormat::Wav);
+        let ids = ts
+            .iter()
+            .map(|&t| {
+                [(0, 24_000), (30_000, 10_000)].map(|(start, len)| {
+                    let id = s.new_clip_id();
+                    ops::place_clip(&mut s, t, Clip::audio(id, "c", src, start, start, len));
+                    id
+                })
+            })
+            .collect();
+        let mut e = Engine::new(s);
+        for g in groups {
+            e.execute("track.group", &json!({"tracks": g.iter().map(|&i| ts[i].0).collect::<Vec<_>>(), "mix": false})).unwrap();
+        }
+        (e, ts, ids)
+    }
+
+    /// Groups A–B and B–C: a click on A's clip selects A's and B's clips and tracks A and B only,
+    /// not C through B's other group; a trim from A follows on B only, and the selection (and a
+    /// linked timeline selection) moves with the trimmed clips.
+    #[test]
+    fn overlapping_edit_groups_follow_one_hop_from_the_clicked_clip() {
+        let range = soundcraft_time::Range::new;
+        let (mut e, t, ids) = overlapping_groups(3, &[&[0, 1], &[1, 2]]);
+        e.session_mut().edit.link_timeline_edit = true;
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        let ed = &e.session().edit;
+        assert_eq!(ed.selected_clips, [ids[0][0], ids[1][0]]);
+        assert_eq!(ed.selected_tracks, [t[0], t[1]], "C is only in B's other group");
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "end": 20_000})).unwrap();
+        assert_eq!(r["grouped"], json!([ids[1][0].0]));
+        let end = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| c.end()).unwrap();
+        assert_eq!(ids.iter().map(|c| end(&e, c[0])).collect::<Vec<_>>(), [20_000, 20_000, 24_000]);
+        let ed = &e.session().edit;
+        assert_eq!(ed.selection, range(0, 20_000));
+        assert_eq!(ed.timeline_selection, range(0, 20_000), "the linked timeline selection follows");
+    }
+
+    /// One step from the clip clicked or trimmed, whatever the group layout: a chain of four, a
+    /// cycle, a suspended group in the middle and a track in no group; start and end trims; and a
+    /// time selection of its own stays put.
+    #[test]
+    fn overlapping_edit_groups_never_chain_past_the_clicked_track() {
+        let range = soundcraft_time::Range::new;
+        let picked = |e: &Engine, ids: &[[ClipId; 2]], k: usize| {
+            let ed = &e.session().edit;
+            let tracks: Vec<usize> = ids.iter().enumerate().filter(|(_, c)| ed.selected_clips.contains(&c[k])).map(|(i, _)| i).collect();
+            let order: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+            (tracks, ed.selected_tracks.iter().map(|t| order.iter().position(|o| o == t).unwrap()).collect::<Vec<_>>())
+        };
+        let ends = |e: &Engine, ids: &[[ClipId; 2]], k: usize| {
+            ids.iter().map(|c| e.session().find_clip(c[k]).map(|(_, c)| (c.start, c.end())).unwrap()).collect::<Vec<_>>()
+        };
+
+        // A chain A–B, B–C, C–D, and E in no group.
+        let chain: &[&[usize]] = &[&[0, 1], &[1, 2], &[2, 3]];
+        for (click, want) in [(0, vec![0, 1]), (1, vec![0, 1, 2]), (2, vec![1, 2, 3]), (3, vec![2, 3]), (4, vec![4])] {
+            let (mut e, _, ids) = overlapping_groups(5, chain);
+            e.execute("edit.select", &json!({"clips": [ids[click][0].0]})).unwrap();
+            assert_eq!(picked(&e, &ids, 0), (want.clone(), want.clone()), "chain, click {click}");
+            // An end trim from the clicked clip, then a start trim on its later clip.
+            e.execute("edit.trim_clip", &json!({"clip": ids[click][0].0, "end": 20_000})).unwrap();
+            e.execute("edit.trim_clip", &json!({"clip": ids[click][1].0, "start": 34_000})).unwrap();
+            let (first, later) = (ends(&e, &ids, 0), ends(&e, &ids, 1));
+            for i in 0..5 {
+                let on = want.contains(&i);
+                assert_eq!(first[i], if on { (0, 20_000) } else { (0, 24_000) }, "chain, click {click}, end trim on {i}");
+                assert_eq!(later[i], if on { (34_000, 40_000) } else { (30_000, 40_000) }, "chain, click {click}, start trim on {i}");
+            }
+            assert_eq!(e.session().edit.selection, range(0, 20_000), "chain, click {click}: the selection follows the end trim");
+        }
+
+        // A cycle A–B, B–C, C–A: every track is one step from every other.
+        let (mut e, _, ids) = overlapping_groups(3, &[&[0, 1], &[1, 2], &[2, 0]]);
+        e.execute("edit.select", &json!({"clips": [ids[1][1].0]})).unwrap();
+        assert_eq!(picked(&e, &ids, 1), (vec![0, 1, 2], vec![0, 1, 2]), "cycle");
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[1][1].0, "start": 33_000})).unwrap();
+        assert_eq!(r["grouped"].as_array().map(Vec::len), Some(2), "cycle");
+        assert_eq!(ends(&e, &ids, 1), [(33_000, 40_000); 3]);
+        assert_eq!(e.session().edit.selection, range(33_000, 40_000), "cycle: the selection follows the start trim");
+
+        // A–B, B–C suspended, C–D: B links only A, C only D.
+        let (mut e, _, ids) = overlapping_groups(4, chain);
+        let g = e.session().groups[1].id.0;
+        e.execute("track.group_toggle", &json!({"group": g})).unwrap();
+        for (click, want) in [(1, vec![0, 1]), (2, vec![2, 3])] {
+            e.execute("edit.select", &json!({"clips": [ids[click][0].0]})).unwrap();
+            assert_eq!(picked(&e, &ids, 0), (want.clone(), want.clone()), "suspended middle, click {click}");
+        }
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[1][0].0, "end": 22_000})).unwrap();
+        assert_eq!(r["grouped"], json!([ids[0][0].0]), "suspended middle");
+        assert_eq!(ends(&e, &ids, 0), [(0, 22_000), (0, 22_000), (0, 24_000), (0, 24_000)]);
+
+        // A time selection of its own on the chain stays where it is.
+        let (mut e, t, ids) = overlapping_groups(4, chain);
+        e.execute("edit.select", &json!({"tracks": [t[1].0], "start": 0, "end": 30_000})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": ids[1][0].0, "end": 20_000})).unwrap();
+        assert_eq!(e.session().edit.selection, range(0, 30_000), "a time selection of its own stays");
+        assert_eq!(ends(&e, &ids, 0), [(0, 20_000), (0, 20_000), (0, 20_000), (0, 24_000)]);
     }
 
     /// Tracks in one active Edit group, each with its clips `(start, length, offset, file frames)`.
