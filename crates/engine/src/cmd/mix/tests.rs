@@ -1897,12 +1897,12 @@ fn live_toggles_can_leave_mix_groups_out() {
     let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
     let all: Vec<u64> = ids.iter().map(|t| t.0).collect();
     e.execute("track.group", &json!({"tracks": all, "attributes": ["record", "input_monitor"]})).unwrap();
-    let on = |e: &Engine, f: fn(&soundcraft_model::Mixer) -> bool| ids.iter().filter(|t| f(&e.session().track(**t).unwrap().mixer)).count();
+    let on = |e: &Engine, f: fn(&soundcraft_model::Mixer) -> bool| ids.iter().map(|t| f(&e.session().track(*t).unwrap().mixer)).collect::<Vec<_>>();
     for cmd in ["mix.record_arm", "mix.input_monitor"] {
         let f: fn(&soundcraft_model::Mixer) -> bool = if cmd == "mix.record_arm" { |m| m.record_arm } else { |m| m.input_monitor };
         e.execute(cmd, &json!({"tracks": [ids[0].0, ids[1].0], "value": true, "follow_groups": false})).unwrap();
-        assert_eq!(on(&e, f), 2, "{cmd}: only the listed tracks");
+        assert_eq!(on(&e, f), [true, true, false], "{cmd}: only the listed tracks");
         e.execute(cmd, &json!({"tracks": [ids[0].0], "value": false})).unwrap();
-        assert_eq!(on(&e, f), 0, "{cmd}: by default the group follows");
+        assert_eq!(on(&e, f), [false, false, false], "{cmd}: by default the group follows");
     }
 }
