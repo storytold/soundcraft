@@ -21,7 +21,7 @@ libloading = "0.9"
 # The macOS editor host window (an NSWindow whose content view the plugin's IPlugView attaches to).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSNotification", "NSObject", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSGraphics"] }
 
 # The Windows editor host window (a top-level HWND the plugin view's child window lives in).
@@ -54,9 +54,9 @@ harness = false
 name = "module_exit_shutdown"
 harness = false
 
-# An isolated unsafe helper crate, like soundcraft-clap-host: this crate
-# opts out of the workspace `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere
-# and allows it solely on the FFI module (`src/ffi.rs`). The rest mirrors `[workspace.lints]`.
+# The workspace forbids `unsafe_code`; this crate denies it by default and
+# allows it only in `ffi`, platform pipe/process polling in `isolated.rs`, and
+# test-only fixture lookups in `tests/common/mod.rs`.
 [lints.rust]
 unsafe_code = "deny"
 
