@@ -66,7 +66,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
 }
 
 /// Trim a MIDI clip's start: drop notes before the new start and re-anchor the rest.
-fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) {
+pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) {
     let delta = t.ticks(clip.start) - t.ticks(old_start);
     if let ClipContent::Midi { sequence } = &mut clip.content {
         if delta == 0 {
@@ -661,42 +661,224 @@ pub fn trim_end_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     n
 }
 
-/// Source samples covered by `length` timeline samples of a clip with the given `stretch`.
-fn source_len(length: Samples, stretch: f64) -> Samples {
-    if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (length as f64 / stretch).round() as Samples } else { length }
+/// Which piece of `spine` a piece starting at `start` and reading from `offset` was split from,
+/// or None if no split could have made it. A split gives the right piece its parent's offset plus
+/// the parent-relative distance, rounded to a whole source sample when the clip is stretched, and
+/// the parent keeps its start and offset. So, walking the pieces left to right, a piece's parent is
+/// always the piece before it or one of that piece's own ancestors: `spine` is that line of pieces,
+/// and the caller drops every piece above the parent before pushing this one. Taking the nearest
+/// match keeps the most pieces for later ones, so if any one split history explains the whole
+/// chain, this finds one; a piece that only matches a piece another split history needed is refused.
+/// The outer None is arithmetic overflow.
+fn split_parent(spine: &[(Samples, Samples)], start: Samples, offset: Samples, stretch: f64) -> Option<Option<usize>> {
+    for (i, &(at, from)) in spine.iter().enumerate().rev() {
+        if from.checked_add(source_len(start.checked_sub(at)?, stretch)?)? == offset {
+            return Some(Some(i));
+        }
+    }
+    Some(None)
 }
 
-/// Heal separations inside `range`: merge neighbouring audio clips that continue the same file,
-/// either touching (a split) or with an empty gap that matches the gap in the source (a cut).
-pub fn heal(s: &mut Session, track: TrackId, range: Range) -> usize {
-    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
-    pl.sort();
-    let mut out: Vec<Clip> = Vec::with_capacity(pl.clips.len());
-    let mut healed = 0;
-    for c in pl.clips.drain(..) {
-        if let Some(prev) = out.last_mut() {
-            let contiguous = c.start >= prev.end() && prev.end() >= range.start && c.start <= range.end;
-            let gap = if contiguous { c.start.saturating_sub(prev.end()) } else { 0 };
-            let same = match (&prev.content, &c.content) {
-                (ClipContent::Audio { source: a, offset: oa }, ClipContent::Audio { source: b, offset: ob }) => {
-                    a == b && oa.saturating_add(source_len(prev.length.saturating_add(gap), prev.stretch)) == *ob
-                }
-                _ => false,
-            };
-            let same_playback = prev.muted == c.muted && (prev.stretch - c.stretch).abs() < 1e-9 && (prev.gain_db - c.gain_db).abs() < 1e-6;
-            if contiguous && same && same_playback {
-                if !prev.gain_env.is_empty() || !c.gain_env.is_empty() {
-                    join_gain_env(prev, &c);
-                }
-                prev.length = c.end().saturating_sub(prev.start);
-                prev.fade_out = c.fade_out;
-                healed += 1;
-                continue;
+/// Source samples covered by `length` timeline samples of a clip with the given `stretch`.
+fn source_len(length: Samples, stretch: f64) -> Option<Samples> {
+    if (stretch - 1.0).abs() < 1e-9 {
+        return Some(length);
+    }
+    let samples = (length as f64 / stretch).round();
+    // i64::MAX rounds up to 2^63 as f64; reject that boundary rather than saturating it.
+    (samples.is_finite() && samples >= 0.0 && samples < i64::MAX as f64).then_some(samples as Samples)
+}
+
+/// A selected neighbouring pair that cannot be healed without losing clip semantics.
+#[derive(Debug, serde::Serialize)]
+pub struct HealSkip {
+    pub track: TrackId,
+    pub left: ClipId,
+    pub right: ClipId,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct HealReport {
+    pub healed: usize,
+    pub skipped: Vec<HealSkip>,
+}
+
+/// Immutable preflight. The command obtains mutable document access only if this plan heals
+/// at least one seam, so refused/no-candidate operations preserve revision, history and Arc.
+pub struct HealPlan {
+    pub report: HealReport,
+    playlists: Vec<(TrackId, Vec<Clip>)>,
+    survivors: std::collections::BTreeMap<ClipId, ClipId>,
+}
+
+impl HealPlan {
+    pub fn apply(self, s: &mut Session) {
+        for (track, clips) in self.playlists {
+            if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+                pl.clips = clips;
             }
         }
-        out.push(c);
+        if !self.survivors.is_empty() {
+            let mut seen = std::collections::BTreeSet::new();
+            s.edit.selected_clips =
+                s.edit.selected_clips.iter().map(|id| self.survivors.get(id).copied().unwrap_or(*id)).filter(|id| seen.insert(*id)).collect();
+        }
     }
-    pl.clips = out;
+}
+
+/// Plan audio merges on the active playlists. Preserve upstream's source-contiguous cut-gap,
+/// matching-stretch and envelope joins, playlist order and the left identity/presentation.
+pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
+    let mut plan = HealPlan { report: HealReport::default(), playlists: Vec::new(), survivors: std::collections::BTreeMap::new() };
+    let mut ids = std::collections::BTreeSet::new();
+    let duplicates: std::collections::BTreeSet<_> = s.all_clips().filter_map(|c| (!ids.insert(c.id)).then_some(c.id)).collect();
+    let mut seen_tracks = std::collections::BTreeSet::new();
+    for &track in tracks {
+        if !seen_tracks.insert(track) {
+            continue;
+        }
+        let Some(pl) = s.track(track).and_then(|t| t.playlist()) else { continue };
+        let before = plan.report.healed;
+        // Walk the clips in time order (as `Playlist::sort` orders them) without sorting the
+        // stored playlist, so a heal that changes nothing leaves it as it was.
+        let mut order: Vec<&Clip> = pl.clips.iter().collect();
+        order.sort_by_key(|c| (c.start, c.id.0));
+        // Borrow the clips and copy only the ones a join changes, so a heal that joins nothing
+        // copies nothing.
+        let mut out: Vec<std::borrow::Cow<Clip>> = Vec::with_capacity(pl.clips.len());
+        // The start and source offset of the pieces joined into `out.last()` that a later piece
+        // could still have been split from (see `split_parent`).
+        let mut chain: Vec<(Samples, Samples)> = Vec::new();
+        for c in order {
+            if let Some(prev) = out.last_mut()
+                && prev.end() >= range.start
+                && c.start <= range.end
+            {
+                match heal_pair(s, prev, &chain, c, &duplicates) {
+                    Ok((length, parent)) => {
+                        let prev = prev.to_mut();
+                        if !prev.gain_env.is_empty() || !c.gain_env.is_empty() {
+                            join_gain_env(prev, c);
+                        }
+                        prev.length = length;
+                        prev.fade_out = c.fade_out;
+                        plan.survivors.insert(c.id, prev.id);
+                        plan.report.healed += 1;
+                        chain.truncate(parent + 1);
+                        chain.push((c.start, c.source_offset()));
+                        continue;
+                    }
+                    Err(reason) => plan.report.skipped.push(HealSkip { track, left: prev.id, right: c.id, reason }),
+                }
+            }
+            chain.clear();
+            chain.push((c.start, c.source_offset()));
+            out.push(std::borrow::Cow::Borrowed(c));
+        }
+        if plan.report.healed > before {
+            plan.playlists.push((track, out.into_iter().map(std::borrow::Cow::into_owned).collect()));
+        }
+    }
+    plan
+}
+
+fn heal_pair(
+    s: &Session,
+    a: &Clip,
+    chain: &[(Samples, Samples)],
+    b: &Clip,
+    duplicates: &std::collections::BTreeSet<ClipId>,
+) -> Result<(Samples, usize), &'static str> {
+    let (sa, oa, sb, ob) = match (&a.content, &b.content) {
+        (ClipContent::Audio { source: sa, offset: oa }, ClipContent::Audio { source: sb, offset: ob }) => (sa, oa, sb, ob),
+        _ => return Err("unsupported_content"),
+    };
+    if a.length <= 0 || b.length <= 0 || a.start < 0 || b.start < 0 || *oa < 0 || *ob < 0 {
+        return Err("invalid_clip");
+    }
+    if duplicates.contains(&a.id) || duplicates.contains(&b.id) {
+        return Err("duplicate_id");
+    }
+    let a_end = a.start.checked_add(a.length).ok_or("arithmetic_overflow")?;
+    let b_end = b.start.checked_add(b.length).ok_or("arithmetic_overflow")?;
+    let seam = b.start.checked_sub(a.start).ok_or("arithmetic_overflow")?;
+    let length = b_end.checked_sub(a.start).ok_or("arithmetic_overflow")?;
+    if b.start < a_end {
+        return Err("not_contiguous");
+    }
+    if sa != sb {
+        return Err("different_source");
+    }
+    // Nudging a clip's gain up and back leaves an f32 rounding remainder; treat that as equal.
+    if !a.gain_db.is_finite() || !b.gain_db.is_finite() || (a.gain_db - b.gain_db).abs() >= 1e-6 {
+        return Err("gain_mismatch");
+    }
+    if a.muted != b.muted {
+        return Err("mute_mismatch");
+    }
+    if !a.stretch.is_finite() || !b.stretch.is_finite() || a.stretch <= 0.0 || b.stretch <= 0.0 || (a.stretch - b.stretch).abs() >= 1e-9 {
+        return Err("unsupported_stretch");
+    }
+    oa.checked_add(source_len(seam, a.stretch).ok_or("arithmetic_overflow")?).ok_or("arithmetic_overflow")?;
+    ob.checked_add(source_len(b.length, b.stretch).ok_or("arithmetic_overflow")?).ok_or("arithmetic_overflow")?;
+    oa.checked_add(source_len(length, a.stretch).ok_or("arithmetic_overflow")?).ok_or("arithmetic_overflow")?;
+    let Some(parent) = split_parent(chain, b.start, *ob, a.stretch).ok_or("arithmetic_overflow")? else {
+        return Err("not_contiguous");
+    };
+    // A fade at the seam would be lost by joining; the outer fades stay on the joined clip.
+    if a.fade_out.len != 0 || b.fade_in.len != 0 || a.fade_in.len < 0 || b.fade_out.len < 0 {
+        return Err("unsupported_fade");
+    }
+    // A split inside a fade clamps it to the piece, so a fade that fills its piece may be
+    // shorter than the one the clip had; joining would make the whole clip reach full gain early.
+    if a.fade_in.len >= a.length || b.fade_out.len >= b.length {
+        return Err("unsupported_fade");
+    }
+    for clip in [a, b] {
+        if clip.gain_env.iter().any(|&(_, db)| !db.is_finite())
+            || clip.gain_env.windows(2).any(|pair| pair[0].0 >= pair[1].0 || !(pair[1].1 - pair[0].1).is_finite())
+        {
+            return Err("unsupported_envelope");
+        }
+    }
+    for &(at, _) in b.gain_env.iter().filter(|&&(at, _)| at >= 0) {
+        at.checked_add(seam).ok_or("arithmetic_overflow")?;
+    }
+    if !(a.env_db_at(a.length - 1) - b.env_db_at(0)).is_finite() {
+        return Err("unsupported_envelope");
+    }
+    if a.edit_locked || a.time_locked || b.edit_locked || b.time_locked {
+        return Err("locked");
+    }
+    if a.group.is_some() || b.group.is_some() {
+        return Err("grouped");
+    }
+    if a.loop_id.is_some() || b.loop_id.is_some() {
+        return Err("looped");
+    }
+    if has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
+        return Err("clip_metadata");
+    }
+    Ok((length, parent))
+}
+
+fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
+    let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
+    has_prefix(format!("clip_fx.{}.", id.0))
+        || has_prefix(format!("elastic.{}.", id.0))
+        || s.edit.flag(&format!("clip_fx.bypass.{}", id.0))
+        || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
+        || s.midi_originals.contains_key(&id.0)
+}
+
+/// Heal source-contiguous audio splits and cut gaps; refused pairs remain unchanged.
+pub fn heal(s: &mut Session, track: TrackId, range: Range) -> usize {
+    let plan = plan_heal(s, &[track], range);
+    let healed = plan.report.healed;
+    if healed > 0 {
+        plan.apply(s);
+    }
     healed
 }
 
@@ -771,6 +953,104 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
         }
     }
     n
+}
+
+/// The movable clips of `ids` (see [`first_movable`]), each with the track its copy goes to.
+fn copy_sources(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec<(TrackId, TrackId, Clip)> {
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    s.tracks
+        .iter()
+        .flat_map(|t| t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)).map(move |c| (t.id, lands(dest, t.id), c.clone())))
+        .collect()
+}
+
+/// Copy clips to where [`move_clips`] would move them, leaving the originals in place: each copy
+/// keeps its clip's gain, fades and other settings and plays the same material, and overwrites
+/// what it lands on (an original included) but not the other copies. With Automation Follows
+/// Edit the automation under each clip is copied too, replacing what was under the copy, as a
+/// paste does. Returns the copies' ids; none when they would land on the originals.
+pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Vec<ClipId> {
+    let mut placed = copy_sources(s, ids, dest);
+    let limit = placed.iter().map(|(_, _, c)| c.start.saturating_neg()).max();
+    let delta = delta.max(limit.unwrap_or(0));
+    if delta == 0 && dest.iter().all(|(from, to)| from == to) {
+        return Vec::new();
+    }
+    // Read every point before any lands, so one copy's automation never picks up another's.
+    let points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
+    let mut out = Vec::with_capacity(placed.len());
+    for (_, _, c) in &mut placed {
+        c.id = s.new_clip_id();
+        c.start = c.start.saturating_add(delta);
+        out.push(c.id);
+    }
+    for ((_, d, c), pts) in placed.iter().zip(&points) {
+        if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
+            let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
+            for param in params {
+                t.lane_mut(param).clear_range(c.start, c.end());
+            }
+        }
+        put_automation(s, *d, c.start, pts);
+    }
+    put_clips(s, placed.into_iter().map(|(_, d, c)| (d, c)).collect());
+    out
+}
+
+/// With Automation Follows Edit, the points under `range` on a track, timed from its start, left
+/// where they are.
+fn copy_automation(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam, AutomationPoint)> {
+    if !s.edit.automation_follows_edit || range.is_empty() {
+        return Vec::new();
+    }
+    let Some(t) = s.track(track) else { return Vec::new() };
+    t.automation
+        .iter()
+        .flat_map(|l| {
+            l.points
+                .iter()
+                .filter(|p| range.contains(p.at))
+                .map(|p| (l.param.clone(), AutomationPoint { at: p.at.saturating_sub(range.start), value: p.value }))
+        })
+        .collect()
+}
+
+/// Copy clips in Shuffle mode, leaving the originals in place: the copies bound for each track
+/// land together, the earliest on the [`shuffle_slot`] nearest `delta` away (the originals stay,
+/// so they keep their slots), pushing later clips right. A track whose copies would land back on
+/// their own clips gets none, so its originals stay where they are. With Automation Follows Edit
+/// the automation under each clip is copied with it. Refused, with the reason, where a move would
+/// be: a locked clip or a crossfade leaves no room. Returns the copies' ids.
+pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Result<Vec<ClipId>, &'static str> {
+    let groups: Vec<(TrackId, Samples, Samples)> =
+        shuffle_groups(s, ids, dest).into_iter().map(|(d, first)| (d, first, shuffle_slot(s, d, first.saturating_add(delta), &[]))).collect();
+    // Each copy with the track its clip is on and the one it lands on.
+    type Copy = (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>);
+    let copies: Vec<Copy> = copy_sources(s, ids, dest).into_iter().map(|(t, d, c)| (t, d, c.clone(), copy_automation(s, t, c.range()))).collect();
+    let mut out = Vec::with_capacity(copies.len());
+    for (d, first, at) in groups {
+        let block: Vec<&Copy> = copies.iter().filter(|l| l.1 == d).collect();
+        // Copies landing on their own clips, on their own track, would only push them right.
+        if at == first && block.iter().all(|l| l.0 == d) {
+            continue;
+        }
+        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
+        make_room(s, d, at, len)?;
+        let mut placed = Vec::with_capacity(block.len());
+        for (_, _, c, points) in block {
+            let mut c = c.clone();
+            c.id = s.new_clip_id();
+            c.start = at.saturating_add(c.start.saturating_sub(first));
+            put_automation(s, d, c.start, points);
+            out.push(c.id);
+            placed.push(c);
+        }
+        if let Some(pl) = s.track_mut(d).and_then(|t| t.playlist_mut()) {
+            pl.clips.extend(placed);
+            pl.sort();
+        }
+    }
+    Ok(out)
 }
 
 /// Place moved clips, overwriting what they cover but not each other, so a crossfaded pair
