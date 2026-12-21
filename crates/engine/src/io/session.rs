@@ -18,6 +18,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     }
     let mut copies: super::CopyDigests = e.clipboard.retained_audio.values().map(|m| (Arc::as_ptr(&m.1), super::SavedSamples::default())).collect();
     let (fresh, written, p) = write_session(&crate::cmd::waveform::session_for_save(e), path, false, &mut copies)?;
+    let paste_revision = e.paste_revision();
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     let saved = e.session_arc();
@@ -62,6 +63,9 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
             }
         }
     }
+    // Saving to the same document may update paths and dirty flags without
+    // moving a pending paste. Do not mask an intervening edit or a Save As.
+    e.paste_save = (e.path.as_deref().map(Path::new) == Some(p.as_path())).then_some((paste_revision, e.revision));
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
@@ -682,6 +686,36 @@ mod save_tests {
         job.install(&mut e).unwrap();
         assert_eq!(e.session().edit.zoom.scroll, 501);
         assert_eq!(e.session().track(second).unwrap().clips()[0].length, 1);
+    }
+
+    #[test]
+    fn in_place_saves_keep_pending_paste_only_when_its_destination_is_unchanged() {
+        use crate::cmd::waveform::PendingPaste;
+        let dir = Scratch::new("paste-save");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut copied = reopen(&path);
+        let track = copied.session().tracks[0].id;
+        copied.execute("edit.copy", &json!({"tracks":[track.0],"start":0,"end":64})).unwrap();
+        let mut current = reopen(&path);
+        current.clipboard = copied.clipboard.clone();
+        current.clipboard.audio_detached = true;
+        let paste = json!({"tracks":[track.0],"at":frames});
+        let pending = |e: &Engine| PendingPaste::start(e, "edit.paste", &paste).unwrap().unwrap();
+        let job = pending(&current);
+        let revision = current.revision;
+        save_session(&mut current, &path).unwrap();
+        save_session(&mut current, &path).unwrap();
+        assert_ne!(current.revision, revision);
+        job.recv().unwrap().install(&mut current).unwrap();
+        assert!(current.is_dirty());
+        assert!(current.session().track(track).unwrap().clips().iter().any(|clip| clip.start == frames as i64));
+        let job = pending(&current);
+        current.session_mut().edit.selection = Range::point(42);
+        save_session(&mut current, &path).unwrap();
+        assert!(job.recv().unwrap().install(&mut current).is_err());
+        assert!(!current.is_dirty());
     }
 
     #[test]

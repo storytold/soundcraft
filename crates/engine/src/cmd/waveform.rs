@@ -1215,7 +1215,7 @@ impl PendingPaste {
             source: e.session_arc(),
             clipboard: e.clipboard.clone(),
             serial: e.session_serial(),
-            revision: e.revision,
+            revision: e.paste_revision(),
             command: command.to_owned(),
             params: params.clone(),
             checked: PasteChecks::new(),
@@ -1239,7 +1239,7 @@ impl PendingPaste {
     }
     pub fn install(self, e: &mut Engine) -> Result<Value> {
         if e.transport.recording
-            || e.revision != self.revision
+            || e.paste_revision() != self.revision
             || e.session_serial() != self.serial
             // View changes copy the session without changing its revision.
             // Check the audio handles themselves, independent of zoom/scroll.
