@@ -329,6 +329,30 @@ fn enter_in_another_panels_field_does_not_strip() {
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
 }
 
+/// The same with the picture in an OS window of its own: that window handles the keys too, and what
+/// it finds of its own (empty) keyboard focus must not replace what the main window found.
+#[test]
+fn enter_in_another_panels_field_does_not_strip_with_video_in_its_own_window() {
+    let (mut h, track, before) = strip_silence_dialog();
+    crate::video_separate::native_windows(&h.ctx);
+    // A pass, for the app to see that this backend has windows of its own.
+    h.run_steps(2);
+    h.state_mut().run("window.video_separate", json!({"value": true})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().ui.show_video && h.state().ui.video_separate, "the picture is in a window of its own");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"));
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().placeholder().is_some_and(|p| p.contains("Find clips")))
+        .expect("the Clips panel's find field")
+        .click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the find field has the focus");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "Enter in the find field strips nothing");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
 /// With Strip Silence's own control focused, a click into another panel's text field and an Enter
 /// in the same input pass: the field takes the focus and gives it back on Enter before Strip
 /// Silence draws, so the window cannot see it was ever focused. The Enter is still the field's; the clips and the undo history stay as they

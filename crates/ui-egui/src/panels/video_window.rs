@@ -267,8 +267,13 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if app.ui.video_fullscreen && crate::framework::escape_pressed(ui.ctx()) {
             app.ui.video_fullscreen = false;
         }
-        // Space, Return and the rest act on the session while the picture has the keyboard.
+        // Space, Return and the rest act on the session while the picture has the keyboard. What
+        // the main window found of its own keyboard focus stays as it was: its dialogs go by that
+        // to tell a key meant for another field (Enter in a search field must not confirm Strip
+        // Silence), and this window has none of those fields to answer for.
+        let main_focus = (app.dialogs.focus_elsewhere, app.dialogs.focus_before);
         crate::shortcuts::handle(app, ui.ctx());
+        (app.dialogs.focus_elsewhere, app.dialogs.focus_before) = main_focus;
         if !app.ui.video_fullscreen
             && fullscreen != Some(true)
             && let (Some(outer), Some(inner)) = (outer, inner)

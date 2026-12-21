@@ -72,11 +72,16 @@ fn place(outer: Rect, inner: Rect, fullscreen: bool) {
     });
 }
 
+/// Has `ctx` draw the Video window as a native one, for a test of another window that wants it there.
+pub(crate) fn native_windows(ctx: &egui::Context) {
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(render);
+}
+
 fn native() -> (egui::Context, SoundApp) {
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
-    ctx.set_embed_viewports(false);
-    egui::Context::set_immediate_viewport_renderer(render);
+    native_windows(&ctx);
     (ctx, SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()))
 }
 
