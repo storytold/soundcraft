@@ -432,8 +432,9 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// take, for the files after it to go where they were recorded. A take file the plan names that
 /// isn't a take SoundCraft recorded, in a folder it records into (for `e`, in its Media
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
-/// Folder that isn't available while its take's next part is looked for ([`next_part`]), which
-/// keeps the plan.
+/// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
+/// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
+/// stays empty when none can.
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
@@ -466,8 +467,8 @@ fn unfinished_takes(
                     }
                     Ok(_) => break,
                     Err(err) => {
-                        if in_media && !deleted_from_connected_folder(&path, &file, &err) {
-                            keep_plan.get_or_insert_with(|| why_kept(e, &file, &media));
+                        if in_media && keep_plan.is_none() && !deleted_from_connected_folder(&path, &file, &err) {
+                            *keep_plan = why_kept(e, &file, &media, &err);
                         }
                         log::warn!("recovery skipped the take {}: {err}", path.display());
                         skipped.push(format!("{}: {err}", path.display()));
@@ -492,21 +493,27 @@ fn unfinished_takes(
     Some((plan, takes, placed))
 }
 
-/// Why the take at `file` in a Media Folder couldn't be repaired, though it may be later: the
-/// Media Catalog is off, its folder is there but not one of `media` (the connected Media Folders
-/// in use), or its folder isn't connected.
-fn why_kept(e: &Engine, file: &Path, media: &[PathBuf]) -> PlanKept {
+/// Why the take at `file` in a Media Folder couldn't be repaired (with `err`), though it may be
+/// later: the Media Catalog is off, its folder is there but not one of `media` (the connected
+/// Media Folders in use), or its folder isn't connected. `None` when no later recovery can
+/// repair it: its folder is connected and listed, and the file is there but isn't usable (not a
+/// regular file, or not a take SoundCraft recorded, such as one cut short before its header was
+/// whole), so keeping the plan would only ask again at every launch.
+fn why_kept(e: &Engine, file: &Path, media: &[PathBuf], err: &std::io::Error) -> Option<PlanKept> {
     #[cfg(any(unix, windows))]
     {
         if !e.media_catalog.enabled {
-            return PlanKept::CatalogOff;
+            return Some(PlanKept::CatalogOff);
         }
         if file.parent().and_then(|d| std::fs::canonicalize(d).ok()).is_some_and(|d| !media.contains(&d)) {
-            return PlanKept::NotListed;
+            return Some(PlanKept::NotListed);
+        }
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            return None;
         }
     }
-    let _ = (e, file, media);
-    PlanKept::Away
+    let _ = (e, file, media, err);
+    Some(PlanKept::Away)
 }
 
 /// `err`, from repairing the take recorded at `path` (at `file` then), is that it isn't there while
@@ -618,8 +625,13 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     let expected = header(0)?;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
     let mut head = vec![0u8; expected.len()];
-    if std::io::Read::read_exact(&mut f, &mut head).is_err() || !is_take_header(&head, block, header) {
-        return Err(refuse("not a take SoundCraft recorded"));
+    // A file cut short before its header was whole is no take; a read that failed (its drive went
+    // away) says nothing about the file, so it stays a failure a later recovery may get past.
+    match std::io::Read::read_exact(&mut f, &mut head) {
+        Ok(()) if is_take_header(&head, block, header) => {}
+        Ok(()) => return Err(refuse("not a take SoundCraft recorded")),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(refuse("not a take SoundCraft recorded")),
+        Err(e) => return Err(e),
     }
     let audio = f.metadata()?.len().saturating_sub(expected.len() as u64);
     let frames = audio / block;

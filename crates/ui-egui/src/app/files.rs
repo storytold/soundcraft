@@ -88,6 +88,22 @@ impl SoundApp {
         self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
     }
 
+    /// With no autosave folder nothing can keep the plan of a take waiting to be placed, and no
+    /// later launch could recover it: drop it, so a switch, Recover and Record aren't refused for
+    /// good. Returns the note for the status when it dropped a plan.
+    pub(crate) fn drop_plan_without_autosave(&mut self) -> Option<String> {
+        if self.take_plan.is_none() || self.autosave_dir.is_some() {
+            return None;
+        }
+        self.take_plan = None;
+        Some(
+            crate::localization::text(
+                "There is no autosave folder to keep the unplaced recording in, so it won't be placed in the session. The audio stays where it was recorded.",
+            )
+            .to_owned(),
+        )
+    }
+
     /// Persist an unplaced take before the session holding its track IDs can be replaced.
     /// A failed write leaves the old session and plan in place; the caller must not switch.
     /// With no autosave folder nothing can keep the plan: it is dropped, with a status saying
@@ -96,12 +112,8 @@ impl SoundApp {
         if self.take_plan.is_none() || self.engine.transport.recording {
             return Ok(false);
         }
-        if self.autosave_dir.is_none() {
-            self.take_plan = None;
-            self.ui.status = crate::localization::text(
-                "There is no autosave folder to keep the unplaced recording in, so it won't be placed in the session. The audio stays where it was recorded.",
-            )
-            .to_owned();
+        if let Some(note) = self.drop_plan_without_autosave() {
+            self.ui.status = note;
             return Ok(false);
         }
         self.capture_plugin_states();
@@ -123,7 +135,8 @@ impl SoundApp {
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
     /// launch, unless the user quit with SoundCraft's Quit; a take still recording is finished
     /// and always stays. The plan of a take Stop couldn't read always stays too, Quit or not:
-    /// without it nothing knows where to place the take.
+    /// without it nothing knows where to place the take. (With no autosave folder nothing stays:
+    /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording;
         if recording {

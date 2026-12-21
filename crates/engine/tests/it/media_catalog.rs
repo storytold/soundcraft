@@ -542,6 +542,26 @@ fn a_take_in_a_folder_not_in_the_media_folders_list_says_so() {
     assert!(files[0].1.exists(), "the take is left where it is");
 }
 
+/// A take that is there in a connected, listed Media Folder but can't be repaired (cut short
+/// before its header was whole) never will: it is reported, left alone, and the plan isn't kept.
+#[test]
+fn a_damaged_take_in_a_connected_media_folder_does_not_keep_the_plan() {
+    let (_tmp, dir) = scratch();
+    let (media, root) = (folder(&dir, "Stage"), dir.join("Autosave"));
+    let (e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    Autosaver::new(root.clone()).write(e.session_arc(), None, Some(plan));
+    let left = autosave::leftovers(&root).remove(0);
+    let bytes = fs::read(&files[0].1).unwrap()[..20].to_vec();
+    fs::write(&files[0].1, &bytes).unwrap();
+
+    let mut e = engine(&dir, &[&media]);
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert!(keep.is_none(), "{missing:?}");
+    assert_eq!(fs::read(&files[0].1).unwrap(), bytes, "the file is left as it is");
+}
+
 #[test]
 fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missing() {
     let (_tmp, dir) = scratch();
