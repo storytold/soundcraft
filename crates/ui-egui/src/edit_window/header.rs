@@ -262,9 +262,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
-                    _ => {
-                        let _ = app.run(cmd, json!({"track": id.0}));
-                    }
+                    HeaderKey::Rec | HeaderKey::Input => crate::solo_mute::record_input_click(app, id, mods, cmd, lit),
                 }
             }
         }
@@ -651,7 +649,8 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
     }
-    resp.on_hover_text(label)
+    let resp = resp.on_hover_text(label);
+    if matches!(key, HeaderKey::Rec | HeaderKey::Input) { resp.on_hover_text(crate::solo_mute::record_input_hint()) } else { resp }
 }
 
 /// The header's level meter: one black-rimmed bar per channel (a mono meter fills the width with

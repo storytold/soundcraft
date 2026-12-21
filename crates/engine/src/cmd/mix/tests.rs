@@ -1861,3 +1861,29 @@ fn a_malformed_copy_flag_moves_and_copies_nothing() {
         assert_eq!(e.undo_history(), undo_before);
     }
 }
+
+/// Auto Input and the Input Only toggle change only the record-enabled tracks, and like Input Only
+/// they are live state: no Undo entry, no unsaved change (#1922).
+#[test]
+fn record_tracks_switch_between_auto_input_and_input_only() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 2})).unwrap();
+    let (armed, other) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    e.execute("mix.record_arm", &json!({"tracks": [armed.0], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [other.0], "value": true})).unwrap();
+    e.mark_clean();
+    let history = e.undo_history();
+    let input_only = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.input_monitor;
+
+    e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert!(input_only(&e, armed), "from Auto Input the toggle goes to Input Only");
+    e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert!(!input_only(&e, armed), "and back to Auto Input");
+
+    e.execute("track.set_record_to_input_only", &json!({})).unwrap();
+    e.execute("track.set_record_to_auto_input", &json!({})).unwrap();
+    assert!(!input_only(&e, armed));
+    assert!(input_only(&e, other), "a track that is not record-enabled keeps its TrackInput");
+    assert!(!e.is_dirty());
+    assert_eq!(e.undo_history(), history);
+}

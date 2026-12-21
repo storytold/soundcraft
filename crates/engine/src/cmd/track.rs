@@ -188,17 +188,25 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| super::track_more::mute_sends_where(e, p, 0, 10)
         ),
-        cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], Some("Alt+K"), "{}", always, |e, _| {
-            let s = e.runtime_session_mut();
-            let mut n = 0;
-            for t in &mut s.tracks {
-                if t.mixer.record_arm {
-                    t.mixer.input_monitor = true;
-                    n += 1;
-                }
-            }
-            Ok(json!({"tracks": n}))
+        cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], None, "{}", always, |e, _| {
+            Ok(json!({"tracks": set_record_input(e, true)}))
         }),
+        cmd!(noundo "track.set_record_to_auto_input", "Set Record Tracks to Auto Input", ["Track"], None, "{}", always, |e, _| {
+            Ok(json!({"tracks": set_record_input(e, false)}))
+        }),
+        cmd!(
+            noundo "track.toggle_record_input_mode",
+            "Toggle Record Tracks Between Auto Input and Input Only",
+            [],
+            Some("Alt+K"),
+            "{} — Input Only when any record-enabled track is on Auto Input, else Auto Input",
+            always,
+            |e, _| {
+                let auto = e.session().tracks.iter().any(|t| t.mixer.record_arm && !t.mixer.input_monitor);
+                let n = set_record_input(e, auto);
+                Ok(json!({"tracks": n, "input_only": auto}))
+            }
+        ),
         cmd!(noundo "track.scroll_to", "Scroll to Track...", ["Track"], Some("Cmd+Alt+F"), "{track}", has_tracks, |e, p| {
             let t = track_param(e, "track.scroll_to", p, "track")?.ok_or_else(|| bad("track.scroll_to", "`track` required"))?;
             let s = e.session_mut();
@@ -921,6 +929,18 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out}))
+}
+
+/// Sets Input Only (`input_only`) or Auto Input on every record-enabled track; returns how many.
+fn set_record_input(e: &mut Engine, input_only: bool) -> usize {
+    let mut n = 0;
+    for t in &mut e.runtime_session_mut().tracks {
+        if t.mixer.record_arm {
+            t.mixer.input_monitor = input_only;
+            n += 1;
+        }
+    }
+    n
 }
 
 #[cfg(test)]

@@ -2,7 +2,8 @@
 //! window strips and the Output window strips. A plain click toggles the track. Alt (Option on macOS) sets every track to the
 //! state the clicked one is switching to, so Alt-clicking a lit Solo clears every solo. Shift-click
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
-//! (Command on macOS) on Solo toggles the track's Solo Safe.
+//! (Command on macOS) on Solo toggles the track's Solo Safe. Record Enable and TrackInput take Alt
+//! the same way, over the tracks that record, and Alt-Shift on a selected track sets the selected ones.
 
 use egui::{Modifiers, Response, Stroke, Ui, pos2};
 use serde_json::json;
@@ -54,5 +55,30 @@ pub(crate) fn mute_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
         app.run("mix.mute", json!({"tracks": tracks, "value": !muted}))
     } else {
         app.run("mix.mute", json!({"track": track.0}))
+    };
+}
+
+/// The hover line a Record Enable or TrackInput button adds under its name: what the modifiers do.
+pub(crate) fn record_input_hint() -> String {
+    crate::localization::text("Alt-click: all tracks · Alt-Shift-click: selected tracks").to_string()
+}
+
+/// A click on `track`'s Record Enable (`mix.record_arm`) or TrackInput (`mix.input_monitor`) button,
+/// `lit` before the click. Alt sets every track that records to the state the clicked one is
+/// switching to; Alt-Shift on a selected track does that on the selected tracks. Each is one command
+/// with an explicit track list and value. Alt-Shift on an unselected track is a plain click.
+pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modifiers, cmd: &str, lit: bool) {
+    let s = app.engine.session();
+    let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist());
+    let tracks: Option<Vec<u64>> = if mods.alt && mods.shift && s.edit.selected_tracks.contains(&track) {
+        Some(s.edit.selected_tracks.iter().filter(|id| records(id)).map(|id| id.0).collect())
+    } else if mods.alt && !mods.shift {
+        Some(s.tracks.iter().filter(|t| t.kind.has_playlist()).map(|t| t.id.0).collect())
+    } else {
+        None
+    };
+    let _ = match tracks {
+        Some(tracks) => app.run(cmd, json!({"tracks": tracks, "value": !lit})),
+        None => app.run(cmd, json!({"track": track.0})),
     };
 }

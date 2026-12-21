@@ -1,4 +1,4 @@
-//! Modifier clicks on the track headers' Solo and Mute buttons.
+//! Modifier clicks on the track headers' Solo, Mute, Record Enable and TrackInput buttons.
 
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
@@ -35,7 +35,15 @@ fn click(h: &mut Harness<'_, SoundApp>, label: &str, modifiers: Modifiers) {
 }
 
 fn harness(xor: bool) -> Harness<'static, SoundApp> {
+    harness_in(xor, false)
+}
+
+/// The Edit window, or the Mix window when `mix`.
+fn harness_in(xor: bool, mix: bool) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    if mix {
+        app.run("window.mix", json!({})).unwrap();
+    }
     app.run("track.height", json!({"tracks": ["Kick", "Snare", "Bass"], "height": "medium"})).unwrap();
     app.run("options.solo_mode", json!({"mode": "sip", "xor": xor})).unwrap();
     let mut h =
@@ -122,4 +130,36 @@ fn alt_click_on_mute_sets_every_track_to_match() {
     assert!(!muted(&h).contains(&"Kick".to_string()));
     click(&mut h, "Mute for Snare", ALT);
     assert!(muted(&h).is_empty(), "{:?}", muted(&h));
+}
+
+const ALT_SHIFT: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+
+/// Alt-click sets every track that records, Alt-Shift-click on a selected track the selected ones,
+/// and Alt-Shift-click on an unselected track is a plain click; for Record Enable and TrackInput, in
+/// the Edit window and the Mix window (#1922).
+#[test]
+fn alt_and_alt_shift_clicks_on_record_and_input_set_all_or_selected_tracks() {
+    for mix in [false, true] {
+        for (button, pick) in [
+            ("Record enable", (|t: &soundcraft_model::Track| t.mixer.record_arm) as fn(&soundcraft_model::Track) -> bool),
+            ("Input monitoring", |t: &soundcraft_model::Track| t.mixer.input_monitor),
+        ] {
+            let mut h = harness_in(false, mix);
+            let at = |track: &str| format!("{button} for {track}");
+            let records = on(&h, |t| t.kind.has_playlist());
+            assert!(records.len() > 3, "the demo has more recording tracks than the three clicked here");
+            click(&mut h, &at("Snare"), ALT);
+            assert_eq!(on(&h, pick), records, "{button}, mix {mix}: Alt-click sets every recording track");
+            click(&mut h, &at("Kick"), ALT);
+            assert!(on(&h, pick).is_empty(), "{button}, mix {mix}: Alt-click on a lit button clears them all");
+
+            h.state_mut().run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+            click(&mut h, &at("Kick"), ALT_SHIFT);
+            assert_eq!(on(&h, pick), ["Kick", "Snare"], "{button}, mix {mix}: Alt-Shift-click sets the selected tracks");
+            click(&mut h, &at("Bass"), ALT_SHIFT);
+            assert_eq!(on(&h, pick), ["Kick", "Snare", "Bass"], "{button}, mix {mix}: on an unselected track it is a plain click");
+            click(&mut h, &at("Bass"), Modifiers::NONE);
+            assert_eq!(on(&h, pick), ["Kick", "Snare"], "{button}, mix {mix}: a plain click toggles its own track");
+        }
+    }
 }
