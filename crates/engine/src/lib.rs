@@ -310,6 +310,8 @@ pub struct Engine {
     // Recheck identity and live owners on the document being saved.
     pub(crate) cut_media: Vec<(soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>)>,
     pub(crate) paste_checks: Option<cmd::waveform::PasteChecks>,
+    #[cfg(any(windows, unix))]
+    pub(crate) prepared_warp: Option<Box<cmd::PendingRemoveWarp>>,
     pub(crate) wave_render: Option<cmd::waveform::suite::Render>,
     pub(crate) prepared_stems: Option<cmd::waveform::stems::Prepared>,
     pub(crate) wave_copy_generation: u64,
@@ -326,6 +328,9 @@ pub struct Engine {
     pub path: Option<String>,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
+    // Revision before and after the most recent uninterrupted run of
+    // in-place saves. Paste still checks clipboard and recording identities.
+    paste_save: Option<(u64, u64)>,
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
@@ -481,6 +486,8 @@ impl Engine {
             clipboard: Clipboard::default(),
             cut_media: Vec::new(),
             paste_checks: None,
+            #[cfg(any(windows, unix))]
+            prepared_warp: None,
             wave_render: None,
             prepared_stems: None,
             wave_copy_generation: 0,
@@ -492,6 +499,7 @@ impl Engine {
             journal: std::collections::VecDeque::new(),
             path: None,
             revision: 1,
+            paste_save: None,
             dirty: false,
             dirty_at: Cell::new((0, false)),
             defer_wave_limit: false,
@@ -670,6 +678,13 @@ impl Engine {
     /// folder, can tell whether that session is still the one open.
     pub fn session_serial(&self) -> u64 {
         self.serial
+    }
+
+    fn paste_revision(&self) -> u64 {
+        match self.paste_save {
+            Some((prior, saved)) if saved == self.revision => prior,
+            _ => self.revision,
+        }
     }
 
     /// Whether the document changed since it was opened or saved. Selecting, locating and zooming
