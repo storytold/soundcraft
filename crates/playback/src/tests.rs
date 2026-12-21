@@ -2353,6 +2353,53 @@ fn a_busy_midi_writer_keeps_the_punch_in_and_the_next_notes_spacing() {
     assert_eq!(notes, [(60, 96), (62, 480)], "2 ms and 10 ms at 48 kHz");
 }
 #[test]
+fn a_loss_after_the_punch_in_prefix_waits_for_the_note_it_ends() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 960];
+    feed.set_clock(0);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(1_000);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.set_clock(2_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    feed.port_lost(0);
+    // Keep the writer busy through the callback's queue snapshot. The same port
+    // reconnects and closes again before capture reads the published prefix.
+    let (ready, wait) = channel();
+    let (resume, next) = channel();
+    let device = feed.clone();
+    let writer = std::thread::spawn(move || {
+        let guard = device.hold_writers().unwrap();
+        ready.send(()).unwrap();
+        next.recv().unwrap();
+        drop(guard);
+        device.set_clock(4_000);
+        device.receive(0, &[0x90, 62, 100]);
+        device.set_clock(5_000);
+        device.port_lost(0);
+    });
+    wait.recv().unwrap();
+    st.after_prefix = Some(Box::new(move || {
+        resume.send(()).unwrap();
+        writer.join().unwrap();
+    }));
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let entries = |events: &[midi::RecordedMidi]| events.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>();
+    let lost = (midi::RecordedMidi::LOST, 0);
+    assert_eq!(entries(&rec), [(0x90, 60), lost]);
+    feed.set_clock(10_000);
+    st.fill(&mut out, 2);
+    feed.take_recorded(&mut rec);
+    assert_eq!(entries(&rec), [(0x90, 60), lost, (0x90, 62), lost]);
+    assert!(!heard(&mut st, 3), "neither pre-loss key may sound after the release");
+}
+
+#[test]
 fn pending_midi_stop_does_not_write_the_next_take_at_the_old_playhead() {
     for busy in [false, true] {
         let (mut st, tx, feed, ..) = keyboard_session();
