@@ -629,7 +629,12 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
         let val = value(k, *v);
         // Only queue pressure keeps the target pending. A rejected ID or impossible mapping
         // must not cost a host lookup on each unchanged audio block.
-        if val.to_bits() != last.to_bits() && slot.plugin.admit_param(k, val) != ParamAdmission::Retry {
+        if val.to_bits() != last.to_bits() {
+            // Queue pressure is shared by the slot. Stop at the first refusal instead of
+            // asking a full queue about every pending target, even when it never drains.
+            if slot.plugin.admit_param(k, val) == ParamAdmission::Retry {
+                break;
+            }
             *last = val;
         }
     }
@@ -646,6 +651,7 @@ mod apply_params_tests {
         inner: Box<dyn Plugin>,
         sets: Arc<Mutex<Vec<(String, f32)>>>,
         first: Option<ParamAdmission>,
+        retry_remaining: usize,
     }
 
     impl Plugin for Recorder {
@@ -663,6 +669,10 @@ mod apply_params_tests {
         }
         fn admit_param(&mut self, id: &str, v: f32) -> ParamAdmission {
             self.sets.lock().unwrap().push((id.to_string(), v));
+            if self.retry_remaining > 0 {
+                self.retry_remaining -= 1;
+                return ParamAdmission::Retry;
+            }
             self.first.take().unwrap_or(ParamAdmission::Accepted)
         }
         fn param(&self, id: &str) -> Option<f32> {
@@ -679,7 +689,7 @@ mod apply_params_tests {
 
     fn recorder_with_admission(first: Option<ParamAdmission>) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
-        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets), first });
+        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets), first, retry_remaining: 0 });
         (PluginSlot { id: "gain".into(), ch: 2, plugin, handled: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
     }
 
@@ -732,6 +742,30 @@ mod apply_params_tests {
         }
         let attempted = attempts.lock().unwrap();
         assert_eq!(attempted.as_slice(), &[("gain".to_string(), 0.5), ("gain".to_string(), 0.5)]);
+    }
+
+    #[test]
+    fn full_queue_bounds_attempts_without_losing_pending_targets() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let track = s.track(t).unwrap();
+        let mut insert = Insert::new("gain");
+        for key in ["a", "b", "c"] {
+            insert.params.insert(key.into(), 0.5);
+        }
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets), first: None, retry_remaining: 3 });
+        let mut slot = PluginSlot { id: "gain".into(), ch: 2, plugin, handled: Vec::new(), lanes: Vec::new(), failed: false, retried: false };
+
+        for _ in 0..3 {
+            apply_params(&mut slot, &insert, track, 0, 0);
+        }
+        assert!(sets.lock().unwrap().iter().all(|(k, _)| k == "a"));
+        sets.lock().unwrap().clear();
+
+        apply_params(&mut slot, &insert, track, 0, 0);
+        apply_params(&mut slot, &insert, track, 0, 0);
+        assert_eq!(sets.lock().unwrap().as_slice(), &[("a".into(), 0.5), ("b".into(), 0.5), ("c".into(), 0.5)]);
     }
 
     #[test]
