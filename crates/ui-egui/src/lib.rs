@@ -488,6 +488,10 @@ pub(crate) struct DeferredOpen {
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
     until: web_time::Instant,
+    /// The input frames the take must hold to cover the punch as it is placed, and how long past
+    /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
+    frames: Option<u64>,
+    bound: web_time::Instant,
     /// The MIDI pass the stop ended, and the loop the transport was playing round.
     midi_pass: Option<u64>,
     play_loop: Option<Range>,
@@ -524,6 +528,8 @@ pub struct SoundApp {
     pass_moved: bool,
     /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
     pass_ended: bool,
+    /// Where the playing pass stops by itself: the end of its play range, `None` without one.
+    play_end: Option<Samples>,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,

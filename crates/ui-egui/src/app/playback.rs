@@ -49,6 +49,7 @@ impl SoundApp {
         }
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
+        self.play_end = end;
         self.engine.transport.playing = true;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
@@ -76,6 +77,7 @@ impl SoundApp {
         }
         self.sim = None;
         self.play_loop = None;
+        self.play_end = None;
         self.engine.transport.recording = false;
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
@@ -306,6 +308,12 @@ impl SoundApp {
     /// in a loop to the round nearest the capture, which is right while the take's offset is
     /// under half a round.
     fn placement_offset(&self, start: Samples, looped: Option<Range>, record_offset: Samples) -> Samples {
+        self.placement_offset_logged(start, looped, record_offset, true)
+    }
+
+    /// [`Self::placement_offset`], saying in the log why the device timing was not used only with
+    /// `log`.
+    fn placement_offset_logged(&self, start: Samples, looped: Option<Range>, record_offset: Samples, log: bool) -> Samples {
         let rate = self.engine.session().sample_rate.as_f64();
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
@@ -325,12 +333,15 @@ impl SoundApp {
             Some((heard, captured)) => {
                 let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
                 if offset.unsigned_abs() as f64 >= rate {
-                    log::warn!("recording placed without the device timing: {offset} samples between capture and playback");
+                    if log {
+                        log::warn!("recording placed without the device timing: {offset} samples between capture and playback");
+                    }
                     compensation
                 } else {
                     offset
                 }
             }
+            None if !log => compensation,
             None => {
                 log::info!(
                     "recording placed without device timing (heard {}, captured {}, latencies {})",
@@ -362,22 +373,36 @@ impl SoundApp {
         // negative record offset (with the input offset of the take it places earliest) places it
         // earlier still, so keep taking in until then: the take still covers the whole punch, and
         // the extra input is trimmed off with the punch range.
+        // The input also hands over what it captured only in its callbacks: the take waits, too,
+        // until it holds the input that covers the punch end as the take is placed.
         // A MIDI-only pass records no audio take: nothing to wait for.
-        if self.punch.is_some()
-            && self.take_plan.as_ref().is_some_and(|p| !p.takes.is_empty())
-            && let Some(wait) = punch_tail(
-                self.player.as_ref().and_then(|p| p.output_latency()),
-                self.recorder.as_ref().and_then(|r| r.input_latency()),
-                self.player.as_ref().map(|p| p.punch_compensation(self.record_start, self.engine.session().sample_rate.as_f64())).unwrap_or_default(),
-                self.ui.record_offset.saturating_add(self.take_plan.as_ref().map_or(0, earliest_input_offset)),
-                self.engine.session().sample_rate.as_f64(),
-            )
-        {
+        let audio_punch = self.punch.is_some() && self.take_plan.as_ref().is_some_and(|p| !p.takes.is_empty());
+        let rate = self.engine.session().sample_rate.as_f64();
+        let output = self.player.as_ref().and_then(|p| p.output_latency());
+        let input = self.recorder.as_ref().and_then(|r| r.input_latency());
+        let wait = audio_punch
+            .then(|| {
+                punch_tail(
+                    output,
+                    input,
+                    self.player.as_ref().map(|p| p.punch_compensation(self.record_start, rate)).unwrap_or_default(),
+                    self.ui.record_offset.saturating_add(self.take_plan.as_ref().map_or(0, earliest_input_offset)),
+                    rate,
+                )
+            })
+            .flatten();
+        let frames = audio_punch.then(|| self.punch_frames()).flatten();
+        let short = frames.zip(self.recorder.as_ref()).is_some_and(|(needed, r)| r.taken() < needed);
+        if wait.is_some() || short {
             // Waiting here would hold the frame: the round trip, and with the record offset at its
             // limit 96 000 samples more (2 s at 48 kHz).
             // The take is finished on a later frame instead (`poll_take_tail`), unchanged.
-            let until = self.clock_now().checked_add(wait).unwrap_or_else(|| self.clock_now());
-            self.take_tail = Some(TakeTail { until, midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset });
+            let now = self.clock_now();
+            let until = now.checked_add(wait.unwrap_or_default()).unwrap_or(now);
+            let period = self.recorder.as_ref().and_then(|r| r.input_period()).unwrap_or(DEFAULT_INPUT_PERIOD);
+            let grace = (3 * period + device_round_trip(output, input).unwrap_or_default()).min(std::time::Duration::from_secs(1));
+            let bound = until.checked_add(grace).unwrap_or(until);
+            self.take_tail = Some(TakeTail { until, frames, bound, midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset });
             return;
         }
         self.complete_take(midi_pass, self.play_loop, self.ui.record_offset);
@@ -391,7 +416,8 @@ impl SoundApp {
     /// further by its latency and the delay compensation, which the input takes in only after
     /// the press. After a jump in the pass the position says nothing about the take, and the
     /// range stays; so it does when the pass played to its end and stopped by itself, as all it
-    /// rendered is heard.
+    /// rendered is heard. The output stops there on its own: a Stop or punch-out handled once it
+    /// rendered that far, before a frame read back that it stopped, ends the pass no differently.
     fn end_punch_at_punch_out(&mut self) {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
         let rate = self.engine.session().sample_rate.as_f64();
@@ -402,7 +428,8 @@ impl SoundApp {
             let latency = p.output_latency().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as Samples);
             latency.saturating_add(p.take_start_compensation(self.record_start, rate))
         });
-        let Some(cut) = self.punch.filter(|_| !self.pass_moved && !self.pass_ended).and_then(|p| punch_cut(p, rendered, behind)) else { return };
+        let ended = self.pass_ended || self.play_end.is_some_and(|end| rendered >= end);
+        let Some(cut) = self.punch.filter(|_| !self.pass_moved && !ended).and_then(|p| punch_cut(p, rendered, behind)) else { return };
         log::info!("punch range ended at {}: rendered to {rendered}, heard {behind} behind", cut.end);
         self.punch = Some(cut);
         if let Some(plan) = self.take_plan.as_mut() {
@@ -413,22 +440,58 @@ impl SoundApp {
         }
     }
 
-    /// Finish a punch whose tail is over; `Some` (time left) while it is still taking in.
+    /// The input frames a punch's take must hold to cover the punch end as it is placed: from its
+    /// first sample, which the placement offset puts before the record start, to the punch end, or
+    /// to where the output stopped rendering when that was before it, at the input's rate. `None`
+    /// without a punch or an input.
+    fn punch_frames(&self) -> Option<u64> {
+        let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
+        let end = self.punch?.end.min(rendered);
+        let input_rate = f64::from(self.recorder.as_ref()?.sample_rate);
+        let looped = self.take_plan.as_ref().filter(|p| p.pass.is_none()).and(self.play_loop);
+        // The take its input offset places earliest needs the most input.
+        let earliest = self.take_plan.as_ref().map_or(0, earliest_input_offset);
+        let shift = self.placement_offset_logged(self.record_start, looped, self.ui.record_offset.saturating_add(earliest), false);
+        let session = end.saturating_sub(self.record_start).saturating_add(shift).max(0);
+        let rate = self.engine.session().sample_rate.as_f64().max(1.0);
+        Some((session as f64 * input_rate / rate).ceil() as u64)
+    }
+
+    /// Finish a punch whose tail is over; `Some` (time left) while it is still taking in. Its time
+    /// is up at `until`; then it waits on, looking again each UI frame, until the input has delivered all the
+    /// punch needs, at most to `bound`. A take still short then is placed with what it holds.
     pub(crate) fn poll_take_tail(&mut self) -> Option<std::time::Duration> {
-        let until = self.take_tail.as_ref()?.until;
-        let left = until.saturating_duration_since(self.clock_now());
+        let tail = self.take_tail.as_ref()?;
+        let now = self.clock_now();
+        let left = tail.until.saturating_duration_since(now);
         if !left.is_zero() {
             return Some(left);
+        }
+        let taken = self.recorder.as_ref().map(|r| r.taken());
+        if let Some((needed, taken)) = tail.frames.zip(taken).filter(|(needed, taken)| taken < needed) {
+            let left = tail.bound.saturating_duration_since(now);
+            if !left.is_zero() {
+                return Some(left.min(TAIL_POLL));
+            }
+            log::warn!("punch take placed short: the input delivered {taken} of the {needed} frames that cover the punch");
         }
         self.end_take_tail();
         None
     }
 
     /// Finish a punch still in its tail now, waiting out what is left of it: before anything that
-    /// starts a pass, replaces the devices or the session, or needs the take in it.
+    /// starts a pass, replaces the devices or the session, or needs the take in it. It waits no
+    /// longer than the tail's bound, also when the clock is a test's.
     pub(crate) fn settle_take_tail(&mut self) {
-        let Some(left) = self.poll_take_tail() else { return };
-        std::thread::sleep(left);
+        let Some(bound) = self.take_tail.as_ref().map(|t| t.bound) else { return };
+        let deadline = std::time::Instant::now() + bound.saturating_duration_since(self.clock_now());
+        while let Some(left) = self.poll_take_tail() {
+            let rest = deadline.saturating_duration_since(std::time::Instant::now());
+            if rest.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(rest));
+        }
         self.end_take_tail();
     }
 
@@ -645,6 +708,7 @@ impl SoundApp {
                         p.locate(self.engine.transport.position);
                     }
                     self.sim = None;
+                    self.play_end = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
                     self.recorder_failed = false;
@@ -679,6 +743,7 @@ impl SoundApp {
                             *sim = (at, None, None);
                         }
                         self.play_loop = None;
+                        self.play_end = None;
                         self.last_write_at = i64::MIN;
                         self.engine.transport.position = at;
                     } else {
@@ -814,6 +879,13 @@ fn take_input_offset(offsets: &[crate::input_offsets::InputOffset], inputs: &[us
 fn earliest_input_offset(plan: &soundcraft_engine::io::Recording) -> Samples {
     plan.takes.iter().map(|t| t.input_offset).min().unwrap_or(0)
 }
+
+/// How long the input's callbacks are taken to be before it has run one: 10 ms, WASAPI's shared
+/// mode period.
+const DEFAULT_INPUT_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How often a punch tail past its time looks again for the input it still waits for.
+const TAIL_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// The devices' round trip, output plus input latency, when both are reported and it is under a
 /// second: the punch-out waits for it (`punch_tail`) and placement uses it (`placement_offset`).
@@ -1319,6 +1391,150 @@ mod tests {
         let _ = std::fs::remove_file(&take);
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_480), "trimmed to the punch range only");
+    }
+
+    /// The audio thread stops a pass at its end by itself, and the frame reads that back only after
+    /// the Stop or punch-out handled on it: the pass still played to its end, and the take keeps
+    /// the whole punch range.
+    #[test]
+    fn a_stop_handled_after_the_pass_ended_by_itself_keeps_the_punch_range() {
+        for request in [TransportRequest::Stop, TransportRequest::Record] {
+            let (mut app, track, take) = app_punched_to_60_000("stop-after-pass-end");
+            app.engine.transport.recording = false;
+            app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+            // The pass ends at 50 000, inside the punch range: a punch-out cut would show there.
+            app.start_play(49_000, Some(50_000), None);
+            app.engine.transport.recording = true;
+            let since = std::time::Instant::now();
+            while app.player.as_ref().is_some_and(|p| p.is_playing() || p.position() < 50_000) {
+                assert!(since.elapsed() < std::time::Duration::from_secs(5), "the player reaches its end");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(app.is_playing(), "not read back yet");
+            app.engine.transport_requests.push(request.clone());
+            app.handle_transport(1.0 / 60.0);
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            let _ = std::fs::remove_file(&take);
+            assert!(!app.is_playing(), "{request:?}: stopped");
+            assert_eq!(clips.len(), 1, "{request:?}: the take is placed");
+            assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_480), "{request:?}: trimmed to the punch range only");
+        }
+    }
+
+    /// A punch over 48 000-96 000 recording from 48 000 through an input with no device, its take
+    /// placed 142 samples earlier (as two Maximizers' delay compensation places it on WASAPI, here
+    /// by the record offset), so it needs 48 142 frames to reach the punch end. The pass played to
+    /// its end with 100 packets of 480 frames in (48 000), and stopped: the take is in its tail,
+    /// on a test clock.
+    fn app_in_a_packet_tail(name: &str) -> (SoundApp, TrackId, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        assert_eq!(app.engine.session().sample_rate.hz(), 48_000);
+        let track = app.engine.session().tracks[0].id;
+        let path = dir.join("Take_01.wav");
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+        };
+        recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        app.recorder = Some(recorder);
+        app.ui.record_offset = -142;
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 96_000));
+        let take = soundcraft_engine::io::Take { track, path, channels: 1, input_offset: 0 };
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: None,
+            punch: app.punch,
+            placement_offset: 142,
+            rate: 48_000,
+            takes: vec![take],
+        });
+        app.engine.transport.playing = true;
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 96_000;
+        for _ in 0..100 {
+            feed_packet(&app);
+        }
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.stop_play();
+        assert!(app.take_tail.is_some(), "the tail waits the 142 samples the take is placed earlier by");
+        (app, track, dir)
+    }
+
+    fn feed_packet(app: &SoundApp) {
+        if let Some(r) = &app.recorder {
+            r.feed(&[0.1; 480]);
+        }
+    }
+
+    /// Poll the tail a test-clock millisecond at a time until the take is finished.
+    fn finish_tail(app: &mut SoundApp) {
+        for _ in 0..2_000 {
+            if app.poll_take_tail().is_none() {
+                break;
+            }
+            app.advance_test_clock(std::time::Duration::from_millis(1));
+        }
+        assert!(app.take_tail.is_none(), "the take is finished");
+    }
+
+    /// The input delivers its capture in packets (480 frames, as WASAPI's shared mode does). When
+    /// the punch tail's time is up, the packet that holds the end of the punch as the take is
+    /// placed can still be on its way: the tail waits for it, and the take covers the punch.
+    #[test]
+    fn a_punch_tail_waits_for_the_input_that_covers_the_punch_end() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-frames");
+        // Its time is up before the next packet comes.
+        app.advance_test_clock(std::time::Duration::from_millis(4));
+        assert!(app.poll_take_tail().is_some(), "still waiting for the input");
+        feed_packet(&app);
+        finish_tail(&mut app);
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clips.len(), 1, "the take is placed");
+        assert_eq!((clips[0].start, clips[0].end()), (48_000, 96_000), "the take covers the punch");
+    }
+
+    /// An input that delivers nothing more is waited for three of its callbacks past the tail's
+    /// time, then the take is placed with what it holds; settling a tail waits no longer either.
+    #[test]
+    fn a_punch_tail_places_a_short_take_once_its_bound_has_passed() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-frames-bound");
+        // The tail's time is 142 samples (about 3 ms); three 10 ms callbacks past it, 33 ms.
+        app.advance_test_clock(std::time::Duration::from_millis(32));
+        assert!(app.poll_take_tail().is_some(), "within three 10 ms callbacks of the tail's time");
+        app.advance_test_clock(std::time::Duration::from_millis(1));
+        assert!(app.poll_take_tail().is_none(), "placed once the bound has passed");
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((clips[0].start, clips[0].end()), (48_000, 95_858), "what the input delivered");
+
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-frames-settle");
+        let since = std::time::Instant::now();
+        app.settle_take_tail();
+        assert!(app.take_tail.is_none() && since.elapsed() < std::time::Duration::from_secs(1), "settled within the bound");
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clips.len(), 1, "the take is placed");
+    }
+
+    /// A Stop before the punch-in waits for no input the output never played.
+    #[test]
+    fn a_punch_tail_waits_only_for_input_up_to_where_the_output_stopped() {
+        let (mut app, _, dir) = app_in_a_packet_tail("tail-frames-early");
+        app.take_tail = None;
+        app.engine.transport.position = 30_000;
+        app.punch = Some(Range::new(48_000, 96_000));
+        app.ui.record_offset = 0;
+        assert_eq!(app.punch_frames(), Some(0));
+        app.engine.transport.position = 72_000;
+        assert_eq!(app.punch_frames(), Some(24_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
