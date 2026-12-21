@@ -704,7 +704,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             {
                 return Some(err("Analyze smaller groups of clips"));
             }
-            if (req.agent.is_some() || params.get("waveform_revision").is_some())
+            if (cfg!(target_arch = "wasm32") || req.agent.is_some() || params.get("waveform_revision").is_some())
                 && (id.starts_with("clip.wave") || id.starts_with("file.wave") || id == "window.waveform_editor")
                 && params["waveform_revision"].as_u64() != Some(app.engine.revision)
             {
@@ -759,7 +759,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 Some(id) if id == "clip.wave_stems" => err("Use a bounded clip.wave_stems command or start separation locally"),
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) if id == "window.waveform_editor" && req.agent.is_some() => err("Open the waveform editor locally"),
-                Some(id) if id == "window.waveform_editor" => {
+                Some(id) if matches!(id.as_str(), "window.waveform_editor" | "window.close" | "window.hide_floating") => {
                     if let Err(msg) = app.run(&id, json!({})) {
                         return Some(err(msg));
                     }

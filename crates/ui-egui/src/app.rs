@@ -314,6 +314,11 @@ impl SoundApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+        #[cfg(any(unix, windows))]
+        if self.pending_paste.is_some() {
+            // Only a UI pass outside a scripted input scope can install the result.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
         if self.synthetic_batch.is_some() || ctx.data(|d| d.get_temp::<usize>(egui::Id::unique("audio_spot_delivery"))).is_some() {
             // A batch waiting for a settled pass (or the UI pass that would apply it) needs a real
             // UI paint, not just logic ticks: a hidden window runs no layout otherwise.
@@ -519,12 +524,23 @@ impl SoundApp {
                     !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
                 });
             });
-            if tap && ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)).is_some_and(|spot| Some(spot) != prior_spot) {
+            let spot = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key));
+            if tap && spot != prior_spot && spot.is_some() && !self.synthetic.is_empty() {
                 ctx.data_mut(|d| {
                     let prior = d.get_temp::<usize>(ack_key).unwrap_or_default();
                     d.insert_temp(ack_key, prior.saturating_add(delivered));
                 });
             } else {
+                // A scripted click declares its tap count up front. On the last
+                // release there is no second tap to wait for. Commit Spot before
+                // acknowledging the selection, even if the next paint stalls.
+                if tap
+                    && spot != prior_spot
+                    && let Some((_, id, epoch)) = spot
+                {
+                    ctx.data_mut(|d| d.remove::<(f64, u64, u64)>(spot_key));
+                    open_audio_spot(self, id, epoch);
+                }
                 crate::control::synthetic_delivered(self, delivered);
             }
             // The next control request queued behind this gesture (inspect, engine command or
@@ -593,18 +609,25 @@ fn valid_audio_spot(app: &SoundApp, id: u64, epoch: u64) -> bool {
         && session.edit.selected_clips.as_slice() == [soundcraft_model::ClipId(id)]
         && session.find_clip(soundcraft_model::ClipId(id)).is_some()
 }
+fn open_audio_spot(app: &mut SoundApp, id: u64, epoch: u64) {
+    if valid_audio_spot(app, id, epoch)
+        && let Some(spot) = crate::spot::Spot::clips(app.engine.session(), vec![soundcraft_model::ClipId(id)], None, 0)
+    {
+        app.dialogs.set(crate::dialogs::Dialog::Spot(spot));
+    }
+}
+
 fn settle_audio_spot(app: &mut SoundApp, ctx: &egui::Context) {
     let spot_key = egui::Id::unique("audio_spot");
     let ack_key = egui::Id::unique("audio_spot_delivery");
     if let Some((deadline, id, epoch)) = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)) {
-        let session = app.engine.session();
         let cancel = !valid_audio_spot(app, id, epoch)
             || crate::framework::escape_pressed(ctx)
             || ctx.input(|s| s.pointer.any_pressed() || s.key_pressed(egui::Key::Escape));
         if cancel || ctx.input(|s| s.time) >= deadline {
             ctx.data_mut(|d| d.remove::<(f64, u64, u64)>(spot_key));
-            if !cancel && let Some(spot) = crate::spot::Spot::clips(session, vec![soundcraft_model::ClipId(id)], None, 0) {
-                app.dialogs.set(crate::dialogs::Dialog::Spot(spot));
+            if !cancel {
+                open_audio_spot(app, id, epoch);
             }
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));

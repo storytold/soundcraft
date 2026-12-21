@@ -22,6 +22,9 @@ impl SoundApp {
         self.ops.clear_beat_analysis_range();
         #[cfg(any(unix, windows))]
         {
+            // The old worker owns a snapshot of the previous document. Drop
+            // its receiver now so the new document can start a paste immediately.
+            self.pending_paste = None;
             self.media.search_after_load();
             self.imports.cancel_links();
         }

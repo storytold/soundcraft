@@ -153,7 +153,9 @@ values. Use **Full band** to return to time edits. **Play in mix** uses the
 session transport, including its loop and roll settings.
 
 - `window.waveform_editor` opens a clip by numeric `clip` id, or the selected
-  audio clip. Pass `{"value":false}` to close it.
+  audio clip. Pass `{"value":false}` to close it. Open-window agents should use
+  `clip.waveform_edit` instead. Their close and hide commands leave the waveform
+  editor open, hide other floating windows and report the restriction.
 - `clip.waveform_edit` works without a window. Supply `clip`, `operation` and
   two integer sample offsets from the **clip start**. The first sample is
   included and the end is excluded. Use `gain` with `db`, `reverse`, `silence`,
@@ -244,15 +246,21 @@ The saved UI preferences and window configurations carry `docking_version`. Sett
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the
 default Edit and Mix layouts and keep every other setting.
 
-## Waveform commands through the open-window agent channel
+## Waveform commands and document revisions
 
-For open-window agent requests only, read the numeric `waveform_revision` from `session.inspect` and include it in
-the command's inner `params` for `clip.wave*` and `file.wave*`. Inspect again
-after a change. Use the local editor for selection gestures. Personal control binds queued commands automatically and accepts an explicit inspected revision. Scripted
-processor launches require the same opt-in as direct requests.
+The browser Page API and open-window agents require the numeric
+`waveform_revision` from `session.inspect` in the command's inner `params`
+for `clip.wave*` and `file.wave*`. Inspect again after a change. The Page API
+also requires it for `window.waveform_editor` through `engine.execute` or
+`command`. Open-window agents cannot open or close the waveform editor
+or start local audio processors. Use the local editor for selection gestures.
 
+Personal desktop control binds queued waveform commands to the current revision
+at submission. Include the inspected revision to guard against changes since
+inspection.
 
-Open-window agents cannot open or close the waveform editor or start local audio processors.
-Personal clients should include the inspected revision for deferred edits and exports.
-After admission, the server can report an unknown outcome if the second reply interval expires.
+Queued waveform commands expire if the revision changes before admission.
+On the desktop, `engine.execute` and `command` accept either `command` or `id`.
+The server waits up to 90 seconds for a reply. If it has already admitted
+the operation, it waits up to another 90 seconds. An unconfirmed write can still finish.
 Check the session and destination before retrying.
