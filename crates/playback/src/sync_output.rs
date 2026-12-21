@@ -668,6 +668,25 @@ fn keep_open<C: SyncPort>(
     }
 }
 
+/// Drop the ports no route uses any more, and close what was opened for a port no longer routed
+/// (or already open). Returns when to look again while such an open is in progress, even with
+/// no port left to time.
+fn drop_unrouted<C: SyncPort>(
+    ports: &mut BTreeMap<String, Port<C>>,
+    stats: &Stats,
+    open: &mut impl ports::Connect<C>,
+    now: Instant,
+) -> Option<Instant> {
+    ports.retain(|name, p| {
+        let keep = p.routes.iter().any(Option::is_some);
+        if !keep {
+            stats.connected().remove(name);
+        }
+        keep
+    });
+    open.reap(now, |label| ports.get(label).is_some_and(|p| p.link.is_none()))
+}
+
 /// [`drive_ports`] with ports that are opened by `open` and never checked against a port list.
 #[cfg(test)]
 fn drive<C: SyncPort>(
@@ -796,16 +815,7 @@ fn drive_ports<C: SyncPort>(
                 *old = err.map(str::to_owned);
             }
         }
-        ports.retain(|name, p| {
-            let keep = p.routes.iter().any(Option::is_some);
-            if !keep {
-                stats.connected().remove(name);
-            }
-            keep
-        });
-        // Close what was opened for a port no longer routed (or already open), and wake to do
-        // so while such an open is in progress, even with no port left to time.
-        if let Some(at) = open.reap(now, |label| ports.get(label).is_some_and(|p| p.link.is_none())) {
+        if let Some(at) = drop_unrouted(&mut ports, &stats, &mut open, now) {
             soon(at);
         }
         let connected = ports.values().any(|p| p.link.is_some());
