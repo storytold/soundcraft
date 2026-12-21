@@ -434,7 +434,7 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
         #[cfg(any(unix, windows))]
         let d = {
             let mut d = d;
-            copies.extend(d.take_copy());
+            copies.extend(d.take_copy()?);
             d
         };
         let (r, placed) = crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?;

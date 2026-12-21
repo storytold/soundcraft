@@ -312,10 +312,14 @@ impl DecodedImport {
         if self.link.is_some() { ImportTo::Link } else { ImportTo::Session }
     }
 
-    /// The copy to publish once its clip is placed.
+    /// The copy to publish once its clip is placed. An error when a clone of this import already
+    /// took it (or dropped it with a failed import): its file in the Media Folder may be gone, so
+    /// the file has to be imported again.
     #[cfg(any(unix, windows))]
-    pub(crate) fn take_copy(&mut self) -> Option<MediaCopy> {
-        self.copy.take().and_then(|(_, copy)| copy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
+    pub(crate) fn take_copy(&mut self) -> Result<Option<MediaCopy>> {
+        let Some((_, copy)) = self.copy.take() else { return Ok(None) };
+        let taken = copy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        taken.map(Some).ok_or_else(|| EngineError::Io("its copy in the Media Folder was already used: import the file again".into()))
     }
 
     /// Frames at the session rate it was decoded for.

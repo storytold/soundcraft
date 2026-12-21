@@ -452,7 +452,7 @@ fn unfinished_takes(
                     }
                     Ok(_) => break,
                     Err(err) => {
-                        *keep_plan |= in_media && !deleted_from_connected_folder(&file, &err);
+                        *keep_plan |= in_media && !deleted_from_connected_folder(&path, &file, &err);
                         log::warn!("recovery skipped the take {}: {err}", path.display());
                         skipped.push(format!("{}: {err}", path.display()));
                         break;
@@ -476,12 +476,15 @@ fn unfinished_takes(
     Some((plan, takes, placed))
 }
 
-/// `err`, from repairing the take file `file`, is that it isn't there while its folder is connected
-/// and holds other files: the file was deleted, and no later recovery will find it. An empty folder
-/// may be the mount point of a drive that is away, which a later recovery can still find it on.
-fn deleted_from_connected_folder(file: &Path, err: &std::io::Error) -> bool {
+/// `err`, from repairing the take recorded at `path` (at `file` then), is that it isn't there while
+/// its folder is connected and holds other files: the file was deleted, and no later recovery will
+/// find it. An empty folder may be the mount point of a drive that is away, which a later recovery
+/// can still find it on. A folder that came back after the first look holds the take again, so the
+/// take must still be missing under both its names once the folder is seen.
+fn deleted_from_connected_folder(path: &Path, file: &Path, err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::NotFound
         && file.parent().and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|mut entries| entries.next().is_some())
+        && [file.to_path_buf(), take_file(path).0].iter().all(|f| matches!(f.try_exists(), Ok(false)))
 }
 
 #[cfg(test)]
