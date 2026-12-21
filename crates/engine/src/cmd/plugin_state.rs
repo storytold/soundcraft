@@ -1,6 +1,8 @@
 //! Third-party plugin state in the session (`mix.insert_state`): the UI reads each live plugin's
 //! state right before saving and stores it on its insert (base64), from where the mixer restores
-//! it into new instances.
+//! it into new instances. A state read from a live instance names that instance's generation
+//! (see [`Engine::state_generations`]): it records what the instance already holds. Any other
+//! state is a replacement the live instance must take.
 use super::{CommandSpec, bad, has_tracks, track_param};
 use crate::{Engine, Result};
 
@@ -13,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot: 0..9 | \"a\"..\"j\" | \"instrument\", state: base64 | null} → {bytes}. Not undoable and not journaled (states can be large).",
+        params: "{track, slot: 0..9 | \"a\"..\"j\" | \"instrument\", state: base64 | null, generation?: n} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and it is not stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. Not undoable and not journaled (states can be large).",
         enabled: has_tracks,
         run: insert_state,
         journal: false,
@@ -43,19 +45,32 @@ fn slot_param(p: &Value) -> Result<Option<usize>> {
 fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
     let slot = slot_param(p)?;
+    let key = (t, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT));
+    let echo = match p.get("generation") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(CMD, "`generation` must be a whole number"))?),
+    };
     let state = match p.get("state") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(b64::decode(s).ok_or_else(|| bad(CMD, "`state` is not valid base64 (or is too large)"))?),
         Some(_) => return Err(bad(CMD, "`state` must be a base64 string or null")),
     };
     let n = state.as_ref().map_or(0, Vec::len);
+    // Read from an instance the slot no longer belongs to (it was given another state since):
+    // storing it would undo that change.
+    if echo.is_some_and(|g| g != e.state_generation(key.0, key.1)) {
+        return Ok(json!({"bytes": n, "stored": false}));
+    }
     // Plugins report changes that leave their state as it was: don't modify the session for those.
     let stored = e.session().track(t).and_then(|tr| match slot {
         Some(i) => tr.mixer.inserts.get(i).and_then(Option::as_ref),
         None => tr.instrument.as_ref(),
     });
     if stored.is_some_and(|ins| ins.state_bytes().as_deref() == state.as_deref().filter(|b| !b.is_empty())) {
-        return Ok(json!({"bytes": n}));
+        if echo.is_none() {
+            e.replace_plugin_state(key.0, key.1);
+        }
+        return Ok(json!({"bytes": n, "stored": true}));
     }
     let s = e.session_mut();
     let tr = s.track_mut(t).ok_or_else(|| bad(CMD, "no track"))?;
@@ -68,7 +83,10 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(bytes) => ins.set_state_bytes(&bytes),
         None => ins.state = None,
     }
-    Ok(json!({"bytes": n}))
+    if echo.is_none() {
+        e.replace_plugin_state(key.0, key.1);
+    }
+    Ok(json!({"bytes": n, "stored": true}))
 }
 
 #[cfg(test)]

@@ -84,6 +84,10 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// The last block ended on this track's live input, so its delay lines hold that input: when
+    /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
+    /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
+    pub(crate) listening: bool,
     pub(crate) outbuf: Vec<Vec<f32>>,
     /// The low-passes of this strip's LFE sends, when the session filters them.
     pub(crate) lfe: super::lfe::LfeFeeds,
@@ -162,6 +166,14 @@ impl DelayLine {
 }
 
 impl Strip {
+    /// Zero the delay-compensation lines in place (no allocation), so what they hold is never
+    /// played: the live input of a track that stopped hearing it.
+    pub(crate) fn forget_delay(&mut self) {
+        self.align.clear();
+        self.align_pre.clear();
+        self.out_extra.clear();
+    }
+
     pub(crate) fn new() -> Self {
         Strip {
             buf: Vec::new(),
@@ -186,6 +198,7 @@ impl Strip {
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            listening: false,
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
@@ -201,6 +214,8 @@ pub(crate) struct SlotCtx<'a> {
     /// The engine renders offline: plugins it creates are told so.
     pub(crate) offline: bool,
     pub(crate) adopt: &'a mut HashMap<(TrackId, usize), PreparedInstance>,
+    /// Slots whose new instance the host could not make (see [`crate::MixEngine::unload`]).
+    pub(crate) unload: &'a [(TrackId, usize)],
     pub(crate) retired: &'a mut Vec<Box<dyn Plugin>>,
 }
 
@@ -214,8 +229,9 @@ impl SlotCtx<'_> {
     /// True when the host handed over an instance for this slot. It replaces whatever the slot
     /// holds, even an instance of the same plugin: the host made it because it no longer tracks
     /// the old one (it was removed and re-added between two renders), and drives its editor.
+    /// A slot the host could not make a new instance for counts too: it is emptied.
     pub(crate) fn waiting(&self, t: TrackId, idx: usize) -> bool {
-        self.external && self.adopt.contains_key(&(t, idx))
+        self.external && (self.adopt.contains_key(&(t, idx)) || self.unload.contains(&(t, idx)))
     }
 
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.
@@ -258,10 +274,11 @@ pub(crate) struct LiveInput<'a> {
 pub(crate) enum ArmedInput {
     /// Not recording, or a block outside the punch range: they play their clips.
     Clips,
-    /// Recording with no punch range: their input for the whole block.
+    /// Recording with no punch range: their input for the whole block (silence with Options >
+    /// Monitor Input on Record-Enabled Tracks off).
     Input,
-    /// A punch range covers frames `from..to` of the block: their input there, their clips
-    /// around it. The clips (and their clip effects) are rendered across the whole block, so a
+    /// A punch range covers frames `from..to` of the block: their input there (silence with
+    /// Options > Monitor Input on Record-Enabled Tracks off), their clips around it. The clips (and their clip effects) are rendered across the whole block, so a
     /// clip that spans the punch comes back at the punch-out with its effects up to date.
     Punch { from: usize, to: usize },
 }
@@ -315,6 +332,13 @@ fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: 
         for (i, d) in dst.iter_mut().enumerate().take(to).skip(from) {
             *d = src.get(i).copied().unwrap_or(0.0);
         }
+    }
+}
+
+/// Silence frames `from..to` of the strip's block, in place: no allocation.
+fn silence_span(strip: &mut Strip, from: usize, to: usize) {
+    for dst in strip.buf.iter_mut() {
+        dst.iter_mut().take(to).skip(from).for_each(|d| *d = 0.0);
     }
 }
 
@@ -570,27 +594,60 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
+/// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
+/// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
+/// recording. A punch-out does not change it, so the input heard up to there plays out.
+pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
+    t.kind == TrackKind::Audio
+        && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+}
+
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, any_solo } = blk;
     zero_buf(&mut strip.buf, frames);
+    // A track that stops hearing its input (the option or its monitor switch turned off, or the
+    // recording pass over) drops the input its delay compensation still holds, instead of playing
+    // it out after the switch. Only when the last block ended on that input: after a pre-roll,
+    // post-roll or punch-out the lines hold clip audio, which plays out.
+    if strip.listening && !listens(s, t, live) {
+        strip.forget_delay();
+    }
+    // Whether this block ends on live input, set by the arm that feeds it.
+    let mut ends_on_input = false;
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
+        // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
         TrackKind::Audio
             if !live.input.is_empty()
-                && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input))) =>
+                && (t.mixer.input_monitor
+                    || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s))) =>
         {
             monitor_input(t, strip, live, frames);
+            ends_on_input = true;
         }
         TrackKind::Audio if live.monitor_only => {}
-        // Inside the punch an armed track plays its input, or nothing (no input, or no device to
-        // give it): never the take it replaces.
+        // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
+        // Input on Record-Enabled Tracks on it plays its input there, or nothing (no input, or no
+        // device to give it); with the option off, nothing: its input is only captured (#42). Its
+        // clips play before and after the punch either way. Only the source is replaced: the
+        // inserts below keep running, so a reverb or delay fed by the pre-roll decays naturally
+        // into the punch, as punching in on hardware does.
         TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
             render_audio_clips(s, t, strip, blk);
             if let ArmedInput::Punch { from, to } = live.armed_input {
-                monitor_input_span(t, strip, live, from, to);
+                if crate::monitors_armed_input(s) {
+                    monitor_input_span(t, strip, live, from, to);
+                    ends_on_input = to == frames && !live.input.is_empty();
+                } else {
+                    silence_span(strip, from, to);
+                }
             }
         }
+        // Recording with no punch range, and the option off or no audio input: an armed track is
+        // silent, never the take it replaces (as inside a punch); its input is only captured (#42).
+        // The strip is already zeroed.
+        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes).
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
@@ -601,6 +658,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}
     }
+    strip.listening = ends_on_input;
     let trim = db_to_gain(t.mixer.trim_db) * if t.mixer.phase_invert { -1.0 } else { 1.0 };
     if (trim - 1.0).abs() > f32::EPSILON {
         for c in strip.buf.iter_mut() {
