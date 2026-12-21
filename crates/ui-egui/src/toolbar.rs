@@ -23,27 +23,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
-    ui.add_space(4.0);
-    // Solid bar: it takes its own strip under the groups instead of floating over their bottom row.
-    // ponytail: HEIGHT (4 + 64 + the 10 pt bar) is sized for it by hand; taller groups would clip it.
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    egui::ScrollArea::horizontal()
-        .id_salt("edit_toolbar_scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                edit_modes(app, ui);
-                zoom_group(app, ui);
-                tools(app, ui);
-                counters(app, ui);
-                grid_nudge(app, ui);
-                transport(app, ui);
-                tempo_meter(app, ui);
-                output_meter(app, ui);
-            });
-        });
+    // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
+    use craft_ui::bars::{Bar, BarKind};
+    use craft_ui::contract::ShowContainer as _;
+    Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        edit_modes(app, ui);
+        zoom_group(app, ui);
+        tools(app, ui);
+        counters(app, ui);
+        grid_nudge(app, ui);
+        transport(app, ui);
+        tempo_meter(app, ui);
+        output_meter(app, ui);
+    });
 }
 
 struct ModeCellState {
