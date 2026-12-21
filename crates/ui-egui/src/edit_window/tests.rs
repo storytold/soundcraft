@@ -2031,7 +2031,7 @@ fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
     let s = h.state().engine.session_arc();
     let t = s.track(kick).unwrap();
     let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
-    let lane = lane_rect(t, row(&h, i), tl);
+    let lane = lane_rect(&s, t, row(&h, i), tl);
     let (lo, hi) = super::automation::lane_range(t, &param);
     let k = (before[0].value.clamp(lo, hi) - lo) / (hi - lo);
     let grab = pos2(x_of(&s, tl, before[0].at), lane.max.y - 4.0 - k * (lane.height() - 8.0));
@@ -2071,7 +2071,7 @@ fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
     let tl = timeline(&h);
     let t = s.track(kick).unwrap();
     let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
-    let lane = lane_rect(t, row(&h, i), tl);
+    let lane = lane_rect(&s, t, row(&h, i), tl);
     let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
     let grab = pos2(x_of(&s, tl, MAX_POSITION), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
     assert!(tl.contains(grab), "the last point is on screen");
