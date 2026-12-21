@@ -87,6 +87,17 @@ fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
     craft_media_catalog::ManagedWave::from_capture(path)
 }
 
+/// Every name the take recorded at `path` can have: `path` itself and, for one in a Media Folder,
+/// the name it is published under, whether or not either can be seen now.
+pub(crate) fn take_names(path: &Path) -> Vec<PathBuf> {
+    let mut names = vec![path.to_owned()];
+    #[cfg(any(unix, windows))]
+    if let (Some(wave), Some(folder)) = (capture(path), path.parent()) {
+        names.push(wave.path(folder));
+    }
+    names
+}
+
 /// Where the take recorded at `path` is now, and whether that is a Media Folder, where it has
 /// another name once it was placed.
 pub(crate) fn take_file(path: &Path) -> (PathBuf, bool) {

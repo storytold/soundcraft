@@ -484,7 +484,7 @@ fn unfinished_takes(
 fn deleted_from_connected_folder(path: &Path, file: &Path, err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::NotFound
         && file.parent().and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|mut entries| entries.next().is_some())
-        && [file.to_path_buf(), take_file(path).0].iter().all(|f| matches!(f.try_exists(), Ok(false)))
+        && crate::io::take_names(path).iter().map(PathBuf::as_path).chain([file]).all(|f| matches!(f.try_exists(), Ok(false)))
 }
 
 #[cfg(test)]
