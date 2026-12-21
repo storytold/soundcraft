@@ -11,6 +11,10 @@ use soundcraft_model::{Session, TrackId};
 
 pub mod dynamic;
 
+pub(crate) const CLIP_GAIN_DIALOG_COMMAND: &str = "ui.clip_gain_dialog";
+const CLIP_GAIN_DIALOG_PATH: &str = "Clip > Clip Gain > Adjust Clip Gain...";
+pub(crate) const CLIP_GAIN_DIALOG_LABEL: &str = "Adjust Clip Gain...";
+
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
@@ -86,6 +90,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
     ("ui.set", "Set UI State", "", None),
@@ -196,6 +201,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.shift",
     "edit.fades_create",
     "setup.session",
+    "setup.midi_input_filter",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -282,9 +288,13 @@ pub fn tree() -> Vec<MenuNode> {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
         clip.children.insert(at, MenuNode { label: "Remove Sync Point".into(), path: "Clip > Remove Sync Point".into(), children: Vec::new() });
     }
-    // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
-    // recorded silence, so it sits right under Strip Silence.
     if let Some(edit) = roots.iter_mut().find(|n| n.path == "Edit") {
+        let path = "Edit > Invert Clip Mute";
+        let at = edit.children.iter().position(|n| n.path == "Edit > Mute").map_or(edit.children.len(), |i| i + 1);
+        edit.children.insert(at, MenuNode { label: display_menu_label(path, "Invert Clip Mute"), path: path.into(), children: Vec::new() });
+
+        // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
+        // recorded silence, so it sits right under Strip Silence.
         let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
         let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Edit > Room Tone > {label}"), children: Vec::new() };
         let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
@@ -293,6 +303,7 @@ pub fn tree() -> Vec<MenuNode> {
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
+    insert_path(&mut roots, CLIP_GAIN_DIALOG_PATH);
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         clip.children.rotate_right(1);
     }
@@ -486,6 +497,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     } else {
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
+            Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
@@ -673,6 +685,16 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     }
 }
 
+pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static str> {
+    let Some(clip) = crate::dialogs::selected_audio_clip(&app.engine) else {
+        let message = app.ui.language.text("Select an audio clip.");
+        app.ui.status = message.to_owned();
+        return Err(message);
+    };
+    app.dialogs.open_clip_gain(app.engine.session(), clip);
+    Ok(())
+}
+
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if let Some((item, why)) = unavailable_parts(id, path) {
@@ -696,6 +718,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if id == "audiosuite.process" {
         let p = params_for(path, id);
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
+        return;
+    }
+    if id == CLIP_GAIN_DIALOG_COMMAND {
+        let _ = invoke_clip_gain_dialog(app);
         return;
     }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {

@@ -108,6 +108,9 @@ pub enum TransportRequest {
     TogglePlay,
     Record,
     Locate(Samples),
+    /// Return to Zero: locate to sample 0 like `Locate(0)`. Unlike an ordinary locate, a host whose
+    /// transport is stopped once it reaches this request also brings the timeline start into view.
+    ReturnToZero,
     PlaySelection,
     Pause,
     HalfSpeed,
@@ -257,8 +260,8 @@ pub struct Engine {
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
-    /// Document revision at the last stopped bar step that kept its Edit range.
-    stopped_bar_step_revision: Option<u64>,
+    /// Document revision at the last stopped Main Counter step that kept its Edit range.
+    stopped_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
@@ -420,7 +423,7 @@ impl Engine {
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
-            stopped_bar_step_revision: None,
+            stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
             revision: 1,
@@ -501,6 +504,18 @@ impl Engine {
         &self.doc
     }
 
+    /// Position shown by the transport counters and used for the next Main Counter step.
+    /// A stopped step inside a selection moves the playhead without moving the insertion.
+    pub fn counter_position(&self) -> Samples {
+        if self.transport.playing {
+            self.transport.position
+        } else if self.stopped_step_revision == Some(self.revision) {
+            self.session().edit.playhead
+        } else {
+            self.session().edit.selection.start
+        }
+    }
+
     /// The height the Edit window draws `t` at: the height Zoom Toggle fitted it to, or its own.
     pub fn shown_height(&self, t: &Track) -> TrackHeight {
         self.zoom_fit.shown.get(&t.id).copied().unwrap_or(t.height)
@@ -573,7 +588,7 @@ impl Engine {
         open_with_zoom_toggle_off(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
-        self.stopped_bar_step_revision = None;
+        self.stopped_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
@@ -891,7 +906,7 @@ impl Engine {
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
                     || (self.transport_requests.len() != side_effects.2.len() && !matches!(id, "transport.rewind" | "transport.fast_forward"))
                 {
-                    self.stopped_bar_step_revision = None;
+                    self.stopped_step_revision = None;
                 }
                 cmd::remember_selection(self, &before);
                 if !Arc::ptr_eq(&before, &self.doc) {
