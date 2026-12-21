@@ -3,9 +3,11 @@ import threading
 import json
 from pathlib import Path
 import struct
+import runpy
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -42,6 +44,15 @@ def render(tool, x, **settings):
 
 
 class AudioTests(unittest.TestCase):
+    def test_zero_mix_never_calls_foreground(self):
+        helpers = runpy.run_path(str(ROOT / "io/processor.py"))
+        voice = runpy.run_path(str(ROOT / "cmd/waveform/studio_voice.py"), init_globals=helpers)
+        process = voice["process"]
+        isolation = mock.Mock(side_effect=AssertionError("Zero mix must skip inference"))
+        with mock.patch.dict(process.__globals__, foreground=isolation):
+            process(np.zeros((2, 256), dtype=np.float32), SR, {"ai": True, "amount": 0})
+        isolation.assert_not_called()
+
     def test_dry_voice_skips_isolation(self):
         x = np.linspace(-.75, .75, 512, dtype=np.float32).reshape(2, -1)
         y, report = render("studio_voice", x, ai=True, amount=0)

@@ -72,6 +72,9 @@ impl Editor {
         } else {
             let label = ui.label(text("Existing output folder"));
             ui.text_edit_singleline(&mut batch.dir).labelled_by(label.id);
+            if !batch.dir.is_empty() {
+                crate::control::local_pixels(ui.ctx());
+            }
         }
         ui.add(egui::Slider::new(&mut batch.target, -36.0..=-8.0).text("LUFS"));
         ui.checkbox(&mut batch.rack, text("Process through effect rack"));
@@ -106,6 +109,9 @@ impl Editor {
                     }
                 }
             }
+        }
+        if !batch.rows.is_empty() {
+            crate::control::local_pixels(ui.ctx());
         }
         for row in &batch.rows {
             ui.small(row);
@@ -382,6 +388,9 @@ impl Batch {
                 ui.label(text("Batch stopped"));
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if !self.rows.is_empty() {
+                    crate::control::local_pixels(ui.ctx());
+                }
                 for row in &self.rows {
                     ui.label(row);
                 }
