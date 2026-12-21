@@ -55,7 +55,8 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings. Unlike the separate read and write roots, the
+folder. An agent can't change the agent settings or patch UI state with `ui.set`, since UI paths
+can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
@@ -120,7 +121,8 @@ works across the suite) keep the agent to the folders you give it:
   `file.import_session_data`, `track.load_preset` and `mix.sampler_load`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
-  `media.configure` takes only Media Folders inside a read root. `track.save_preset` writes, and
+  `media.configure` takes only Media Folders inside a read root, and `session.templates` lists
+  only a folder inside one. `track.save_preset` writes, and
   may also read a sampler sample's file to record its identity at the file's own rate; where that
   file is outside the read roots, the preset is saved without it, and finds its sample only in a
   session at the rate it was saved at.
