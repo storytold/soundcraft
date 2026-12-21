@@ -728,11 +728,12 @@ impl Engine {
         true
     }
 
-    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
-    /// MIDI Editor's view and tool.
+    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), the
+    /// MIDI Editor's view and tool, nor Options › MIDI Thru, which makes no undo step and decides
+    /// whether live input sounds.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, soundcraft_mix::NO_MIDI_THRU];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
         let ed = &self.doc.edit;
         if ed.edit_mode != from.edit.edit_mode

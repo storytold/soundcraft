@@ -577,7 +577,10 @@ pub(crate) fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
 pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color: Color32, menu: bool, name: &str) -> egui::Response {
     let resp = header_selector_frame(ui, r, id, text, menu, name);
     let tr = if menu { r.with_max_x(r.max.x - 7.0) } else { r };
-    ui.painter().with_clip_rect(tr.shrink(1.0)).text(tr.center(), Align2::CENTER_CENTER, text, bold(10.0), color);
+    // Text wider than the key ends in an ellipsis, as in the Mix window's selectors, instead of
+    // being cut off at both edges.
+    let galley = crate::widgets::one_line(ui.painter(), text, bold(10.0), color, tr.width() - 4.0);
+    ui.painter().with_clip_rect(tr.shrink(1.0)).galley(tr.center() - galley.size() * 0.5, galley, color);
     resp
 }
 
@@ -711,7 +714,8 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
     }
 }
 
-/// The I/O column as Pro Tools draws it: input and output selectors, then volume and pan.
+/// The I/O column as Pro Tools draws it: input and output selectors (and the MIDI output of MIDI
+/// and instrument tracks), then volume and pan.
 fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
@@ -788,7 +792,25 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             crate::mix_window::toggle_output_window(app, id);
         }
     }
-    if let Some(vr) = stacked_readouts.or(compact_readouts).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
+    // MIDI and instrument tracks show their MIDI output below the audio output: under the
+    // stacked routes, with the readouts moved down, or under the compact readouts.
+    let midi = track.kind.is_midi();
+    let midi_row = if !midi {
+        None
+    } else if compact {
+        row(47.0, 15.0)
+    } else {
+        row(40.0, 15.0)
+    };
+    if let Some(mo) = midi_row {
+        let output = crate::mix_window::midi_output_selector(app, track);
+        let name = crate::localized_format!("MIDI output for {}", track.name);
+        let color = if output.missing { ui.visuals().warn_fg_color } else { t.text };
+        let resp = header_selector(&ui, mo, ui.scope_id().with(("midi_out", id.0)), &output.text, color, true, &name);
+        crate::mix_window::midi_output_popup(app, &resp.on_hover_text(&output.tooltip), id);
+    }
+    let readouts = if midi && !compact { row(57.0, 30.0) } else { stacked_readouts.or(compact_readouts) };
+    if let Some(vr) = readouts.map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
@@ -969,6 +991,15 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     if col == "instruments" {
         if rows > 0 && track.kind == TrackKind::Instrument {
             crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
+        }
+        // The Instruments view also holds an instrument track's MIDI output selector; the I/O
+        // column keeps its own.
+        if rows > 1 && track.kind == TrackKind::Instrument {
+            let output = crate::mix_window::midi_output_selector(app, track);
+            let name = crate::localized_format!("MIDI output for {}", track.name);
+            let color = if output.missing { ui.visuals().warn_fg_color } else { t.text };
+            let resp = header_selector(&ui, cell(1), ui.scope_id().with(("inst_midi_out", track.id.0)), &output.text, color, true, &name);
+            crate::mix_window::midi_output_popup(app, &resp.on_hover_text(&output.tooltip), track.id);
         }
         return;
     }

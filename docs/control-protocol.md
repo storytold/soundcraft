@@ -116,7 +116,7 @@ computer's own disks:
 | `engine.commands` | `{filter?}` | Every command: id, label, menu path, shortcut, params doc, enabled + reason. Includes UI-layer commands (`window.*`). |
 | `engine.parity` | `{}` | Parity report against the incumbent's menu catalog. |
 | `session.inspect` | `{detail?: "summary"|"full"}` | The document: tracks, clips (with times), inserts (+params when full), sends, routing, automation, markers, groups, busses, sources (`loaded` true when decoded audio is in the pool), selection, zoom (`samples_per_px`, `scroll`), transport, undo and redo labels (each null when there is no step). |
-| `ui.inspect` | `{}` | UI state (`window`, panels, dialogs), window size, playing/position, audio device, MIDI inputs (`midi_inputs`: name, enabled, open; `midi_events`: messages received so far; `midi_events_dropped`: messages a full input queue dropped), and `edit_layout` (timeline rect and every track row's rect, for clicking). |
+| `ui.inspect` | `{}` | UI state (`window`, panels, dialogs), window size, playing/position, audio device, MIDI inputs (`midi_inputs`: name, enabled, open; `midi_events`: messages received so far; `midi_events_dropped`: messages a full input queue dropped), MIDI outputs (see [MIDI output](#midi-output)), and `edit_layout` (timeline rect and every track row's rect, for clicking). |
 | `audio.health` | `{reset?: bool}` | How the realtime audio path keeps up since the output opened (or the last reset): `health` holds `callbacks`, `xruns` (underruns the device reported), `late_callbacks` (callbacks that overran their buffer period; not every one is audible, and the device may report the same overrun as an xrun) and `worst_load` (slowest callback as a share of its buffer period, to 0.001; 1.0 = it overran). Also `device`, `silent`, `sample_rate`, `buffer_frames` (the buffer in use: the chosen size, or on the device default the size the stream runs at; `null` when the device reports none) and `buffer_default` (true when a non-silent output is open in Device default mode, that is with no fixed size chosen; on Core Audio the size it runs at can still be an earlier fixed size, #1779). The first blocks create plugins and may read late, so a stress run resets once playback is under way. `reset: true` returns the reading and counts afresh from it; no event falls between the two. |
 | `ui.set` | any `UiState` fields | e.g. `{"window": "Mix", "narrow_mix": true}`. |
 | `ui.menu.list` | `{}` | Every catalog menu path and the command that implements it (or null). |
@@ -188,6 +188,34 @@ the open SoundCraft window. A slot whose plugin isn't installed has no window: `
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and the editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it.
+
+## MIDI output
+
+MIDI and instrument tracks play their clips to one MIDI output port and channel each
+([midi-output.md](midi-output.md)). The choice is saved in the session and is undoable:
+
+```json
+{"id": 7, "method": "engine.execute", "params": {"command": "track.midi_output", "params": {"tracks": ["Synth"], "output": "MIDI:1:UM-ONE"}}}
+{"id": 7, "ok": true, "result": {"outputs": [{"track": 3, "output": "MIDI:1:UM-ONE"}]}}
+```
+
+`output` is `MIDI:<channel 1-16>:<port>` or `none`. A missing `output`, channel 0 or 17, `*`, an
+empty port name, or a track that is not a MIDI or instrument track is an error that names the
+value, and nothing changes. A port that is unavailable (not listed) is accepted: the track keeps it and
+the selector reads "(unavailable)". Port names are the labels `ui.inspect` lists in
+`midi_output_ports`; two ports with one name are "DIN" and "DIN (2)".
+
+- `ui.midi_output_compensation {value?: bool}` reads or sets the app preference that delays the
+  output by the audio output latency and the mixer's plug-in delay (on by default).
+- `event.all_notes_off` also releases every sounding note on the MIDI output ports, then sends
+  sustain pedal up, All Notes Off and All Sound Off on all 16 channels.
+- `event.midi_track_offsets` moves the external output as it moves the instrument.
+- `ui.inspect` adds `midi_output_ports` (`{"Ok": [labels]}`, `{"Err": why}` where there is no
+  MIDI output, or null while the port list is not known yet), `midi_outputs` (each routed track: `track`, `name`, `output`, `connected`, null
+  while the port list is unknown), `midi_output_error` (every failing port, joined with "; ") and
+  `midi_output_status` (the output worker's diagnostics: messages `sent`, lateness percentiles in
+  microseconds, the output lead and, per port, `connected`, `notes_enabled` and
+  `notes_total_us`, the delay applied).
 
 ## Panel docking
 

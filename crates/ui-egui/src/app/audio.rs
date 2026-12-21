@@ -8,7 +8,7 @@ impl SoundApp {
         let armed_heard = soundcraft_mix::monitors_armed_input(s);
         self.engine.transport.playing
             || (self.recorder.is_some() && s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)))
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || (self.midi_connected() && s.tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(s, t)))
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
@@ -36,6 +36,8 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
+        // The new engine's MIDI output starts with no ports.
+        self.applied_midi_output = None;
         Ok(())
     }
 
@@ -137,6 +139,8 @@ impl SoundApp {
         });
         self.attach_midi(&player);
         self.player = Some(player);
+        // The new engine's MIDI output starts with no ports.
+        self.applied_midi_output = None;
     }
 }
 
