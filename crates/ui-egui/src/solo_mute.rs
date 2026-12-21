@@ -66,7 +66,8 @@ pub(crate) fn record_input_hint() -> String {
 /// A click on `track`'s Record Enable (`mix.record_arm`) or TrackInput (`mix.input_monitor`) button,
 /// `lit` before the click. Alt sets every track that records to the state the clicked one is
 /// switching to; Alt-Shift on a selected track does that on the selected tracks. Each is one command
-/// with an explicit track list and value. Alt-Shift on an unselected track is a plain click.
+/// with an explicit track list and value, and mix groups add no tracks to it. Alt-Shift on an
+/// unselected track is a plain click, which follows the groups as before.
 pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modifiers, cmd: &str, lit: bool) {
     let s = app.engine.session();
     let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist());
@@ -78,7 +79,8 @@ pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modif
         None
     };
     let _ = match tracks {
-        Some(tracks) => app.run(cmd, json!({"tracks": tracks, "value": !lit})),
+        // The modifier names the tracks: their mix groups do not add others.
+        Some(tracks) => app.run(cmd, json!({"tracks": tracks, "value": !lit, "follow_groups": false})),
         None => app.run(cmd, json!({"track": track.0})),
     };
 }

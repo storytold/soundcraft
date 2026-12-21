@@ -163,3 +163,19 @@ fn alt_and_alt_shift_clicks_on_record_and_input_set_all_or_selected_tracks() {
         }
     }
 }
+
+/// Alt-Shift-click names the selected tracks: a mix group that links Record Enable or TrackInput
+/// does not add its unselected members (#1922 review). A mix-only group, so selecting does not add them either.
+#[test]
+fn alt_shift_click_keeps_to_the_selected_tracks_of_a_mix_group() {
+    for button in ["Record enable", "Input monitoring"] {
+        let mut h = harness(false);
+        h.state_mut()
+            .run("track.group", json!({"tracks": ["Kick", "Snare", "Bass"], "edit": false, "attributes": ["record", "input_monitor"]}))
+            .unwrap();
+        h.state_mut().run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+        click(&mut h, &format!("{button} for Kick"), ALT_SHIFT);
+        let pick: fn(&soundcraft_model::Track) -> bool = if button == "Record enable" { |t| t.mixer.record_arm } else { |t| t.mixer.input_monitor };
+        assert_eq!(on(&h, pick), ["Kick", "Snare"], "{button}: Bass, grouped but not selected, stays off");
+    }
+}

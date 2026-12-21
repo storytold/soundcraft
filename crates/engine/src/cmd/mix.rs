@@ -48,22 +48,26 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.record_arm",
-            |s, t, v| set_grouped(s, t, "record", |tr| if tr.kind.has_playlist() {
+        cmd!(
+            noundo "mix.record_arm",
+            "Record Enable",
+            [],
+            Some("Shift+R"),
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks",
+            has_selection,
+            |e, p| toggle_runtime(e, p, "mix.record_arm", "record", |tr, v| if tr.kind.has_playlist() {
                 tr.mixer.record_arm = v
-            }),
-            |tr| tr.mixer.record_arm
-        )),
-        cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.input_monitor",
-            |s, t, v| set_grouped(s, t, "input_monitor", |tr| tr.mixer.input_monitor = v),
-            |tr| tr.mixer.input_monitor
-        )),
+            }, |tr| tr.mixer.record_arm)
+        ),
+        cmd!(
+            noundo "mix.input_monitor",
+            "Input Monitoring",
+            [],
+            Some("Shift+I"),
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks",
+            has_selection,
+            |e, p| toggle_runtime(e, p, "mix.input_monitor", "input_monitor", |tr, v| tr.mixer.input_monitor = v, |tr| tr.mixer.input_monitor)
+        ),
         cmd!("mix.phase_invert", "Phase Invert", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
             e,
             p,
@@ -387,18 +391,26 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
 }
 
 /// Toggle live input flags without marking the saved document as changed.
+/// A live toggle on the listed tracks and, unless `follow_groups` is false, their active mix-group
+/// siblings that link `attr`.
 fn toggle_runtime(
     e: &mut Engine,
     p: &Value,
     cmd: &str,
-    set: fn(&mut Session, TrackId, bool),
+    attr: &str,
+    set: fn(&mut soundcraft_model::Track, bool),
     get: fn(&soundcraft_model::Track) -> bool,
 ) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
+    let follow_groups = p.get("follow_groups").and_then(Value::as_bool).unwrap_or(true);
     let s = e.runtime_session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
     for t in &tracks {
-        set(s, *t, v);
+        if follow_groups {
+            set_grouped(s, *t, attr, |tr| set(tr, v));
+        } else if let Some(tr) = s.track_mut(*t) {
+            set(tr, v);
+        }
     }
     Ok(json!({"value": v}))
 }

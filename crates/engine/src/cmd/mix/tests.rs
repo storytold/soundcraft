@@ -1887,3 +1887,22 @@ fn record_tracks_switch_between_auto_input_and_input_only() {
     assert!(!e.is_dirty());
     assert_eq!(e.undo_history(), history);
 }
+
+/// `follow_groups: false` keeps Record Enable and TrackInput on the listed tracks; without it a
+/// linked mix group still carries the change to its other members.
+#[test]
+fn live_toggles_can_leave_mix_groups_out() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 3})).unwrap();
+    let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+    let all: Vec<u64> = ids.iter().map(|t| t.0).collect();
+    e.execute("track.group", &json!({"tracks": all, "attributes": ["record", "input_monitor"]})).unwrap();
+    let on = |e: &Engine, f: fn(&soundcraft_model::Mixer) -> bool| ids.iter().filter(|t| f(&e.session().track(**t).unwrap().mixer)).count();
+    for cmd in ["mix.record_arm", "mix.input_monitor"] {
+        let f: fn(&soundcraft_model::Mixer) -> bool = if cmd == "mix.record_arm" { |m| m.record_arm } else { |m| m.input_monitor };
+        e.execute(cmd, &json!({"tracks": [ids[0].0, ids[1].0], "value": true, "follow_groups": false})).unwrap();
+        assert_eq!(on(&e, f), 2, "{cmd}: only the listed tracks");
+        e.execute(cmd, &json!({"tracks": [ids[0].0], "value": false})).unwrap();
+        assert_eq!(on(&e, f), 0, "{cmd}: by default the group follows");
+    }
+}
