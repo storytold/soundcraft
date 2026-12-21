@@ -2353,6 +2353,50 @@ fn a_busy_midi_writer_keeps_the_punch_in_and_the_next_notes_spacing() {
     assert_eq!(notes, [(60, 96), (62, 480)], "2 ms and 10 ms at 48 kHz");
 }
 #[test]
+fn a_close_during_punch_in_prefix_selection_precedes_the_reopened_note() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 960];
+    feed.set_clock(0);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(1_000);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.set_clock(2_000);
+    feed.receive(0, &[0x90, 60, 100]);
+
+    // The device releases the writer lock just after the callback takes the flags.
+    let (ready, wait) = channel();
+    let (resume, next) = channel();
+    let device = feed.clone();
+    let writer = std::thread::spawn(move || {
+        let guard = device.hold_writers().unwrap();
+        ready.send(()).unwrap();
+        next.recv().unwrap();
+        drop(guard);
+        device.set_clock(3_000);
+        device.close_port(&std::sync::atomic::AtomicBool::new(true), 0);
+        device.set_clock(4_000);
+        device.receive(0, &[0x90, 62, 100]);
+    });
+    wait.recv().unwrap();
+    st.before_prefix = Some(Box::new(move || {
+        resume.send(()).unwrap();
+        writer.join().unwrap();
+    }));
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let entries = |events: &[midi::RecordedMidi]| events.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>();
+    let expected = [(0x90, 60), (midi::RecordedMidi::LOST, 0), (0x90, 62)];
+    assert_eq!(entries(&rec), expected);
+    feed.set_clock(10_000);
+    st.fill(&mut out, 2);
+    feed.take_recorded(&mut rec);
+    assert_eq!(entries(&rec), expected, "a late duplicate loss would truncate the reopened note");
+}
+
+#[test]
 fn a_loss_after_the_punch_in_prefix_waits_for_the_note_it_ends() {
     let (mut st, tx, feed, ..) = keyboard_session();
     let mut out = vec![0.0f32; 960];
