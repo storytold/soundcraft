@@ -348,8 +348,16 @@ pub struct PendingRemoveWarp {
     serial: u64,
     source: Arc<soundcraft_model::Session>,
     params: Value,
-    streams: Vec<(Arc<soundcraft_mix::StreamedAudio>, (u64, std::time::SystemTime))>,
+    streams: Vec<(Arc<soundcraft_mix::StreamedAudio>, WarpStamp)>,
     removal: WarpRemoval,
+}
+
+#[cfg(any(windows, unix))]
+#[derive(PartialEq)]
+struct WarpStamp {
+    size: u64,
+    modified: std::time::SystemTime,
+    header: blake3::Hash,
 }
 
 #[cfg(any(windows, unix))]
@@ -366,16 +374,18 @@ impl PendingRemoveWarp {
             })
     }
 
-    fn stamp(stream: &soundcraft_mix::StreamedAudio) -> Result<(u64, std::time::SystemTime)> {
+    fn stamp(stream: &soundcraft_mix::StreamedAudio) -> Result<WarpStamp> {
         let changed = || bad("clip.remove_warp", "The original recording changed or is unavailable. Reopen it before removing the warp.");
+        // Local playback follows the open file through renames. Scoped reads
+        // still validate both the path and the handle in authorize_stream.
         let file = stream.backing_file().ok_or_else(changed)?;
-        // An internal snapshot has no public path. For a named recording also
-        // ensure a different file has not replaced the open handle's path.
-        if !stream.path().as_os_str().is_empty() && !crate::io::verify_export(file, &crate::io::checked_stream_path(stream.path())?)? {
-            return Err(changed());
-        }
         let meta = file.metadata().map_err(|_| changed())?;
-        Ok((meta.len(), meta.modified().map_err(|_| changed())?))
+        let mut buf = [0; 4096];
+        let header = &mut buf[..meta.len().min(4096) as usize];
+        if !header.is_empty() {
+            craft_audio::ByteSource::read_at(file, 0, header).map_err(|_| changed())?;
+        }
+        Ok(WarpStamp { size: meta.len(), modified: meta.modified().map_err(|_| changed())?, header: blake3::hash(header) })
     }
 
     pub fn prepare(serial: u64, source: Arc<soundcraft_model::Session>, params: Value, cancelled: &AtomicBool) -> Result<Self> {
@@ -383,9 +393,12 @@ impl PendingRemoveWarp {
             return Err(bad("clip.remove_warp", "Start warp recovery locally"));
         }
         let mut streams = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         let removal = stage_remove_warp(&source, &params, cancelled, |stream| {
-            let stamp = Self::stamp(&stream)?;
-            streams.push((stream, stamp));
+            if seen.insert(Arc::as_ptr(&stream)) {
+                let stamp = Self::stamp(&stream)?;
+                streams.push((stream, stamp));
+            }
             Ok(())
         })?;
         Ok(Self { serial, source, params, streams, removal })
@@ -400,6 +413,11 @@ impl PendingRemoveWarp {
             return Err(bad("clip.remove_warp", "The session changed during warp recovery. Try again."));
         }
         for (stream, stamp) in &self.streams {
+            // A rewritten header can invalidate the decoder without changing
+            // size or mtime. The complete span scan stays on the worker.
+            if !stream.check_pcm_decoder() {
+                return Err(bad("clip.remove_warp", "Relink the original recording before removing the warp"));
+            }
             if Self::stamp(stream)? != *stamp {
                 return Err(bad("clip.remove_warp", "The original recording changed during warp recovery. Try again."));
             }
@@ -1076,6 +1094,60 @@ mod tests {
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
+
+        fn wav_fixture(path: &std::path::Path) -> (crate::Engine, ClipId, soundcraft_model::SourceId) {
+            let (mut e, _, id) = elastic_clip(24_000, 500, 12_000);
+            let original = e.session().find_clip(id).unwrap().1.source().unwrap();
+            let audio = &e.session().pool.get(original).unwrap().buffer;
+            std::fs::write(path, craft_audio::encode(audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+            e.execute("clip.elastic_properties", &json!({"clip":id.0,"ratio":2.})).unwrap();
+            let streamed = soundcraft_mix::open_streamed(path, e.session().sample_rate.hz(), 0).unwrap().unwrap();
+            e.session_mut().pool.insert(original, streamed);
+            (e, id, original)
+        }
+
+        #[test]
+        fn local_recovery_follows_the_open_file_while_scoped_recovery_checks_the_path() {
+            use crate::file_access::{AutomationRoots, confine};
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("take.wav");
+            let (mut e, id, original) = wav_fixture(&path);
+            let audio = e.session().pool.get(original).unwrap().clone();
+            let moved = dir.path().join("moved.wav");
+            std::fs::rename(&path, &moved).unwrap();
+            let params = json!({"clip":id.0});
+            let roots = AutomationRoots::local();
+            assert!(confine(Some(&roots), || e.execute("clip.remove_warp", &params)).is_err());
+            let job = PendingRemoveWarp::prepare(e.session_serial(), e.session_arc(), params.clone(), &AtomicBool::new(false)).unwrap();
+            std::fs::write(&path, b"unrelated recording").unwrap();
+            assert!(confine(Some(&roots), || e.execute("clip.remove_warp", &params)).is_err());
+            assert_eq!(job.install(&mut e).unwrap()["restored"], 1);
+            assert_eq!(e.session().find_clip(id).unwrap().1.source(), Some(original));
+            assert!(Arc::ptr_eq(e.session().pool.get(original).unwrap(), &audio));
+            assert!(soundcraft_mix::source_span(&audio, 500, 100).unwrap()[0].iter().any(|&v| v != 0.));
+        }
+
+        #[test]
+        fn damaged_wav_with_restored_file_stamp_cannot_replace_the_render() {
+            use std::io::Write;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("take.wav");
+            let (mut e, id, _) = wav_fixture(&path);
+            let rendered = e.session().find_clip(id).unwrap().1.clone();
+            let values = e.session().edit.values.clone();
+            let job = PendingRemoveWarp::prepare(e.session_serial(), e.session_arc(), json!({"clip":id.0}), &AtomicBool::new(false)).unwrap();
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let before = file.metadata().unwrap();
+            file.write_all(&[0; 12]).unwrap();
+            file.set_modified(before.modified().unwrap()).unwrap();
+            drop(file);
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
+            let err = job.install(&mut e).unwrap_err();
+            assert!(err.to_string().contains("Relink the original recording"));
+            assert_eq!(e.session().find_clip(id).unwrap().1, &rendered);
+            assert_eq!(e.session().edit.values, values);
+        }
 
         fn fixture(length: i64, read: impl Fn(usize) + Send + Sync + 'static) -> (crate::Engine, ClipId, tempfile::NamedTempFile) {
             let (mut e, _, id) = elastic_clip(96_000, 500, length);
