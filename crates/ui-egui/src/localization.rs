@@ -63,8 +63,20 @@ impl Language {
         }
     }
 
+    /// Whether this build can draw the language: the web build has no Georgian face yet (the native
+    /// build falls back to a system one), so it keeps Georgian off until a follow-up bundles one.
+    pub const fn can_show(self) -> bool {
+        self.can_show_on(cfg!(target_arch = "wasm32"))
+    }
+
+    /// [`can_show`](Self::can_show) for an explicit platform, so the web rule is testable natively.
+    pub const fn can_show_on(self, web: bool) -> bool {
+        !(web && matches!(self, Self::Georgian))
+    }
+
+    /// The language a tag names, if this build can draw it.
     pub fn parse(tag: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
+        Self::ALL.into_iter().filter(|language| language.can_show()).find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
     }
 
     /// Rewrites the decimal point of a rendered number for this language.
@@ -91,6 +103,8 @@ impl Language {
 
 /// Sets the language used by text widgets on this thread for the duration of a UI frame.
 pub fn enter(language: Language) -> LanguageScope {
+    // A saved or scripted language this build cannot draw shows in English instead of as boxes.
+    let language = if language.can_show() { language } else { Language::English };
     let previous = CURRENT_LANGUAGE.with(|current| current.replace(language));
     LanguageScope(previous)
 }
@@ -391,6 +405,19 @@ mod tests {
         assert_eq!(Language::parse("de"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
         assert_eq!(Language::parse(" KA "), Some(Language::Georgian));
+    }
+
+    #[test]
+    fn georgian_is_kept_off_the_web_build_until_it_bundles_a_face() {
+        for language in Language::ALL {
+            assert!(language.can_show_on(false), "{language:?} is offered natively");
+            assert_eq!(language.can_show_on(true), language != Language::Georgian, "{language:?} on the web");
+        }
+        // This test binary is native, so Georgian parses and is entered as itself.
+        assert!(Language::Georgian.can_show());
+        assert_eq!(Language::parse("ka"), Some(Language::Georgian));
+        let _scope = enter(Language::Georgian);
+        assert_eq!(super::current_language(), Language::Georgian);
     }
 
     #[test]
