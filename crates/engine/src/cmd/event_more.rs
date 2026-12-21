@@ -148,8 +148,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "event.retrospective_record",
             "Retrospective Record",
             ["Event"],
-            None,
-            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns captured MIDI into a clip (input quantize applies)",
+            Some("Alt+Shift+Z"),
+            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns MIDI into a clip (input quantize applies). In the app, without `notes`: what was played on the MIDI inputs during the last playback (not recording), on the record-enabled and input-monitored MIDI and instrument tracks (else `track` or the first selected one), where it was heard, in a clip from play start to Stop; nothing played while stopped is kept. Headless without `notes`: {recorded: 0}",
             always,
             retro_record
         ),
@@ -388,6 +388,34 @@ fn quantize_opts(s: &Session) -> QuantizeOptions {
         swing: (s.edit.value("midi.input_quantize.swing", 0.0) / 100.0).clamp(0.0, 1.0) as f32,
         ..QuantizeOptions::default()
     }
+}
+
+/// A clip Retrospective Record made: its notes as played are kept for Restore Performance, and
+/// Input Quantize, when on, quantizes them to the session's grid (the clip starts where the
+/// playback did, which may be between grid lines). A note the grid would move out of the clip
+/// stays where it was played. Whether it quantized.
+pub(crate) fn quantize_retro_clip(s: &mut Session, cid: ClipId) -> bool {
+    let quantized = s.edit.flag("midi.input_quantize");
+    let opts = quantize_opts(s);
+    let sr = s.sample_rate;
+    let Some((start, end)) = s.find_clip(cid).map(|(_, c)| (c.start, c.start.saturating_add(c.length))) else { return false };
+    let base = s.tempo.samples_to_ticks(start, sr);
+    let last_start = s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_sub(1).max(0);
+    let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { return false };
+    let performance = sequence.clone();
+    if quantized {
+        sequence.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(base));
+        soundcraft_midi::ops::quantize(&mut sequence.notes, &opts);
+        for (n, played) in sequence.notes.iter_mut().zip(&performance.notes) {
+            n.start = n.start.saturating_sub(base);
+            if !(0..=last_start).contains(&n.start) {
+                *n = *played;
+            }
+        }
+        sequence.sort();
+    }
+    s.midi_originals.insert(cid.0, performance);
+    quantized
 }
 
 fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {

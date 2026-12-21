@@ -44,6 +44,13 @@ use std::time::Instant;
 pub(crate) const INCOMING: usize = 1024;
 /// Recorded events waiting for the UI thread, which collects every frame.
 const RECORDED: usize = 16_384;
+/// Events played outside a record pass while the transport ran, waiting for the UI thread's
+/// retrospective buffer.
+const RETRO: usize = 4096;
+/// Room in the retrospective queue that played events and round marks leave free, for the marks the audio thread
+/// puts among them ([`RetroMidi::PLAY`], [`RetroMidi::STOP`]): a full queue loses what was played,
+/// never where a playback began or ended.
+const RETRO_MARKS: usize = 8;
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {
@@ -76,6 +83,12 @@ impl Ring {
         e.store(event, Ordering::Relaxed);
         self.write.store(w.wrapping_add(1), Ordering::Release);
         true
+    }
+
+    /// How many more entries fit. For the one writer: the reader only makes more room.
+    fn room(&self) -> usize {
+        let n = self.events.len();
+        n.saturating_sub(self.write.load(Ordering::Relaxed).wrapping_sub(self.read.load(Ordering::Acquire)))
     }
 
     fn pop(&self) -> Option<(i64, u32)> {
@@ -133,6 +146,50 @@ impl RecordedMidi {
     }
 }
 
+/// A MIDI message played outside a record pass while the transport ran, for Retrospective Record;
+/// or, by its `status`, a mark the audio thread put among them: the loop went round
+/// ([`Self::WRAP`]), it applied a Play ([`Self::PLAY`]) or a Stop ([`Self::STOP`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetroMidi {
+    /// The timeline position the player was hearing when it arrived. For a mark of Play, the
+    /// number of that Play ([`crate::Player::play`]).
+    pub at: i64,
+    /// Index into the feed's [`MidiPorts`].
+    pub port: u8,
+    pub status: u8,
+    pub data1: u8,
+    pub data2: u8,
+}
+
+impl RetroMidi {
+    /// The `status` of a mark that says the loop went round: what follows was heard in a later
+    /// round. It goes in before the next event, by the round that event was heard in, one for
+    /// each round between, two at most (two say that a key held across them was held for a
+    /// whole round), at the loop end.
+    pub const WRAP: u8 = 0xFE;
+    /// The `status` of a mark that says the audio thread applied a Stop (or the transport stopped
+    /// at the end of what it played): everything played before it is in the queue ahead of it.
+    pub const STOP: u8 = 0xFD;
+    /// The `status` of a mark that says the audio thread applied Play number `at`: what follows
+    /// was played after it, and what is ahead of it belongs to what played before.
+    pub const PLAY: u8 = 0xFC;
+
+    /// Whether this entry marks the loop going round.
+    pub fn is_wrap(&self) -> bool {
+        self.status == Self::WRAP
+    }
+
+    /// Whether this entry marks a Stop the audio thread applied.
+    pub fn is_stop(&self) -> bool {
+        self.status == Self::STOP
+    }
+
+    /// The number of the Play this entry marks, if it is such a mark.
+    pub fn play(&self) -> Option<u64> {
+        (self.status == Self::PLAY).then(|| u64::try_from(self.at).unwrap_or(0))
+    }
+}
+
 /// The place of the bit of `port` in the lost-ports mask ([`midi_port_bit`]): ports without an
 /// index of their own share the last one.
 fn lost_bit(port: u8) -> usize {
@@ -153,6 +210,10 @@ pub struct MidiFeed {
     /// a full queue is not written into the queue yet.
     writers: Mutex<u64>,
     recorded: Ring,
+    /// Played outside a record pass while the transport ran, at the timeline position heard
+    /// ([`Self::take_retro`]). Full: the newest events are dropped and counted in `retro_lost`.
+    retro_played: Ring,
+    retro_lost: AtomicU32,
     /// When the feed was made. Not on the web: there is no MIDI input there, and no clock in std.
     #[cfg(not(target_arch = "wasm32"))]
     epoch: Instant,
@@ -201,6 +262,8 @@ impl Default for MidiFeed {
             incoming: Ring::new(INCOMING),
             writers: Mutex::new(0),
             recorded: Ring::new(RECORDED),
+            retro_played: Ring::new(RETRO),
+            retro_lost: AtomicU32::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
             connected: AtomicUsize::new(0),
@@ -549,6 +612,43 @@ impl MidiFeed {
     /// collect them in time). The take is incomplete when this is not zero.
     pub fn take_recorded_lost(&self) -> u32 {
         self.recorded_lost.swap(0, Ordering::Relaxed)
+    }
+
+    /// Audio thread: an event played outside a record pass while the transport runs, for
+    /// Retrospective Record, at `at`, the timeline position the player was hearing when it arrived;
+    /// after `wraps` marks of the loop going round ([`RetroMidi::WRAP`], at `wrap_at`), for the
+    /// rounds between the last event kept and this one. False when they do not fit: the event is
+    /// counted as lost and no mark is written (the rounds stay owed to the next event).
+    pub(crate) fn retro(&self, at: Samples, e: &LiveMidi, wraps: u8, wrap_at: Samples) -> bool {
+        if self.retro_played.room() <= usize::from(wraps) + RETRO_MARKS {
+            self.retro_lost.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let wrap = pack(&LiveMidi { offset: 0, port: 0, status: RetroMidi::WRAP, data1: 0, data2: 0 });
+        for _ in 0..wraps {
+            self.retro_played.push(wrap_at, wrap);
+        }
+        self.retro_played.push(at, pack(e))
+    }
+
+    /// Audio thread: a mark for Retrospective Record ([`RetroMidi::PLAY`] or
+    /// [`RetroMidi::STOP`]) at `at`. It may use
+    /// the room events leave free.
+    pub(crate) fn retro_mark(&self, at: i64, status: u8) {
+        if !self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 })) {
+            self.retro_lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// UI thread: move what was played outside record passes since the last call to the end of
+    /// `out`, oldest first, with the marks among it ([`RetroMidi`]); and how many events did not
+    /// fit the queue meanwhile.
+    pub fn take_retro(&self, out: &mut Vec<RetroMidi>) -> u32 {
+        while let Some((at, e)) = self.retro_played.pop() {
+            let e = unpack(e);
+            out.push(RetroMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2 });
+        }
+        self.retro_lost.swap(0, Ordering::Relaxed)
     }
 
     /// UI thread: move the recorded events so far to the end of `out`.

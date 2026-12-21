@@ -13,6 +13,9 @@ impl SoundApp {
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
+        // What was played belongs to the old session: its tracks and tempo, not the new one's.
+        self.collect_retro();
+        self.retro.clear();
         // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
