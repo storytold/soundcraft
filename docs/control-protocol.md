@@ -168,6 +168,9 @@ settings portal (`org.freedesktop.appearance` `color-scheme`) and follows its ch
 a portal answer it uses Dark. Manual Light and Dark stay fixed when the OS appearance changes.
 An offscreen render without `--system-theme` supplies no OS appearance and therefore resolves
 System to Dark, or on Linux to the desktop's portal setting when one is available.
+When `ui.theme` or `ui.theme.color` requests arrive over the control channel, the look in force
+after a frame's drain paints SoundCraft's own painting and egui's widgets in that frame, and
+craft-ui's widgets from the next frame.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as

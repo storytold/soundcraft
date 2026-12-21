@@ -241,7 +241,9 @@ impl SoundApp {
         self.last_frame = Some(self.uptime);
         crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
-        // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints this frame.
+        // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
+        // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
+        // next frame.
         self.sync_look();
         // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
         // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow

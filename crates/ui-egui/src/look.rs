@@ -5,6 +5,11 @@
 //! carries (the semantic tokens of `theme::SEMANTIC`), so the theme in force stays an ordinary craft-theme theme:
 //! SoundCraft's painting and craft-ui's widgets both follow it. It is saved with the per-user preferences
 //! (`UiState::custom_look`), never in the session.
+//!
+//! When a change takes effect: one made between frames (a panel, `SoundApp::run`) is in force for the whole next
+//! frame. One the control channel delivers is accepted by `logic`'s drain, partway through a pass: that frame paints
+//! SoundCraft's own painting and egui's widgets with it, and craft-ui's widgets follow from the next frame, because
+//! craft-ui takes its root theme when the pass begins and craft-libs has no way to refresh it within a pass.
 
 use crate::SoundApp;
 use crate::theme::to_rgba;
@@ -548,11 +553,12 @@ mod tests {
         tx.send(request).unwrap();
         let (tokens, native, shared) = frame(&mut app);
         assert_eq!((tokens, native), (ours, ours), "the frame whose drain accepted the colour paints with it");
-        // craft-ui installs its root `Env` when the pass begins, before `logic` drains the request, and craft-libs has
-        // no way to replace it within the pass: its widgets take the colour from the next frame's `before_input`.
+        // The contract for craft-ui is the next frame: it installs its root `Env` when the pass begins, before `logic`
+        // drains the request, and craft-libs has no way to replace it within the pass, so its widgets take the colour
+        // from the next frame's `before_input`.
         assert!(
             shared == to_rgba(builtin) || shared == to_rgba(ours),
-            "craft-ui shows the old colour or the new one in the draining frame, nothing else"
+            "craft-ui is promised the colour only from the next frame; in the draining frame it shows the old one or the new one"
         );
         assert_eq!(reply.try_recv().unwrap()["ok"], true);
         let (tokens, native, shared) = frame(&mut app);
