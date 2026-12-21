@@ -180,6 +180,9 @@ pub struct ClipboardAudio(
 pub(crate) struct VerifiedStream {
     pub(crate) audio: std::sync::Weak<soundcraft_model::SourceAudio>,
     pub(crate) digest: blake3::Hash,
+    // Reuse a private queue snapshot while the document still owns it.
+    // Never use it to authenticate a mutable destination on a later paste.
+    pub(crate) snapshot: std::sync::Weak<soundcraft_model::SourceAudio>,
 }
 impl ClipboardAudio {
     pub(crate) fn knows(&self, a: &Arc<soundcraft_model::SourceAudio>) -> bool {
@@ -961,6 +964,7 @@ impl Engine {
         let dirty = self.dirty;
         self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
+        let sample_clipboard = (self.wave_copy.clone(), self.wave_copy_generation);
         let messages_total = self.messages_total;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         let result = match result {
@@ -971,6 +975,7 @@ impl Engine {
                 self.revision = rev.wrapping_add(1);
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
+                (self.wave_copy, self.wave_copy_generation) = sample_clipboard;
                 self.messages_total = messages_total;
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }

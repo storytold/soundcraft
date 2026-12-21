@@ -433,7 +433,7 @@ pub(super) fn clipboard_for_paste(e: &mut Engine, lanes: usize) -> Result<Clipbo
     prepare_paste(e, lanes, None)
 }
 
-fn prepare_paste(e: &mut Engine, lanes: usize, limit: Option<i64>) -> Result<Clipboard> {
+pub(super) fn paste_subset(e: &Engine, lanes: usize, limit: Option<i64>) -> Clipboard {
     let mut cb = e.clipboard.clone();
     cb.tracks.truncate(lanes);
     if let Some(end) = limit {
@@ -441,6 +441,13 @@ fn prepare_paste(e: &mut Engine, lanes: usize, limit: Option<i64>) -> Result<Cli
             row.retain(|c| c.start < end);
         }
     }
+    let used: std::collections::BTreeSet<_> = cb.tracks.iter().flatten().filter_map(|clip| clip.source()).collect();
+    cb.retained_audio.retain(|source, _| used.contains(source));
+    cb
+}
+
+fn prepare_paste(e: &mut Engine, lanes: usize, limit: Option<i64>) -> Result<Clipboard> {
+    let mut cb = paste_subset(e, lanes, limit);
     super::waveform::adopt_clipboard(e, &mut cb)?;
     if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
         // Remap only the pasted subset. Keep the original clipboard intact for a wider paste.

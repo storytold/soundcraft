@@ -81,6 +81,9 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
+    if cancel() {
+        return Err(fail("Separation cancelled"));
+    }
     let mut child = cmd
         .current_dir(dir)
         .args(["-I", "-B", "-c", include_str!("demucs.py")])

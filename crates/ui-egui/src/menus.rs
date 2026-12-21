@@ -967,6 +967,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.status.clear();
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             let v = serde_json::to_value(&snap).unwrap_or_default();
             if id == "window.config_update" && !app.ui.configurations.is_empty() {
@@ -990,16 +991,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.video" => toggle(&mut app.ui.show_video),
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
-            let preserve = app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local());
-            if preserve {
-                let msg = crate::localization::text("Close the waveform editor locally").to_owned();
-                app.ui.status.clone_from(&msg);
-                app.ui.announce_status();
-                return Some(Err(msg));
-            }
-            if app.wave_editor.is_some() {
-                let _ = crate::wave_editor::open(app, &serde_json::json!({"value":false}));
-            }
             app.ui.show_transport = false;
             app.ui.show_big_counter = false;
             app.ui.show_memory_locations = false;
@@ -1015,6 +1006,19 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.close_all_plugin_windows();
             app.ui.output_window = None;
             app.ui.audiosuite = None;
+            // The waveform editor is local-only. A refusal must not prevent the
+            // other windows from closing or be reported as a complete close.
+            if app.wave_editor.is_some() {
+                if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+                    let msg = crate::localization::text("Other floating windows closed. Close the waveform editor locally.").to_owned();
+                    app.ui.status.clone_from(&msg);
+                    app.ui.announce_status();
+                    return Some(Err(msg));
+                }
+                if let Err(msg) = crate::wave_editor::open(app, &json!({"value":false})) {
+                    return Some(Err(msg));
+                }
+            }
             json!({})
         }
         "view.mix_section" => {
