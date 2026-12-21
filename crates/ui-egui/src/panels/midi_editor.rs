@@ -1,4 +1,4 @@
-//! The MIDI Editor: a piano roll with a velocity lane, or a fretboard, docked under the Edit window.
+//! The MIDI Editor: a piano roll with a velocity lane, a step sequencer or a fretboard, docked under the Edit window.
 
 mod fretboard;
 
@@ -428,6 +428,19 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         t.header_text,
     );
     let palette_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    // Taken before the empty state too, so a request made without a clip cannot grab the focus later.
+    let focus_grid = std::mem::take(&mut app.ui.focus_step_grid);
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::StepGrid {
+        // The Step Sequencer edits steps, not notes: the note tools and toolbar don't apply to it.
+        live_region(app, ui, header);
+        if target_clip(app).is_none() {
+            empty_state(app, ui, full, header);
+            return;
+        }
+        let body = Rect::from_min_max(pos2(full.min.x + 6.0, header.max.y + 4.0), pos2(full.max.x - 4.0, full.max.y - 2.0));
+        super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)), focus_grid);
+        return;
+    }
     let info_x = tool_palette(app, ui, header, palette_x);
     live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
@@ -551,11 +564,11 @@ const SWITCH_GAP: f32 = 12.0;
 /// One view button of the switch.
 const SWITCH_BUTTON: egui::Vec2 = vec2(22.0, 18.0);
 
-/// Each view's icon and its translated name, which says so while the view is not available yet.
+/// Each view's icon and its translated name.
 fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
     match view {
         MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
-        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer (not available yet)")),
+        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer")),
         MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard")),
     }
 }
@@ -653,20 +666,18 @@ fn tool_palette(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32
     x + SWITCH_GAP
 }
 
-/// The view switch in the header: one radio button per view, drawn as an icon. Views that are not
-/// built yet show as unavailable but stay in the Tab order, so a keyboard or screen-reader user
-/// finds them and hears why; choosing one runs `midi.editor_view`, whose refusal is announced. egui's
-/// arrow-key focus moves along the switch. Returns where the header's text goes next.
+/// The view switch in the header: one radio button per view, drawn as an icon. Choosing one
+/// runs `midi.editor_view`, and a refusal is announced. egui's arrow-key focus moves along the
+/// switch. Returns where the header's text goes next.
 fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
     let current = MidiEditorView::current(app.engine.session());
     let mut x = left;
     let mut chosen = None;
     for view in MidiEditorView::ALL {
         let (icon, name) = view_icon_and_name(view);
-        let available = view.available();
         let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
         x = r.max.x + 2.0;
-        let resp = header_radio(ui, r, ("midi_view", view.id()), icon, name, view == current, available);
+        let resp = header_radio(ui, r, ("midi_view", view.id()), icon, name, view == current, true);
         if resp.clicked() {
             chosen = Some(view);
         }

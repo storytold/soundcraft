@@ -148,6 +148,7 @@ impl SoundApp {
         }
         let Some(p) = &self.player else {
             self.editor_states.clear();
+            self.panel_corrections.clear();
             return;
         };
         let (edits, states) = editor_changes(
@@ -176,48 +177,90 @@ impl SoundApp {
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
             let echo_key = (t, slot, param);
+            let (_, _, param) = &echo_key;
             if self.linked_echoes.is_echo(&echo_key, value) {
                 // A report the guard takes for an echo but that the session no longer holds is a
                 // late echo, or an edit back to a value just linked, which no report can tell
                 // apart. Show the editor the held value again, so the plugin never keeps one the
                 // session dropped. An editor that can't be shown a value (CLAP) keeps what it
                 // reported, so take that as the edit: plugin and session must agree.
-                let (_, _, param) = &echo_key;
                 match insert_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
                     None => continue,
                     Some(held) if self.correct_editor(t, slot, param, held) => continue,
                     Some(_) => {}
                 }
             }
-            let (_, _, param) = echo_key;
             // A report of exactly the value the session holds changes nothing; linking it would
             // only bounce it between members' editors.
-            if insert_value(self.engine.session(), t, slot, &param) == Some(value) {
+            if insert_value(self.engine.session(), t, slot, param) == Some(value) {
                 continue;
             }
             let key = format!("param:{}:{slot}:{param}", t.0);
-            let Ok(r) = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key)
-            else {
-                continue;
-            };
-            let linked = r["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if let Some(v) = r["value"].as_f64() {
-                for id in linked.iter().filter_map(serde_json::Value::as_u64) {
-                    self.linked_echoes.record((TrackId(id), slot, param.clone()), v as f32, now);
-                    // A sibling's open editor shows the linked value too: setting the plugin's
-                    // value doesn't reach a VST3 editor's controls by itself. Its report of the
-                    // value is then the echo just recorded.
-                    self.correct_editor(TrackId(id), slot, &param, v as f32);
-                }
+            // A VST3 edit can already be queued when the panel sets the source controller.
+            // Show the accepted edit there too, but only on the poll that drains that queue.
+            if let Some((held, _)) = self.edit_insert_param(t, slot, param, value, &key, false)
+                && self.panel_corrections.contains(&echo_key)
+            {
+                self.correct_editor(t, slot, param, held);
             }
         }
+        self.panel_corrections.clear();
         let _ = self.store_plugin_states(states);
     }
 }
 
 impl SoundApp {
+    /// A panel edit also reaches the source editor. An edit from the editor itself only needs
+    /// to reach its siblings. The command decides both the value and which siblings took it.
+    pub(crate) fn edit_insert_param(
+        &mut self,
+        t: TrackId,
+        slot: usize,
+        param: &str,
+        value: f32,
+        key: &str,
+        from_panel: bool,
+    ) -> Option<(f32, Vec<TrackId>)> {
+        let args = json!({"track": t.0, "slot": slot, "param": param, "value": value});
+        let reply = self.engine.execute_merged("mix.insert_param", &args, key).ok()?;
+        let held = reply["value"].as_f64()? as f32;
+        let linked = reply["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
+        // Only a sibling received a link. Guarding the source would discard a fresh edit
+        // in its own editor back to a value the panel just passed through.
+        if from_panel && self.correct_editor(t, slot, param, held) {
+            self.panel_corrections.insert((t, slot, param.to_string()));
+        }
+        let mut shown = Vec::new();
+        for track in siblings {
+            self.show_linked_value(track, slot, param, held);
+            if from_panel {
+                shown.push(track);
+            }
+        }
+        Some((held, shown))
+    }
+
+    /// Cancelling a scrub can restore a different value on each member. Read them back without
+    /// issuing another command, which would link them again and change the undo history.
+    pub(crate) fn restore_linked_editors(&mut self, siblings: Vec<TrackId>, slot: usize, param: &soundcraft_dsp::ParamInfo) {
+        for track in siblings {
+            if let Some(i) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()) {
+                let held = i.params.get(param.id).copied().unwrap_or(param.default);
+                self.show_linked_value(track, slot, param.id, held);
+            }
+        }
+    }
+
+    /// Setting a plugin's value doesn't reach a VST3 editor's controls by itself. Its report of
+    /// the value we show it is an echo, including when Escape restores a scrubbed parameter.
+    fn show_linked_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
+        self.linked_echoes.record((t, slot, param.to_string()), held, self.clock_now());
+        self.correct_editor(t, slot, param, held);
+    }
+
     /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
-    fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
+    pub(crate) fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
         #[cfg(test)]
         if let Some(log) = self.editor_corrections.as_mut() {
             log.push((t, slot, param.to_string(), held));

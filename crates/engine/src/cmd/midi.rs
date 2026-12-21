@@ -46,9 +46,8 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// How the MIDI Editor shows the clip it edits: the piano roll or the fretboard. The Step
-/// Sequencer (#2394, whose `midi.step_grid` and `midi.step_set` commands it will host) is named so
-/// the editor's view switch can show it as not available yet.
+/// How the MIDI Editor shows the clip it edits: the piano roll, the Step Sequencer (#2394, which
+/// edits through `midi.step_grid` and `midi.step_set`) or the fretboard (`midi.fret_write`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiEditorView {
     PianoRoll,
@@ -72,16 +71,11 @@ impl MidiEditorView {
         Self::ALL.into_iter().find(|v| v.id() == id)
     }
 
-    /// Whether the editor can show this view yet.
-    pub fn available(self) -> bool {
-        self != MidiEditorView::StepGrid
-    }
-
-    /// The view the MIDI Editor shows in `s`. A saved value naming a view that is not available
+    /// The view the MIDI Editor shows in `s`. A saved value naming no view known here
     /// (from a newer version, say) shows the piano roll.
     pub fn current(s: &Session) -> Self {
         let code = s.edit.value(VIEW_KEY, 0.0);
-        Self::ALL.into_iter().find(|v| f64::from(*v as u8) == code && v.available()).unwrap_or(MidiEditorView::PianoRoll)
+        Self::ALL.into_iter().find(|v| f64::from(*v as u8) == code).unwrap_or(MidiEditorView::PianoRoll)
     }
 }
 
@@ -155,8 +149,8 @@ fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tool": tool.id()}))
 }
 
-/// Set (or, without `view`, report) the MIDI Editor's view. A view that is not available yet is
-/// refused and the current one kept, so no caller lands on an empty editor.
+/// Set (or, without `view`, report) the MIDI Editor's view. An unknown view is refused
+/// and the current one kept, so no caller lands on an empty editor.
 fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
     if p.get("view").is_none() {
         return Ok(json!({"view": MidiEditorView::current(e.session()).id()}));
@@ -165,9 +159,6 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("midi.editor_view", "view must be a string: piano_roll, step_grid or fretboard"));
     };
     let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
-    if !view.available() {
-        return Err(bad("midi.editor_view", "the Step Sequencer view is not available yet"));
-    }
     if MidiEditorView::current(e.session()) != view {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
     }
@@ -272,7 +263,15 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
+pub(super) fn seq_ref<'a>(e: &'a Engine, id: ClipId, cmd: &str) -> Result<&'a Sequence> {
+    match e.session().find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(sequence),
+        Some(_) => Err(bad(cmd, "not a MIDI clip")),
+        None => Err(bad(cmd, "no such clip")),
+    }
+}
+
+pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
     match e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => Ok(sequence),
         Some(_) => Err(bad(cmd, "not a MIDI clip")),
@@ -517,10 +516,12 @@ mod tests {
     }
 
     #[test]
-    fn editor_view_keeps_the_piano_roll_and_refuses_views_not_built_yet() {
+    fn editor_view_switches_to_the_step_sequencer_and_refuses_unknown_views() {
         let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_view", &json!({"view": "step_grid"})).unwrap()["view"], "step_grid");
+        assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "step_grid", "the view is kept");
         assert_eq!(e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap()["view"], "piano_roll");
-        for view in [json!("step_grid"), json!("score"), json!(1), Value::Null] {
+        for view in [json!("score"), json!(1), Value::Null] {
             let before = e.session().edit.values.clone();
             assert!(e.execute("midi.editor_view", &json!({"view": view})).is_err(), "{view} should be refused");
             assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");

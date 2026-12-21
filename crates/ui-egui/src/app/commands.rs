@@ -39,6 +39,30 @@ impl SoundApp {
         }
     }
 
+    fn announce_clip_mute_inversion(&mut self, result: &Value) {
+        let count = result["clips"].as_u64().unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        self.ui.status = if count == 1 {
+            crate::localized_format!("Inverted mute on 1 clip")
+        } else {
+            crate::localized_format!("Inverted mute on {count} clips", count = count)
+        };
+        self.ui.announce_status();
+    }
+
+    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
+    /// still waits in its plan.
+    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+        if replacing {
+            self.release_autosave(keep_take);
+        } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
+            self.release_autosave(false);
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -81,6 +105,7 @@ impl SoundApp {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let keep_take = replacing && self.preserve_unplaced_take()?;
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -88,9 +113,9 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
-        // Undo, redo and a fret write (from the panel or the control channel) can move the edited
-        // clip's notes under the piano roll's selection.
-        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write");
+        // The piano roll selects notes by index: undo, redo, a fret write and a step edit (from
+        // their view or an agent) can move them.
+        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write" | "midi.step_set");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
@@ -134,13 +159,11 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true || id == "midi.fret_write")
+                    && (v["undone"] == true || v["redone"] == true || matches!(id, "midi.fret_write" | "midi.step_set"))
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
-                if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
-                    self.release_autosave(false);
-                }
+                self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }
@@ -154,8 +177,10 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                if id == "edit.move_clips" {
-                    self.announce_clip_move(&v);
+                match id {
+                    "edit.move_clips" => self.announce_clip_move(&v),
+                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
