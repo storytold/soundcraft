@@ -280,8 +280,9 @@ pub struct Engine {
     merge_hold: Option<String>,
     /// Times (ms) of the current tap-tempo series, oldest first (see `event.tap_tempo`).
     tap_times: Vec<f64>,
-    /// The document the tap series' undo step restores, so later taps join that step while it is the last one.
-    tap_doc: Option<Arc<Session>>,
+    /// The document the tap series' undo step restores and the one its last change left: later taps join that step
+    /// while it is the last one and the document hasn't changed since, apart from navigation.
+    tap_step: Option<(Arc<Session>, Arc<Session>)>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
     undo_name: Option<&'static str>,
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
@@ -436,7 +437,7 @@ impl Engine {
             merge_key: None,
             merge_hold: None,
             tap_times: Vec::new(),
-            tap_doc: None,
+            tap_step: None,
             undo_name: None,
             merge_start: None,
             merge_capture: None,
@@ -593,7 +594,7 @@ impl Engine {
         self.merge_start = None;
         self.last_selection = None;
         self.tap_times.clear();
-        self.tap_doc = None;
+        self.tap_step = None;
         self.zoom_fit = ZoomFit::default();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
@@ -707,7 +708,7 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         self.merge_start = None;
         // The next edit's step can restore this same document, so a later tap must not take it for the series' own.
-        self.tap_doc = None;
+        self.tap_step = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.zoom_fit.forget_gone(&cur, &self.doc);
@@ -890,10 +891,6 @@ impl Engine {
             // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;
             self.merge_start = None;
-            // Nor does a later tap join its series' step over it, undoable or not.
-            if id != "event.tap_tempo" {
-                self.tap_doc = None;
-            }
         }
         match result {
             Ok(v) => {

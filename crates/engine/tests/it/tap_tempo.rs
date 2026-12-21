@@ -187,3 +187,34 @@ fn a_document_change_without_an_undo_step_ends_the_series_step() {
     assert!(e.undo());
     assert!((bpm(&e) - 100.0).abs() < 1e-6, "bpm {}", bpm(&e));
 }
+
+/// Commands that leave the document as it was, a listing or one that fails, don't split the series' step.
+#[test]
+fn commands_that_change_nothing_between_taps_keep_the_series_one_undo_step() {
+    let mut e = Engine::default();
+    let before = bpm(&e);
+    tap(&mut e, 0.0);
+    tap(&mut e, 600.0);
+    e.execute("event.midi_track_offsets", &json!({})).unwrap();
+    tap(&mut e, 1_100.0);
+    assert_eq!(e.undo_history().len(), 1, "after a listing: {:?}", e.undo_history());
+    assert!(e.execute("event.tempo", &json!({"bpm": -1.0, "at": 0})).is_err());
+    tap(&mut e, 1_500.0);
+    assert_eq!(e.undo_history().len(), 1, "after a refused edit: {:?}", e.undo_history());
+    assert!(e.undo());
+    assert_eq!(bpm(&e), before);
+}
+
+/// A change written straight to the session, as the Metadata Inspector writes the comments, ends the series'
+/// step: undoing the next tap keeps it.
+#[test]
+fn a_direct_session_change_between_taps_survives_undoing_the_next_tap() {
+    let mut e = Engine::default();
+    tap(&mut e, 0.0);
+    tap(&mut e, 600.0);
+    e.session_mut().comments = "take two".into();
+    tap(&mut e, 1_100.0);
+    assert!(e.undo());
+    assert_eq!(e.session().comments, "take two");
+    assert!((bpm(&e) - 100.0).abs() < 1e-6, "bpm {}", bpm(&e));
+}

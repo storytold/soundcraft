@@ -148,7 +148,7 @@ fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
     let fresh = e.tap_times.last().is_none_or(|&last| now <= last || now - last > TAP_RESET_MS);
     if fresh {
         e.tap_times.clear();
-        e.tap_doc = None;
+        e.tap_step = None;
     }
     e.tap_times.push(now);
     if e.tap_times.len() > TAP_WINDOW {
@@ -171,13 +171,19 @@ fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
     let before = Arc::clone(&e.doc);
     e.session_mut().tempo.set_tempo(event, bpm).map_err(|err| bad(id, err.to_string()))?;
     // The first change of a series is an undo step; later taps join it while that step is still the
-    // last one and no undone edit waits in redo. View changes in between (follow-scroll during
-    // playback) don't split the series; any other change to the document does.
-    let joins = e.redo.is_empty() && e.tap_doc.as_ref().is_some_and(|d| e.undo.last().is_some_and(|step| Arc::ptr_eq(&step.doc, d)));
-    if !joins {
-        e.push_undo("Tap Tempo", Arc::clone(&before));
-        e.tap_doc = Some(before);
-    }
+    // last one, no undone edit waits in redo and the document is as the last tap left it. Navigation in
+    // between (follow-scroll during playback) doesn't split the series; any other change does.
+    let joined = e.tap_step.take().filter(|(step, left)| {
+        e.redo.is_empty() && e.undo.last().is_some_and(|last| Arc::ptr_eq(&last.doc, step)) && crate::same_document(left, &before)
+    });
+    let step = joined.map_or_else(
+        || {
+            e.push_undo("Tap Tempo", Arc::clone(&before));
+            Arc::clone(&before)
+        },
+        |(step, _)| step,
+    );
+    e.tap_step = Some((step, Arc::clone(&e.doc)));
     Ok(json!({"taps": taps, "tick": event, "bpm": bpm}))
 }
 
