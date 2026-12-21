@@ -49,6 +49,7 @@ impl SoundApp {
         }
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
+        self.play_end = end;
         self.engine.transport.playing = true;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
@@ -76,6 +77,7 @@ impl SoundApp {
         }
         self.sim = None;
         self.play_loop = None;
+        self.play_end = None;
         self.engine.transport.recording = false;
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
@@ -385,7 +387,8 @@ impl SoundApp {
     /// further by its latency and the delay compensation, which the input takes in only after
     /// the press. After a jump in the pass the position says nothing about the take, and the
     /// range stays; so it does when the pass played to its end and stopped by itself, as all it
-    /// rendered is heard.
+    /// rendered is heard. The output stops there on its own: a Stop or punch-out handled once it
+    /// rendered that far, before a frame read back that it stopped, ends the pass no differently.
     fn end_punch_at_punch_out(&mut self) {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
         let rate = self.engine.session().sample_rate.as_f64();
@@ -396,7 +399,8 @@ impl SoundApp {
             let latency = p.output_latency().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as Samples);
             latency.saturating_add(p.take_start_compensation(self.record_start, rate))
         });
-        let Some(cut) = self.punch.filter(|_| !self.pass_moved && !self.pass_ended).and_then(|p| punch_cut(p, rendered, behind)) else { return };
+        let ended = self.pass_ended || self.play_end.is_some_and(|end| rendered >= end);
+        let Some(cut) = self.punch.filter(|_| !self.pass_moved && !ended).and_then(|p| punch_cut(p, rendered, behind)) else { return };
         log::info!("punch range ended at {}: rendered to {rendered}, heard {behind} behind", cut.end);
         self.punch = Some(cut);
         if let Some(plan) = self.take_plan.as_mut() {
@@ -635,6 +639,7 @@ impl SoundApp {
                         p.locate(self.engine.transport.position);
                     }
                     self.sim = None;
+                    self.play_end = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
                     self.recorder_failed = false;
@@ -669,6 +674,7 @@ impl SoundApp {
                             *sim = (at, None, None);
                         }
                         self.play_loop = None;
+                        self.play_end = None;
                         self.last_write_at = i64::MIN;
                         self.engine.transport.position = at;
                     } else {
@@ -1241,6 +1247,34 @@ mod tests {
         let _ = std::fs::remove_file(&take);
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_480), "trimmed to the punch range only");
+    }
+
+    /// The audio thread stops a pass at its end by itself, and the frame reads that back only after
+    /// the Stop or punch-out handled on it: the pass still played to its end, and the take keeps
+    /// the whole punch range.
+    #[test]
+    fn a_stop_handled_after_the_pass_ended_by_itself_keeps_the_punch_range() {
+        for request in [TransportRequest::Stop, TransportRequest::Record] {
+            let (mut app, track, take) = app_punched_to_60_000("stop-after-pass-end");
+            app.engine.transport.recording = false;
+            app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+            // The pass ends at 50 000, inside the punch range: a punch-out cut would show there.
+            app.start_play(49_000, Some(50_000), None);
+            app.engine.transport.recording = true;
+            let since = std::time::Instant::now();
+            while app.player.as_ref().is_some_and(|p| p.is_playing() || p.position() < 50_000) {
+                assert!(since.elapsed() < std::time::Duration::from_secs(5), "the player reaches its end");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(app.is_playing(), "not read back yet");
+            app.engine.transport_requests.push(request.clone());
+            app.handle_transport(1.0 / 60.0);
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            let _ = std::fs::remove_file(&take);
+            assert!(!app.is_playing(), "{request:?}: stopped");
+            assert_eq!(clips.len(), 1, "{request:?}: the take is placed");
+            assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_480), "{request:?}: trimmed to the punch range only");
+        }
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
