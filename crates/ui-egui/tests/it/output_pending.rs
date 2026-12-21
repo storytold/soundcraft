@@ -87,3 +87,50 @@ fn frames_until_quickly(app: &mut SoundApp) -> bool {
     }
     false
 }
+
+/// With a record-enabled audio track in the session, the input device is not opened while the
+/// output has not answered: it goes through the same audio system, on the UI thread, and would
+/// hold the window up (#2222). Record says why it cannot start.
+#[test]
+fn the_input_is_not_opened_while_the_output_has_not_answered() {
+    let (mut app, _answer) = app_waiting_for_its_output();
+    let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("mix.record_arm", json!({"tracks": [t], "value": true})).unwrap();
+    assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")), "status: {}", app.ui.status);
+    assert!(!frames_until_quickly(&mut app), "nothing answered");
+    assert!(app.recorder.is_none(), "the input was opened");
+    assert!(!app.ui.status.contains("No audio input"), "the input was tried: {}", app.ui.status);
+
+    let _ = app.run("transport.record", json!({}));
+    let refused = frames_until(&mut app, |app| app.ui.status.contains("Cannot record: the audio output device has not answered yet"));
+    assert!(refused, "status: {}", app.ui.status);
+    assert!(app.recorder.is_none(), "Record opened the input");
+    assert!(!app.engine.transport.recording, "a pass started without its input");
+}
+
+/// The player on the late device is made with the engine's plugin state generations, as every
+/// other player is: its instance of a plugin is the one the session's state is for, so a state
+/// read from it afterwards is stored and not dropped as an older one's.
+#[test]
+fn the_late_player_has_the_engines_plugin_state_generations() {
+    crate::track_preset_state::install_clap_fixture();
+    let state: Vec<u8> = [0.5f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let state = soundcraft_model::b64::encode(&state);
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "stereo"})).unwrap();
+    engine.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    // Given a state twice, the slot is past the generation a player would start counting from.
+    for _ in 0..2 {
+        engine.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": state})).unwrap();
+    }
+    let vox = engine.session().track_by_name("Vox").unwrap().id;
+    let (answer, answered) = channel();
+    let player = Player::waiting_for_output(engine.session_arc(), answered);
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")));
+    answer.send(true).unwrap();
+    assert!(frames_until(&mut app, |app| app.player.as_ref().is_some_and(|p| !p.silent)), "the device that answered is not in use");
+    let generation = app.engine.state_generation(vox, 0);
+    assert_ne!(generation, 0);
+    assert_eq!(app.player.as_ref().unwrap().state_generation(vox, 0), Some(generation));
+}
