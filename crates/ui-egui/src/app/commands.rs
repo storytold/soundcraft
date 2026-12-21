@@ -81,6 +81,12 @@ impl SoundApp {
         if let Some(result) = self.start_paste(id, &params) {
             return result;
         }
+        #[cfg(any(unix, windows))]
+        if id == "clip.remove_warp"
+            && let Some(result) = self.start_remove_warp(&params)
+        {
+            return result;
+        }
 
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
