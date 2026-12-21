@@ -235,6 +235,26 @@ impl StreamedAudio {
         Decoder::open(Arc::clone(file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
     }
 
+    /// Reopen a WAV or AIFF on its retained handle and read one packet without
+    /// consulting the playback cache. External mono readers have no PCM decoder.
+    pub fn check_pcm_decoder(&self) -> bool {
+        if matches!(&self.backing, Backing::Mono(_)) {
+            return true;
+        }
+        let Ok(mut decoder) = self.open_decoder() else { return false };
+        let info = decoder.info();
+        if !matches!(info.container, Container::Wav | Container::Aiff)
+            || info.codec != CodecId::Pcm
+            || !decoder.length_known()
+            || info.frames != self.frames
+            || info.sample_rate != self.rate
+            || usize::from(info.channels) != self.channels
+        {
+            return false;
+        }
+        matches!(decoder.next_block(), Ok(Some(block)) if block.frames() > 0 && block.channels.len() == self.channels)
+    }
+
     fn read_block(&self, idx: u64) -> Option<Block> {
         let start = idx.checked_mul(STREAM_BLOCK as u64).filter(|&s| s < self.frames)?;
         let len = usize::try_from((self.frames - start).min(STREAM_BLOCK as u64)).ok()?;
