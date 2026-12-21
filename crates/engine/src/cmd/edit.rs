@@ -1804,6 +1804,18 @@ mod tests {
         assert_eq!(ends(&e, &ids, 0), [(0, 20_000), (0, 20_000), (0, 20_000), (0, 24_000)]);
     }
 
+    /// An empty clip list keeps the track selection as it is: no clip was given, so no group
+    /// partner joins it.
+    #[test]
+    fn selecting_no_clips_does_not_widen_the_track_selection() {
+        let (mut e, t, _) = overlapping_groups(3, &[&[0, 1], &[1, 2]]);
+        e.execute("edit.select", &json!({"tracks": [t[0].0], "exact": true})).unwrap();
+        e.execute("edit.select", &json!({"clips": []})).unwrap();
+        let ed = &e.session().edit;
+        assert_eq!(ed.selected_tracks, [t[0]], "A's group partner B was not asked for");
+        assert!(ed.selected_clips.is_empty());
+    }
+
     /// Tracks in one active Edit group, each with its clips `(start, length, offset, file frames)`.
     fn group_of(tracks: &[&[(Samples, Samples, Samples, usize)]]) -> (Engine, Vec<TrackId>, Vec<Vec<ClipId>>) {
         use soundcraft_model::{ChannelFormat, TrackKind};
