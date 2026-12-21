@@ -372,6 +372,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A preset saved before presets recorded their sample (no `sample` key) has only the saving
+    /// session's source id, which says nothing about the audio. Another session that reuses the id
+    /// for other audio must not play that audio, and even the session that holds the original
+    /// doesn't bind by id alone: the rest of the preset applies, the Sampler loads empty, and the
+    /// result says why. Loading the sample again on purpose keeps the preset's Sampler settings.
+    #[test]
+    fn a_preset_older_than_sample_matching_never_binds_by_source_id() {
+        let d = dir("preset-legacy");
+        let (wav, other) = (d.join("tone.wav"), d.join("other.wav"));
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        tone_wav(&other, 220.0, 48_000, 0.5, 1);
+        let preset = d.join("old.json");
+        let with_sample = |wav: &std::path::Path| {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let t = e.session().tracks.last().unwrap().id;
+            e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy(), "params": {"root_note": 48}})).unwrap();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let fresh = e.session().tracks.last().unwrap().id;
+            (e, t, fresh)
+        };
+        let instrument = |e: &Engine, t: TrackId| e.session().track(t).unwrap().instrument.clone();
+        let (mut a, t, fresh) = with_sample(&wav);
+        a.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t.0})).unwrap();
+        // As a preset written before this change: the instrument names its sample by id only.
+        let mut old: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&preset).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("sample");
+        std::fs::write(&preset, old.to_string()).unwrap();
+        let load = |e: &mut Engine, t: TrackId| e.execute("track.load_preset", &json!({"path": preset.to_string_lossy(), "tracks": [t.0]})).unwrap();
+        let unverified = |r: &serde_json::Value| {
+            r["unverified_sample"] == true && r["warning"].is_string() && r["missing_samples"].as_array().is_some_and(|m| !m.is_empty())
+        };
+
+        // The session that saved it: the id still names the original, but nothing proves it.
+        let r = load(&mut a, fresh);
+        let (was, now) = (instrument(&a, t).unwrap(), instrument(&a, fresh).unwrap());
+        assert_eq!(now.plugin, was.plugin, "the preset's instrument applies: {r}");
+        assert_eq!(now.params.get("root_note"), was.params.get("root_note"), "with its settings: {r}");
+        assert_eq!(now.sample, None, "but not its sample by id alone: {r}");
+        assert!(unverified(&r), "the result says why the Sampler is empty: {r}");
+        // Relinking on purpose keeps the preset's Sampler settings.
+        a.execute("mix.sampler_load", &json!({"track": fresh.0, "path": wav.to_string_lossy()})).unwrap();
+        let relinked = instrument(&a, fresh).unwrap();
+        assert!(relinked.sample.is_some() && relinked.params.get("root_note") == was.params.get("root_note"), "{relinked:?}");
+
+        // Another session that holds other audio under the same id.
+        let (mut b, u, fresh) = with_sample(&other);
+        assert_eq!(instrument(&b, u).unwrap().sample, was.sample, "the other session reuses the preset's source id");
+        let r = load(&mut b, fresh);
+        assert_eq!(instrument(&b, fresh).unwrap().sample, None, "other audio under that id doesn't stand in: {r}");
+        assert!(unverified(&r), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A sample's file edited outside SoundCraft after a session loaded it, to other audio of the
     /// same length, no longer speaks for the audio that session plays: neither when the preset is
     /// saved nor when it is loaded at another rate.

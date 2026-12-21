@@ -913,6 +913,14 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
     } else if let Some(names) = names("incomplete_samples") {
         // A preset saved without its sampler's audio says so, rather than look complete.
         app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
+    } else if v["unverified_sample"] == true {
+        // A preset older than its sample's description can't say which audio it was.
+        app.ui.say(
+            crate::localization::text(
+                "This preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again",
+            )
+            .to_string(),
+        );
     } else if let Some(names) = names("missing_samples") {
         // A preset whose sampler sample isn't in this session says which to load again.
         app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
