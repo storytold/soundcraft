@@ -1379,6 +1379,51 @@ mod tests {
         assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(5_000, 15_000));
     }
 
+    /// Five range nudges move the same piece on by the step each time and leave the rest alone;
+    /// Undo and Redo step through every press. On several tracks, a track with nothing in the range
+    /// keeps its clips, and a locked clip at the range's edge stays whole while the rest moves.
+    #[test]
+    fn repeated_range_nudges_move_the_same_material_on_every_track() {
+        let (mut e, t, _) = trim_session(&[(0, 60_000, 0)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 480}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 20_000, "end": 30_000})).unwrap();
+        let mut states = Vec::new();
+        for k in 1..=5 {
+            e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+            let (a, b) = (20_000 + 480 * k, 30_000 + 480 * k);
+            assert_eq!(bounds(&e, t), [(0, 20_000, 0), (a, b, 20_000), (b, 60_000, b)], "press {k}");
+            states.push(e.session().tracks.clone());
+        }
+        for _ in 0..5 {
+            assert!(e.undo());
+        }
+        assert_eq!(bounds(&e, t), [(0, 60_000, 0)]);
+        for tracks in &states {
+            assert!(e.redo());
+            assert_eq!(&e.session().tracks, tracks);
+        }
+
+        let (mut e, t, ids) = trim_session(&[(0, 22_000, 0), (22_000, 38_000, 22_000)]);
+        e.session_mut().find_clip_mut(ids[0]).unwrap().time_locked = true;
+        let src = e.session().track(t).unwrap().clips()[0].clone();
+        let s = e.session_mut();
+        let (empty, part) = (s.add_track(TrackKind::Audio, ChannelFormat::Mono, None), s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+        for (track, start, len) in [(empty, 40_000, 10_000), (part, 25_000, 10_000)] {
+            let mut c = src.clone();
+            c.id = s.new_clip_id();
+            c.time_locked = false;
+            c.start = start;
+            c.length = len;
+            ops::place_clip(s, track, c);
+        }
+        e.execute("view.nudge", &json!({"value": {"samples": 3_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0, empty.0, part.0], "start": 20_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 22_000, 0), (19_000, 27_000, 22_000), (30_000, 60_000, 30_000)], "the locked clip stays whole");
+        assert_eq!(bounds(&e, empty), [(40_000, 50_000, 0)]);
+        assert_eq!(bounds(&e, part), [(22_000, 27_000, 0), (30_000, 35_000, 5_000)]);
+    }
+
     #[test]
     fn trim_to_file_boundaries_stops_at_the_neighbours() {
         let (mut e, t, ids) = trim_session(&[(0, 10_000, 0), (20_000, 10_000, 20_000), (40_000, 5_000, 0)]);
