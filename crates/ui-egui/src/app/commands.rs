@@ -58,6 +58,19 @@ impl SoundApp {
         }
     }
 
+    fn announce_clip_mute_inversion(&mut self, result: &Value) {
+        let count = result["clips"].as_u64().unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        self.ui.status = if count == 1 {
+            crate::localized_format!("Inverted mute on 1 clip")
+        } else {
+            crate::localized_format!("Inverted mute on {count} clips", count = count)
+        };
+        self.ui.announce_status();
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -174,8 +187,10 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                if id == "edit.move_clips" {
-                    self.announce_clip_move(&v);
+                match id {
+                    "edit.move_clips" => self.announce_clip_move(&v),
+                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

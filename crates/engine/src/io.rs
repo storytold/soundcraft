@@ -32,7 +32,8 @@ pub(crate) use import::{ImportLimit, WHOLE_READS};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
+    records_midi,
 };
 pub use record::{Recording, Take, add_recording, finish_recording, live_span, place_recording, take_file_samples, take_part};
 pub(crate) use render::render_track_checked;
@@ -262,6 +263,27 @@ pub fn writable_entry_found(path: impl AsRef<Path>) -> bool {
 pub fn folder_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_read(path).is_ok() && path.is_dir()
+}
+
+/// The regular files directly in `folder`, unsorted; none when the folder does not exist (yet).
+/// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
+/// entries, is an error rather than a shorter list.
+pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    crate::file_access::check_read(folder).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(err(e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(err)?;
+        if entry.file_type().map_err(err)?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
 }
 
 /// A Media Folder may be on a disconnected drive. Reject a known non-directory,
