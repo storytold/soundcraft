@@ -594,7 +594,7 @@ impl Bounce {
         } else {
             std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?
         };
-        if !cfg!(target_arch = "wasm32") && bounce_targets_media(&s, &path) {
+        if !cfg!(target_arch = "wasm32") && bounce_targets_media(&s, &path, None) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
         // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
@@ -753,10 +753,14 @@ impl Bounce {
 }
 
 // Protect both the saved media name and the file a source was actually linked to.
-fn bounce_targets_media(session: &Session, destination: &Path) -> bool {
+fn bounce_targets_media(session: &Session, destination: &Path, original_document: Option<&Path>) -> bool {
     let document = session.folder.as_deref().unwrap_or(Path::new(".")).join("session.scraft");
-    let saved_matches =
-        |stored: &str| !stored.is_empty() && stored_path(stored, &document).is_ok_and(|path| same_bounce_destination(destination, &path));
+    let saved_matches = |stored: &str| {
+        !stored.is_empty()
+            && std::iter::once(document.as_path())
+                .chain(original_document)
+                .any(|base| stored_path(stored, base).is_ok_and(|path| same_bounce_destination(destination, &path)))
+    };
     session.sources.iter().any(|source| {
         saved_matches(&source.path)
             || source
@@ -770,6 +774,22 @@ fn bounce_targets_media(session: &Session, destination: &Path) -> bool {
                 .and_then(|audio| soundcraft_mix::streamed(audio))
                 .is_some_and(|stream| same_bounce_destination(destination, stream.path()))
     }) || session.videos.iter().any(|video| saved_matches(&video.path))
+}
+
+/// The original document supplies the saved-media base after crash recovery; the session folder
+/// can instead be the autosave folder. Check both before preparing a mix or stem export.
+pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: bool) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    if !cfg!(target_arch = "wasm32") {
+        let original_document = e.path.as_deref().map(Path::new);
+        if bounce_targets_media(e.session(), path, original_document) {
+            return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+        }
+        if !replace && writable_entry_found(path) {
+            return Err(EngineError::Io(format!("{}: {}", path.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists))));
+        }
+    }
+    Ok(())
 }
 
 // Compare the existing target, or its parent and leaf when the leaf is missing.
@@ -962,6 +982,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
         // Bounce Stems retains its existing replacement behavior; the opt-in applies to Mix.
+        preflight_bounce_destination(e, &path, true)?;
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(true).run()?;
         out.push(path.to_string_lossy().into_owned());
     }

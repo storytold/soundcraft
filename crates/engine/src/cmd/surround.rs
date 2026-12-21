@@ -221,7 +221,10 @@ mod tests {
         let (_, buf) = craft_audio::decode(&std::fs::read(&folded).unwrap(), Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 2);
         assert!((buf.channels[0][1000] - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
-        assert!(e.execute("file.bounce_mix", &json!({"path": ps, "fold_down": "quad"})).is_err());
+        let invalid = dir.join("invalid.wav");
+        let error = e.execute("file.bounce_mix", &json!({"path": invalid, "fold_down": "quad"})).unwrap_err();
+        assert!(error.to_string().contains("fold_down"), "{error}");
+        assert!(!invalid.exists());
         // Stems follow the main format too.
         let sdir = dir.join("stems");
         let r = e.execute("file.bounce_stems", &json!({"dir": sdir.to_string_lossy(), "start": 0, "end": 4800})).unwrap();

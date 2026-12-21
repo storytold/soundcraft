@@ -675,6 +675,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovered_bounce_preserves_the_original_relative_recording() {
+        use serde_json::json;
+        use soundcraft_model::FileFormat;
+
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("Project");
+        let dir = project.join("Audio Files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let origin = project.join("Song.scraft");
+        let take = dir.join("Take.wav");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
+        let original = craft_audio::encode(&audio, &EncodeOptions::default()).unwrap();
+        std::fs::write(&take, &original).unwrap();
+        let mut e = Engine::default();
+        e.session_mut().folder = Some(project);
+        crate::io::add_source(e.session_mut(), "Take", audio, Some("Audio Files/Take.wav"), FileFormat::Wav);
+        e.session_mut().sources[0].unsaved = false;
+        let mut autosave = Autosave::create(&root.path().join("Autosave"), "Song").unwrap();
+        autosave.write(e.session(), origin.to_str(), None).unwrap();
+        let mut recovered = Engine::default();
+        let left = Leftover {
+            dir: autosave.dir.clone(),
+            name: "Song".into(),
+            origin: origin.to_str().map(str::to_owned),
+            saved: SystemTime::now(),
+            recording: false,
+        };
+        assert!(recover(&mut recovered, &left).unwrap().is_empty());
+        assert_eq!(recovered.session().sources[0].path, "Audio Files/Take.wav");
+        let source = &recovered.session().sources[0];
+        assert!(!crate::io::linked(source));
+        assert!(soundcraft_mix::streamed(recovered.session().pool.get(source.id).unwrap()).is_none());
+        let args = |path: &Path| json!({"path": path, "start": 0, "end": 1024, "replace": true});
+        let error = recovered.execute("file.bounce_mix", &args(&take)).unwrap_err();
+        assert!(error.to_string().contains("used by session media"), "{error}");
+        assert_eq!(std::fs::read(&take).unwrap(), original);
+        recovered.execute("file.bounce_mix", &args(&root.path().join("Mix.wav"))).unwrap();
+    }
+
     #[test]
     fn sources_sharing_one_buffer_share_one_copy() {
         let dir = folder("autosave-aliases");

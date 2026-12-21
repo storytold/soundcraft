@@ -492,8 +492,10 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let normalize = bool_or(p, "normalize", false);
     let fold = fold_down_param(p, "file.bounce_mix")?;
     let bus = bounce_bus(e, p)?;
-    crate::io::Bounce::new(e.session_arc(), std::path::Path::new(&path), r, &opts, bus, normalize, fold)
-        .map(|bounce| bounce.with_replace(bool_or(p, "replace", false)))
+    let path = std::path::Path::new(&path);
+    let replace = bool_or(p, "replace", false);
+    crate::io::preflight_bounce_destination(e, path, replace)?;
+    crate::io::Bounce::new(e.session_arc(), path, r, &opts, bus, normalize, fold).map(|bounce| bounce.with_replace(replace))
 }
 
 /// Write the score of the chosen MIDI tracks as MusicXML (or SVG when `svg`).
