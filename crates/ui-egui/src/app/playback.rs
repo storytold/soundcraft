@@ -70,6 +70,8 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        // A pass still waiting to be armed never starts.
+        self.cancel_arming();
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);
@@ -145,7 +147,13 @@ impl SoundApp {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
             // quietly record only the MIDI tracks is refused, with the reason.
             match self.arm_recorder() {
-                Ok((takes, at)) => (takes, Some(at)),
+                Ok((takes, Some(at))) => (takes, Some(at)),
+                Ok((takes, None)) => {
+                    // The input waits for a callback of an earlier try: the pass starts once it is
+                    // armed (`poll_arming`, from the next frame on).
+                    self.record_arming = Some(takes);
+                    return;
+                }
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
                     return;
@@ -159,6 +167,58 @@ impl SoundApp {
                 crate::localization::text("Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)").into();
             return;
         };
+        self.start_pass(takes, armed_at);
+    }
+
+    /// Arm the input for the pass waiting since `start_recording` (`record_arming`), once the
+    /// input callback it waits for has ended, and start the pass from where the playhead stands
+    /// then. Called every frame.
+    fn poll_arming(&mut self) {
+        let Some(takes) = self.record_arming.take() else { return };
+        let still = self.position();
+        let player = self.player.as_ref();
+        let Some(r) = &mut self.recorder else {
+            self.ui.status = crate::localized_format!("Cannot record: {err}", err = crate::localization::text("no audio input device"));
+            return;
+        };
+        match r.retry_arm(&|| player.map_or(still, soundcraft_playback::Player::position)) {
+            Ok(soundcraft_playback::record::Armed::At(at)) => self.start_pass(takes, Some(at)),
+            Ok(soundcraft_playback::record::Armed::Waiting) => self.record_arming = Some(takes),
+            Err(err) => self.ui.status = crate::localized_format!("Cannot record: {err}", err = err),
+        }
+    }
+
+    /// Record pressed: start a pass, or end the one recording. Pressed again before the input
+    /// was armed, the pass never starts.
+    fn record_pressed(&mut self) {
+        if self.cancel_arming() {
+            return;
+        }
+        if self.engine.transport.recording {
+            // Punching out ends the take; while playing, the transport keeps running, like
+            // QuickPunch. `finish_recording` places the take without touching playback.
+            if self.is_playing() {
+                self.finish_recording();
+            } else {
+                self.stop_play();
+            }
+        } else {
+            self.start_recording();
+        }
+    }
+
+    /// Give up the pass waiting to be armed (`record_arming`), if there is one: its take files go.
+    fn cancel_arming(&mut self) -> bool {
+        let waiting = self.record_arming.take().is_some();
+        if let Some(r) = &mut self.recorder {
+            r.cancel_arm();
+        }
+        waiting
+    }
+
+    /// Start the record pass whose input is armed (at `armed_at`, the audio engine's playhead; `None`
+    /// for a pass of MIDI alone) for `takes`.
+    fn start_pass(&mut self, takes: Vec<soundcraft_engine::io::Take>, armed_at: Option<Samples>) {
         self.lost_shown = 0;
         self.begin_midi_take();
         if let Some(p) = &self.player {
@@ -216,8 +276,9 @@ impl SoundApp {
 
     /// Arm the input for the record-enabled tracks; a session never saved records into its
     /// autosave folder. Returns the takes it records, and where the audio engine's playhead stood
-    /// as the input was armed.
-    fn arm_recorder(&mut self) -> Result<(Vec<soundcraft_engine::io::Take>, Samples), String> {
+    /// as the input was armed (`None`: the input waits for a callback of an earlier try, see
+    /// `poll_arming`).
+    fn arm_recorder(&mut self) -> Result<(Vec<soundcraft_engine::io::Take>, Option<Samples>), String> {
         let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
         // Without a settings folder the takes go under the temporary folder, in a folder of this
         // run's own that nobody else could have made first.
@@ -251,7 +312,10 @@ impl SoundApp {
             part: soundcraft_engine::io::take_part,
         };
         let player = self.player.as_ref();
-        let at = r.arm(plan, files, &|| player.map_or(still, soundcraft_playback::Player::position))?;
+        let at = match r.arm(plan, files, &|| player.map_or(still, soundcraft_playback::Player::position))? {
+            soundcraft_playback::record::Armed::At(at) => Some(at),
+            soundcraft_playback::record::Armed::Waiting => None,
+        };
         Ok((takes, at))
     }
 
@@ -454,6 +518,7 @@ impl SoundApp {
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
+        self.poll_arming();
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
             match r {
@@ -466,6 +531,7 @@ impl SoundApp {
                     }
                     self.sim = None;
                     // The old capture belongs to the replaced document, never to the new one.
+                    self.record_arming = None;
                     self.recorder = None;
                     self.recorder_failed = false;
                     self.punch = None;
@@ -507,20 +573,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::Record => {
-                    if self.engine.transport.recording {
-                        // Punching out ends the take; while playing, the transport keeps
-                        // running, like QuickPunch. `finish_recording` places the take
-                        // without touching playback.
-                        if self.is_playing() {
-                            self.finish_recording();
-                        } else {
-                            self.stop_play();
-                        }
-                    } else {
-                        self.start_recording();
-                    }
-                }
+                TransportRequest::Record => self.record_pressed(),
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
                         if let Some(p) = &self.player {
