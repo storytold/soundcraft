@@ -915,6 +915,11 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
             app.midi.band = Some(p);
         }
     }
+    // A drag that ended while the editor wasn't drawn (hidden mid-drag, say) was never released here:
+    // drop it, so it neither commits later nor keeps the note keys waiting.
+    if app.midi.drag.is_some() && !resp.dragged() && !resp.drag_stopped() {
+        app.midi.drag = None;
+    }
     // Rubber-band selection on empty space.
     if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
         let band = Rect::from_two_pos(a, b);

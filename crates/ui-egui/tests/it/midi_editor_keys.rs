@@ -112,9 +112,9 @@ mod during_a_trim {
         }
     }
 
-    /// Holds a trim on the middle note's end, presses `key` `times` part way, releases: the note that
-    /// took the trimmed note's place in the clip keeps its length (#2849).
-    fn trim_with(key: Key, times: usize) {
+    /// The Keys track's new clip in the editor with three notes on three pitches (so no trim is held
+    /// back by a neighbour of the same pitch), and a trim held on the middle note's end.
+    fn holding_a_trim() -> (egui::Context, SoundApp, u64, Pos2) {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         app.ui.show_midi_editor = true;
         let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
@@ -127,7 +127,6 @@ mod during_a_trim {
             frame(&ctx, &mut app, vec![]);
         }
         let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-        // Three notes on three pitches, so no trim is held back by a neighbour of the same pitch.
         let rows = [(200.0, 40.0), (300.0, 60.0), (400.0, 80.0)];
         for (x, y) in rows {
             let at = pos2(body.left() + x, body.top() + y);
@@ -135,8 +134,7 @@ mod during_a_trim {
             frame(&ctx, &mut app, vec![button(at, true)]);
             frame(&ctx, &mut app, vec![button(at, false)]);
         }
-        let before = notes(&app, clip);
-        assert_eq!(before.len(), 3, "Draw adds a note per click");
+        assert_eq!(notes(&app, clip).len(), 3, "Draw adds a note per click");
         app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
         app.midi.selected.clear();
         frame(&ctx, &mut app, vec![]);
@@ -152,13 +150,24 @@ mod during_a_trim {
         for step in 1..=8 {
             frame(&ctx, &mut app, vec![Event::PointerMoved(end + vec2(step as f32 * 10.0, 0.0))]);
         }
-        assert!(app.midi.drag.as_ref().is_some_and(|d| d.trim.is_some() && d.index == 1), "{key:?}: a trim on the middle note is held");
+        assert!(app.midi.drag.as_ref().is_some_and(|d| d.trim.is_some() && d.index == 1), "a trim on the middle note is held");
+        (ctx, app, clip, end + vec2(80.0, 0.0))
+    }
+
+    fn press(ctx: &egui::Context, app: &mut SoundApp, key: Key, times: usize) {
         for pressed in [true, false].repeat(times) {
-            frame(&ctx, &mut app, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+            frame(ctx, app, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
         }
-        let release = end + vec2(80.0, 0.0);
-        frame(&ctx, &mut app, vec![Event::PointerMoved(release)]);
-        frame(&ctx, &mut app, vec![button(release, false)]);
+    }
+
+    /// Holds a trim on the middle note's end, presses `key` `times` part way, releases: the note that
+    /// took the trimmed note's place in the clip keeps its length (#2849).
+    fn trim_with(key: Key, times: usize) {
+        let (ctx, mut app, clip, at) = holding_a_trim();
+        let before = notes(&app, clip);
+        press(&ctx, &mut app, key, times);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at)]);
+        frame(&ctx, &mut app, vec![button(at, false)]);
         frame(&ctx, &mut app, vec![]);
         let after = notes(&app, clip);
         for (i, n) in before.iter().enumerate() {
@@ -179,5 +188,19 @@ mod during_a_trim {
     fn an_arrow_nudge_while_trimming_changes_no_other_note() {
         // Twice: one grid step can leave the nudged note level with the next, which keeps the order.
         trim_with(Key::ArrowRight, 2);
+    }
+
+    #[test]
+    fn a_trim_released_while_the_editor_is_hidden_leaves_delete_working() {
+        let (ctx, mut app, clip, at) = holding_a_trim();
+        app.run("window.midi_back", json!({})).unwrap();
+        frame(&ctx, &mut app, vec![button(at, false)]);
+        frame(&ctx, &mut app, vec![]);
+        app.ui.show_midi_editor = true;
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.midi.drag.is_none(), "a drag that ended while the editor was hidden is dropped");
+        app.midi.selected = vec![1];
+        press(&ctx, &mut app, Key::Delete, 1);
+        assert_eq!(notes(&app, clip).len(), 2, "Delete removes the selected note again");
     }
 }
