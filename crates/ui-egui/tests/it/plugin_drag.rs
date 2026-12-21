@@ -33,9 +33,11 @@ fn engine_with(tracks: &[(&str, &str)]) -> soundcraft_engine::Engine {
     e
 }
 
-/// The centre of the widget whose accessible name holds `label`.
+/// The centre of the widget whose accessible name starts with `label`. Not just holds it: on macOS
+/// the browser also lists the system's Audio Units, and "AUSampler, Apple" holds "Sampler, ".
 fn centre(h: &Harness<'_, SoundApp>, label: &str) -> Pos2 {
-    let b = h.get_by_label_contains(label).accesskit_node().bounding_box().unwrap_or_else(|| panic!("{label} has no bounds"));
+    let node = h.get_by(|n| n.label().is_some_and(|l| l.starts_with(label)));
+    let b = node.accesskit_node().bounding_box().unwrap_or_else(|| panic!("{label} has no bounds"));
     egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
 }
 

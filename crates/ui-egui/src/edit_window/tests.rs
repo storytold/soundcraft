@@ -1,6 +1,9 @@
 use super::*;
 use egui::accesskit::Role;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 
 /// A trim cannot snap to the clip's own old boundary in Clips/Markers mode.
 #[test]
@@ -34,6 +37,61 @@ fn track_header_selectors_have_accessible_names() {
     h.run();
     assert!(h.query_by_role_and_label(Role::ComboBox, "Track view").is_some());
     assert!(h.query_by_role_and_label(Role::ComboBox, "Automation mode").is_some());
+}
+
+/// The last Edit status message can be read again without becoming a second live announcement or Tab stop.
+#[test]
+fn edit_status_message_is_a_stable_non_live_label() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let first = "Cannot record: no MIDI input device is connected";
+    h.state_mut().ui.status = first.into();
+    h.state_mut().ui.announcement = first.into();
+    h.state_mut().ui.announcements = 1;
+    h.run_steps(2);
+
+    let first_label = h.get_by_role_and_label(Role::Label, first);
+    let first_node = first_label.accesskit_node();
+    let id = first_node.id();
+    assert_eq!(first_node.value().as_deref(), Some(first), "a Label exposes its text as its AccessKit value");
+    assert_eq!(first_node.data().live(), None, "the readable label is not another live region");
+    assert!(!first_node.data().supports_action(egui::accesskit::Action::Focus), "the label does not add a Tab stop");
+    assert_eq!(
+        h.query_all_by_label(first)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                node.role() == Role::Status && node.data().live() == Some(egui::accesskit::Live::Polite)
+            })
+            .count(),
+        1,
+        "the explicit polite announcement remains a single live region"
+    );
+
+    h.run_steps(2);
+    assert_eq!(h.get_by_role_and_label(Role::Label, first).accesskit_node().id(), id, "unchanged frames keep the same node identity");
+
+    let second = "Imported 3 audio files";
+    h.state_mut().ui.status = second.into();
+    h.state_mut().ui.announcement = second.into();
+    h.state_mut().ui.announcements = 2;
+    h.run_steps(2);
+    let second_label = h.get_by_role_and_label(Role::Label, second);
+    assert_eq!(second_label.accesskit_node().id(), id, "a changed message updates the stable label");
+    assert_eq!(
+        h.query_all_by_label(second)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                node.role() == Role::Status && node.data().live() == Some(egui::accesskit::Live::Polite)
+            })
+            .count(),
+        1,
+        "the changed message still has one polite announcement"
+    );
+
+    h.state_mut().ui.status.clear();
+    h.state_mut().ui.announcement.clear();
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Label, second).is_none(), "clearing the status removes its readable label");
+    assert!(h.query_by_role_and_label(Role::Status, second).is_none(), "clearing the status removes the old announcement node");
 }
 
 /// Repeated per-track selectors and toggles must name their track and publish their current
@@ -1949,6 +2007,81 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     let points = s.track_by_name("Kick").and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
     assert_eq!(points.len(), 1, "status: {}", h.state().ui.status);
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
+}
+
+/// A lane left behind by a replaced plug-in is still drawn. A drag the engine refuses must not
+/// delete the point it started from.
+#[test]
+fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
+    engine.execute("track.view", &json!({"track": kick.0, "view": "plugin:a:input_gain"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 200.0);
+    h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "plugin:a:input_gain", "at": at, "value": 0.5})).unwrap();
+    h.state_mut().engine.execute("mix.insert", &json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    h.run_steps(2);
+    let points =
+        |h: &Harness<SoundApp>| h.state().engine.session().track(kick).and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
+    let before = points(&h);
+    assert_eq!(before.len(), 1);
+    let s = h.state().engine.session_arc();
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &param);
+    let k = (before[0].value.clamp(lo, hi) - lo) / (hi - lo);
+    let grab = pos2(x_of(&s, tl, before[0].at), lane.max.y - 4.0 - k * (lane.height() - 8.0));
+    drag(&mut h, grab, grab + vec2(60.0, 0.0));
+    assert_eq!(points(&h), before, "the point stays where it was");
+    assert!(h.state().ui.status.contains("input_gain"), "status: {}", h.state().ui.status);
+}
+
+/// A point at the last position the timeline allows can't be cleared on its own (the range
+/// would be empty, which clears the whole lane), so dragging it must not wipe the lane.
+#[test]
+fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
+    use soundcraft_time::MAX_POSITION;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let spp = engine.session().edit.zoom.samples_per_px;
+    engine.execute("view.scroll", &json!({"to": MAX_POSITION - (400.0 * spp) as i64})).unwrap();
+    let earlier = MAX_POSITION - (200.0 * spp) as i64;
+    for at in [earlier, MAX_POSITION] {
+        engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let points = |h: &Harness<SoundApp>| {
+        h.state()
+            .engine
+            .session()
+            .track(kick)
+            .and_then(|t| t.lane(&AutoParam::Volume))
+            .map(|l| l.points.iter().map(|p| p.at).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    assert_eq!(points(&h), [earlier, MAX_POSITION]);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let grab = pos2(x_of(&s, tl, MAX_POSITION), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    assert!(tl.contains(grab), "the last point is on screen");
+    drag(&mut h, grab, grab + vec2(-60.0, -10.0));
+    let after = points(&h);
+    assert!(after.contains(&earlier), "the other point stays: {after:?}");
+    assert_eq!(after.len(), 2, "the dragged point is still there: {after:?}");
+    let (at, value) = volume_points(&h, kick)[1];
+    assert_eq!(at, MAX_POSITION, "it keeps its position");
+    assert!(value > -40.0, "dragged up, its value rises: {value}");
 }
 
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
@@ -6432,4 +6565,287 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     h.run_steps(2);
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
+}
+
+/// Middle dragging over a clip pans both axes without taking its edit gesture.
+#[test]
+fn middle_drag_pans_both_axes_without_editing_the_clip_or_selection() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.execute("track.new", &json!({"count": 20})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 60.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+    h.state_mut().run("edit.select", json!({"clips": [clip.id]})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": "selector"})).unwrap();
+    let s = h.state().engine.session();
+    let press = pos2((x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) * 0.5, lane.center().y);
+    let selection = s.edit.selection;
+    let timeline_selection = s.edit.timeline_selection;
+    let clips = s.edit.selected_clips.clone();
+    let tracks = s.edit.selected_tracks.clone();
+    let cursor = h.state().position();
+    let undo = h.state().engine.undo_history().len();
+    let scroll = s.edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.hover_at(press);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.push(button(press, true));
+    h.step();
+    let end = press - vec2(40.0, 24.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(end));
+    h.step();
+    assert!(h.state().engine.session().edit.zoom.scroll > scroll);
+    assert!(h.state().edit_layout.scroll_y > y);
+    h.input_mut().events.push(button(end, false));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection, selection);
+    assert_eq!(s.edit.timeline_selection, timeline_selection);
+    assert_eq!(s.edit.selected_clips, clips);
+    assert_eq!(s.edit.selected_tracks, tracks);
+    assert_eq!(h.state().position(), cursor);
+    assert_eq!(h.state().engine.undo_history().len(), undo);
+    let after = s.find_clip(clip.id).unwrap().1;
+    assert_eq!((after.start, after.end()), (clip.start, clip.end()));
+    assert!(h.state().edit_layout.middle_pan.is_none());
+
+    // The next primary click still places an insertion point.
+    let s = h.state().engine.session();
+    let x = tl.max.x - 60.0;
+    let at = h
+        .state()
+        .edit_layout
+        .rows
+        .iter()
+        .find_map(|(id, r)| {
+            let track = s.track(TrackId(*id))?;
+            let lane = lane_rect(s, track, rect(*r), tl).intersect(tl);
+            let p = pos2(x, lane.center().y);
+            (lane.height() > 12.0 && clip_at(track, sample_at(s, tl, x)).is_none()).then_some(p)
+        })
+        .expect("a visible empty lane");
+    let expected = super::input::snap(s, sample_at(s, tl, at.x));
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(expected));
+}
+
+#[test]
+fn middle_pan_cancels_on_pointer_gone_and_cannot_start_outside_the_timeline() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    let outside = pos2(tl.min.x - 20.0, tl.min.y + 20.0);
+    h.hover_at(outside);
+    h.input_mut().events.push(button(outside, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(tl.center()));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    h.input_mut().events.push(button(tl.center(), false));
+    h.step();
+    h.hover_at(tl.center());
+    h.input_mut().events.push(button(tl.center(), true));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    h.input_mut().events.push(egui::Event::PointerGone);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn middle_pan_uses_the_press_position_for_queued_motion_and_stops_on_focus_loss() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let press = tl.center();
+    let end = press - vec2(32.0, 20.0);
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(press),
+        egui::Event::PointerButton { pos: press, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(end),
+    ]);
+    h.step();
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    h.step();
+    assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
+    let actual = h.state().engine.session().edit.zoom.scroll;
+    assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
+    assert!(h.state().edit_layout.scroll_y > y);
+    h.input_mut().focused = false;
+    h.input_mut().events.push(egui::Event::WindowFocused(false));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn queued_motion_into_the_timeline_does_not_move_the_press_origin() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let outside = pos2(tl.min.x - 20.0, tl.min.y + 20.0);
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(outside),
+        egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(tl.center()),
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+    assert_eq!(h.state().edit_layout.scroll_y, y);
+}
+
+/// A middle pan leaves sampler drop targets registered for the current UI pass.
+#[test]
+fn middle_pan_keeps_instrument_lane_and_shell_drop_routing() {
+    #[derive(Debug)]
+    struct Dropped(std::path::PathBuf);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        fn bytes_async(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + '_>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn step_with_hook(h: &mut Harness<SoundApp>) {
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
+
+    let engine = soundcraft_engine::demo::demo_engine();
+    let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let s = h.state().engine.session();
+    let row = h.state().edit_layout.rows.iter().find(|(id, _)| *id == keys.0).unwrap().1;
+    let lane = lane_rect(s, s.track(keys).unwrap(), rect(row), tl).intersect(tl);
+    assert!(lane.is_positive());
+    let press = lane.center();
+    let end = press - vec2(32.0, 0.0);
+    let selection = s.edit.selection;
+    let clips = s.edit.selected_clips.clone();
+    let tracks = s.edit.selected_tracks.clone();
+    let scroll = s.edit.zoom.scroll;
+    let undo = h.state().engine.undo_history().len();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(press),
+        egui::Event::PointerButton { pos: press, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(end),
+    ]);
+    step_with_hook(&mut h);
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    step_with_hook(&mut h);
+    assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
+    let actual = h.state().engine.session().edit.zoom.scroll;
+    assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("sample.wav".into())));
+    step_with_hook(&mut h);
+    let reads = h.state_mut().take_sample_reads();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].track, keys);
+    assert!(h.state_mut().take_dropped_files().is_empty());
+
+    // A drop outside the timeline's sampler lane still goes to the shell.
+    let outside = pos2(tl.min.x - 20.0, tl.min.y - 10.0);
+    h.input_mut().events.extend([
+        egui::Event::PointerButton { pos: end, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(outside),
+    ]);
+    step_with_hook(&mut h);
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("outside.wav".into())));
+    step_with_hook(&mut h);
+    assert!(h.state_mut().take_sample_reads().is_empty());
+    assert_eq!(h.state_mut().take_dropped_files().len(), 1);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection, selection);
+    assert_eq!(s.edit.selected_clips, clips);
+    assert_eq!(s.edit.selected_tracks, tracks);
+    assert_eq!(h.state().engine.undo_history().len(), undo);
+}
+
+#[test]
+fn hidden_edit_cancels_middle_pan_before_reentry() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    h.input_mut().events.extend([
+        egui::Event::PointerButton {
+            pos: p - vec2(10.0, 0.0),
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+}
+
+#[test]
+fn middle_pan_stops_at_release_before_later_motion() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton {
+            pos: p - vec2(10.0, 0.0),
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll + soundcraft_time::to_samples(10.0 * spp));
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn middle_pan_focus_round_trip_cancels_before_later_motion() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    h.input_mut().events.extend([
+        egui::Event::WindowFocused(false),
+        egui::Event::WindowFocused(true),
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
 }

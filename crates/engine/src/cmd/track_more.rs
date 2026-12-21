@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session, else `missing_samples` and `warning` say to load it again",
+            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded their sample, which never binds by source id)",
             has_selection,
             load_preset
         ),
@@ -212,6 +212,8 @@ fn convert_aux(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(tr) = s.track_mut(*t) {
             tr.kind = TrackKind::Folder;
             tr.folder_open = true;
+            // Start like a new Folder: the Aux Solo Safe default does not carry over.
+            tr.mixer.solo_safe = false;
         }
         let mut members = 0;
         if let Route::Bus(_) = input {
@@ -356,6 +358,12 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // Only a destination that takes the instrument (an instrument or MIDI track) can be missing it.
     let taken = tracks.iter().any(|t| e.session().track(*t).is_some_and(|tr| takes_from(tr.kind)));
     let mut missing = Vec::new();
+    // A preset saved before presets described their sample (no `sample` key) has only the source
+    // id the saving session gave it. That id says nothing about the audio: another session, or
+    // this one after its sources changed, can hold other audio under it. So such a preset's
+    // sampler loads empty and the result says why, and the sample is loaded again on purpose
+    // rather than guessed from the id.
+    let unverified = taken && v.get("sample").is_none() && instrument.as_ref().is_some_and(|i| i.sample.is_some());
     if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
         let saved = v.get("sample");
         let want = saved.and_then(|x| x.get("audio")).and_then(Value::as_str);
@@ -365,7 +373,7 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => None,
         };
         // Not the same samples at this session's rate: the same file, decoded at its own rate.
-        if ins.sample.is_none() {
+        if ins.sample.is_none() && !unverified {
             let file = saved.and_then(|x| x.get("file"));
             let want = file.and_then(|x| x.get("audio")).and_then(Value::as_str);
             let frames = file.and_then(|x| x.get("frames")).and_then(Value::as_u64);
@@ -414,6 +422,10 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if missing.is_empty() {
         return Ok(json!({"tracks": tracks}));
+    }
+    if unverified {
+        let note = "this preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again";
+        return Ok(json!({"tracks": tracks, "missing_samples": missing, "unverified_sample": true, "warning": note}));
     }
     let note = format!("the sampler's sample isn't in this session: load {} again", missing.join(", "));
     Ok(json!({"tracks": tracks, "missing_samples": missing, "warning": note}))
@@ -850,6 +862,19 @@ mod tests {
         e.execute("track.convert_aux_to_folder", &json!({})).unwrap();
         assert_eq!(e.session().track(verb).unwrap().kind, TrackKind::Folder);
         assert_eq!(e.session().track(pad).unwrap().folder, Some(verb));
+    }
+
+    /// A converted Aux starts as a Folder does: Solo Safe off, even when the Aux was Solo Safe.
+    #[test]
+    fn convert_aux_clears_solo_safe() {
+        let mut e = Engine::default();
+        let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap();
+        assert!(e.session().track(TrackId(aux)).unwrap().mixer.solo_safe, "a new Aux starts Solo Safe");
+        e.execute("edit.select", &json!({"tracks": [aux]})).unwrap();
+        e.execute("track.convert_aux_to_folder", &json!({})).unwrap();
+        let folder = e.session().track(TrackId(aux)).unwrap();
+        assert_eq!(folder.kind, TrackKind::Folder);
+        assert!(!folder.mixer.solo_safe);
     }
 
     /// A preset transfers persistent mix settings without replacing live destination states.
