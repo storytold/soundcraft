@@ -483,17 +483,22 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"active": active}))
 }
 
-/// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
-/// brings back exactly the groups that were active. The suspension and the groups it turned off are
-/// kept in the session's edit flags, so they are saved with the session and undone with the edit.
 /// The edit flag set while every group is suspended; `{GROUPS_SUSPENDED}.<group id>` marks each group the
 /// suspension turned off, so resuming brings back exactly those.
 pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
 
+/// Whether Suspend All Groups is on. A group turned on since then is active all the same.
+pub fn groups_suspended(s: &Session) -> bool {
+    s.edit.flag(GROUPS_SUSPENDED)
+}
+
+/// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
+/// brings back exactly the groups that were active. The suspension and the groups it turned off are
+/// kept in the session's edit flags, so they are saved with the session and undone with the edit.
 fn suspend_all_groups(e: &mut Engine, p: &Value) -> Result<Value> {
     const SUSPENDED: &str = GROUPS_SUSPENDED;
     let was = |g: &Group| format!("{SUSPENDED}.{}", g.id.0);
-    let suspended = e.session().edit.flag(SUSPENDED);
+    let suspended = groups_suspended(e.session());
     let suspend = match p.get("suspend") {
         None => !suspended,
         Some(v) => v.as_bool().ok_or_else(|| bad("track.group_suspend_all", "`suspend` must be a bool"))?,

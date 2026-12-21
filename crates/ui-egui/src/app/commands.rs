@@ -1,5 +1,5 @@
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
-use soundcraft_engine::cmd::{send_level_target, send_slot_target};
+use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 impl SoundApp {
@@ -33,11 +33,19 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
-    /// Said aloud too: the groups list that shows the change may be out of view or focus.
-    fn announce_group_suspension(&mut self, result: &Value) {
-        let message = if result["suspended"] == true { "All groups suspended" } else { "Groups resumed" };
+    /// Said aloud too: the groups list that shows the change may be out of view or focus. Names the
+    /// mode, not every group: one can be turned on again during a suspension.
+    fn announce_group_suspension(&mut self) {
+        let message = if groups_suspended(self.engine.session()) { "Groups suspended" } else { "Groups resumed" };
         self.ui.status = crate::localization::text(message).into();
         self.ui.announce_status();
+    }
+
+    /// After Undo or Redo: says the groups' suspension when it isn't what it was in `before`.
+    fn announce_restored_group_suspension(&mut self, before: &Session) {
+        if groups_suspended(before) != groups_suspended(self.engine.session()) {
+            self.announce_group_suspension();
+        }
     }
 
     /// Run a command; errors go to the status line. Returns the result.
@@ -107,6 +115,7 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    self.announce_restored_group_suspension(&before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
@@ -154,7 +163,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    "track.group_suspend_all" => self.announce_group_suspension(&v),
+                    "track.group_suspend_all" => self.announce_group_suspension(),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {

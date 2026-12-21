@@ -430,10 +430,27 @@ fn cmd_shift_g_suspends_all_groups_and_a_second_press_resumes_them() {
         type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
         assert_eq!(active(&app), [false, false, false], "{os:?}: {}", app.ui.status);
         // Each press is announced to screen readers, wherever the focus is.
-        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("All groups suspended", said + 1), "{os:?}");
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Groups suspended", said + 1), "{os:?}");
         assert_eq!(app.ui.status, app.ui.announcement);
         type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
         assert_eq!(active(&app), [false, true, true], "{os:?}: {}", app.ui.status);
         assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Groups resumed", said + 2), "{os:?}");
     }
+}
+
+/// Undo and Redo of a group suspension say the state they restore; undoing another edit says nothing of the groups.
+#[test]
+fn undo_and_redo_of_a_group_suspension_announce_the_restored_state() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+    app.run("track.group_suspend_all", json!({})).unwrap();
+    for (id, says) in [("edit.undo", "Groups resumed"), ("edit.redo", "Groups suspended")] {
+        let said = app.ui.announcements;
+        app.run(id, json!({})).unwrap();
+        assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str(), app.ui.announcements), (says, says, said + 1), "{id}");
+    }
+    app.run("track.new", json!({"name": "Extra"})).unwrap();
+    let said = app.ui.announcements;
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.ui.announcements, said, "the groups are still suspended: {}", app.ui.status);
 }
