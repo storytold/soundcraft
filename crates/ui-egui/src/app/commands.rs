@@ -124,7 +124,7 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some((clip, before)) = notes_before {
-                    midi_editor::follow_notes(self, clip, before.as_deref(), v["undone"] == true || v["redone"] == true);
+                    midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                 }
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);

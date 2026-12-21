@@ -3,7 +3,7 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
 use soundcraft_midi::Note;
 use soundcraft_model::{ClipContent, ClipId, Session, Tool};
@@ -161,14 +161,20 @@ pub(crate) fn notes_in_use(app: &SoundApp) -> Option<(ClipId, Option<Vec<Note>>)
 }
 
 /// Keep the selection on the same notes after a command that did not come from the editor.
-/// `before` is what [`notes_in_use`] gave before the command ran. A command that leaves the
-/// notes as they were changes nothing here. Undo and Redo (`history`) also end the selection
-/// when the editor no longer shows the clip: the history snapshots own note values but do not
-/// carry the editor's selection.
-pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note]>, history: bool) {
+/// `before` is what [`notes_in_use`] gave before the command ran, `reply` the command's answer.
+/// A command that leaves the notes as they were changes nothing here.
+///
+/// A command that changes the notes says where each one went (`note_map`), and the selection
+/// follows that. Values alone cannot tell the notes apart: a transpose can land one note of a
+/// chord on another's old pitch. A command that changes the notes without a map clears the
+/// selection. Undo and Redo restore a snapshot, which carries no map: as before, a selected note
+/// keeps its place only if its exact value identifies a single note in both snapshots, and the
+/// selection ends when the editor no longer shows the clip.
+pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note]>, reply: &Value) {
     if app.midi.clip != Some(id) {
         return;
     }
+    let history = reply["undone"] == true || reply["redone"] == true;
     let now = clip_notes(app.engine.session(), id);
     if !history && before == now {
         return;
@@ -177,12 +183,10 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
         app.midi.clear_note_interaction();
         return;
     };
-    // A command that only set velocities left every note at its index.
-    if old == new || (!history && only_velocities_differ(old, new)) {
+    if old == new {
         return;
     }
-    // A gesture started on the old note layout. A selected note can keep its identity only
-    // if its exact value identifies a single note in both snapshots.
+    // A gesture started on the old note layout.
     app.midi.drag = None;
     app.midi.band = None;
     // The velocity drag ends but stays until the button comes up, so the held press cannot
@@ -190,10 +194,14 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
     if let Some(drag) = app.midi.vel_drag.as_mut() {
         drag.end();
     }
-    // An Erase drag notices a changed clip itself and says that nothing was erased.
-    if history {
-        app.midi.erasing = None;
+    if !history {
+        // An Erase drag notices a changed clip itself and says that nothing was erased.
+        if !follow_note_map(app, id, reply, old.len(), new.len()) {
+            app.midi.selected.clear();
+        }
+        return;
     }
+    app.midi.erasing = None;
     if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
         app.midi.selected.clear();
         return;
@@ -210,9 +218,20 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
     app.midi.selected.sort_unstable();
 }
 
-/// Whether `new` is `old` with nothing but velocities changed: every note still at its index.
-fn only_velocities_differ(old: &[Note], new: &[Note]) -> bool {
-    old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b)
+/// Move the selection to where the command's `note_map` for clip `id` put its notes; a selected
+/// note the command deleted leaves the selection. `false`, changing nothing, when the reply has no
+/// map for the clip, or one that does not fit the clip's notes before (`old_len`) and after
+/// (`new_len`).
+fn follow_note_map(app: &mut SoundApp, id: ClipId, reply: &Value, old_len: usize, new_len: usize) -> bool {
+    let map = reply["note_map"].as_array().and_then(|maps| maps.iter().find(|m| m["clip"].as_u64() == Some(id.0)));
+    let Some(new_of) = map.and_then(|m| serde_json::from_value::<Vec<Option<usize>>>(m["new_of"].clone()).ok()) else { return false };
+    if new_of.len() != old_len || new_of.iter().flatten().any(|&i| i >= new_len) {
+        return false;
+    }
+    app.midi.selected = app.midi.selected.iter().filter_map(|&i| new_of.get(i).copied().flatten()).collect();
+    app.midi.selected.sort_unstable();
+    app.midi.selected.dedup();
+    true
 }
 
 fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
@@ -744,15 +763,13 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
             return (bar.min.x, bottom);
         }
         p["clips"] = json!([cid.0]);
-        let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
+        let before = clip_notes(app.engine.session(), cid).map_or(0, <[Note]>::len);
         match app.run_note_edit(id, p) {
-            Ok(_) => {
-                // A velocity change leaves every note where it was, so the selection still names
-                // the same notes. Anything that moved, re-sorted or removed a note would leave the
-                // selected indices naming other notes.
-                let only_velocity =
-                    before.as_deref().zip(clip_notes(app.engine.session(), cid)).is_some_and(|(old, new)| only_velocities_differ(old, new));
-                if !only_velocity {
+            Ok(reply) => {
+                // The engine re-sorts the notes: follow them to where it put them, so the selection
+                // never names other notes.
+                let now = clip_notes(app.engine.session(), cid).map_or(0, <[Note]>::len);
+                if !follow_note_map(app, cid, &reply, before, now) {
                     app.midi.selected.clear();
                 }
                 announce(app, crate::localized_format!("Done: {action}", action = label));

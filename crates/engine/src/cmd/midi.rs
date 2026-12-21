@@ -206,10 +206,11 @@ fn note_add(e: &mut Engine, p: &Value) -> Result<Value> {
         length: i64_or(p, "length_ticks", TICKS_PER_QUARTER / 2).max(1),
     };
     let seq = seq_mut(e, id, "midi.note_add")?;
+    let added = seq.notes.len();
     seq.notes.push(n);
-    seq.sort();
-    let index = seq.notes.iter().position(|x| *x == n).unwrap_or(0);
-    Ok(json!({"index": index, "notes": seq.notes.len()}))
+    let new_of = sort_tracked(seq);
+    let index = new_of.get(added).copied().unwrap_or(0);
+    Ok(json!({"index": index, "notes": seq.notes.len(), "note_map": [note_map(id, new_of.iter().take(added).copied().map(Some))]}))
 }
 
 fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -230,8 +231,8 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
         n.velocity = v.clamp(1, 127) as u8;
     }
     let edited = *n;
-    seq.sort();
-    Ok(json!({"note": edited, "index": seq.notes.iter().position(|x| *x == edited)}))
+    let new_of = sort_tracked(seq);
+    Ok(json!({"note": edited, "index": new_of.get(idx), "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
 }
 
 fn indices(p: &Value) -> Vec<usize> {
@@ -249,7 +250,16 @@ fn note_delete(e: &mut Engine, p: &Value) -> Result<Value> {
         i += 1;
         keep
     });
-    Ok(json!({"deleted": before - seq.notes.len()}))
+    // The notes kept stay in order: each one moves down by the deleted notes before it.
+    let mut kept = 0;
+    let new_of = (0..before).map(|i| {
+        (!idx.contains(&i)).then(|| {
+            kept += 1;
+            kept - 1
+        })
+    });
+    let map = note_map(id, new_of);
+    Ok(json!({"deleted": before - seq.notes.len(), "note_map": [map]}))
 }
 
 fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -270,19 +280,11 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
             n.pitch = i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8;
         }
     }
-    let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| *n).collect();
-    seq.sort();
+    let new_of = sort_tracked(seq);
     // Where the moved notes ended up after sorting, so the editor can keep them selected.
-    let mut taken = vec![false; seq.notes.len()];
-    let mut indices = Vec::with_capacity(moved.len());
-    for m in &moved {
-        if let Some(j) = seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m) {
-            taken[j] = true;
-            indices.push(j);
-        }
-    }
+    let mut indices: Vec<usize> = (0..new_of.len()).filter(|i| idx.contains(i)).filter_map(|i| new_of.get(i).copied()).collect();
     indices.sort_unstable();
-    Ok(json!({"moved": idx.len(), "indices": indices}))
+    Ok(json!({"moved": idx.len(), "indices": indices, "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
 }
 
 /// Set or shift the velocity of the notes at `indices` only: exactly one of a `set` value, an
@@ -346,14 +348,22 @@ fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     let new_of = sort_tracked(seq);
     let after: Vec<usize> = edited.iter().filter_map(|&i| new_of.get(i).copied()).collect();
     let moved: Vec<[usize; 2]> = new_of.iter().enumerate().filter(|(old, new)| old != *new).map(|(old, &new)| [old, new]).collect();
-    Ok(json!({"changed": after.len(), "indices": after, "moved": moved}))
+    Ok(json!({"changed": after.len(), "indices": after, "moved": moved, "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
+}
+
+/// Where a command put each of a clip's notes: `new_of[old index]` is the note's index after the
+/// command, `null` for a note it deleted. Commands that change notes answer a list of these as
+/// `note_map`, so a client holding note indices (the MIDI Editor's selection) can follow the
+/// notes themselves rather than guess them back from their values.
+pub(super) fn note_map(id: ClipId, new_of: impl IntoIterator<Item = Option<usize>>) -> Value {
+    json!({"clip": id.0, "new_of": new_of.into_iter().collect::<Vec<_>>()})
 }
 
 /// [`Sequence::sort`], returning the new index of every note by its old index. The notes are
 /// put in order here with the same stable sort and key, so notes the key ties (identical except
 /// for release velocity) keep their order and each one's new place is known; `Sequence::sort` then
 /// finds the notes already in order and sorts only the controllers and SysEx.
-fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
+pub(super) fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
     let mut order: Vec<usize> = (0..seq.notes.len()).collect();
     order.sort_by_key(|&i| seq.notes.get(i).map(|a| (a.start, a.pitch, a.channel, a.length, a.velocity)));
     let sorted: Vec<Note> = order.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();

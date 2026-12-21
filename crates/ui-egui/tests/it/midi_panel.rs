@@ -220,8 +220,7 @@ fn history_keeps_an_unchanged_note_and_drops_a_changed_note_without_reordering()
 
     // Identical duplicates in one snapshot cannot identify the selected instance.
     h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":66, "start_ticks":500, "length_ticks":140})).unwrap();
-    assert!(selected_notes(h.state(), clip).is_empty(), "the added twin already makes the selected note ambiguous (#2836)");
-    h.state_mut().midi.selected = vec![2];
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "midi.note_add says where the selected note went (#2836)");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(note_order(h.state(), clip), [(58, 0), (62, 300), (66, 500)]);
     assert!(selected_notes(h.state(), clip).is_empty());
@@ -554,11 +553,49 @@ fn the_selection_follows_notes_changed_by_a_command_from_elsewhere() {
     assert_eq!(note_order(h.state(), clip), [(62, 300), (66, 740)]);
     assert!(h.state().midi.selected.is_empty(), "the deleted note's index is not kept");
 
-    // A command that changes every note leaves none of them identifiable.
+    // A command that changes every note says where each went: the selection goes with its note.
     h.state_mut().midi.selected = vec![0];
     h.state_mut().run("event.transpose", json!({"semitones": 2, "clips": [clip.0]})).unwrap();
     assert_eq!(note_order(h.state(), clip), [(64, 300), (68, 740)]);
-    assert!(h.state().midi.selected.is_empty(), "after event.transpose");
+    assert_eq!(selected_notes(h.state(), clip), [(64, 300)], "after event.transpose");
+}
+
+/// A note can land on another note's old value. The selection follows where the command says
+/// each note went, never the value it had.
+#[test]
+fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 64, "start_ticks": 500, "length_ticks": 140})).unwrap();
+    click_note(&mut h, 66, 500);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+    h.state_mut().run("event.transpose", json!({"semitones": 2, "clips": [clip.0]})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (66, 500), (68, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(68, 500)], "the top voice of the chord, not the lower one now at 66");
+
+    // Two notes alike but for velocity swap places when the quiet one gets louder.
+    let (mut h, clip) = midi_history_harness();
+    for velocity in [40, 100] {
+        h.state_mut()
+            .run("midi.note_add", json!({"clip": clip.0, "pitch": 70, "start_ticks": 900, "length_ticks": 140, "velocity": velocity}))
+            .unwrap();
+    }
+    let quiet = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 40).unwrap();
+    h.state_mut().midi.selected = vec![quiet];
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": quiet, "velocity": 125})).unwrap();
+    let ns = notes(h.state(), clip);
+    assert_ne!(ns[quiet].velocity, 125, "the engine re-sorted the two notes");
+    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the edited note");
+}
+
+/// A command that changes the notes without saying where they went leaves no note identifiable:
+/// the selection clears rather than guess from the values.
+#[test]
+fn a_note_change_without_a_map_clears_the_selection() {
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 58, 0);
+    h.state_mut().run("event.select_split_notes", json!({"clips": [clip.0], "pitch_from": 60, "pitch_to": 127, "action": "split"})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(58, 0)]);
+    assert!(h.state().midi.selected.is_empty());
 }
 
 #[test]
