@@ -965,3 +965,242 @@ fn a_stop_after_the_audio_device_is_gone_ends_the_sounding_note() {
 fn a_locate_right_after_the_stop_does_not_leave_the_note_sounding() {
     assert_stop_ends_the_note(|output| output.send_transport(false, || true));
 }
+
+/// A connection that tells when it is dropped (closed).
+struct Tracked(String, Sender<String>);
+impl SyncPort for Tracked {
+    fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
+        Ok(at)
+    }
+}
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        let _ = self.1.send(self.0.clone());
+    }
+}
+
+/// An [`ports::Opener`] whose opens of the labels in `gated` wait for a message on the returned
+/// sender, one per open, and which counts every open.
+fn gated_opener(gated: &'static [&'static str], fail: bool) -> (ports::Opener<Tracked>, Sender<()>, Receiver<String>, Arc<AtomicUsize>) {
+    let (closed_tx, closed) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = opens.clone();
+    let opener = ports::Opener::new(move |label: &str| {
+        counted.fetch_add(1, Relaxed);
+        if gated.contains(&label) {
+            let _ = gate.lock().unwrap().recv();
+        }
+        if fail {
+            return Err(format!("MIDI output {label}: refused"));
+        }
+        Ok((Tracked(label.to_owned(), closed_tx.clone()), None))
+    });
+    (opener, release, closed, opens)
+}
+
+fn start_worker(opener: ports::Opener<Tracked>) -> (Sender<Update>, std::thread::JoinHandle<()>, Arc<Stats>) {
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let stats = Arc::<Stats>::default();
+    let worker_stats = stats.clone();
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), worker_stats, opener));
+    (tx, handle, stats)
+}
+
+fn stop_worker(tx: Sender<Update>, handle: std::thread::JoinHandle<()>) {
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
+/// Wait until the worker has opened `label`.
+fn wait_connected(stats: &Stats, label: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if stats.connected().contains(label) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// A port whose route is removed while it is being opened is closed as soon as the open
+/// completes, not held until some other port opens: a port that takes one client at a time is
+/// then free for other programs.
+#[test]
+fn a_port_whose_route_is_removed_while_it_opens_is_closed_once_the_open_completes() {
+    let (opener, release, closed, opens) = gated_opener(&["A"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(opens.load(Relaxed), 1, "the open has started");
+    tx.send(routes(&[], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    let at = Instant::now();
+    assert_eq!(closed.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("A"), "the connection nobody asks for any more is closed");
+    assert!(at.elapsed() < Duration::from_millis(500), "and closed promptly: {:?}", at.elapsed());
+    assert!(!stats.connected().contains("A"), "it was never taken as connected");
+    stop_worker(tx, handle);
+}
+
+/// Removed and routed again before the open completes: the one open in flight is taken, not
+/// closed, and the port is not opened a second time.
+#[test]
+fn a_route_removed_and_added_again_while_its_port_opens_takes_that_open() {
+    let (opener, release, closed, opens) = gated_opener(&["A"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    assert!(wait_connected(&stats, "A"), "the port opens for the route that came back");
+    assert!(closed.recv_timeout(Duration::from_millis(300)).is_err(), "and its connection stays open");
+    assert_eq!(opens.load(Relaxed), 1, "with one open only");
+    stop_worker(tx, handle);
+    assert_eq!(closed.recv_timeout(Duration::from_secs(1)).ok().as_deref(), Some("A"), "closed when the worker ends");
+}
+
+/// Two ports open at once and one loses its route: only that one is closed; the other opens.
+#[test]
+fn removing_one_of_two_opening_ports_closes_only_that_one() {
+    let (opener, release, closed, _) = gated_opener(&["A", "B"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0), ("B", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[("B", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(closed.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("A"), "A, no longer routed, is closed");
+    assert!(wait_connected(&stats, "B"), "B opens");
+    assert!(!stats.connected().contains("A"));
+    assert!(closed.recv_timeout(Duration::from_millis(300)).is_err(), "and B stays open");
+    stop_worker(tx, handle);
+}
+
+/// An open that fails after its route went away leaves nothing behind: routing the port again
+/// opens it again.
+#[test]
+fn a_failed_open_for_a_removed_route_is_dropped_and_a_new_route_opens_again() {
+    let (opener, release, _, opens) = gated_opener(&["A"], true);
+    let (tx, handle, _) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[], false)).unwrap();
+    release.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while opens.load(Relaxed) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opens.load(Relaxed), 2, "the new route asks for a new open");
+    release.send(()).unwrap();
+    stop_worker(tx, handle);
+}
+
+/// An open that never completes, for a route that went away, holds up neither the other ports
+/// nor the worker's shutdown.
+#[test]
+fn an_open_that_never_completes_holds_up_neither_other_ports_nor_shutdown() {
+    let (opener, _release, _, _) = gated_opener(&["A"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[("B", 0)], false)).unwrap();
+    assert!(wait_connected(&stats, "B"), "B opens while A's open hangs");
+    let at = Instant::now();
+    stop_worker(tx, handle);
+    assert!(at.elapsed() < Duration::from_secs(1), "and the worker ends: {:?}", at.elapsed());
+}
+
+/// By hand, on a real port: `SC_REAP_PORT=<part of an output port's name>`; without it a virtual
+/// destination made by this test is used (not on Windows). A route removed while its port
+/// opens: once the open completes, the connection is closed and another client opens the port.
+#[test]
+#[ignore = "opens a real MIDI port"]
+fn hardware_a_real_port_opened_for_a_removed_route_is_free_again() {
+    struct Real(MidiOutputConnection, Sender<String>);
+    impl SyncPort for Real {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            self.0.send_at(at, bytes)
+        }
+    }
+    impl Drop for Real {
+        fn drop(&mut self) {
+            let _ = self.1.send("closed".to_owned());
+        }
+    }
+    fn connect(client: &str, part: &str) -> Result<MidiOutputConnection, String> {
+        let midi = midir::MidiOutput::new(client).map_err(|e| e.to_string())?;
+        let port = midi
+            .ports()
+            .into_iter()
+            .find(|p| midi.port_name(p).is_ok_and(|n| n.contains(part)))
+            .ok_or_else(|| format!("no output port named like {part}"))?;
+        midi.connect(&port, client).map_err(|e| e.to_string())
+    }
+    let (got_tx, got) = channel::<Vec<u8>>();
+    #[cfg(not(unix))]
+    drop(got_tx);
+    #[cfg(unix)]
+    let virtual_in = std::env::var("SC_REAP_PORT").is_err().then(|| {
+        use midir::os::unix::VirtualInput;
+        let input = midir::MidiInput::new("SoundCraft reap test in").unwrap();
+        input.create_virtual("SCReapTest", move |_, bytes, _| drop(got_tx.send(bytes.to_vec())), ()).unwrap()
+    });
+    let part = std::env::var("SC_REAP_PORT").unwrap_or_else(|_| "SCReapTest".to_owned());
+    // Whether the port takes one client at a time: then a connection left open blocks others.
+    let exclusive = {
+        let first = connect("SoundCraft reap probe 1", &part).expect("the port opens");
+        let second = connect("SoundCraft reap probe 2", &part);
+        drop(first);
+        second.is_err()
+    };
+    eprintln!("port {part}: takes one client at a time: {exclusive}");
+    let (closed_tx, closed) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let (started_tx, started) = channel();
+    let opened_part = part.clone();
+    let opener = ports::Opener::new(move |label: &str| {
+        let _ = started_tx.send(());
+        let _ = gate.lock().unwrap().recv();
+        connect("SoundCraft reap test", &opened_part).map(|c| (Real(c, closed_tx.clone()), None)).map_err(|e| format!("MIDI output {label}: {e}"))
+    });
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    tx.send(routes(&[("REAP", 0)], false)).unwrap();
+    started.recv_timeout(Duration::from_secs(3)).expect("the open started");
+    tx.send(routes(&[], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let at = Instant::now();
+    assert!(closed.recv_timeout(Duration::from_secs(2)).is_ok(), "the connection for the removed route is closed");
+    eprintln!("closed {:?} after the open was let go (includes the open itself)", at.elapsed());
+    let mut other = connect("SoundCraft reap other client", &part).expect("another client opens the port");
+    other.send(&[0x90, 60, 100]).unwrap();
+    other.send(&[0x80, 60, 0]).unwrap();
+    #[cfg(unix)]
+    if virtual_in.is_some() {
+        assert_eq!(got.recv_timeout(Duration::from_secs(2)).ok(), Some(vec![0x90, 60, 100]), "and plays through it");
+    }
+    let _ = &got;
+    eprintln!("another client opened {part} and sent a note");
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}

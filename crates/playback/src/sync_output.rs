@@ -803,6 +803,11 @@ fn drive_ports<C: SyncPort>(
             }
             keep
         });
+        // Close what was opened for a port no longer routed (or already open), and wake to do
+        // so while such an open is in progress, even with no port left to time.
+        if let Some(at) = open.reap(now, |label| ports.get(label).is_some_and(|p| p.link.is_none())) {
+            soon(at);
+        }
         let connected = ports.values().any(|p| p.link.is_some());
         if let Some((previous, deadline, stop)) = transition {
             if !connected || observed_state != previous {

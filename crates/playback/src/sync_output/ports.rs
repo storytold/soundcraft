@@ -321,6 +321,12 @@ pub(super) trait Connect<C> {
         let _ = labels;
         None
     }
+    /// Close what was opened for a port the worker no longer `wants` to open. Called once a
+    /// turn; returns when to call again while an open is still in progress.
+    fn reap(&mut self, now: std::time::Instant, wants: impl Fn(&str) -> bool) -> Option<std::time::Instant> {
+        let _ = (now, wants);
+        None
+    }
 }
 
 impl<C, F: FnMut(&str) -> Result<(C, Option<String>), String>> Connect<C> for F {
@@ -341,10 +347,16 @@ pub(super) struct Opener<C> {
     answers: std::sync::mpsc::Receiver<(String, Opened<C>)>,
     /// Labels being opened.
     asked: BTreeSet<String>,
-    /// Answers not yet taken, with when they came: one the worker no longer asks for (its
-    /// route went away) is dropped after a second, closing its connection.
+    /// Answers not yet taken, with when they came. [`Opener::reap`] drops one the worker no
+    /// longer asks for (its route went away) on the worker's first turn after it comes, closing
+    /// its connection, and any not taken within a second.
     ready: Vec<(String, Opened<C>, std::time::Instant)>,
 }
+
+/// How often the worker looks for an open still in progress whose port it no longer wants, so
+/// that its connection is closed soon after it comes. Above the worker's 100 ms threshold, a
+/// worker with no port open waits for it on its message channel instead of sleeping in steps.
+const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl<C: Send + 'static> Opener<C> {
     pub(super) fn new(open: impl Fn(&str) -> Opened<C> + Send + Sync + 'static) -> Self {
@@ -364,7 +376,6 @@ impl<C: Send + 'static> Opener<C> {
             self.asked.remove(&answered);
             self.ready.push((answered, opened, now));
         }
-        self.ready.retain(|(_, _, at)| now.duration_since(*at) < std::time::Duration::from_secs(1));
         if let Some(i) = self.ready.iter().position(|(answered, _, _)| answered == label) {
             return Some(self.ready.swap_remove(i).1);
         }
@@ -388,6 +399,23 @@ impl<C: Send + 'static> Opener<C> {
 impl<C: Send + 'static> Connect<C> for Opener<C> {
     fn open(&mut self, label: &str) -> Option<Opened<C>> {
         self.poll(label)
+    }
+
+    /// Take the answers that came, close those for ports no longer wanted and those not taken
+    /// within a second. [`Opener::poll`] runs only for the ports the worker still has, so without
+    /// this a connection opened for a route removed meanwhile would stay open, holding a port
+    /// that takes one client at a time, until another port was opened.
+    fn reap(&mut self, now: std::time::Instant, wants: impl Fn(&str) -> bool) -> Option<std::time::Instant> {
+        while let Ok((answered, opened)) = self.answers.try_recv() {
+            self.asked.remove(&answered);
+            if wants(&answered) {
+                self.ready.push((answered, opened, now));
+            }
+        }
+        self.ready.retain(|(answered, _, at)| wants(answered) && now.duration_since(*at) < std::time::Duration::from_secs(1));
+        let oldest = self.ready.iter().map(|(_, _, at)| *at + std::time::Duration::from_secs(1)).min();
+        let unwanted = self.asked.iter().any(|label| !wants(label)).then_some(now + REAP_POLL);
+        oldest.into_iter().chain(unwanted).min()
     }
 }
 
@@ -423,6 +451,10 @@ impl Connect<MidiOutputConnection> for Native {
 
     fn listed(&mut self, labels: &BTreeSet<String>) -> Option<BTreeSet<String>> {
         self.registry.listed(&mut self.scanner, labels)
+    }
+
+    fn reap(&mut self, now: std::time::Instant, wants: impl Fn(&str) -> bool) -> Option<std::time::Instant> {
+        self.opener.reap(now, wants)
     }
 }
 
@@ -647,5 +679,46 @@ mod tests {
         let now = assign(&reopened, listed(&[("DIN", "device-b")]));
         assert!(selected(&now, "DIN").unwrap_err().contains("unavailable"));
         assert_eq!(selected(&now, "DIN (2)").unwrap(), "device-b");
+    }
+
+    /// Reaping wakes the worker only while an open it no longer wants is in progress, closes
+    /// what that open brings, and keeps what a wanted open brings for [`Opener::poll`].
+    #[test]
+    fn reaping_closes_unwanted_opens_and_keeps_wanted_ones() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let (closed_tx, closed) = std::sync::mpsc::channel::<String>();
+        struct Link(String, std::sync::mpsc::Sender<String>);
+        impl Drop for Link {
+            fn drop(&mut self) {
+                let _ = self.1.send(self.0.clone());
+            }
+        }
+        let mut opener = Opener::new(move |label: &str| {
+            let _ = gate.lock().unwrap().recv();
+            Ok((Link(label.to_owned(), closed_tx.clone()), None))
+        });
+        let now = std::time::Instant::now();
+        assert!(opener.reap(now, |_| false).is_none(), "nothing in progress: no wake");
+        assert!(opener.poll("A").is_none() && opener.poll("B").is_none(), "both are being opened");
+        assert!(opener.reap(now, |_| true).is_none(), "wanted opens are looked for by the worker's own polls");
+        assert_eq!(opener.reap(now, |label| label == "B"), Some(now + REAP_POLL), "an unwanted open in progress wakes the worker");
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while opener.busy("A") && std::time::Instant::now() < deadline {
+            opener.reap(std::time::Instant::now(), |label| label == "B");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(closed.recv_timeout(std::time::Duration::from_secs(1)).ok().as_deref(), Some("A"), "A's connection is closed");
+        while opener.busy("B") && opener.ready.is_empty() && std::time::Instant::now() < deadline {
+            opener.reap(std::time::Instant::now(), |label| label == "B");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let taken = opener.poll("B");
+        assert!(matches!(taken, Some(Ok(_))), "B's connection waits for the worker to take it");
+        assert!(closed.try_recv().is_err(), "B was not closed");
+        drop(taken);
+        assert_eq!(closed.try_recv().ok().as_deref(), Some("B"));
     }
 }
