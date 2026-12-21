@@ -31,7 +31,7 @@ impl SoundApp {
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         if let Some(p) = &self.player {
-            p.update_session(self.engine.session_arc());
+            p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
             match looped {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
@@ -52,6 +52,25 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
         self.edit_layout.last_scroll = self.engine.session().edit.zoom.scroll;
         self.edit_layout.last_follow_to = None;
+    }
+
+    /// Move the transport to `at`; a playing one goes on from there.
+    fn locate_transport(&mut self, at: Samples) {
+        if self.is_playing() {
+            if let Some(p) = &self.player {
+                // One round for both places, so the loop start keeps the destination's cue.
+                match self.play_loop.filter(|looped| looped.start != at) {
+                    Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                    None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                }
+                p.locate(at);
+            }
+            if let Some(sim) = &mut self.sim {
+                sim.0 = at;
+            }
+            self.last_write_at = i64::MIN;
+        }
+        self.engine.transport.position = at;
     }
 
     pub(crate) fn stop_play(&mut self) {
@@ -179,6 +198,10 @@ impl SoundApp {
             self.record_start = from;
             self.punch = (!sel.is_empty()).then_some(sel);
             let end = (!sel.is_empty()).then_some(sel.end + post);
+            // Armed tracks play their clips through the pre- and post-roll.
+            if let Some(p) = &self.player {
+                p.set_punch(self.punch);
+            }
             self.start_play(from, end, None);
             self.plan_recording(takes, None);
         }
@@ -197,15 +220,7 @@ impl SoundApp {
     /// Arm the input for the record-enabled tracks; a session never saved records into its
     /// autosave folder. Returns the takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
-        let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
-        // Without a settings folder the takes go under the temporary folder, in a folder of this
-        // run's own that nobody else could have made first.
-        let unsaved_dir = match &self.autosave_dir {
-            Some(d) => d.join(name),
-            // A saved session records beside its file: `plan_takes` never uses this folder.
-            None if self.engine.path.is_some() => std::path::PathBuf::new(),
-            None => self.fallback_take_dir()?,
-        };
+        let unsaved_dir = self.unsaved_media_dir()?;
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
         let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
         if plan.is_empty() {
@@ -230,6 +245,19 @@ impl SoundApp {
         };
         r.arm(plan, files)?;
         Ok(takes)
+    }
+
+    /// The folder a session never saved keeps its media in (its takes, and imports converted to
+    /// files): its folder in the autosave folder. Without a settings folder that goes under the
+    /// temporary folder, in a folder of this run's own that nobody else could have made first. A
+    /// saved session keeps its media beside its file and never uses this folder.
+    pub(crate) fn unsaved_media_dir(&mut self) -> Result<std::path::PathBuf, String> {
+        let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
+        match &self.autosave_dir {
+            Some(d) => Ok(d.join(name)),
+            None if self.engine.path.is_some() => Ok(std::path::PathBuf::new()),
+            None => self.fallback_take_dir(),
+        }
     }
 
     /// The folder for the takes of a session never saved when there is no autosave folder, made on
@@ -498,22 +526,14 @@ impl SoundApp {
                         self.start_recording();
                     }
                 }
-                TransportRequest::Locate(at) => {
-                    if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            // One round for both places, so the loop start keeps the destination's cue.
-                            match self.play_loop.filter(|looped| looped.start != at) {
-                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
-                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
-                            }
-                            p.locate(at);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            sim.0 = at;
-                        }
-                        self.last_write_at = i64::MIN;
+                TransportRequest::Locate(at) => self.locate_transport(at),
+                TransportRequest::ReturnToZero => {
+                    self.locate_transport(0);
+                    // Decided here, after the earlier requests of this pass: only a stopped Return to Zero
+                    // brings the session start into view; playback keeps its view and follow.
+                    if !self.is_playing() && self.engine.session().edit.zoom.scroll > 0 {
+                        let _ = self.engine.execute("view.scroll", &json!({"to": 0}));
                     }
-                    self.engine.transport.position = at;
                 }
                 TransportRequest::PlaySelection => {
                     // A range plays once and stops at its end; an insertion point plays on from
