@@ -175,10 +175,36 @@ pub(crate) fn warnings_for(token: ColorToken, warnings: &[ContrastCheck]) -> imp
     })
 }
 
-/// The English label the window gives `token`, or its path for a token no section edits.
+/// The English label the window gives `token`; for a colour no section edits, what it is in plain words, since a
+/// warning can pair an editable colour with one craft-theme derives.
 pub(crate) fn label_of(token: ColorToken) -> &'static str {
-    SECTIONS.iter().flat_map(|s| s.colors.iter()).find(|(t, _)| *t == token).map_or(token.path(), |(_, label)| label)
+    use ColorToken as T;
+    if let Some((_, label)) = SECTIONS.iter().flat_map(|s| s.colors.iter()).find(|(t, _)| *t == token) {
+        return label;
+    }
+    match token {
+        T::SurfaceSunken => "Input fields",
+        T::SurfaceTitle => "Title bars",
+        T::SurfaceControl => "Buttons",
+        T::StateHover => "Buttons under the pointer",
+        T::StatePressed => "Pressed buttons",
+        T::LineFocus => "Focus outline",
+        T::LineMark => "Check marks",
+        T::TextFaint => "Faint text",
+        T::TextOnSelected => "Text on selected rows",
+        T::TextOnAccent => "Text on the accent",
+        T::AccentText => "Accent-colored text",
+        T::StatusGoodFg | T::StatusGoodOnNeutral => "Success text",
+        T::StatusWarnFg | T::StatusWarnOnNeutral => "Warning text",
+        T::StatusBadFg | T::StatusBadOnNeutral => "Error text",
+        T::StatusInfoFg | T::StatusInfoOnNeutral => "Info text",
+        T::OverlayHalo => "Dark outline",
+        _ => OTHER_COLOR,
+    }
 }
+
+/// What a warning calls a colour [`label_of`] has no words for.
+const OTHER_COLOR: &str = "another color";
 
 fn to_color32(c: craft_theme::Rgba) -> Color32 {
     let [r, g, b, a] = c.0;
@@ -247,6 +273,30 @@ pub(crate) fn token_color(t: &crate::theme::Tokens, token: ColorToken) -> Option
 /// The colour `token` shows in `mode` with `look` in force.
 pub(crate) fn effective(look: &CustomLook, mode: Mode, token: ColorToken) -> Color32 {
     look.color(mode, token).unwrap_or_else(|| to_color32(resolved(&crate::theme::builtin_theme(), mode).get(token)))
+}
+
+/// The parameters of the look commands and `window.ui_customization`, as `engine.commands` lists them; `None` for
+/// other ids.
+pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "ui.theme.color" => concat!(
+            "{token: \"surface.panel\"|…, color?: \"#rrggbb\"|\"#rrggbbaa\"|null, mode?: \"dark\"|\"light\"} — set one custom colour; ",
+            "null goes back to SoundCraft's, and without `color` it reads. ui.theme.colors lists the tokens. `mode` is the one ",
+            "on screen when left out. Reply: {token, mode, color, custom: bool, warnings: [{with, ratio, minimum}]}"
+        ),
+        "ui.theme.reset" => concat!(
+            "{section?: \"general\"|\"edit\", mode?: \"dark\"|\"light\"} — clear custom colours: every section without `section`, ",
+            "both modes without `mode`. Reply: {reset: n}"
+        ),
+        "ui.theme.export" => "{path} — write the look to a theme file (JSON). Reply: {path}",
+        "ui.theme.import" => "{path} — replace the look with a theme file's colours. Reply: {path, colors: n}",
+        "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
+        "window.ui_customization" => concat!(
+            "{value?: bool, section?: \"general\"|\"edit\"} — open (true) or close (false) the window; `section` shows that section, ",
+            "and opens the window without `value`. With neither, toggle it. Reply: {value, section}"
+        ),
+        _ => return None,
+    })
 }
 
 /// `ui.theme.colors`, `ui.theme.color`, `ui.theme.reset`, `ui.theme.export`, `ui.theme.import`; `None` for other ids.
@@ -582,6 +632,26 @@ mod tests {
         let in_force = crate::theme::look_warnings(Mode::Dark);
         assert!(warnings_for(ColorToken::TextNormal, &in_force).any(|(other, _)| other == ColorToken::SurfacePanel));
         assert!(crate::theme::look_warnings(Mode::Light).is_empty(), "the light look is untouched");
+    }
+
+    #[test]
+    fn a_warning_names_every_colour_in_plain_words() {
+        // Every editable colour at each of a few greys, so most of the pairs craft-theme checks fail in one look or
+        // another, those with colours the window does not list too.
+        let mut unlisted = 0;
+        for mode in [Mode::Dark, Mode::Light] {
+            for (token, grey) in editable().flat_map(|t| [0, 90, 128, 170, 255].map(|g| (t, Color32::from_gray(g)))) {
+                let mut look = CustomLook::default();
+                look.set(mode, token, Some(grey));
+                let theme = theme_with(crate::theme::builtin_theme(), &look);
+                let warnings = new_warnings(mode, resolve(&theme, mode).warnings);
+                for (other, _) in warnings_for(token, &warnings) {
+                    assert_ne!(label_of(other), OTHER_COLOR, "{} needs a plain label", other.path());
+                    unlisted += usize::from(editable_token(other.path()).is_none());
+                }
+            }
+        }
+        assert!(unlisted > 0, "some of the pairs must be with a colour the window does not list");
     }
 
     #[test]

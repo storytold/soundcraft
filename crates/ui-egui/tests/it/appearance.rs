@@ -1,7 +1,7 @@
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, Vec2, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT as _, Queryable};
 use soundcraft_ui_egui::{Services, SoundApp};
 
 const WINDOW_PX: Vec2 = vec2(1600.0, 1000.0);
@@ -142,6 +142,30 @@ fn a_hard_to_read_pair_is_said_next_to_the_color() {
     let _ = h.state_mut().run("ui.theme.reset", serde_json::json!({}));
     h.run_steps(2);
     assert!(h.query_by_label_contains("Low contrast with").is_none(), "and goes with the colors");
+}
+
+#[test]
+fn a_warning_wraps_inside_the_window_and_moves_nothing_sideways() {
+    let _look = one_look_at_a_time();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("window.ui_customization", serde_json::json!({"section": "edit"})).unwrap();
+    let mut h = customization_window(app);
+    // The field after the swatch, and the footer's last button, which stands at the window's right edge.
+    let places = |h: &Harness<'_, SoundApp>| {
+        let field = h.get_by_label("Insertion point, hex color").rect();
+        (field.left(), h.get_by_role_and_label(Role::Button, "Reset all").rect().right())
+    };
+    let before = places(&h);
+    h.state_mut().run("ui.theme.color", serde_json::json!({"token": "overlay.caret", "color": "#ff8800", "mode": "dark"})).unwrap();
+    h.run_steps(6);
+    let warning = h.get_by_label_contains("Low contrast with");
+    let words = warning.accesskit_node().label().unwrap_or_default();
+    assert!(!words.contains("overlay."), "the other color has a plain name: {words}");
+    let after = places(&h);
+    assert_eq!(after, before, "the fields and the window's edge must stay put");
+    assert!(warning.rect().right() <= after.1, "the warning must stay inside the window");
+    let _ = h.state_mut().run("ui.theme.reset", serde_json::json!({}));
+    h.run_steps(2);
 }
 
 #[test]

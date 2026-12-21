@@ -210,9 +210,11 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
         if mode == Mode::Light { "Editing the Light look. Dark keeps its own colors." } else { "Editing the Dark look. Light keeps its own colors." };
     ui.label(RichText::new(text(note)).font(regular(11.0)).color(t.text_dim));
     ui.add_space(2.0);
+    // Read before the grid, whose own width follows its rows.
+    let right = ui.max_rect().right();
     egui::Grid::new(("look_colors", section.id)).num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
         for &(token, label) in section.colors {
-            color_row(app, ui, &t, mode, token, label);
+            color_row(app, ui, &t, mode, token, label, right);
         }
     });
     if let Some(e) = &app.extra.look.error {
@@ -222,8 +224,8 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
 }
 
 /// One colour: its label, a swatch that opens a picker, the hex field (the keyboard's way in) and, when the user has
-/// changed it, the word Custom and a Reset.
-fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, token: ColorToken, label: &'static str) {
+/// changed it, the word Custom and a Reset. Warnings under it wrap at `right`.
+fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, token: ColorToken, label: &'static str, right: f32) {
     let Some(current) = token_color(t, token) else { return };
     let name = text(label);
     ui.label(RichText::new(name).color(t.text));
@@ -271,9 +273,16 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
         ui.label("");
         let (ratio, minimum) = (format!("{:.1}", w.ratio), format!("{:.1}", w.minimum));
         let words = crate::localized_format!("Low contrast with {}: {} to 1, needs {} to 1", text(crate::look::label_of(other)), ratio, minimum);
-        egui::Frame::new().fill(own.panel_bg).stroke(egui::Stroke::new(1.0, own.border)).inner_margin(vec2(6.0, 2.0)).show(ui, |ui| {
+        // Drawn across the columns to the right, and only its height given to the grid: as an ordinary cell it would
+        // widen the swatch column, and the window with it.
+        let at = ui.cursor().min;
+        let room = Rect::from_min_max(at, pos2(right.max(at.x), f32::INFINITY));
+        let mut line = ui
+            .new_child(egui::UiBuilder::new().id_salt((token.path(), other.path())).max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+        egui::Frame::new().fill(own.panel_bg).stroke(egui::Stroke::new(1.0, own.border)).inner_margin(vec2(6.0, 2.0)).show(&mut line, |ui| {
             ui.label(RichText::new(words).font(regular(11.0)).color(own.text));
         });
+        ui.allocate_space(vec2(0.0, line.min_rect().height()));
         ui.end_row();
     }
 }
@@ -383,7 +392,7 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
         let header = Rect::from_min_size(row.min, vec2(header_w, row_h - 1.0));
         let lane = Rect::from_min_max(pos2(header.max.x + 1.0, row.min.y), pos2(row.max.x, row.max.y - 1.0));
         p.rect_filled(header, 0.0, if selected { t.row_selected } else { t.panel_bg2 });
-        p.rect_filled(lane, 0.0, t.playlist_bg);
+        p.rect_filled(lane, 0.0, if selected { t.playlist_alt } else { t.playlist_bg });
         let track = crate::localized_format!("Track {}", i + 1);
         p.text(pos2(header.min.x + 6.0, header.center().y), Align2::LEFT_CENTER, track, regular(10.0), t.text);
         p.line_segment([pos2(r.min.x, row.max.y - 0.5), pos2(r.max.x, row.max.y - 0.5)], Stroke::new(1.0, t.border));

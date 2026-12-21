@@ -608,12 +608,33 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
     let resolved = craft_theme::resolve(theme, appearance, None);
     let colors: ColorTokens = resolved.tokens.color;
-    let mut t = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    let table = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    let mut t = table;
     for (token, field) in SEMANTIC {
         let [r, g, b, a] = colors.get(token).0;
         *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
     }
+    if t.playlist_bg != table.playlist_bg {
+        t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
+    }
     (t, resolved.warnings)
+}
+
+/// The contrast ratio between a custom lane colour and the selected lane made from it.
+const SELECTED_LANE_STEP: f32 = 1.25;
+
+/// A selected track's lane for a custom lane colour, which no theme token carries: `lane` moved just far enough to
+/// tell the two apart. It moves as SoundCraft's own lanes do, lighter in Dark and darker in Light, unless `text`
+/// would stop reading on it or there is no room that way; then it moves the other way.
+fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
+    let toward =
+        |end: Color32| (1..=100u8).map(|i| lane.lerp_to_gamma(end, f32::from(i) / 100.0)).find(|c| contrast_ratio(*c, lane) >= SELECTED_LANE_STEP);
+    let (usual, other) = if mode == Mode::Light { (Color32::BLACK, Color32::WHITE) } else { (Color32::WHITE, Color32::BLACK) };
+    match (toward(usual), toward(other)) {
+        (Some(u), Some(o)) if contrast_ratio(text, u) < 4.5 && contrast_ratio(text, o) > contrast_ratio(text, u) => o,
+        (Some(c), _) | (None, Some(c)) => c,
+        (None, None) => lane,
+    }
 }
 
 /// Whether the Light palette is the active one.
@@ -826,6 +847,28 @@ mod tests {
         let theme = builtin_theme();
         assert_eq!(resolve_palette(&theme, Mode::Dark).0, Tokens::DARK);
         assert_eq!(resolve_palette(&theme, Mode::Light).0, Tokens::LIGHT);
+    }
+
+    #[test]
+    fn a_custom_lane_colour_shows_on_selected_tracks_too() {
+        let look = |token, mode, color| {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, token, Some(color));
+            resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0
+        };
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            assert_eq!(look(ColorToken::SurfacePanel, mode, rgb([64, 80, 96])).playlist_alt, own.playlist_alt, "only a lane colour moves it");
+            for lane in [[255, 0, 0], [0, 0, 0], [255, 255, 255], [32, 48, 64], [128, 128, 128], [250, 240, 200]].map(rgb) {
+                let t = look(ColorToken::SurfaceLane, mode, lane);
+                assert_ne!(t.playlist_alt, own.playlist_alt, "{mode:?} {lane:?}: the selected lane must follow the custom colour");
+                let (ours, apart) = (contrast_ratio(own.playlist_alt, own.playlist_bg), contrast_ratio(t.playlist_alt, t.playlist_bg));
+                assert!(apart > ours, "{mode:?} {lane:?}: selected and unselected lanes must be told apart ({apart:.2} to 1)");
+                if contrast_ratio(t.text, lane) >= 4.5 {
+                    let reads = contrast_ratio(t.text, t.playlist_alt);
+                    assert!(reads >= 4.5, "{mode:?} {lane:?}: text that reads on the lane must read on the selected one ({reads:.2} to 1)");
+                }
+            }
+        }
     }
 
     #[test]
