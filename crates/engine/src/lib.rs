@@ -306,6 +306,9 @@ pub struct Engine {
     next_state_gen: u64,
     pub history_limit: usize,
     pub clipboard: Clipboard,
+    // Audio kept solely for an unsaved Cut. Copy is not an undo step.
+    // Recheck identity and live owners on the document being saved.
+    pub(crate) cut_media: Vec<(soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>)>,
     pub(crate) paste_checks: Option<cmd::waveform::PasteChecks>,
     pub(crate) prepared_stems: Option<cmd::waveform::stems::Prepared>,
     pub(crate) wave_copy_generation: u64,
@@ -475,6 +478,7 @@ impl Engine {
             next_state_gen: 1,
             history_limit: 200,
             clipboard: Clipboard::default(),
+            cut_media: Vec::new(),
             paste_checks: None,
             prepared_stems: None,
             wave_copy_generation: 0,
@@ -644,6 +648,7 @@ impl Engine {
         // Preserve the copied identity across A -> B -> A. After switching
         // documents, paste must validate every used audio lane against the target.
         self.clipboard.audio_detached = self.clipboard.tracks.iter().flatten().any(|c| c.is_audio());
+        self.cut_media.clear();
         self.wave_copy = None;
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
@@ -1005,7 +1010,7 @@ impl Engine {
                     self.zoom_fit.forget_gone(&before, &self.doc);
                 }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
-                    cmd::waveform::retire_replaced_warps(self, &before);
+                    cmd::waveform::retire_replaced_warps(self, &before, id);
                     let label = self.undo_name.take().unwrap_or(spec.label);
                     self.push_history(label, before, gens);
                 }

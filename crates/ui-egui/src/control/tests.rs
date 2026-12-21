@@ -1188,6 +1188,43 @@ fn scoped_inspection_keeps_layouts_without_transient_messages() {
 }
 
 #[test]
+fn local_report_pixels_only_block_agent_captures_of_the_affected_pass() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    ctx.enable_accesskit();
+    warm(&mut a, &ctx);
+    let capture = |app: &mut SoundApp| {
+        let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+        let (tx, rx) = channel();
+        let req = ControlRequest::for_agent("ui.screenshot".into(), json!({}), tx, scope);
+        run_request(app, &ctx, &req);
+        rx
+    };
+    let agent = capture(&mut a);
+    let personal = request(&mut a, None);
+    // The local report arrived after admission and remains accessible locally.
+    a.local_batch_status = "Private batch result".into();
+    a.ui.status = format!("Finished · {}", a.local_batch_status);
+    a.ui.announce_status();
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(out.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes).any(|(_, n)| n.label() == Some(a.ui.announcement.as_str())));
+    assert_eq!(agent.try_recv().unwrap()["ok"], false);
+    let callbacks = take_callbacks(&out);
+    assert_eq!(callbacks.len(), 1);
+    callbacks.into_iter().next().unwrap().complete(Arc::new(ColorImage::filled([800, 600], Color32::BLUE)));
+    drain_screenshots(&mut a, &ctx);
+    assert_eq!(personal.try_recv().unwrap()["ok"], true);
+    a.ui.status = "Ready".into();
+    a.ui.announce_status();
+    let agent = capture(&mut a);
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(out.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes).any(|(_, n)| n.label() == Some("Ready")));
+    take_callback(&out).unwrap().complete(Arc::new(ColorImage::filled([800, 600], Color32::BLUE)));
+    drain_screenshots(&mut a, &ctx);
+    assert_eq!(agent.try_recv().unwrap()["ok"], true);
+}
+
+#[test]
 fn scoped_close_reports_the_preserved_editor_after_hiding_other_windows() {
     let ctx = egui::Context::default();
     let mut a = app();
@@ -1227,7 +1264,7 @@ fn hidden_paste_requests_paint_until_completion_or_document_replacement() {
     let mut a = app();
     let mut raw = raw_input(800.0, 600.0, 8192);
     raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(true);
-    let (tx, rx) = channel();
+    let (tx, rx) = soundcraft_engine::cmd::waveform::PendingPasteReceiver::channel();
     a.pending_paste = Some(rx);
     for _ in 0..2 {
         let output = ctx.run_logic(&raw, |ctx| a.logic(ctx));
@@ -1235,7 +1272,32 @@ fn hidden_paste_requests_paint_until_completion_or_document_replacement() {
     }
     a.document_replaced();
     assert!(a.pending_paste.is_none());
+    assert!(a.ui.status.contains("Paste canceled"));
+    assert_eq!(a.ui.status, a.ui.announcement);
     drop(tx);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn scoped_pastes_run_synchronously_while_local_verification_is_pending() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let keys = a.engine.session().track_by_name("Keys").unwrap();
+    let at = keys.clips()[0].start;
+    let track = keys.id.0;
+    a.run("edit.select", json!({"tracks":[track],"start":at,"end":at+48_000})).unwrap();
+    a.run("edit.copy", json!({})).unwrap();
+    let (_tx, rx) = soundcraft_engine::cmd::waveform::PendingPasteReceiver::channel();
+    a.pending_paste = Some(rx);
+    for (id, field) in [("edit.paste_merge_midi", "merged"), ("edit.paste", "pasted"), ("edit.paste_repeat_to_fill", "repeats")] {
+        let params = json!({"tracks":[track], "at":at+96_000, "start":at+96_000, "end":at+144_000});
+        assert!(a.run(id, params.clone()).is_err());
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command":id,"params":params}));
+        run_request(&mut a, &ctx, &req);
+        let result = reply.try_recv().unwrap();
+        assert!(result["result"][field].as_u64().is_some_and(|n| n > 0), "{result}");
+        assert!(a.pending_paste.is_some());
+    }
 }
 
 #[test]

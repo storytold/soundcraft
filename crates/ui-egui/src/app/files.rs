@@ -10,6 +10,8 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        #[cfg(any(unix, windows))]
+        let before = self.ui.announcements;
         crate::wave_editor::stop_batch(self);
         self.wave_editor = None;
         self.wave_origin = None;
@@ -27,7 +29,11 @@ impl SoundApp {
         {
             // The old worker owns a snapshot of the previous document. Drop
             // its receiver now so the new document can start a paste immediately.
-            self.pending_paste = None;
+            if self.pending_paste.take().is_some() {
+                let message = crate::localization::text("Paste canceled because the session changed.");
+                self.ui.status = if self.ui.announcements != before { format!("{message} {}", self.ui.status) } else { message.to_owned() };
+                self.ui.announce_status();
+            }
             self.media.search_after_load();
             self.imports.cancel_links();
         }

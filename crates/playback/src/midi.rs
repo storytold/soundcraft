@@ -357,6 +357,11 @@ impl MidiFeed {
         self.lost.swap(0, Ordering::AcqRel)
     }
 
+    /// Validate a queue bound after taking the preceding loss flags.
+    pub(crate) fn loss_pending(&self) -> bool {
+        self.lost.load(Ordering::Acquire) != 0
+    }
+
     /// Restore the flags when capture was deferred, retaining any intervening losses.
     pub(crate) fn put_back_lost(&self, lost: u64) {
         self.lost.fetch_or(lost, Ordering::Release);
