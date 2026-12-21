@@ -215,3 +215,27 @@ pub(super) fn splice(e: &mut Engine, _p: &Value, op: &str, channels: &mut [Vec<f
     }
     Ok(())
 }
+
+#[test]
+fn waveform_page_split_keeps_overlapping_clips_in_their_original_layers() {
+    use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let len = 3 * PAGE as i64;
+    // The front layer starts earliest. Sorting the playlist by time would
+    // move it behind the edited clip and change which clip is picked.
+    let back = Clip::audio(s.new_clip_id(), "back", SourceId(1), 0, 20, len);
+    let target = Clip::audio(s.new_clip_id(), "target", SourceId(2), 0, 10, len);
+    let front = Clip::audio(s.new_clip_id(), "front", SourceId(3), 0, 0, len);
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![back.clone(), target.clone(), front.clone()];
+
+    let view = page(&s, target.id, 1).unwrap();
+    let clips = view.track(track).unwrap().clips();
+    assert_eq!(clips.first(), Some(&back));
+    assert_eq!(clips.last(), Some(&front));
+    let parts = &clips[1..clips.len() - 1];
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[1].id, target.id);
+    assert!(parts.iter().all(|c| c.source() == target.source()));
+    assert!(parts.windows(2).all(|pair| pair[0].end() == pair[1].start));
+}
