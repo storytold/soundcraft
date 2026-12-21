@@ -29,6 +29,22 @@ fn peaks(x: &[f32], fps: f64) -> Vec<usize> {
     peaks
 }
 
+// A quiet opening can end at a tempo change. Prefer the fitted period if it
+// reaches a peak, otherwise require three consistent intervals into the downbeat.
+fn opening_period(peak: &[usize], at: usize, fitted: usize, fps: f64) -> usize {
+    let earlier = &peak[..peak.partition_point(|p| *p < at)];
+    let [.., a, b, c] = earlier else { return fitted };
+    let period = at - c;
+    if !(0.29..=1.015).contains(&(period as f64 / fps))
+        || (c - b).abs_diff(period) > period / 16
+        || (b - a).abs_diff(period) > period / 16
+        || earlier.iter().rev().take_while(|p| at - **p <= fitted + fitted / 16).any(|p| (at - p).abs_diff(fitted) <= fitted / 16)
+    {
+        return fitted;
+    }
+    period
+}
+
 fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
     let max = x.iter().copied().fold(0., f32::max);
     let mut paths: Vec<Vec<Link>> = vec![Vec::new(); peak.len()];
@@ -75,7 +91,7 @@ fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
     let mut intro = Vec::new();
     if let [a, b, ..] = hits.as_slice() {
         let mut at = *a;
-        let mut step = b - a;
+        let mut step = opening_period(peak, at, b - a, fps);
         while at > 0 && step.saturating_sub(at) <= step / 16 {
             let predicted = at.saturating_sub(step);
             let candidates = &peak[..peak.partition_point(|p| *p < at)];
@@ -162,4 +178,24 @@ pub(super) fn follow(x: &[f32], rate: u32, hop: usize) -> Option<Grid> {
         return None;
     }
     Some(Grid { inferred_end: false, bpm, confidence, beats, meter: accent(&strength), tempo })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quiet_opening_survives_a_tempo_change_at_the_first_loud_beat() {
+        let mut attacks = vec![0.; 8 * (100 + 133 + 80) + 1];
+        let mut expected = vec![0];
+        let mut at = 0;
+        for period in [100, 133, 80] {
+            for _ in 0..8 {
+                attacks[at] = if period == 100 { 0.1 } else { 1. };
+                at += period;
+                expected.push(at);
+            }
+        }
+        attacks[at] = 1.;
+        let grid = super::follow(&attacks, 48_000, 240).unwrap();
+        assert_eq!(grid.beats, expected.into_iter().map(|hop| hop * 240).collect::<Vec<_>>());
+    }
 }

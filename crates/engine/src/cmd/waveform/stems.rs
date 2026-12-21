@@ -12,10 +12,9 @@ pub struct Prepared {
 }
 
 pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
-    if cancel() {
-        return Err(bad(ID, "Separation cancelled"));
-    }
-    let data = files::interval(&source, &params)?;
+    let check = || if cancel() { Err(bad(ID, "Separation cancelled")) } else { Ok(()) };
+    check()?;
+    let data = files::interval_cancellable(&source, &params, &check)?;
     let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
     let start = clip.start.checked_add(offset as i64).ok_or_else(|| bad(ID, "Invalid position"))?;
@@ -26,9 +25,7 @@ pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn
         Some(Some("demucs")) => crate::io::neural::separate(&data, &cancel)?,
         _ => return Err(bad(ID, "Unavailable separation backend")),
     };
-    if cancel() {
-        return Err(bad(ID, "Separation cancelled"));
-    }
+    check()?;
     Ok(Prepared { serial, source, params, start, parts })
 }
 impl Prepared {
@@ -99,4 +96,36 @@ fn synchronous_deadline() -> impl Fn() -> bool {
             false
         }
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn cancelling_stems_stops_reading_the_streamed_selection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut s = Session::default();
+    let frames = 3 * soundcraft_mix::STREAM_BLOCK + 13;
+    let read = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::clone(&read);
+    let caller = std::thread::current().id();
+    let audio = soundcraft_mix::open_streamed_mono(std::path::Path::new("take.mxf"), s.sample_rate.hz(), frames as u64, move |start, n| {
+        if std::thread::current().id() == caller {
+            progress.fetch_add(n, Ordering::Relaxed);
+        }
+        Ok((0..n).map(|i| (start as usize + i) as f32 / frames as f32).collect())
+    })
+    .unwrap();
+    let source = soundcraft_model::SourceId(55);
+    s.pool.insert(source, audio);
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let id = s.new_clip_id();
+    crate::edit::place_clip(&mut s, track, Clip::audio(id, "take", source, 0, 0, frames as i64));
+    let params = json!({"clip":id.0,"start":5,"end":frames-2});
+    let expected = files::interval(&s, &params).unwrap();
+    let full = files::interval_cancellable(&s, &params, &|| Ok(())).unwrap();
+    assert_eq!(full.channels, expected.channels);
+    // Ignore opening, peak building and the uninterrupted reference read.
+    read.store(0, Ordering::Relaxed);
+    let result = prepare(0, Arc::new(s), params, || read.load(Ordering::Relaxed) > 0);
+    assert!(result.is_err());
+    assert!((1..expected.channels[0].len()).contains(&read.load(Ordering::Relaxed)));
 }

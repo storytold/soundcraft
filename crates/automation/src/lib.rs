@@ -96,6 +96,13 @@ impl Headless {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
                 }
                 let p = params.get("params").cloned().unwrap_or(json!({}));
+                // A headless agent's file scope never grants permission to
+                // start an external audio processor, including live fallback.
+                if matches!(id, "clip.wave_process" | "clip.wave_analyze")
+                    || (id == "clip.wave_stems" && matches!(p["backend"].as_str(), Some("demucs" | "extended")))
+                {
+                    return Err("Start audio processors in the local editor".into());
+                }
                 if id == "file.wave_batch" {
                     check_wave_batch(&self.engine, &p)?;
                 }
@@ -249,6 +256,27 @@ pub struct Remote {
 /// means the reply is lost or late.
 const READ_TIMEOUT: Duration = Duration::from_secs(210);
 
+fn offline_request(method: &str, params: &Value) -> bool {
+    matches!(method, "engine.execute" | "command")
+        && matches!(
+            params.get("command").or_else(|| params.get("id")).and_then(Value::as_str),
+            Some("clip.wave_stems" | "clip.wave_process" | "clip.wave_analyze")
+        )
+}
+#[test]
+fn offline_aliases_share_the_long_server_deadline() {
+    for method in ["command", "engine.execute"] {
+        for key in ["id", "command"] {
+            for name in ["clip.wave_stems", "clip.wave_process", "clip.wave_analyze"] {
+                assert!(offline_request(method, &json!({(key):name})));
+            }
+            assert!(!offline_request(method, &json!({(key):"edit.copy"})));
+        }
+    }
+    assert!(!offline_request("command", &json!({"command":"edit.copy","id":"clip.wave_stems"})));
+    assert!(!offline_request("status", &json!({"command":"clip.wave_stems"})));
+}
+
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
     pub fn new(target: &ControlTarget) -> Self {
@@ -344,7 +372,9 @@ impl Remote {
         if let Some(max) = self.max_request.filter(|max| line.len() > *max) {
             return Err((RemoteError::TooLarge { max }, false));
         }
+        let timeout = if offline_request(method, params) { Duration::from_secs(3610) } else { self.read_timeout };
         let (w, r) = self.connection().map_err(|e| (e, false))?;
+        r.get_ref().set_read_timeout(Some(timeout)).map_err(|e| (e.into(), false))?;
         writeln!(w, "{line}").map_err(|e| (e.into(), false))?;
         let mut buf = String::new();
         r.read_line(&mut buf).map_err(|e| (e.into(), true))?;
@@ -560,6 +590,19 @@ mod tests {
         let conn = connect(&addr, timeout).unwrap();
         let e = sign_in_with_any(conn, &addr, timeout, &[stale], "where").map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("where"), "{e}");
+    }
+
+    #[test]
+    fn headless_keeps_external_audio_processors_local() {
+        let mut h = Headless::new(Engine::default());
+        for (command, backend) in
+            [("clip.wave_process", ""), ("clip.wave_analyze", ""), ("clip.wave_stems", "demucs"), ("clip.wave_stems", "extended")]
+        {
+            for (method, key) in [("engine.execute", "command"), ("command", "id")] {
+                let result = h.call(method, json!({(key):command, "params":{"backend":backend}}));
+                assert!(matches!(result, Err(ref why) if why.contains("local editor")), "{result:?}");
+            }
+        }
     }
 
     #[test]
