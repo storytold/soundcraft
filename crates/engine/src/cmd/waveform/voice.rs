@@ -48,6 +48,68 @@ fn envelope(key: &[Vec<f32>], rate: u32, p: &Value, duck: bool) -> Result<Vec<f3
     Ok(values)
 }
 
+/// Follow the mixer's source positions, without clip gain, fades, effects or
+/// other clips on the track. Only the overlap drives the detector.
+fn dialogue_key(s: &Session, side: ClipId, start: i64, len: usize) -> Result<Vec<Vec<f32>>> {
+    let (_, voice) = s.find_clip(side).ok_or_else(|| bad(EDIT, "Missing dialogue"))?;
+    let left = start.max(voice.start);
+    let right = start.saturating_add(len as i64).min(voice.end());
+    if right <= left {
+        return Err(bad(EDIT, "Dialogue does not overlap this range"));
+    }
+    let super::ClipContent::Audio { source, offset } = voice.content else { return Err(bad(EDIT, "Select one audio clip")) };
+    if !voice.stretch.is_finite() || voice.stretch <= 0.0 || offset < 0 {
+        return Err(bad(EDIT, "Invalid dialogue offset or stretch"));
+    }
+    let audio = s.pool.get(source).ok_or_else(|| bad(EDIT, "The clip audio is offline"))?;
+    let (rate, channels, frames) = super::dimensions(audio);
+    if !(1..=2).contains(&channels) || len > super::MAX_SAMPLES / channels {
+        return Err(bad(EDIT, "Choose a shorter mono or stereo dialogue selection"));
+    }
+    if let Some(stream) = soundcraft_mix::streamed(audio) {
+        super::authorize_stream(&stream)?;
+    }
+    let stretch = if (voice.stretch - 1.0).abs() < 1e-9 { 1.0 } else { voice.stretch };
+    let at = |i: usize| offset as f64 + (left - voice.start + i as i64) as f64 / stretch;
+    let count = (right - left) as usize;
+    if rate != s.sample_rate.hz() || at(count - 1) >= frames as f64 {
+        return Err(bad(EDIT, "The clip does not match the available audio"));
+    }
+    let mut key = vec![vec![0.0; len]; channels];
+    // A short sped-up selection can span many source frames. Bound each
+    // decode and keep the original fractional phase across block boundaries.
+    let step = ((soundcraft_mix::STREAM_BLOCK * 32) as f64 * stretch).max(1.0) as usize;
+    for first in (0..count).step_by(step) {
+        let end = first.saturating_add(step).min(count);
+        let begin = at(first).floor() as usize;
+        let n = (at(end - 1).ceil() as usize).min(frames - 1) - begin + 1;
+        let data = soundcraft_mix::source_span(audio, begin, n).map_err(|msg| bad(EDIT, msg))?;
+        if data.len() != channels || data.iter().any(|ch| ch.len() != n || ch.iter().any(|v| !v.is_finite())) {
+            return Err(bad(EDIT, "Incomplete or invalid clip audio"));
+        }
+        let out = (left - start) as usize + first;
+        for (src, dst) in data.iter().zip(&mut key) {
+            if stretch == 1.0 {
+                dst[out..out + n].copy_from_slice(src);
+                continue;
+            }
+            for i in first..end {
+                let pos = at(i);
+                let j = pos.floor() as usize - begin;
+                let a = src[j];
+                // As in playback, interpolate towards silence at the source end.
+                let b = src.get(j + 1).copied().unwrap_or_default();
+                let value = a + (b - a) * pos.fract() as f32;
+                if !value.is_finite() {
+                    return Err(bad(EDIT, "Invalid dialogue sample"));
+                }
+                dst[out + i - first] = value;
+            }
+        }
+    }
+    Ok(key)
+}
+
 pub(super) fn process(
     s: &Session,
     id: ClipId,
@@ -61,23 +123,7 @@ pub(super) fn process(
     let key = if duck {
         let side = ClipId(p["dialogue"].as_u64().filter(|v| *v != id.0).ok_or_else(|| bad(EDIT, "Select a different dialogue clip"))?);
         let (_, music) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing target"))?;
-        let (_, voice) = s.find_clip(side).ok_or_else(|| bad(EDIT, "Missing dialogue"))?;
-        let start = music.start.saturating_add(range.start as i64);
-        let left = start.max(voice.start);
-        let right = music.start.saturating_add(range.end as i64).min(voice.end());
-        if right <= left {
-            return Err(bad(EDIT, "Dialogue does not overlap this range"));
-        }
-        let mut view = s.clone();
-        let v = view.find_clip_mut(side).ok_or_else(|| bad(EDIT, "Missing dialogue"))?;
-        v.trim_end_to(right);
-        v.trim_start_to(left);
-        let mut data = super::samples(&view, side)?;
-        for ch in &mut data {
-            ch.resize(range.len(), 0.0);
-            ch.rotate_right((left - start) as usize);
-        }
-        data
+        dialogue_key(s, side, music.start.saturating_add(range.start as i64), range.len())?
     } else {
         channels.iter().map(|ch| ch[range.clone()].to_vec()).collect()
     };
@@ -107,6 +153,66 @@ pub(super) fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Engine;
+    use craft_audio::AudioBuffer;
+    use serde_json::json;
+    use soundcraft_model::{ChannelFormat, Clip, FileFormat, TrackKind};
+
+    fn clip(s: &mut Session, samples: Vec<f32>, offset: i64, start: i64) -> ClipId {
+        let length = samples.len() as i64 - offset;
+        let buffer = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![samples] };
+        let src = crate::io::add_source(s, "audio", buffer, None, FileFormat::Wav);
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, track, Clip::audio(id, "audio", src, offset, start, length));
+        id
+    }
+
+    #[test]
+    fn duck_tracks_tempo_conformed_dialogue_in_preview_and_commit() {
+        let mut s = Session::default();
+        let music = clip(&mut s, vec![0.5; 60_000], 0, 1000);
+        let mut speech = vec![0.0; 30_000];
+        speech[18_000..].fill(0.5);
+        let side = clip(&mut s, speech, 6000, 3000);
+        let bpm = s.tempo.tempo_at_tick(0);
+        let mut e = Engine::new(s);
+        e.execute("clip.conform_to_tempo", &json!({"clips":[side.0], "source_bpm":bpm * 2.0})).unwrap();
+        let params = json!({"clip":music.0, "operation":"duck", "dialogue":side.0, "start":2000, "end":52_000});
+        let (preview, _) = super::super::monitor(e.session(), &params, "after").unwrap();
+        let id = preview.tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
+        let heard = super::super::samples(&preview, id).unwrap();
+        // Speech starts 12,000 source frames into the clip, 24,000 frames
+        // into this selection. Neither gain nor clip effects feed detection.
+        assert_eq!(heard[0][17_000], heard[0][1000]);
+        assert!(heard[0][32_000] < heard[0][17_000]);
+        e.session_mut().find_clip_mut(side).unwrap().gain_db = -90.0;
+        e.session_mut().edit.values.insert(format!("clip_fx.{}.gain", side.0), -90.0);
+        e.execute(EDIT, &params).unwrap();
+        let applied = super::super::samples(e.session(), music).unwrap();
+        assert_eq!(applied[0][2000..52_000], heard[0]);
+    }
+
+    #[test]
+    fn dialogue_interpolates_from_the_original_offset_and_pads_only_the_overlap() {
+        let mut s = Session::default();
+        let side = clip(&mut s, vec![1.0, 1.0, 0.0, 0.5, 1.0], 2, 100);
+        assert_eq!(dialogue_key(&s, side, 99, 5).unwrap()[0], [0.0, 0.0, 0.5, 1.0, 0.0]);
+        let v = s.find_clip_mut(side).unwrap();
+        v.stretch = 2.0;
+        v.length = 6;
+        assert_eq!(dialogue_key(&s, side, 101, 6).unwrap()[0], [0.25, 0.5, 0.75, 1.0, 0.5, 0.0]);
+        let v = s.find_clip_mut(side).unwrap();
+        v.stretch = 0.5;
+        v.length = 2;
+        assert_eq!(dialogue_key(&s, side, 99, 4).unwrap()[0], [0.0, 0.0, 1.0, 0.0]);
+        assert!(dialogue_key(&s, side, 90, 10).is_err());
+        for invalid in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+            s.find_clip_mut(side).unwrap().stretch = invalid;
+            assert!(dialogue_key(&s, side, 100, 2).is_err());
+        }
+    }
+
     #[test]
     fn waveform_duck_releases_after_speech_and_leaves_silence_alone() {
         let mut voice = vec![0.0; 96000];

@@ -40,8 +40,8 @@ same-file.workspace = true
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
-# Linux only: safe access to the extended attributes that hold access lists and security labels.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Directory-relative exports on Unix and access-control attributes on Linux.
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
