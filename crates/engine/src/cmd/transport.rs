@@ -24,8 +24,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| move_to(e, 0, TransportRequest::ReturnToZero)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
-        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, false)),
-        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, true)),
+        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, false)),
+        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, true)),
         cmd!(noundo "transport.locate", "Locate", [], None, "{at: position}", always, |e, p| {
             let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?;
             locate(e, at.max(0))
@@ -36,18 +36,42 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
-    let bars = params.get("seconds").is_none() && session.edit.main_counter == TimeFormat::BarsBeats;
-    let position = if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) { session.edit.playhead } else { cur(e) };
-    let at = if bars {
-        adjacent_bar(session, position.clamp(0, MAX_POSITION), forward)
-    } else {
-        let distance = session.sample_rate.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
-        if forward { position + distance } else { (position - distance).max(0) }
+    let counter = params.get("seconds").is_none().then_some(session.edit.main_counter);
+    let stopped_step = counter.is_some() && !e.transport.playing;
+    // An explicit duration still starts at the stopped insertion.
+    let position = if counter.is_none() && !e.transport.playing { session.edit.selection.start } else { e.counter_position() };
+    let sr = session.sample_rate;
+    let rate = session.frame_rate;
+    let at = match counter {
+        Some(TimeFormat::BarsBeats) => adjacent_bar(session, position.clamp(0, MAX_POSITION), forward),
+        Some(TimeFormat::FeetFrames) => {
+            // One foot is 16 frames. Preserve the sample offset up to the last sample
+            // of the target frame, which can be shorter at fractional rates.
+            let position = position.clamp(0, MAX_POSITION);
+            let frame = rate.frames_at(position, sr);
+            let offset = position - rate.samples_at_frame(frame, sr);
+            let target = if forward { frame + 16 } else { frame - 16 };
+            let at = (rate.samples_at_frame(target, sr) + offset).min(rate.samples_at_frame(target + 1, sr) - 1);
+            if at > MAX_POSITION { position } else { at.max(0) }
+        }
+        Some(TimeFormat::Timecode) => {
+            // Count a nominal second of frames, not a second of wall time. The
+            // timecode of sample zero may itself be partway through a frame.
+            let position = position.clamp(0, MAX_POSITION);
+            let frame = rate.frames_at(position.saturating_add(session.timecode_start), sr);
+            let target = if forward { frame + rate.nominal() } else { frame - rate.nominal() };
+            let at = rate.samples_at_frame(target, sr).saturating_sub(session.timecode_start);
+            if at > MAX_POSITION { position } else { at.max(0) }
+        }
+        _ => {
+            let distance = sr.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
+            if forward { position + distance } else { (position - distance).max(0) }
+        }
     };
     let result = locate(e, at)?;
     // A stopped locate can move the playhead while retaining a containing selection.
     // Only continue that step until a new edit or transport action chooses an origin.
-    e.stopped_bar_step_revision = (bars && !e.transport.playing && !e.session().edit.selection.is_empty()).then_some(e.revision);
+    e.stopped_step_revision = (stopped_step && !e.session().edit.selection.is_empty()).then_some(e.revision);
     Ok(result)
 }
 
@@ -85,10 +109,6 @@ fn bar_start(tempo: &TempoMap, tick: i64) -> i64 {
     tick - (beat.beat - 1) * tempo.meter_at_tick(tick).ticks_per_beat() - beat.tick
 }
 
-fn cur(e: &Engine) -> i64 {
-    if e.transport.playing { e.transport.position } else { e.session().edit.selection.start }
-}
-
 fn locate(e: &mut Engine, at: i64) -> Result<Value> {
     move_to(e, at, TransportRequest::Locate(at))
 }
@@ -107,7 +127,7 @@ fn move_to(e: &mut Engine, at: i64, request: TransportRequest) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_time::Range;
+    use soundcraft_time::{FrameRate, Range};
 
     fn assert_step(e: &mut Engine, from: i64, command: &str, params: Value, to: i64) {
         e.execute("transport.locate", &json!({"at": from})).unwrap();
@@ -221,13 +241,77 @@ mod tests {
     }
 
     #[test]
+    fn counters_show_a_stopped_step_inside_a_selection_until_the_origin_changes() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "feet_frames"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps24;
+        let select = json!({"start": 0, "end": 36_000});
+        e.execute("edit.select", &select).unwrap();
+        e.execute("transport.fast_forward", &json!({})).unwrap();
+        assert_eq!(e.session().edit.selection, Range::new(0, 36_000));
+        assert_eq!(e.counter_position(), 32_000);
+
+        e.execute("edit.select", &select).unwrap();
+        assert_eq!(e.counter_position(), 0);
+        e.execute("transport.fast_forward", &json!({"seconds": 0.25})).unwrap();
+        assert_eq!(e.session().edit.playhead, 12_000);
+        assert_eq!(e.counter_position(), 0);
+        e.transport.playing = true;
+        e.transport.position = 15_000;
+        assert_eq!(e.counter_position(), 15_000);
+    }
+
+    #[test]
+    fn feet_frames_moves_a_foot_from_the_current_offset() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "feet_frames"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps24;
+        for from in [64_000, 65_234, 96_000] {
+            assert_step(&mut e, from, "transport.rewind", json!({}), from - 32_000);
+            assert_step(&mut e, from, "transport.fast_forward", json!({}), from + 32_000);
+        }
+        assert_step(&mut e, 1_234, "transport.rewind", json!({}), 0);
+
+        // At 29.97 fps a foot is 25,625.6 samples. Three steps must reach
+        // frame 48, not three times the rounded length of the first foot.
+        e.session_mut().frame_rate = FrameRate::Fps29_97;
+        let selection = Range::new(0, 60_000);
+        e.execute("edit.select", &json!({"start": 0, "end": 60_000})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 25_626, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 51_252, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 76_877, Range::point(76_877));
+        // The last sample of frame 1 must stay in frame 17, which is a sample shorter.
+        assert_step(&mut e, 3_203, "transport.fast_forward", json!({}), 28_828);
+        assert_step(&mut e, 76_877, "transport.rewind", json!({}), 51_252);
+    }
+
+    #[test]
+    fn timecode_steps_a_nominal_second_on_the_session_frame_grid() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "timecode"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps29_97Drop;
+        e.session_mut().timecode_start = 321;
+        // Sample 96,000 is inside frame 60. Frames 30 and 90 begin at
+        // absolute samples 48,048 and 144,144, before removing the start offset.
+        assert_step(&mut e, 96_000, "transport.rewind", json!({}), 48_048 - 321);
+        assert_step(&mut e, 96_000, "transport.fast_forward", json!({}), 144_144 - 321);
+        assert_step(&mut e, 96_000, "transport.fast_forward", json!({"seconds": 1}), 144_000);
+        assert_step(&mut e, 1_234, "transport.rewind", json!({}), 0);
+        e.transport.playing = true;
+        e.transport.position = 96_000;
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 144_144 - 321, Range::point(144_144 - 321));
+    }
+
+    #[test]
     fn explicit_seconds_and_other_counters_keep_their_steps() {
         let mut e = Engine::default();
-        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
-        assert_step(&mut e, 96_000, "transport.rewind", json!({"seconds": 0.5}), 72_000);
-        assert_step(&mut e, 96_000, "transport.fast_forward", json!({"seconds": 1}), 144_000);
+        for format in ["bars_beats", "feet_frames", "timecode"] {
+            e.execute("view.main_counter", &json!({"format": format})).unwrap();
+            assert_step(&mut e, 96_000, "transport.rewind", json!({"seconds": 0.5}), 72_000);
+            assert_step(&mut e, 96_000, "transport.fast_forward", json!({"seconds": 1}), 144_000);
+        }
 
-        for format in ["min_secs", "timecode", "feet_frames", "samples"] {
+        for format in ["min_secs", "timecode", "samples"] {
             e.execute("view.main_counter", &json!({"format": format})).unwrap();
             assert_step(&mut e, 96_000, "transport.rewind", json!({}), 48_000);
             assert_step(&mut e, 96_000, "transport.fast_forward", json!({}), 144_000);

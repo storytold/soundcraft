@@ -406,6 +406,7 @@ fn the_controls_in_the_announcement_row_keep_their_ids_and_place() {
 /// reusable window keeps showing what it showed.
 #[test]
 fn a_missing_plugin_is_refused_and_the_window_stays() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
     let mut h = harness();
     let vox = track(&h, "Vox");
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
