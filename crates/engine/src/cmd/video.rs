@@ -226,10 +226,19 @@ mod tests {
         assert!(other.execute("file.import_video", &json!({"path": path})).is_err());
         // Nor is an offer read from the file before it was written again: the picture would play from the new
         // file beside the old one's sound.
-        std::fs::write(&movie, b"not a movie at all").unwrap();
+        // The command does not read the new file in its place either: that is the import queue's to do, off the
+        // UI thread. What is on disk now is a movie that would import.
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(60, 10).unwrap()).unwrap();
+        let videos = e.session().videos.len();
         e.offer_movie(prepared);
-        assert!(e.execute("file.import_video", &json!({"path": path})).is_err());
-        assert!(e.movies.is_empty());
+        assert!(e.offered_movie_is_stale(&path));
+        let err = e.execute("file.import_video", &json!({"path": path})).unwrap_err().to_string();
+        assert!(err.contains("changed while it was being imported"), "{err}");
+        assert_eq!(e.session().videos.len(), videos, "the file was read in the command");
+        assert!(e.movies.is_empty() && !e.offered_movie_is_stale(&path));
+        // With nothing offered, the command reads the file itself, as a script's call does.
+        e.execute("file.import_video", &json!({"path": path})).unwrap();
+        assert_eq!(e.session().videos.len(), videos + 1);
         other.drop_offered_imports();
         let _ = std::fs::remove_dir_all(dir);
     }

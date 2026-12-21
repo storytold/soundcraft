@@ -388,7 +388,8 @@ impl PreparedMovie {
         self.picture.is_err() && self.audio.is_err()
     }
 
-    /// Whether the file at `path` still has the stamp it had before this was read from it.
+    /// Whether the file at `path` still has the stamp it had before this was read from it. A file that can no
+    /// longer be opened has none: placing an offer opens nothing, and a file closed to reading since is not imported.
     pub(crate) fn read_from_the_file_as_it_is(&self, path: &Path) -> bool {
         self.stamp.is_some() && self.stamp == super::movie_stamp(path)
     }

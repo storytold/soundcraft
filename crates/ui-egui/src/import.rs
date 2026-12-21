@@ -36,11 +36,16 @@ struct Queued {
     /// that. `None` for audio, which goes to the session that is open.
     doc: Option<u64>,
     roots: Option<Roots>,
+    /// How often a movie was read again because its file changed while it was read.
+    tries: u8,
 }
+
+/// How often a movie whose file changed while it was read is read again before the import gives up.
+const MOVIE_RETRIES: u8 = 2;
 
 impl Queued {
     fn new(app: &SoundApp, kind: Kind, params: Value) -> Self {
-        Self { kind, params, doc: (kind == Kind::Movie).then_some(app.doc_epoch), roots: file_access::current() }
+        Self { kind, params, doc: (kind == Kind::Movie).then_some(app.doc_epoch), roots: file_access::current(), tries: 0 }
     }
 }
 
@@ -317,23 +322,40 @@ fn finish(app: &mut SoundApp) {
         return;
     }
     match done {
-        Ok(ready) => {
-            match ready {
-                Ready::Audio(decoded) => app.engine.offer_import(*decoded),
-                Ready::Movie(movie) => app.engine.offer_movie(*movie),
+        Ok(Ready::Audio(decoded)) => app.engine.offer_import(*decoded),
+        Ok(Ready::Movie(movie)) => {
+            app.engine.offer_movie(*movie);
+            if app.engine.offered_movie_is_stale(job.params.get("path").and_then(Value::as_str).unwrap_or_default()) {
+                return read_again(app, job, &name);
             }
-            let linking = job.kind == Kind::Audio && linking(&job.params);
-            // Placed under the caller's folders too: the command checks the path again.
-            if file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params)) {
-                app.ui.status = if linking {
-                    crate::localized_format!("Linked {name}", name = name)
-                } else {
-                    crate::localized_format!("Imported {name}", name = name)
-                };
-            }
-            app.engine.drop_offered_imports();
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => {
+            app.ui.status = e;
+            return;
+        }
+    }
+    let linking = job.kind == Kind::Audio && linking(&job.params);
+    // Placed under the caller's folders too: the command checks the path again.
+    if file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params)) {
+        app.ui.status =
+            if linking { crate::localized_format!("Linked {name}", name = name) } else { crate::localized_format!("Imported {name}", name = name) };
+    }
+    app.engine.drop_offered_imports();
+}
+
+/// A movie's file changed while the worker read it: what the worker made is of a file that is gone, and reading
+/// the new one here, on the UI thread, would hold the window up. It goes back to the head of the queue, to be read
+/// again on the worker with the document and the folders it was asked for with. A file that keeps changing is
+/// given up on, with the reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
+    app.engine.drop_offered_imports();
+    if job.tries < MOVIE_RETRIES {
+        job.tries += 1;
+        app.imports.queue.push_front(job);
+    } else {
+        app.ui.status =
+            crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name);
     }
 }
 
@@ -616,6 +638,44 @@ mod tests {
         app.run("edit.undo", json!({})).unwrap();
         let s = app.engine.session();
         assert!(s.tracks.is_empty() && s.videos.is_empty(), "one undo step takes the picture and the sound away");
+    }
+
+    /// A movie written again while the worker read it: what the worker hands over is of a file that is gone.
+    /// Nothing is placed and the file is not read on this thread; the movie goes back to the worker, and what is
+    /// placed is the file as it is now.
+    #[test]
+    fn a_movie_changed_while_it_was_read_is_read_again_on_the_worker() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mp4 = movie("changed.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap());
+        let rate = app.engine.session().sample_rate.hz();
+        let read = soundcraft_engine::io::prepare_movie(&mp4, rate).unwrap();
+        std::fs::write(&mp4, soundcraft_video::synth::h264_mp4(60, 10).unwrap()).unwrap();
+        let hand_over = |app: &mut SoundApp, tries: u8| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut job = Queued::new(app, Kind::Movie, json!({"path": mp4}));
+            job.tries = tries;
+            let session = app.engine.session_serial();
+            app.imports.running = Some(Running { job, name: "changed.mp4".into(), rate, session, rx, cancel: Default::default(), cancelled: false });
+            tx.send(Ok(Ready::Movie(Box::new(read.clone())))).unwrap();
+            // The handoff alone: no worker is started here, so anything placed was read on this thread.
+            finish(app);
+        };
+        hand_over(&mut app, 0);
+        assert!(app.engine.session().videos.is_empty() && app.engine.session().tracks.is_empty(), "placed on the UI thread");
+        assert_eq!(app.imports.queue.front().map(|q| q.tries), Some(1), "it waits to be read again");
+        settle(&mut app, &ctx);
+        assert!(app.ui.status.starts_with("Imported changed.mp4"), "{}", app.ui.status);
+        let s = app.engine.session();
+        let video = s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Video).expect("a Video track");
+        assert_eq!(video.clips()[0].length, 120_000, "the 60 frames the file holds now");
+        assert_eq!(s.videos.len(), 1);
+
+        // A file that changed every time is given up on, still without being read here.
+        hand_over(&mut app, MOVIE_RETRIES);
+        assert!(!app.imports.busy());
+        assert!(app.ui.status.contains("kept changing"), "{}", app.ui.status);
+        assert_eq!(app.engine.session().videos.len(), 1);
     }
 
     /// A movie is chosen for the session that was open: opened meanwhile, another session does not get it, whether

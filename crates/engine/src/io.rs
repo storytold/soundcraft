@@ -1742,11 +1742,11 @@ pub(crate) fn file_key(p: &Path) -> PathBuf {
 /// When a file was last written and how long it is: what tells one version of it from the next.
 pub(crate) type MovieStamp = (std::time::SystemTime, u64);
 
-/// The [`MovieStamp`] of the file at `path`. `None` when the file may not be read or can't be asked.
-/// A file written again at the same length within the clock's step has the same stamp.
+/// The [`MovieStamp`] of the file at `path`. `None` when the file may not be read, can't be opened or can't be
+/// asked. A file written again at the same length within the clock's step has the same stamp.
 pub(crate) fn movie_stamp(p: &Path) -> Option<MovieStamp> {
     crate::file_access::check_read(p).ok()?;
-    let m = std::fs::metadata(p).ok()?;
+    let m = std::fs::File::open(p).ok()?.metadata().ok()?;
     Some((m.modified().ok()?, m.len()))
 }
 

@@ -400,6 +400,16 @@ pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
 }
 
+/// What the engine holds for a movie `file.import_video` names ([`Engine::take_movie`]).
+pub(crate) enum OfferedMovie {
+    /// Prepared off the UI thread from the file as it still is.
+    Ready(Box<io::PreparedMovie>),
+    /// Offered, but for another rate or from a version of the file that is gone.
+    Stale,
+    /// Nothing was offered: the command reads the file itself.
+    None,
+}
+
 impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
@@ -505,16 +515,27 @@ impl Engine {
         self.movies.drain(..extra);
     }
 
-    /// The offered movie of the file at `path`, if it was prepared for the session's current rate and the file
-    /// has not been written since.
-    pub(crate) fn take_movie(&mut self, path: &std::path::Path) -> Option<io::PreparedMovie> {
+    /// The movie offered for the file at `path`, taken out of the offers: ready to place if it was prepared for
+    /// the session's current rate and the file has not been written since.
+    pub(crate) fn take_movie(&mut self, path: &std::path::Path) -> OfferedMovie {
         let key = io::file_key(path);
-        let rate = self.session().sample_rate.hz();
-        let i = self.movies.iter().position(|m| m.key == key && m.rate == rate)?;
+        let Some(i) = self.movies.iter().position(|m| m.key == key) else { return OfferedMovie::None };
         let movie = self.movies.remove(i);
-        // The clip plays the picture from the file: an offer read from an earlier version of it is dropped,
-        // and the command reads the file as it is now.
-        movie.read_from_the_file_as_it_is(path).then_some(movie)
+        // The clip plays the picture from the file: an offer read from an earlier version of it is not placed.
+        if self.fits(&movie, path) { OfferedMovie::Ready(Box::new(movie)) } else { OfferedMovie::Stale }
+    }
+
+    fn fits(&self, movie: &io::PreparedMovie, path: &std::path::Path) -> bool {
+        movie.rate == self.session().sample_rate.hz() && movie.read_from_the_file_as_it_is(path)
+    }
+
+    /// Whether a movie was offered for the file at `path` that `file.import_video` would refuse: it was prepared
+    /// for another rate, or the file was written or closed to reading since. The app asks before it places a
+    /// movie from its import queue, and reads the file again on its worker.
+    pub fn offered_movie_is_stale(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        let key = io::file_key(path);
+        self.movies.iter().any(|m| m.key == key && !self.fits(m, path))
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate
