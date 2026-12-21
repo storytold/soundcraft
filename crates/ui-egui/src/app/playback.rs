@@ -12,6 +12,23 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// Hands the auditions among `reqs` to `push`, oldest first, and takes them out; the other
+/// requests stay, in order. Stops at the first one `push` could not queue: the queue then flags
+/// the loss and the audio thread releases every auditioned note, and a note sent after the
+/// failure could get in after that release and never be released. The rest are dropped unsent.
+/// False when one was dropped.
+fn send_until_full(reqs: &mut Vec<TransportRequest>, mut push: impl FnMut(TrackId, Option<u8>, u8) -> bool) -> bool {
+    let mut all = true;
+    reqs.retain(|r| match *r {
+        TransportRequest::Audition { track, note, velocity } => {
+            all = all && push(track, note, velocity);
+            false
+        }
+        _ => true,
+    });
+    all
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -492,15 +509,8 @@ impl SoundApp {
     }
 
     fn send_auditions(&mut self) -> bool {
-        let mut all = true;
         let mut reqs = std::mem::take(&mut self.engine.transport_requests);
-        reqs.retain(|r| match *r {
-            TransportRequest::Audition { track, note, velocity } => {
-                all &= self.send_audition(track, note, velocity);
-                false
-            }
-            _ => true,
-        });
+        let all = send_until_full(&mut reqs, |track, note, velocity| self.send_audition(track, note, velocity));
         // Nothing else adds requests meanwhile; keep any that came before, in order.
         reqs.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = reqs;
@@ -512,12 +522,13 @@ impl SoundApp {
         self.player.as_ref().map(soundcraft_playback::Player::audition_cuts)
     }
 
-    /// The player cancelled the auditions sent before a Stop or Locate since it had `cuts`: the
-    /// ones still waiting (asked for before that command) go too, and the note the editor shows
-    /// as sounding (pending) with them, unless its note-on is among the `later` requests, asked
-    /// for after that command: that one still reaches the player and has to be released.
+    /// The player cancelled the auditions sent before a Stop or Locate since it had `cuts`, and
+    /// reset the instruments: the ones still waiting (asked for before that command) go too, and
+    /// the note the editor shows as sounding, sent or pending, is not heard any more, unless its
+    /// note-on is among the `later` requests, asked for after that command: that one still
+    /// reaches the player and has to be released.
     fn drop_cut_auditions(&mut self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>, later: &[TransportRequest]) {
-        if self.audition_cuts() != cuts && !waiting.is_empty() {
+        if self.audition_cuts() != cuts {
             waiting.clear();
             crate::panels::midi_editor::audition_cancelled(self, later);
         }
@@ -701,6 +712,21 @@ impl SoundApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auditions_stop_at_the_first_that_does_not_fit() {
+        let note = |n| TransportRequest::Audition { track: TrackId(1), note: Some(n), velocity: 100 };
+        let mut reqs = vec![note(60), TransportRequest::Stop, note(62), note(64)];
+        // The queue is full for the first push; the audio thread frees room right after.
+        let mut pushed = Vec::new();
+        let all = send_until_full(&mut reqs, |_, n, _| {
+            pushed.push(n);
+            pushed.len() > 1
+        });
+        assert!(!all, "a dropped note is reported");
+        assert_eq!(pushed, [Some(60)], "nothing is sent after the failed push, so nothing gets in after the release");
+        assert_eq!(reqs, [TransportRequest::Stop], "the dropped auditions are gone, the other requests stay");
+    }
 
     #[test]
     fn the_fallback_take_folder_is_made_once_under_the_temporary_folder() {

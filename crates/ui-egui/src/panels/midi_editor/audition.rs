@@ -25,6 +25,9 @@ struct Held {
     until: Option<f64>,
     /// The pass a pointer last claimed it in.
     claimed: u64,
+    /// A Stop or Locate cut it off while a pointer still holds its key: it no longer sounds, and
+    /// the pointer's claims keep it (dark) without striking it again until the key is let go.
+    cut: bool,
 }
 
 /// What the editor auditions.
@@ -41,7 +44,7 @@ pub struct AuditionState {
 impl AuditionState {
     /// The pitch sounding on `track`, for the keys and frets to light.
     pub(crate) fn sounding(&self, track: TrackId) -> Option<u8> {
-        self.held.filter(|h| h.track == track).map(|h| h.pitch)
+        self.held.filter(|h| h.track == track && !h.cut).map(|h| h.pitch)
     }
 }
 
@@ -75,7 +78,7 @@ fn sound(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8, until: Opt
     match app.run("midi.audition", json!({"track": track.0, "note": pitch, "velocity": velocity.clamp(1, 127), "on": true})) {
         // Pending: it goes to the player at the end of the frame ([`dropped`] if it does not fit).
         Ok(v) if v["sent"] == true || v["pending"] == true => {
-            app.midi.audition.held = Some(Held { track, pitch, until, claimed: pass });
+            app.midi.audition.held = Some(Held { track, pitch, until, claimed: pass, cut: false });
             app.midi.audition.told = None;
         }
         Ok(v) => {
@@ -102,31 +105,40 @@ fn sound(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8, until: Opt
 /// The player's audition queue was full when the frame's waiting auditions went out: they were
 /// dropped and the engine releases every auditioned note, so no key stays lit as sounding.
 pub(crate) fn dropped(app: &mut SoundApp) {
-    if app.midi.audition.held.take().is_some() {
+    // A key a Stop cut stays claimed, dark, until it is let go: a drop changes nothing for it.
+    if app.midi.audition.held.is_some_and(|h| !h.cut) {
+        app.midi.audition.held = None;
         let why = crate::localization::text("Too many notes at once: the note is not heard").to_string();
         app.ui.status.clone_from(&why);
         app.midi.audition.told = Some(why);
     }
 }
 
-/// A Stop or Locate cancelled the auditions that were still waiting to go to the player: the
-/// note shown as sounding (pending) never sounds, so its key goes dark. Nothing to release.
-/// Unless its note-on is among `later`, the requests asked for after that Stop or Locate: it
-/// still reaches the player, so it stays held, to be released in its turn.
+/// A Stop or Locate went to the player: it resets the instruments and cancels the auditions
+/// still waiting to go, so the note shown as sounding, whether it already sounded or was still
+/// pending, is not heard any more and its key goes dark. Nothing to release. A key the pointer
+/// still holds stays claimed, so it is not struck again until it is let go. Unless its note-on
+/// is among `later`, the requests asked for after that Stop or Locate: it still reaches the
+/// player, so it stays held, to be released in its turn.
 pub(crate) fn cancelled(app: &mut SoundApp, later: &[soundcraft_engine::TransportRequest]) {
-    let Some(h) = app.midi.audition.held else { return };
+    let Some(h) = app.midi.audition.held.as_mut() else { return };
     let still_asked = later.iter().any(|r| {
         matches!(*r, soundcraft_engine::TransportRequest::Audition { track, note, velocity }
             if track == h.track && note == Some(h.pitch) && velocity > 0)
     });
-    if !still_asked {
+    if still_asked {
+        return;
+    }
+    if h.until.is_none() {
+        h.cut = true;
+    } else {
         app.midi.audition.held = None;
     }
 }
 
 /// Release the note that sounds, if any.
 pub(crate) fn release(app: &mut SoundApp) {
-    if let Some(h) = app.midi.audition.held.take() {
+    if let Some(h) = app.midi.audition.held.take().filter(|h| !h.cut) {
         let _ = app.run("midi.audition", json!({"track": h.track.0, "note": h.pitch, "on": false}));
     }
 }
@@ -410,6 +422,33 @@ mod tests {
         app.forward_auditions_in_frame();
         assert!(app.engine.transport_requests.is_empty(), "the second Stop cancelled the note");
         assert_eq!(app.midi.audition.sounding(a), None, "so its key is not lit");
+    }
+
+    #[test]
+    fn a_stop_darkens_a_held_key_whose_note_it_cut_and_does_not_strike_it_again() {
+        let (mut app, a, _) = app();
+        with_player(&mut app);
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert!(app.engine.transport_requests.is_empty(), "the note went straight to the player");
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        // A Stop while the pointer still holds the key: it resets the instruments.
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.forward_auditions_in_frame();
+        assert_eq!(app.midi.audition.sounding(a), None, "the Stop cut the note, so its key is not lit");
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), None, "still dark while the pointer holds it");
+        let ons = |app: &SoundApp| calls(app).iter().filter(|c| c.1 == Some(60) && c.2).count();
+        assert_eq!(ons(&app), 1, "and not struck again: {:?}", calls(&app));
+        // Let go, press again: it sounds.
+        pass(&mut app, &ctx, true, |_| {});
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        assert_eq!(ons(&app), 2);
     }
 
     #[test]
