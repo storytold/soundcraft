@@ -140,7 +140,7 @@ available.
 
 Record-enable the track (or switch its input monitor on) and play: what the track's MIDI input
 takes goes out on its MIDI output at once, stopped or playing, so you hear the external synth as
-you play it. This is what Pro Tools calls MIDI Thru (Options › MIDI Thru, on by default).
+you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an established DAW.
 
 - Everything goes out on the track's **output channel**, whatever channel the keyboard sends on.
   The track's MIDI input selector decides which devices and channels it takes (see
@@ -148,7 +148,7 @@ you play it. This is what Pro Tools calls MIDI Thru (Options › MIDI Thru, on b
 - Notes, the sustain pedal and other controllers, pitch bend, aftertouch and program changes go
   through. System exclusive and clock do not.
 - Thru goes out as soon as the message arrives: MIDI Track Offsets and the delay compensation
-  preference do not apply to it (they are for what the clips play), as in Pro Tools.
+  preference do not apply to it (they are for what the clips play), as in an established DAW.
 - Several record-enabled tracks that take the same input each send it to their own output. Two
   tracks on the same port and channel send it there once.
 - The track's clips keep playing while you play along (they are merged, as on an instrument track).
@@ -194,8 +194,8 @@ you play it. This is what Pro Tools calls MIDI Thru (Options › MIDI Thru, on b
 ## 6. Troubleshooting
 
 - **Doubled or stuck notes on a keyboard synth**: switch its Local Control off if you also play its
-  own keys while SoundCraft plays it, and when you play it through MIDI Thru from its own keys
-  (Pro Tools Reference Guide p.811): otherwise each key sounds twice.
+  own keys while SoundCraft plays it, and when you play it through MIDI Thru from its own keys:
+  otherwise each key sounds twice.
 - **Windows**: a WinMM port can usually be opened by one program at a time. Close other programs
   that use the port.
 - **A port is missing from the list**: SoundCraft lists ports every two seconds. A port whose driver
