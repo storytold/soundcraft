@@ -8,11 +8,12 @@ use std::sync::{
 
 fn render_settings(tool: &str, config: &Value) -> Value {
     let mut settings = config[tool].clone();
-    // Detect notes is a request, never a render parameter.
+    // Detection and the live audition cursor do not affect the rendered notes.
     if tool == "tune"
         && let Some(map) = settings.as_object_mut()
     {
         map.remove("inspect");
+        map.remove("note");
     }
     settings
 }
@@ -23,6 +24,11 @@ fn tune_detection_does_not_invalidate_render_parameters() {
     let first = render_settings("tune", &cfg);
     cfg["tune"]["inspect"] = json!(true);
     assert_eq!(first, render_settings("tune", &cfg));
+    cfg["tune"]["note"] = json!(2);
+    assert_eq!(first, render_settings("tune", &cfg));
+    cfg["tune"]["offsets"] = json!({"1":1.5});
+    assert_ne!(first, render_settings("tune", &cfg));
+    let first = render_settings("tune", &cfg);
     cfg["tune"]["mix"] = json!(0.9);
     assert_ne!(first, render_settings("tune", &cfg));
 }
@@ -42,6 +48,22 @@ impl Drop for Job {
         self.flag.store(true, Ordering::Relaxed);
     }
 }
+impl Action {
+    fn transport_changed(self, app: &SoundApp, generation: u64) -> bool {
+        matches!(self, Self::Preview) && (generation != app.wave_transport || !app.engine.transport_requests.is_empty())
+    }
+}
+
+#[test]
+fn pending_stop_supersedes_processor_audition_but_keeps_an_edit() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let generation = app.wave_transport;
+    assert!(!Action::Preview.transport_changed(&app, generation));
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
+    assert!(Action::Preview.transport_changed(&app, generation));
+    assert!(!Action::Apply.transport_changed(&app, generation));
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Preview,
@@ -102,8 +124,9 @@ impl Editor {
         self.process_buttons(ui, app, "studio_voice");
     }
     pub(super) fn process_buttons(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str) {
+        let single = self.tools.channel != "both";
         ui.horizontal_wrapped(|ui| {
-            if ui.button(text("Original")).clicked() {
+            if ui.button(text(if single { "Original (all channels)" } else { "Original" })).clicked() {
                 if self.studio.lab.job.as_ref().is_some_and(|job| matches!(job.action, Action::Preview)) {
                     self.studio.lab.job = None;
                 }
@@ -111,10 +134,12 @@ impl Editor {
                 original["channel"] = json!("both");
                 self.listen(app, &original, "before");
             }
-            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Preview"))).clicked() {
+            let preview = text(if single { "Preview (all channels)" } else { "Preview" });
+            let apply = text(if single { "Apply (all channels)" } else { "Apply" });
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(preview)).clicked() {
                 self.launch(ui, app, tool, Action::Preview);
             }
-            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Apply"))).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(apply)).clicked() {
                 self.launch(ui, app, tool, Action::Apply);
             }
         });
@@ -213,8 +238,11 @@ impl Editor {
         if self.band.is_some()
             || self.tools.mode != super::Mode::Rectangle
             || job.channel != self.tools.channel
-            || (matches!(job.action, Action::Preview) && job.transport != app.wave_transport)
-            || !render.current(&app.engine)
+            || job.action.transport_changed(app, job.transport)
+            || !match job.action {
+                Action::Export => render.session_matches(&app.engine),
+                _ => render.current(&app.engine),
+            }
             || p["page"] != self.page
             || p["start"] != self.selection.start
             || p["end"] != self.selection.end
@@ -247,29 +275,43 @@ impl Editor {
         self.message = match job.action {
             Action::Analyze => text("Analysis complete").to_string(),
             Action::Export => {
+                if app.quit_requested || ui.ctx().input(|i| i.viewport().close_requested()) {
+                    self.message = text("WAV export cancelled before publication").to_owned();
+                    return;
+                }
                 let path = std::path::PathBuf::from(p["export_path"].as_str().unwrap_or_default());
                 let roots = job.roots.clone();
                 let mut render = render;
-                // Staging is complete. Validate and publish without an intervening UI turn.
-                let (path, warning) = match soundcraft_engine::file_access::confine(roots.as_ref(), || render.commit_master(&path)) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        self.message = e.to_string();
+                // Admitted against the live session above. File checks, hashing and
+                // directory sync now belong to the app even if this editor closes.
+                let delivery = MasterDelivery::publish(move || {
+                    let (path, warning) =
+                        soundcraft_engine::file_access::confine(roots.as_ref(), || render.commit_master(&path)).map_err(|e| e.to_string())?;
+                    Ok(Published {
+                        path,
+                        verify: Box::new(move |actual| {
+                            soundcraft_engine::file_access::confine(roots.as_ref(), || render.verify_master(actual, warning))
+                                .map_err(|e| e.to_string())
+                        }),
+                    })
+                });
+                let delivery = match delivery {
+                    Ok(delivery) => delivery,
+                    Err(err) => {
+                        self.message = err.to_string();
                         return;
                     }
                 };
-                let published = Published {
-                    path,
-                    verify: Box::new(move |actual| {
-                        soundcraft_engine::file_access::confine(roots.as_ref(), || render.verify_master(actual, warning)).map_err(|e| e.to_string())
-                    }),
-                };
-                let (delivery, message) = published.start(ui.ctx());
                 app.master_delivery = Some((app.wave_generation, delivery));
                 self.studio.lab.export = Some(());
-                message
+                ui.ctx().request_repaint();
+                text("Publishing WAV").to_owned()
             }
-            Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
+            Action::Preview => render
+                .preview()
+                .map_err(|e| e.to_string())
+                .and_then(|(s, r)| app.monitor_wave(s, r))
+                .map_or_else(|e| e, |_| text("Audition started").to_owned()),
             Action::Apply => match render.install(&mut app.engine) {
                 Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
                 Ok(_) => {
@@ -314,20 +356,56 @@ impl Published {
     fn start(self, ctx: &egui::Context) -> (MasterDelivery, String) {
         ctx.request_repaint();
         match self.dispatch(|worker| std::thread::Builder::new().spawn(worker).map(|_| ())) {
-            Ok(rx) => (MasterDelivery(Ok(rx)), text("Verifying WAV").to_owned()),
+            Ok(rx) => (MasterDelivery(Delivery::Verifying(rx)), text("Verifying WAV").to_owned()),
             Err((job, err)) => {
                 let msg = crate::localized_format!("WAV published to {}. Verification could not start. {}", job.path.display(), err);
-                (MasterDelivery(Err(job)), msg)
+                (MasterDelivery(Delivery::Unverified(job)), msg)
             }
         }
     }
 }
 
-pub(crate) struct MasterDelivery(Result<mpsc::Receiver<VerificationResult>, Published>);
+enum Delivery {
+    Publishing(mpsc::Receiver<Result<Published, String>>),
+    Verifying(mpsc::Receiver<VerificationResult>),
+    Unverified(Published),
+}
+pub(crate) struct MasterDelivery(Delivery);
+impl SoundApp {
+    pub(crate) fn wait_for_master_delivery(&mut self) -> bool {
+        if self.master_delivery.is_none() {
+            return false;
+        }
+        self.quit_requested = false;
+        let _language = crate::localization::enter(self.ui.language);
+        self.ui.status = text("Finish WAV export and verification before quitting.").to_owned();
+        self.ui.announce_status();
+        true
+    }
+}
 impl MasterDelivery {
+    fn publish(work: impl FnOnce() -> Result<Published, String> + Send + 'static) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(work());
+        })?;
+        Ok(Self(Delivery::Publishing(rx)))
+    }
     pub(super) fn poll(self, ctx: &egui::Context) -> (Option<Self>, Option<String>) {
         match self.0 {
-            Ok(rx) => match rx.try_recv() {
+            Delivery::Publishing(rx) => match rx.try_recv() {
+                Ok(Ok(job)) => {
+                    let (next, msg) = job.start(ctx);
+                    (Some(next), Some(msg))
+                }
+                Ok(Err(err)) => (None, Some(err)),
+                Err(mpsc::TryRecvError::Disconnected) => (None, Some(text("Check the output before retrying").to_string())),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    (Some(Self(Delivery::Publishing(rx))), None)
+                }
+            },
+            Delivery::Verifying(rx) => match rx.try_recv() {
                 Ok(Ok(r)) => (
                     None,
                     Some(crate::localized_format!(
@@ -340,10 +418,10 @@ impl MasterDelivery {
                 Err(mpsc::TryRecvError::Disconnected) => (None, Some(text("Check the output before retrying").to_string())),
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                    (Some(Self(Ok(rx))), None)
+                    (Some(Self(Delivery::Verifying(rx))), None)
                 }
             },
-            Err(job) => {
+            Delivery::Unverified(job) => {
                 let mut retry = false;
                 let mut skip = false;
                 egui::Window::new(text("WAV verification")).id(egui::Id::unique("master-verification-retry")).collapsible(false).show(ctx, |ui| {
@@ -357,7 +435,7 @@ impl MasterDelivery {
                 } else if skip {
                     (None, Some(crate::localized_format!("WAV left unverified at {}", job.path.display())))
                 } else {
-                    (Some(Self(Err(job))), None)
+                    (Some(Self(Delivery::Unverified(job))), None)
                 }
             }
         }
@@ -367,6 +445,31 @@ impl MasterDelivery {
 #[cfg(test)]
 mod verification_tests {
     use super::*;
+    #[test]
+    fn pending_publication_keeps_quit_from_abandoning_the_result() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let (send, ready) = mpsc::channel();
+        let (who, thread) = mpsc::channel();
+        let delivery = MasterDelivery::publish(move || {
+            who.send(std::thread::current().id()).unwrap();
+            ready.recv().unwrap();
+            Err("Publication refused".into())
+        })
+        .unwrap();
+        assert_ne!(thread.recv().unwrap(), std::thread::current().id());
+        let ctx = egui::Context::default();
+        let (pending, message) = delivery.poll(&ctx);
+        assert!(message.is_none());
+        app.master_delivery = Some((app.wave_generation, pending.unwrap()));
+        assert!(app.run("app.quit", json!({})).is_err());
+        assert!(!app.quit_requested);
+        send.send(()).unwrap();
+        let (_, delivery) = app.master_delivery.take().unwrap();
+        let Delivery::Publishing(publication) = delivery.0 else { panic!("Publication should still be tracked") };
+        assert!(matches!(publication.recv().unwrap(), Err(reason) if reason == "Publication refused"));
+        assert!(app.run("app.quit", json!({})).is_ok());
+        assert!(app.quit_requested);
+    }
     #[test]
     fn failed_worker_start_retains_the_published_wav_for_one_verification() {
         let path = std::path::PathBuf::from("published.wav");

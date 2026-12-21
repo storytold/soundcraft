@@ -55,7 +55,8 @@ impl Editor {
         let r = ui.label(text("New master WAV path"));
         let enabled = !lab.running();
         ui.add_enabled(enabled, egui::TextEdit::singleline(&mut lab.master_path)).labelled_by(r.id);
-        if ui.button(text("Export and verify WAV")).clicked() {
+        let export = if self.tools.channel == "both" { "Export and verify WAV" } else { "Export and verify WAV (all channels)" };
+        if ui.add_enabled(enabled, egui::Button::new(text(export))).clicked() {
             if !std::path::Path::new(&lab.master_path).extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
                 || lab.master_path.ends_with(['/', '\\'])
             {

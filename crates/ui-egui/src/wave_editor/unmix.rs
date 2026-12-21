@@ -57,12 +57,40 @@ impl Editor {
         let rate = app.engine.session().sample_rate.hz() as f64;
         let r = ui.label(text("New selection duration (seconds)"));
         ui.add(egui::DragValue::new(&mut self.studio.unmix.seconds).speed(0.01).range(0.12..=3600.0)).labelled_by(r.id);
-        if ui.button(text("Fit duration")).clicked() {
+        let stereo = self.audio.len() == 2;
+        if stereo {
+            ui.label(text("Select Both channels to fit the duration."));
+        }
+        if ui.add_enabled(!stereo || self.tools.channel == "both", egui::Button::new(text("Fit duration"))).clicked() {
             self.attempts = self.attempts.wrapping_add(1);
             let mut p = self.params("remix");
-            p["channel"] = json!("both");
             p["frames"] = json!((self.studio.unmix.seconds * rate).round() as usize);
             self.message = self.edit(app, p).map_or_else(|e| e, |_| text("Applied").to_owned());
         }
+    }
+}
+
+#[test]
+fn duration_fit_requires_both_stereo_channels() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let s = app.engine.session();
+    let clip = s
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips())
+        .find(|c| c.source().and_then(|id| s.pool.get(id)).is_some_and(|a| a.buffer.channels.len() == 2))
+        .unwrap();
+    let ed = Editor::new(&app, clip.id).unwrap();
+    let mut h = Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_ui_state(|ui, (ed, app): &mut (Editor, SoundApp)| ed.unmix_panel(ui, app), (ed, app));
+    for channel in ["left", "right", "both"] {
+        h.state_mut().0.tools.channel = channel;
+        h.run_steps(2);
+        assert_eq!(h.get_by_label("Fit duration").accesskit_node().is_disabled(), channel != "both");
     }
 }

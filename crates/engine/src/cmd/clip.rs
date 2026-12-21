@@ -255,19 +255,8 @@ fn apply_elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         if elastic.is_none() || !base.is_audio() {
             if s.edit.values.contains_key(&key("src")) || s.edit.values.contains_key(&format!("clip.len0.{}", id.0)) {
                 // Keep the baked source and change its timeline duration consistently.
-                let unresolved = normalize_legacy(s, *id, c.length).is_err();
-                let k = format!("clip.len0.{}", id.0);
-                let frames = baseline(s, &c)?;
-                // A legacy len0 may describe the unwarped input, not playback.
-                // Retain that candidate independently before reusing len0, so a
-                // rate change cannot make ambiguous original units look certain.
-                if unresolved
-                    && let Some(&legacy) = s.edit.values.get(&k)
-                    && legacy != frames
-                {
-                    s.edit.values.entry(key("legacy_input")).or_insert(legacy);
-                }
-                s.edit.values.insert(k, frames);
+                let frames = playback_baseline(s, &c)?;
+                s.edit.values.insert(format!("clip.len0.{}", id.0), frames);
                 if let Some(cm) = s.find_clip_mut(*id) {
                     cm.length = soundcraft_time::to_samples(frames * ratio).max(1);
                     cm.clamp_fades();
@@ -304,6 +293,7 @@ fn apply_elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             s.edit.values.remove(&key(part));
         }
         s.edit.values.insert(key("render"), src.0 as f64);
+        s.edit.values.insert(format!("wave_private.{}", src.0), 1.);
         s.edit.values.insert(key("ratio"), out_len as f64 / source_len as f64);
         s.edit.values.remove(&format!("clip.len0.{}", id.0));
         let mut nc = base;
@@ -399,7 +389,19 @@ pub(super) fn detach_baked_warp(s: &mut soundcraft_model::Session, id: ClipId) {
         && s.pool.get(actual).is_some()
     {
         clear_warp(s, id);
-        s.edit.values.remove(&format!("wave_private.{}", src as u64));
+        preserve_original(s, soundcraft_model::SourceId(src as u64));
+    }
+}
+
+// Baking the last reference keeps an original recoverable after reopening.
+// While a sibling still owns it, leave its normal private lifetime intact.
+pub(super) fn preserve_original(s: &mut soundcraft_model::Session, source: soundcraft_model::SourceId) {
+    let marker = format!("wave_private.{}", source.0);
+    if s.edit.values.contains_key(&marker)
+        && s.clips_using(source).next().is_none()
+        && !s.edit.values.iter().any(|(key, value)| key.starts_with("elastic.") && key.ends_with(".src") && *value == source.0 as f64)
+    {
+        s.edit.values.remove(&marker);
     }
 }
 
@@ -473,6 +475,17 @@ pub(crate) fn trim_origin(s: &soundcraft_model::Session, c: &soundcraft_model::C
         && base.checked_add(soundcraft_time::to_samples(delta as f64 / c.stretch)) == Some(offset))
     .then_some((base, delta))
 }
+// A tempo or rate change uses the current render even if the original
+// span is ambiguous. Preserve both candidates for a later Remove Warp.
+pub(super) fn playback_baseline(s: &mut soundcraft_model::Session, c: &soundcraft_model::Clip) -> Result<f64> {
+    let unresolved = normalize_legacy(s, c.id, c.length).is_err();
+    let frames = baseline(s, c)?;
+    if unresolved && let Some(&legacy) = s.edit.values.get(&format!("clip.len0.{}", c.id.0)) {
+        s.edit.values.entry(format!("elastic.{}.legacy_input", c.id.0)).or_insert(legacy);
+    }
+    Ok(frames)
+}
+
 pub(super) fn normalize_legacy(s: &mut soundcraft_model::Session, id: ClipId, length: i64) -> Result<()> {
     if s.edit.values.contains_key(&format!("elastic.{}.src", id.0))
         && !s.edit.values.contains_key(&format!("elastic.{}.render", id.0))
@@ -556,7 +569,17 @@ impl WarpMap {
             return Err(invalid());
         }
         let exact = s.find_clip(id).and_then(|(_, c)| {
-            let legacy = c.stretch == 1.
+            // Some older varispeed edits changed only stretch. If the
+            // inverse would run past the entire render, its saved length
+            // is the only possible endpoint. A shorter visible span
+            // remains a real trim and must still use inverse stretch.
+            let full_render = c.stretch > 0.
+                && c.stretch < 1.
+                && get("ratio").is_some()
+                && matches!(c.content, soundcraft_model::ClipContent::Audio { source, offset }
+                    if offset == anchor && offset == 0
+                        && s.pool.get(source).is_some_and(|a| i64::try_from(soundcraft_mix::source_frames(a)).ok() == Some(c.length)));
+            let legacy = (c.stretch == 1. || full_render)
                 && get("render").is_none()
                 && get("base_len").is_none()
                 && c.length == soundcraft_time::to_samples(length as f64 * ratio)
@@ -1151,6 +1174,20 @@ mod tests {
         assert_eq!(e.session().find_clip(id).unwrap().1.length, 12000);
     }
     #[test]
+    fn waveform_old_varispeed_cannot_read_beyond_the_entire_render() {
+        let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+        let original = e.session().find_clip(id).unwrap().1.source();
+        let args = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &args).unwrap();
+        for field in ["render", "base_len", "base_off"] {
+            e.session_mut().edit.values.remove(&format!("elastic.{}.{field}", id.0));
+        }
+        e.session_mut().find_clip_mut(id).unwrap().stretch = 0.5;
+        e.execute("clip.remove_warp", &args).unwrap();
+        let restored = e.session().find_clip(id).unwrap().1;
+        assert_eq!((restored.source(), restored.length), (original, 12000));
+    }
+    #[test]
     fn waveform_legacy_varispeed_uses_only_visible_render_frames() {
         let (mut e, _, id) = elastic_clip(12000, 500, 12000);
         let args = json!({"clips":[id.0],"ratio":2.});
@@ -1224,6 +1261,12 @@ mod tests {
         assert!(e.execute("clip.remove_warp", &args).is_err());
         e.session_mut().edit.values.insert(format!("clip.bpm.{}", id.0), 180.);
         assert!(e.execute("clip.remove_warp", &args).is_err());
+        for (bpm, length) in [(60, 12000), (180, 36000)] {
+            e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":bpm})).unwrap();
+            assert_eq!(e.session().find_clip(id).unwrap().1.length, length);
+            assert!(e.execute("clip.remove_warp", &args).is_err());
+            assert!(e.execute("clip.elastic_properties", &args).is_err());
+        }
         assert_eq!(e.session().find_clip(id).unwrap().1.source(), original);
     }
     #[test]
@@ -1303,6 +1346,26 @@ mod tests {
         e.execute("clip.remove_warp", &args).unwrap();
         assert_eq!(e.session().find_clip(id).unwrap().1.source(), baked);
     }
+    #[test]
+    fn waveform_rewarping_retires_only_the_displaced_private_render() {
+        let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+        let original = e.session().find_clip(id).unwrap().1.source().unwrap();
+        let args = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &args).unwrap();
+        let first = e.session().find_clip(id).unwrap().1.source().unwrap();
+        e.execute("clip.elastic_properties", &json!({"clips":[id.0],"ratio":0.75})).unwrap();
+        let second = e.session().find_clip(id).unwrap().1.source().unwrap();
+        assert_ne!(first, second);
+        assert!(e.session().pool.get(first).is_none() && e.session().source(first).is_none());
+        assert!(e.session().pool.get(original).is_some());
+        assert!(e.undo());
+        assert!(e.session().pool.get(first).is_some());
+        assert!(e.redo());
+        e.execute("clip.remove_warp", &args).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.source(), Some(original));
+        assert!(e.session().pool.get(second).is_none());
+    }
+
     #[test]
     fn waveform_baking_keeps_private_original() {
         let (mut e, _, id) = elastic_clip(12000, 500, 12000);

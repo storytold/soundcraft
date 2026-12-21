@@ -584,6 +584,7 @@ impl SoundApp {
                         p.locate(self.engine.transport.position);
                     }
                     self.sim = None;
+                    self.play_loop = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
                     self.recorder_failed = false;
@@ -724,6 +725,26 @@ mod tests {
         assert_eq!(result["at"], target);
         assert!(app.wave_origin.is_none());
     }
+    #[test]
+    fn waveform_bar_steps_continue_from_the_parked_project_inside_a_selection() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.session_mut().tempo.set_meter(0, 1, 4).unwrap();
+        app.run("view.main_counter", json!({"format": "bars_beats"})).unwrap();
+        let selection = Range::new(0, 84_000);
+        for (command, first, second) in [("transport.fast_forward", 48_000, 72_000), ("transport.rewind", 24_000, 0)] {
+            app.engine.session_mut().edit.selection = selection;
+            app.engine.transport.position = 30_000;
+            app.engine.transport.playing = true;
+            app.monitor_wave_or_simulate(soundcraft_model::Session::default(), Range::new(0, 1000)).unwrap();
+            assert_eq!(app.run(command, json!({})).unwrap()["at"], first);
+            app.handle_transport(0.);
+            assert!(!app.is_playing());
+            assert_eq!(app.engine.session().edit.selection, selection);
+            assert_eq!(app.run(command, json!({})).unwrap()["at"], second);
+            app.handle_transport(0.);
+        }
+    }
+
     #[test]
     fn waveform_preview_restores_transport() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
