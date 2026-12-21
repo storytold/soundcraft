@@ -30,6 +30,37 @@ fn new_session_stops_playback_and_the_old_clock() {
 }
 
 #[test]
+fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut engine = soundcraft_engine::Engine::default();
+    let s = engine.session_mut();
+    let video = s.add_track(TrackKind::Video, ChannelFormat::Mono, Some("Picture"));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Aux"));
+    s.edit.selected_tracks = vec![video];
+    s.edit.selection = soundcraft_time::Range::new(0, 48_000);
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let before = app.engine.session_arc();
+    let undo_depth = app.engine.undo_history().len();
+
+    let result = app.run("edit.consolidate", json!({})).unwrap();
+    assert_eq!(result, json!({"consolidated": 0}));
+    assert_eq!(app.ui.status, "Video tracks cannot be consolidated.");
+    assert_eq!(app.engine.session(), before.as_ref());
+    assert_eq!(app.engine.undo_history().len(), undo_depth);
+
+    app.ui.status.clear();
+    let params = json!({"tracks": [video.0, aux.0]});
+    let mut headless = soundcraft_engine::Engine::new(before.as_ref().clone());
+    let mixed = app.run("edit.consolidate", params.clone()).unwrap();
+    assert_eq!(mixed, json!({"consolidated": 0}));
+    assert_eq!(mixed, headless.execute("edit.consolidate", &params).unwrap());
+    assert!(app.ui.status.is_empty());
+    assert_eq!(app.engine.session(), before.as_ref());
+    // The status handling must not add history beyond the existing engine command.
+    assert_eq!(app.engine.undo_history(), headless.undo_history());
+}
+
+#[test]
 fn the_status_names_a_plugin_the_engine_took_out() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut s = soundcraft_model::Session::default();
