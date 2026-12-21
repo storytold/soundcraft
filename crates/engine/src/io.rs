@@ -426,13 +426,8 @@ impl Bounce {
         } else {
             std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?
         };
-        if !cfg!(target_arch = "wasm32") {
-            let base = s.folder.as_deref().unwrap_or(Path::new("."));
-            for media in s.sources.iter().map(|src| src.path.as_str()).chain(s.videos.iter().map(|video| video.path.as_str())) {
-                if !media.is_empty() && same_bounce_destination(&path, &base.join(media)) {
-                    return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
-                }
-            }
+        if !cfg!(target_arch = "wasm32") && bounce_targets_media(&s, &path) {
+            return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
         // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
         // so post and broadcast tools can place it (only WAV has a `bext` chunk to say it in).
@@ -587,6 +582,26 @@ impl Bounce {
             true_peak_db: self.meter.true_peak_db(),
         })
     }
+}
+
+// Protect both the saved media name and the file a source was actually linked to.
+fn bounce_targets_media(session: &Session, destination: &Path) -> bool {
+    let document = session.folder.as_deref().unwrap_or(Path::new(".")).join("session.scraft");
+    let saved_matches =
+        |stored: &str| !stored.is_empty() && stored_path(stored, &document).is_ok_and(|path| same_bounce_destination(destination, &path));
+    session.sources.iter().any(|source| {
+        saved_matches(&source.path)
+            || source
+                .reference
+                .location
+                .as_ref()
+                .is_some_and(|location| location.as_ref().is_ok_and(|path| same_bounce_destination(destination, path)))
+            || session
+                .pool
+                .get(source.id)
+                .and_then(|audio| soundcraft_mix::streamed(audio))
+                .is_some_and(|stream| same_bounce_destination(destination, stream.path()))
+    }) || session.videos.iter().any(|video| saved_matches(&video.path))
 }
 
 // Compare the existing target, or its parent and leaf when the leaf is missing.

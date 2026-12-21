@@ -208,6 +208,53 @@ fn stems_can_be_exported_again_to_the_same_folder() {
 
 #[cfg(unix)]
 #[test]
+fn bounce_mix_preserves_original_media_named_by_a_saved_file_url() {
+    use soundcraft_engine::io::{add_source, open_session};
+
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let media = dir.join("Source Take.wav");
+    let mut e = soundcraft_engine::Engine::default();
+    let args = |path: &std::path::Path| serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": true});
+    e.execute("file.bounce_mix", &args(&media)).unwrap();
+    let original = std::fs::read(&media).unwrap();
+    let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
+
+    let document = dir.join("Session.scraft");
+    let stored = format!("file://{}/Source%20Take.wav", dir.display());
+    add_source(e.session_mut(), "Source Take", audio, Some(&stored), FileFormat::Wav);
+    std::fs::write(&document, e.session().to_json().unwrap()).unwrap();
+    let mut opened = soundcraft_engine::Engine::default();
+    assert!(open_session(&mut opened, &document).unwrap().is_empty());
+    let error = opened.execute("file.bounce_mix", &args(&media)).unwrap_err();
+    assert!(error.to_string().contains("destination not used by session media"), "{error}");
+    assert_eq!(std::fs::read(&media).unwrap(), original);
+    opened.execute("file.bounce_mix", &args(&dir.join("New Mix.wav"))).unwrap();
+}
+
+#[test]
+fn bounce_mix_preserves_a_relinked_source_at_its_current_location() {
+    let folder = tempfile::tempdir().unwrap();
+    let media = folder.path().join("Relinked.wav");
+    let mut e = soundcraft_engine::Engine::default();
+    let args = serde_json::json!({"path": media, "start": 0, "end": 1024, "replace": true});
+    e.execute("file.bounce_mix", &args).unwrap();
+    let original = std::fs::read(&media).unwrap();
+    let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
+    let session = e.session_mut();
+    session.folder = Some(folder.path().to_path_buf());
+    soundcraft_engine::io::add_source(session, "Take", audio, Some("Original.wav"), FileFormat::Wav);
+    let source = session.sources.last_mut().unwrap();
+    source.reference.external = true;
+    source.reference.location = Some(Ok(media.clone()));
+
+    let error = e.execute("file.bounce_mix", &args).unwrap_err();
+    assert!(error.to_string().contains("destination not used by session media"), "{error}");
+    assert_eq!(std::fs::read(&media).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_bounced_mix_has_the_normal_file_creation_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
