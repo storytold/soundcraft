@@ -44,6 +44,10 @@ winsafe = { version = "0.0.29", features = ["kernel"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+# O_SEARCH is a native directory access mode on these systems.
+[target.'cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd", target_os = "solaris", target_os = "illumos", target_os = "aix"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 cfb.workspace = true
 proptest.workspace = true
