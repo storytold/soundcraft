@@ -678,8 +678,21 @@ impl Player {
         rate: f64,
         looped: Option<Range>,
         captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
     ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
-        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
+        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured, input_latency)
+    }
+
+    /// The latest record pass's record stamp, and the stamp the record start of a take first
+    /// `captured` with `input_latency` is projected from at the session `rate` (see
+    /// [`Player::take_start_heard`]).
+    pub fn take_start_stamps(
+        &self,
+        captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
+        rate: f64,
+    ) -> Option<(latency::Heard, latency::Heard)> {
+        self.shared.heard.take_start_stamps(captured, input_latency, rate)
     }
 
     /// The main mix's delay compensation, in session samples, that the stamp of the record start

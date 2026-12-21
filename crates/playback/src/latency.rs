@@ -192,6 +192,29 @@ pub struct HeardStamps {
     /// The main mix's delay compensation the latest stamp was moved by, in session samples (see
     /// [`HeardStamps::compensation`]).
     compensation: AtomicUsize,
+    /// The stamps of the callbacks just before and just after the record stamp's.
+    beside: Mutex<Option<Beside>>,
+}
+
+/// The stamps of the output callbacks just before and just after the one that latched a record
+/// stamp (record pass `record`), each going on from it without a jump: the take's first capture
+/// can be from the device cycle of either, when the input was armed a callback before the record
+/// pass began, or the other way round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Beside {
+    pub(crate) record: u64,
+    pub(crate) before: Option<Heard>,
+    pub(crate) after: Option<Heard>,
+}
+
+impl Beside {
+    /// Note `after`, the stamp after record pass `record`'s, in `pending`.
+    pub(crate) fn note_after(pending: &mut Option<Beside>, record: u64, after: Heard) {
+        match pending {
+            Some(b) if b.record == record => b.after = Some(after),
+            _ => *pending = Some(Beside { record, before: None, after: Some(after) }),
+        }
+    }
 }
 
 impl HeardStamps {
@@ -262,16 +285,71 @@ impl HeardStamps {
 
     /// [`HeardStamps::record_start_heard`], with the stamp it comes from.
     fn record_start(&self, sample: f64, rate: f64) -> Option<(Moment, Heard)> {
+        let (_, begun) = self.latest_record_stamp()?;
+        Some((Self::projected(begun, sample, rate)?, begun))
+    }
+
+    /// The latest record pass's number and record stamp, while it has one.
+    fn latest_record_stamp(&self) -> Option<(u64, Heard)> {
         let latest = self.records.load(Acquire);
-        let (n, begun) = self.record.lock().ok().and_then(|r| *r)?;
-        if n != latest {
-            return None;
-        }
-        let mut ahead = sample - begun.sample;
-        if let Some(len) = begun.round.filter(|l| *l > 0.0) {
+        self.record.lock().ok().and_then(|r| *r).filter(|(n, _)| *n == latest)
+    }
+
+    /// When `sample` was heard, projected from `stamp`: in the loop that stamp's callback rendered,
+    /// the `sample` nearest it.
+    fn projected(stamp: Heard, sample: f64, rate: f64) -> Option<Moment> {
+        let mut ahead = sample - stamp.sample;
+        if let Some(len) = stamp.round.filter(|l| *l > 0.0) {
             ahead -= (ahead / len).round() * len;
         }
-        Some((begun.when.shifted(ahead / (rate * begun.speed).max(1.0))?, begun))
+        stamp.when.shifted(ahead / (rate * stamp.speed).max(1.0))
+    }
+
+    /// Publish `pending` (see [`Beside`]) when the lock is free, keeping what an earlier publish of
+    /// the same record pass gave (it stays for the next callback when the lock is busy).
+    pub(crate) fn record_beside(&self, pending: &mut Option<Beside>) {
+        let Some(new) = *pending else { return };
+        if let Ok(mut b) = self.beside.try_lock() {
+            let kept = b.filter(|b| b.record == new.record);
+            *b = Some(Beside {
+                record: new.record,
+                before: new.before.or(kept.and_then(|k| k.before)),
+                after: new.after.or(kept.and_then(|k| k.after)),
+            });
+            *pending = None;
+        }
+    }
+
+    /// Of the record stamp `begun` of record pass `n` and the stamps beside it ([`Beside`]), the
+    /// one of the device cycle the take's first sample was `captured` in, `input_latency` before
+    /// its input callback, at the session `rate`. Where both streams of a cycle are stamped with
+    /// one time on the stream clock (ASIO's `systemTime`), the cycle's output callback is the
+    /// input's callback time: that stamp is the one nearest it (less the output latency and the
+    /// delay compensation it includes). Projected from a stamp of another cycle, a clock that
+    /// counts in whole milliseconds (`timeGetTime`, as ASIO4ALL stamps) would be up to a
+    /// millisecond off. Without the clock on both sides, the record stamp.
+    fn in_step(&self, n: u64, begun: Heard, captured: Option<Moment>, input_latency: Option<Duration>, rate: f64) -> Heard {
+        let Some(called) = captured.and_then(|c| c.clock).zip(input_latency).map(|(c, l)| c + l.as_secs_f64()) else { return begun };
+        let beside = self.beside.lock().ok().and_then(|b| *b).filter(|b| b.record == n);
+        let gap = |h: &Heard| {
+            let delay = h.compensation as f64 / (rate * h.speed).max(1.0);
+            h.when.clock.zip(h.output_latency).map(|(c, l)| (c - l.as_secs_f64() - delay - called).abs())
+        };
+        let Some(own) = gap(&begun) else { return begun };
+        [beside.and_then(|b| b.before), beside.and_then(|b| b.after)]
+            .into_iter()
+            .flatten()
+            .filter_map(|h| gap(&h).map(|g| (g, h)))
+            .fold((own, begun), |best, next| if next.0 < best.0 { next } else { best })
+            .1
+    }
+
+    /// The latest record pass's record stamp, and the stamp [`HeardStamps::take_start_heard`]
+    /// projects its record start from for a take first `captured` with `input_latency` at the
+    /// session `rate` (for the log). `None` while that pass has no record stamp.
+    pub fn take_start_stamps(&self, captured: Option<Moment>, input_latency: Option<Duration>, rate: f64) -> Option<(Heard, Heard)> {
+        let (n, begun) = self.latest_record_stamp()?;
+        Some((begun, self.in_step(n, begun, captured, input_latency, rate)))
     }
 
     /// When `sample`, the record start of the latest record pass, was heard, to place the take
@@ -281,10 +359,20 @@ impl HeardStamps {
     /// round. Only while the record pass has no stamp yet is it projected from the latest pass
     /// or callback ([`HeardStamps::heard_at`]); in a loop of `round` samples, then, the round
     /// nearest `captured` counts ([`nearest_round`]). With it, the output latency the stamp it
-    /// comes from included ([`Heard::output_latency`]).
-    pub fn take_start_heard(&self, sample: f64, rate: f64, round: Option<f64>, captured: Option<Moment>) -> Option<(Moment, Option<Duration>)> {
-        if let Some((heard, begun)) = self.record_start(sample, rate) {
-            return Some((heard, begun.output_latency));
+    /// comes from included ([`Heard::output_latency`]). The record stamp is projected from the
+    /// callback of the device cycle `captured` was in, the input having reported `input_latency`
+    /// (see `HeardStamps::in_step`).
+    pub fn take_start_heard(
+        &self,
+        sample: f64,
+        rate: f64,
+        round: Option<f64>,
+        captured: Option<Moment>,
+        input_latency: Option<Duration>,
+    ) -> Option<(Moment, Option<Duration>)> {
+        if let Some((n, begun)) = self.latest_record_stamp() {
+            let stamp = self.in_step(n, begun, captured, input_latency, rate);
+            return Some((Self::projected(stamp, sample, rate)?, stamp.output_latency));
         }
         let (heard, stamp) = self.heard_from(sample, rate)?;
         let heard = match round.zip(captured) {
@@ -663,7 +751,7 @@ mod tests {
             Heard { sample: 32.0, when: moment(10.0), speed: 1.0, output_latency: None, round: Some(4_800.0), compensation: 0 },
         ));
         stamps.record_begun(&mut pending);
-        let (heard, _) = stamps.take_start_heard(4_784.0, rate, None, None).unwrap();
+        let (heard, _) = stamps.take_start_heard(4_784.0, rate, None, None, None).unwrap();
         assert!(heard.clock.is_some_and(|c| (c - (110.0 - 48.0 / rate)).abs() < 1e-9), "{heard:?}");
         // A stamp taken without a loop is not wrapped by one set since.
         stamps.begin_record();
@@ -672,7 +760,7 @@ mod tests {
             Heard { sample: 32.0, when: moment(20.0), speed: 1.0, output_latency: None, round: None, compensation: 0 },
         ));
         stamps.record_begun(&mut pending);
-        let (heard, _) = stamps.take_start_heard(4_784.0, rate, Some(4_800.0), None).unwrap();
+        let (heard, _) = stamps.take_start_heard(4_784.0, rate, Some(4_800.0), None, None).unwrap();
         assert!(heard.clock.is_some_and(|c| (c - (120.0 + 4_752.0 / rate)).abs() < 1e-9), "{heard:?}");
     }
 
@@ -729,7 +817,7 @@ mod tests {
         let t0 = Instant::now() + Duration::from_secs(1);
         let moment = |s: f64| Moment { at: shift(t0, s).unwrap(), clock: Some(100.0 + s) };
         let stamps = HeardStamps::default();
-        assert_eq!(stamps.take_start_heard(0.0, rate, None, None), None, "nothing heard yet");
+        assert_eq!(stamps.take_start_heard(0.0, rate, None, None, None), None, "nothing heard yet");
         stamps.record(Heard { sample: 0.0, when: moment(10.0), speed: 1.0, output_latency: None, round: None, compensation: 0 }, true, &mut None);
         stamps.record(
             Heard { sample: 4_800.0, when: moment(10.1), speed: 1.0, output_latency: None, round: None, compensation: 0 },
@@ -737,12 +825,12 @@ mod tests {
             &mut None,
         );
         stamps.begin_record();
-        assert_eq!(stamps.take_start_heard(0.0, rate, None, None), Some((moment(10.0), None)), "the pass start");
-        let (later, _) = stamps.take_start_heard(9_600.0, rate, None, None).unwrap();
+        assert_eq!(stamps.take_start_heard(0.0, rate, None, None, None), Some((moment(10.0), None)), "the pass start");
+        let (later, _) = stamps.take_start_heard(9_600.0, rate, None, None, None).unwrap();
         assert!(later.clock.is_some_and(|c| (c - 110.2).abs() < 1e-9), "projected from the latest callback: {later:?}");
         // A loop of 4_800 (0.1 s): sample 0 projected from the latest callback is heard at 10.0 s;
         // the round nearest a capture at 10.31 s is the one at 10.3 s.
-        let (got, _) = stamps.take_start_heard(4_800.0, rate, Some(4_800.0), Some(moment(10.31))).unwrap();
+        let (got, _) = stamps.take_start_heard(4_800.0, rate, Some(4_800.0), Some(moment(10.31)), None).unwrap();
         assert!(got.clock.is_some_and(|c| (c - 110.3).abs() < 1e-9), "{got:?}");
     }
 

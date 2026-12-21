@@ -313,11 +313,12 @@ impl SoundApp {
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
         let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
-        let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured)).unzip();
+        let input_latency = self.recorder.as_ref().and_then(|r| r.first_capture_latency());
+        let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured, input_latency)).unzip();
         let output = output.flatten();
         // Both latencies as the stamps that time the take included them: a report changed, or a
         // device lost, since does not change what was measured.
-        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.first_capture_latency()));
+        let round_trip = device_round_trip(output, input_latency);
         // The compensation the record start's stamp included; the timed offset has it already.
         let compensation = player.map_or(0, |p| p.take_start_compensation(start, rate));
         // Without both latencies the capture moment lacks the input's share, and the punch-out
