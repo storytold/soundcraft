@@ -33,6 +33,13 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Said aloud too: the groups list that shows the change may be out of view or focus.
+    fn announce_group_suspension(&mut self, result: &Value) {
+        let message = if result["suspended"] == true { "All groups suspended" } else { "Groups resumed" };
+        self.ui.status = crate::localization::text(message).into();
+        self.ui.announce_status();
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -147,12 +154,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    "track.group_suspend_all" => {
-                        // Said aloud too: the groups list that shows the change may be out of view or focus.
-                        let message = if v["suspended"] == true { "All groups suspended" } else { "Groups resumed" };
-                        self.ui.status = crate::localization::text(message).into();
-                        self.ui.announce_status();
-                    }
+                    "track.group_suspend_all" => self.announce_group_suspension(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
