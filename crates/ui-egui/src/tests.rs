@@ -2177,6 +2177,158 @@ fn a_locate_back_during_a_touch_glide_keeps_the_ride_before_it() {
     }
 }
 
+/// Latch, then a locate back into the ride while playing, then Stop: the lane ended where the
+/// playhead left and started afresh where it landed, so Stop steps back to this pass's own ride and
+/// the ride stays flat around the stop point. The pass is two undo steps, one each side of the locate.
+#[test]
+fn a_latch_locate_back_into_the_ride_then_stop_keeps_the_ride_flat() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    let before = app.engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().points.clone();
+    let steps = app.engine.undo_history().len();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    play_frames(&mut app, 38); // to 5 s
+    let left = app.engine.transport.position;
+    app.run("transport.locate", json!({"at": sec * 35 / 10})).unwrap();
+    play_frames(&mut app, 10); // to 4 s
+    let stop = stop_pass(&mut app);
+    for at in [stop - sec / 10, stop, stop + 1, stop + sec / 10, sec * 45 / 10, left - sec / 10] {
+        let v = kick_volume(&app, at);
+        assert!((v - -30.0).abs() < 0.5, "the ride reads {v} at {at} (stop {stop}, left {left})");
+    }
+    let past = kick_volume(&app, left + sec / 10);
+    assert!((past - -10.0).abs() < 0.5, "past where the playhead left, the old curve plays ({past})");
+    assert!((kick_volume(&app, sec * 25 / 10) - -10.0).abs() < 0.5, "before the first touch the old curve plays");
+    assert_eq!(app.engine.undo_history().len(), steps + 2, "one undo step each side of the locate");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let after = app.engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().points.clone();
+    assert_eq!(after, before, "two undos put the curve back");
+}
+
+/// Latch, then a locate forward past material never played, then Stop: the skipped span keeps the
+/// old curve, and the ride picks up again where the playhead landed.
+#[test]
+fn a_latch_locate_forward_leaves_the_skipped_span_on_the_old_curve() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    play_frames(&mut app, 18); // to 4 s
+    let left = app.engine.transport.position;
+    app.run("transport.locate", json!({"at": sec * 6})).unwrap();
+    play_frames(&mut app, 20); // to 7 s
+    let stop = stop_pass(&mut app);
+    assert!((kick_volume(&app, left - sec / 10) - -30.0).abs() < 0.5, "the ride before the locate stays");
+    for at in [left + sec / 10, sec * 5, sec * 6 - sec / 10] {
+        let v = kick_volume(&app, at);
+        assert!((v - -10.0).abs() < 0.5, "the span skipped by the locate keeps the old curve ({v} at {at})");
+    }
+    assert!((kick_volume(&app, sec * 65 / 10) - -30.0).abs() < 0.5, "the latched value is written again from where it landed");
+    let past = kick_volume(&app, stop + sec / 10);
+    assert!((past - -10.0).abs() < 0.5, "past the stop point the old curve plays ({past})");
+}
+
+/// Touch held through a locate back: the ride ends where the playhead left and starts afresh where
+/// it landed, so letting go later glides back to this pass's own ride, not to the curve before it.
+/// Write keeps writing through a locate and still becomes Latch at Stop.
+#[test]
+fn a_locate_back_while_touch_is_held_or_in_write_keeps_the_ride() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 40); // held to 5 s
+    let left = app.engine.transport.position;
+    app.run("transport.locate", json!({"at": sec * 35 / 10})).unwrap();
+    play_frames(&mut app, 10); // still held, to 4 s
+    let_go(&mut app);
+    play_frames(&mut app, 12); // to 4.6 s
+    stop_pass(&mut app);
+    for at in [sec * 32 / 10, sec * 38 / 10, sec * 41 / 10, sec * 44 / 10, left - sec / 10] {
+        let v = kick_volume(&app, at);
+        assert!((v - -30.0).abs() < 0.5, "touch: the ride reads {v} at {at}");
+    }
+    assert!((kick_volume(&app, left + sec / 10) - -10.0).abs() < 0.5, "touch: past where the playhead left the old curve plays");
+
+    let (mut app, kick, sec) = kick_ride("write");
+    let fader = app.engine.session().track(kick).unwrap().mixer.volume_db;
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.run("transport.locate", json!({"at": sec * 2})).unwrap();
+    play_frames(&mut app, 10); // to 2.5 s
+    stop_pass(&mut app);
+    for at in [sec * 3 / 2, sec * 9 / 4, sec * 29 / 10] {
+        let v = kick_volume(&app, at);
+        assert!((v - fader).abs() < 1e-3, "write: {v} at {at} instead of the fader's {fader}");
+    }
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Latch on a fader and a send of one track, then a locate back and Stop: both lanes keep their
+/// ride flat around the stop point.
+#[test]
+fn a_latch_locate_back_keeps_the_fader_and_send_rides_flat() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, lead, -30.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -20.0}), &format!("send:{}:0", lead.0)).unwrap();
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    play_frames(&mut app, 36); // to 5 s
+    app.run("transport.locate", json!({"at": sec * 35 / 10})).unwrap();
+    play_frames(&mut app, 10); // to 4 s
+    let stop = stop_pass(&mut app);
+    let lane = |p: &AutoParam, at| app.engine.session().track(lead).unwrap().lane(p).unwrap().value_at(at, 0.0);
+    for at in [stop, stop + 1, stop + sec / 10, sec * 45 / 10] {
+        assert!((lane(&AutoParam::Volume, at) - -30.0).abs() < 0.5, "the fader ride at {at} reads {}", lane(&AutoParam::Volume, at));
+        assert!((lane(&AutoParam::SendLevel(0), at) - -20.0).abs() < 0.5, "the send ride at {at} reads {}", lane(&AutoParam::SendLevel(0), at));
+    }
+}
+
+/// Play Edit while playing starts over like a locate: a Touch glide still running is cut where the
+/// playhead leaves, and a Latch lane ends there.
+#[test]
+fn play_selection_while_playing_ends_the_lanes_where_the_playhead_leaves() {
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20); // held until 4 s
+        let_go(&mut app);
+        play_frames(&mut app, 2); // 4.1 s; a Touch glide runs to 4.3 s
+        let left = app.engine.transport.position;
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": sec * 2, "end": sec * 2})).unwrap();
+        app.run("transport.play_selection", json!({})).unwrap();
+        play_frames(&mut app, 4); // to 2.2 s
+        stop_pass(&mut app);
+        assert!((kick_volume(&app, sec * 35 / 10) - -30.0).abs() < 0.5, "{mode}: the ride before Play Edit stays");
+        let past = kick_volume(&app, left + sec / 20);
+        assert!((past - -10.0).abs() < 0.5, "{mode}: just past where the playhead left the old curve plays ({past})");
+    }
+}
+
 /// #2230: an edit in one member's plugin window links to the group, as one undo step per gesture.
 /// The members' windows then report the linked value back; that echo must not link again.
 #[test]

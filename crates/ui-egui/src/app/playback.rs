@@ -30,6 +30,11 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        // Started over while playing (Play Edit, Half-Speed): the pass leaves the playhead's place
+        // as at a locate.
+        if self.engine.transport.playing {
+            self.leave_pass(self.engine.transport.position);
+        }
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -57,9 +62,8 @@ impl SoundApp {
     /// Move the transport to `at`; a playing one goes on from there.
     fn locate_transport(&mut self, at: Samples) {
         if self.is_playing() {
-            // A Touch glide back still running ends where the playhead leaves, as at Stop, so no
-            // glide reaches back over the ride before it.
-            self.cut_glides(self.engine.transport.position);
+            // The automation pass's lanes end where the playhead leaves (see `leave_pass`).
+            self.leave_pass(self.engine.transport.position);
             if let Some(p) = &self.player {
                 // One round for both places, so the loop start keeps the destination's cue.
                 match self.play_loop.filter(|looped| looped.start != at) {
@@ -385,16 +389,18 @@ impl SoundApp {
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
-    /// dragged during it, its fader included, are one undo step.
+    /// dragged during it, its fader included, are one undo step; a locate while playing ends that
+    /// step, so a pass with a locate is one step each side of it.
     ///
     /// How writing ends: a lane let go of in Touch returns to the curve it had before the pass over
     /// [`TOUCH_RETURN`]; at Stop a Touch or Latch lane steps straight back to that curve just after
-    /// the stop point (a glide back still running is cut there too, and where a locate leaves
-    /// from); a Write track switches to Latch. At a loop wrap each Touch or Latch lane ends with
-    /// that step at the loop end and the next round writes only where it is touched again (a fader
-    /// still held over the wrap counts once it is let go and grabbed again). Before its first
-    /// written point a lane keeps the curve, or for a lane with no points the level, it had before
-    /// the pass.
+    /// the stop point (a glide back still running is cut there too); a Write track switches to
+    /// Latch. At a loop wrap each Touch or Latch lane ends with that step at the loop end and the
+    /// next round writes only where it is touched again (a fader still held over the wrap counts
+    /// once it is let go and grabbed again). Where a locate leaves from, each Touch or Latch lane
+    /// ends with the same step, and one written again after landing steps back to the curve as it
+    /// was there, this pass's ride included (see [`Self::leave_pass`]). Before its first written
+    /// point a lane keeps the curve, or for a lane with no points the level, it had before the pass.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
         let playing = self.is_playing();
@@ -652,6 +658,37 @@ impl SoundApp {
         self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
 
+    /// The playhead leaves `at` while playing (a locate, Play From, or Play Edit or Half-Speed
+    /// starting over): every lane being written holds its value to `at`, and Touch and Latch lanes
+    /// step back there to the curve they had, as at a loop end; a Touch glide still running is cut
+    /// there. Latch lanes stay latched: one written again after landing starts afresh from the
+    /// curve as it is then, this pass's ride included, so Stop or a release later steps back to
+    /// that ride instead of over it, and a span the locate skipped keeps the curve it had.
+    fn leave_pass(&mut self, at: Samples) {
+        use soundcraft_model::AutomationMode as M;
+        let mut from = std::mem::replace(&mut self.last_write_at, i64::MIN);
+        // The loop wrapped since the last write: that round ends at the loop end first.
+        if let Some(round) = self.play_loop.filter(|_| from != i64::MIN && at < from) {
+            self.end_round(round.end, from);
+            from = i64::MIN;
+        }
+        self.cut_glides(at);
+        let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
+        let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
+        for (t, param) in keys {
+            if let Some(held) = self.level_now(t, &param) {
+                self.put_point(t, &param, at.saturating_sub(1).max(from), held, from);
+            }
+            if mode(self.engine.session(), t) == Some(M::Write) {
+                continue;
+            }
+            if let Some(curve) = self.curve_before(t, &param, at) {
+                self.put_point(t, &param, at, curve, i64::MIN);
+            }
+            self.write_pass.writing.remove(&(t, param));
+        }
+    }
+
     /// Stop ended the pass at `pos`: Touch and Latch lanes step back to the curve they had just
     /// after it (a lane let go of since the last write too, and a Touch glide still running is cut
     /// there), and Write tracks switch to Latch so the next pass doesn't write over everything.
@@ -728,8 +765,8 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
-                        // A Touch glide back still running ends where the playhead leaves, as at a locate.
-                        self.cut_glides(self.engine.transport.position);
+                        // The pass's lanes end where the playhead leaves, as at a locate.
+                        self.leave_pass(self.engine.transport.position);
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
