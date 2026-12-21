@@ -1697,6 +1697,50 @@ fn a_note_played_right_after_a_punch_on_the_fly_is_inside_the_midi_take() {
     }
 }
 
+/// A pass punched in on the fly, and a later callback that places a note played right after the
+/// press with a longer output latency, or that runs late (its events look older): the note is not
+/// placed before where the player was hearing as Record was pressed, where the MIDI take starts.
+/// A Locate back during the pass is heard from the new place, before that.
+#[test]
+fn a_note_played_after_a_punch_on_the_fly_is_not_placed_before_the_press() {
+    // (the output latency of the later callback in frames, its clock in microseconds)
+    for (latency, late) in [(1920, 41_000), (0, 70_000)] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { from: 100_000, end: None, looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        feed.set_clock(39_000);
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(40_000);
+        st.fill(&mut out, 2);
+        let start = feed.heard_at_begin().expect("the audio thread says where the pass began");
+        // A key 0.5 ms after that callback, read by the next one.
+        feed.set_clock(40_500);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.receive(0, &[0x80, 60, 0]);
+        st.shared.output_latency.observe(Some(std::time::Duration::from_secs_f64(f64::from(latency) / 48_000.0)));
+        feed.set_clock(late);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        assert_eq!(rec.len(), 2, "latency {latency}: {rec:?}");
+        assert!(rec.iter().all(|e| e.at >= start), "latency {latency}: the note is inside the MIDI take: {rec:?} from {start}");
+        // A Locate back: what is played next is placed where it is heard.
+        tx.send(Cmd::Locate(50_000)).unwrap();
+        st.fill(&mut out, 2);
+        feed.set_clock(late + 30_000);
+        feed.receive(0, &[0x90, 62, 100]);
+        feed.set_clock(late + 30_500);
+        st.fill(&mut out, 2);
+        feed.take_recorded(&mut rec);
+        let last = rec.last().map(|e| (e.data1, e.at));
+        assert!(last.is_some_and(|(key, at)| key == 62 && at < start), "latency {latency}: after the Locate: {last:?} (start {start})");
+    }
+}
+
 #[test]
 fn what_is_played_after_record_is_in_the_take_before_the_audio_thread_hears_of_the_pass() {
     let (mut st, tx, feed, ..) = keyboard_session();

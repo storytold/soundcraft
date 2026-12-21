@@ -632,10 +632,17 @@ impl AudioState {
             self.midi_wraps = self.midi_wraps.saturating_add(owed);
         }
         // Where the player was hearing as the pass was begun: what was played from then on is
-        // placed from there, so a MIDI take punched in while playing starts there.
+        // placed from there, so a MIDI take punched in while playing starts there. Nothing
+        // played later goes before it, also when a later callback has a longer output latency or
+        // runs late (its events look older): the take is written on from there in its round,
+        // until the transport moves.
         let begin = feed.record_from();
         if begin != i64::MIN && take.writing() && !feed.heard_begin_known(begin) {
-            feed.set_heard_begin(begin, take.heard_at(take_frames(begin)));
+            let at = take.heard_at(take_frames(begin));
+            feed.set_heard_begin(begin, at);
+            if take.looped.is_none() {
+                take.reach = take.reach.max(at);
+            }
         }
         let heard = take.heard();
         self.midi_reach = take.reach;
