@@ -243,12 +243,8 @@ fn stage_bytes(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
 
 fn prepare_staging(mut file: tempfile::NamedTempFile, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     file.disable_cleanup(true);
-    if let Err(e) = write_staged(&mut file, bytes) {
-        if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
-            file.disable_cleanup(false);
-        }
-        return Err(staging_error(file.path(), e));
-    }
+    write_staged(&mut file, bytes).map_err(|err| staging_error(file.path(), err))?;
+    // A prepared job can still be cancelled before publication starts.
     file.disable_cleanup(false);
     Ok(file)
 }
@@ -281,61 +277,41 @@ fn publish_staged(file: tempfile::NamedTempFile, path: &Path) -> Result<(PathBuf
     publish_checked(file, path).map_err(|err| staging_error(&staging, err))
 }
 
+fn publication_error(err: std::io::Error) -> EngineError {
+    #[cfg(target_os = "freebsd")]
+    if err.raw_os_error() == Some(libc::EOPNOTSUPP) {
+        return EngineError::Io(format!("Cannot publish the export without hard links on this volume. Choose a different volume. {err}"));
+    }
+    EngineError::Io(err.to_string())
+}
+
 fn publish_checked(mut file: tempfile::NamedTempFile, path: &Path) -> Result<(PathBuf, Option<String>)> {
+    // A verified name can be reused before TempPath drops. Once publication
+    // starts, leave cleanup disabled on every error and report the staging name.
     file.disable_cleanup(true);
     #[cfg(any(unix, windows))]
-    let _binding =
-        file.path().parent().ok_or_else(|| EngineError::Io("Missing export folder".into())).and_then(ExportDirectory::bind).inspect_err(|_| {
-            if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
-                file.disable_cleanup(false);
-            }
-        })?;
+    let _binding = ExportDirectory::bind(file.path().parent().ok_or_else(|| EngineError::Io("Missing export folder".into()))?)?;
     if !matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
         return Err(EngineError::Io("Export file changed during publication".into()));
     }
-    let checked = (|| -> Result<()> {
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        check_export_slot(path, dir)?;
-        let parent = std::fs::canonicalize(dir).map_err(|e| EngineError::Io(e.to_string()))?;
-        if file.path().parent() != Some(parent.as_path()) {
-            return Err(EngineError::Io("Export folder changed during staging".into()));
-        }
-        crate::file_access::check_write_canonical(file.path()).map_err(EngineError::Io)
-    })();
-    if let Err(err) = checked {
-        if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
-            file.disable_cleanup(false);
-        }
-        return Err(err);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
+    let parent = std::fs::canonicalize(dir).map_err(|e| EngineError::Io(e.to_string()))?;
+    if file.path().parent() != Some(parent.as_path()) {
+        return Err(EngineError::Io("Export folder changed during staging".into()));
     }
+    crate::file_access::check_write_canonical(file.path()).map_err(EngineError::Io)?;
     if !verify_export(file.as_file(), file.path())? {
         return Err(EngineError::Io("Export destination changed".into()));
     }
     let staging = file.path().to_owned();
     // Publish beside the verified staging entry, even for an aliased parent.
     let target = staging.with_file_name(path.file_name().ok_or_else(|| EngineError::Io("Invalid export name".into()))?);
-    if let Err(err) = crate::file_access::check_write_canonical(&target) {
-        if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
-            file.disable_cleanup(false);
-        }
-        return Err(EngineError::Io(err));
-    }
-    let persist = |file: tempfile::NamedTempFile| {
-        file.persist_noclobber(&target).map_err(|mut e| {
-            if matches!(verify_export(e.file.as_file(), e.file.path()), Ok(true)) {
-                e.file.disable_cleanup(false);
-            }
-            EngineError::Io(e.error.to_string())
-        })
-    };
+    crate::file_access::check_write_canonical(&target).map_err(EngineError::Io)?;
+    let persist = |file: tempfile::NamedTempFile| file.persist_noclobber(&target).map_err(|e| publication_error(e.error));
     #[cfg(unix)]
     let published = if let Some(dir) = &_binding {
-        if let Err(e) = dir.publish(&file, &target) {
-            if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
-                file.disable_cleanup(false);
-            }
-            return Err(EngineError::Io(e.to_string()));
-        }
+        dir.publish(&file, &target).map_err(publication_error)?;
         file.into_file()
     } else {
         persist(file)?
@@ -388,10 +364,13 @@ fn waveform_scoped_export_checks_the_folder_before_staging() {
         assert!(stage_bytes(root.path(), b"private").is_err());
         let output = granted.join("output.wav");
         let staged = stage_bytes(&granted, b"later").unwrap();
+        let name = staged.path().to_owned();
         publish_new(&output, b"first").unwrap();
-        assert!(publish_staged(staged, &output).is_err());
+        let err = publish_staged(staged, &output).unwrap_err();
+        assert!(err.to_string().contains(&*name.file_name().unwrap().to_string_lossy()));
+        assert_eq!(std::fs::read(name).unwrap(), b"later");
         assert_eq!(std::fs::read(output).unwrap(), b"first");
-        assert_eq!(std::fs::read_dir(&granted).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&granted).unwrap().count(), 2);
     });
 }
 
@@ -454,7 +433,7 @@ fn waveform_publish_checks_the_open_file_and_never_replaces_output() {
 
 #[cfg(all(test, any(unix, windows)))]
 #[test]
-fn waveform_binding_failure_only_cleans_up_the_verified_staging_file() {
+fn waveform_binding_failure_reports_the_staging_name_without_deleting_it() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("export.wav");
     let denied = crate::file_access::AutomationRoots::none();
@@ -466,14 +445,23 @@ fn waveform_binding_failure_only_cleans_up_the_verified_staging_file() {
             std::fs::write(&name, b"unrelated").unwrap();
         }
         let result = crate::file_access::confine(Some(&denied), || publish_staged(file, &output));
-        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains(&*name.file_name().unwrap().to_string_lossy()));
         assert!(!output.exists());
         if replaced {
             assert_eq!(std::fs::read(name).unwrap(), b"unrelated");
         } else {
-            assert!(!name.exists());
+            assert_eq!(std::fs::read(name).unwrap(), b"private");
         }
     }
+}
+
+#[cfg(all(test, target_os = "freebsd"))]
+#[test]
+fn waveform_unsupported_publication_suggests_another_volume_only_when_applicable() {
+    let message = |code| publication_error(std::io::Error::from_raw_os_error(code)).to_string();
+    assert!(message(libc::EOPNOTSUPP).contains("different volume"));
+    assert!(!message(libc::EEXIST).contains("different volume"));
+    assert!(!message(libc::EACCES).contains("different volume"));
 }
 
 // Keep failed writes private. Never unlink the public destination by name.
