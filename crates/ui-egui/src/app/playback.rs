@@ -700,11 +700,17 @@ mod tests {
             app.autosaver.as_ref().unwrap().flush().unwrap();
             assert!(std::fs::read_dir(&root).unwrap().flatten().any(|entry| entry.path().join("recording.json").is_file()));
             let before = app.engine.path.clone();
-            app.autosave_dir = None;
+            // An autosave that can't be written (a folder where its plan file goes): the plan can't
+            // be kept, so no switch.
+            let plan_file = std::fs::read_dir(&root).unwrap().flatten().map(|d| d.path().join("recording.json")).find(|p| p.is_file()).unwrap();
+            let saved_plan = std::fs::read(&plan_file).unwrap();
+            std::fs::remove_file(&plan_file).unwrap();
+            std::fs::create_dir(&plan_file).unwrap();
             assert!(app.run("session.new", json!({})).is_err(), "cannot switch if the unplaced take cannot be saved");
             assert_eq!(app.engine.path, before);
             assert!(app.take_plan.is_some());
-            app.autosave_dir = Some(root.clone());
+            std::fs::remove_dir(&plan_file).unwrap();
+            std::fs::write(&plan_file, saved_plan).unwrap();
             app.run("session.new", json!({})).unwrap();
             assert!(app.take_plan.is_none(), "the replacement must not inherit the old track IDs");
             app.autosaver.as_ref().unwrap().flush().unwrap();
@@ -733,6 +739,26 @@ mod tests {
         assert_eq!(heard, [audio]);
         assert!(rest.is_empty(), "the plan is given up once placed: {rest:?}");
         assert!(after_quit.as_ref().is_none_or(|left| left.is_empty()), "{after_quit:?}");
+    }
+
+    /// With no autosave folder nothing can keep the plan of a take Stop couldn't read: a session
+    /// switch gives it up, with a status that says so, instead of being refused for good.
+    #[test]
+    fn without_an_autosave_folder_a_waiting_take_does_not_block_a_session_switch() {
+        use soundcraft_engine::io::{Recording, Take};
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = None;
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 }],
+        });
+        app.run("session.new", json!({})).unwrap();
+        assert!(app.take_plan.is_none());
     }
 
     /// While a take Stop couldn't read waits to be recovered, Record refuses a new pass, and says

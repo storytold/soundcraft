@@ -5,7 +5,7 @@ use craft_audio::{AudioBuffer, BwfInfo, BwfUmid, EncodeOptions, encode};
 use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{self, Autosaver};
+use soundcraft_engine::autosave::{self, Autosaver, PlanKept};
 use soundcraft_engine::io::{self, Recording, Take};
 use soundcraft_engine::managed::Refresh;
 use soundcraft_model::{Source, TrackId};
@@ -461,7 +461,7 @@ fn recover_media_take(publish_first: bool) {
     let (missing, keep) = autosave::recover_with_status(&mut elsewhere, &left).unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(fs::read(&files[1].1).unwrap(), bytes);
-    assert!(keep, "it can be recovered once the folder is there");
+    assert_eq!(keep, Some(PlanKept::CatalogOff), "it can be recovered once the folder is there");
 
     // The mount point still exists but the drive and its captures are missing.
     let away = dir.join("unmounted");
@@ -470,7 +470,7 @@ fn recover_media_take(publish_first: bool) {
     let mut offline = engine(&dir, &[&media]);
     let (missing, keep) = autosave::recover_with_status(&mut offline, &left).unwrap();
     assert_eq!(missing.len(), 1);
-    assert!(keep);
+    assert_eq!(keep, Some(PlanKept::Away));
     fs::remove_dir(&media).unwrap();
     fs::rename(&away, &media).unwrap();
 
@@ -482,7 +482,7 @@ fn recover_media_take(publish_first: bool) {
     let mut previous = None;
     for attempt in 0..2 {
         let mut e = engine(&dir, &[&media]);
-        assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), false));
+        assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
         let heard: Vec<f32> = e.session().sources.iter().flat_map(|s| e.session().pool.get(s.id).unwrap().buffer.channels[0].clone()).collect();
         assert_eq!(heard, ramp(0, 1510));
         let ids = |e: &Engine| e.session().sources.iter().map(|s| s.media_identity.clone().unwrap()).collect::<Vec<_>>();
@@ -521,7 +521,25 @@ fn a_take_deleted_from_a_connected_media_folder_does_not_keep_the_plan() {
     let mut e = engine(&dir, &[&media]);
     let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
     assert_eq!(missing.len(), 1);
-    assert!(!keep, "{missing:?}");
+    assert!(keep.is_none(), "{missing:?}");
+}
+
+/// A take in a folder that is there but isn't in the Media Folders list keeps its plan, and says
+/// the folder has to be added back, not reconnected.
+#[test]
+fn a_take_in_a_folder_not_in_the_media_folders_list_says_so() {
+    let (_tmp, dir) = scratch();
+    let (media, other, root) = (folder(&dir, "Stage"), folder(&dir, "Other"), dir.join("Autosave"));
+    let (e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    Autosaver::new(root.clone()).write(e.session_arc(), None, Some(plan));
+    let left = autosave::leftovers(&root).remove(0);
+
+    let mut e = engine(&dir, &[&other]);
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(keep, Some(PlanKept::NotListed));
+    assert!(files[0].1.exists(), "the take is left where it is");
 }
 
 #[test]

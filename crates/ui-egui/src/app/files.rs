@@ -90,8 +90,18 @@ impl SoundApp {
 
     /// Persist an unplaced take before the session holding its track IDs can be replaced.
     /// A failed write leaves the old session and plan in place; the caller must not switch.
+    /// With no autosave folder nothing can keep the plan: it is dropped, with a status saying
+    /// so, instead of refusing every switch.
     pub(crate) fn preserve_unplaced_take(&mut self) -> Result<bool, String> {
         if self.take_plan.is_none() || self.engine.transport.recording {
+            return Ok(false);
+        }
+        if self.autosave_dir.is_none() {
+            self.take_plan = None;
+            self.ui.status = crate::localization::text(
+                "There is no autosave folder to keep the unplaced recording in, so it won't be placed in the session. The audio stays where it was recorded.",
+            )
+            .to_owned();
             return Ok(false);
         }
         self.capture_plugin_states();
@@ -165,7 +175,7 @@ impl SoundApp {
                 }
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
-                if self.write_autosave() && !keep_plan {
+                if self.write_autosave() && keep_plan.is_none() {
                     soundcraft_engine::autosave::discard(left);
                 }
                 let mut status = match missing.len() {
@@ -176,22 +186,21 @@ impl SoundApp {
                         n = n
                     ),
                 };
-                if keep_plan {
-                    // With the Media Catalog off no Media Folder counts as connected.
-                    #[cfg(any(unix, windows))]
-                    let catalog_off = !self.engine.media_catalog.enabled;
-                    #[cfg(not(any(unix, windows)))]
-                    let catalog_off = false;
-                    let kept = if catalog_off {
-                        crate::localized_format!(
+                if let Some(why) = keep_plan {
+                    use soundcraft_engine::autosave::PlanKept;
+                    let kept = match why {
+                        PlanKept::CatalogOff => crate::localized_format!(
                             "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
                             name = left.name
-                        )
-                    } else {
-                        crate::localized_format!(
+                        ),
+                        PlanKept::NotListed => crate::localized_format!(
+                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Preferences, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
+                        PlanKept::Away => crate::localized_format!(
                             "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
                             name = left.name
-                        )
+                        ),
                     };
                     status = format!("{status} {kept}");
                 }

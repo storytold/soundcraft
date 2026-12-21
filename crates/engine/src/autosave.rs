@@ -357,10 +357,22 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     recover_with_status(e, left).map(|(missing, _)| missing)
 }
 
+/// Why a recovery keeps the plan of a recording: a take in a Media Folder couldn't be placed, and
+/// a later recovery may still place it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanKept {
+    /// Its Media Folder isn't connected (or its drive went away while the take was read).
+    Away,
+    /// Its folder is there but isn't one of the listed Media Folders.
+    NotListed,
+    /// The Media Catalog is off, so no Media Folder is in use.
+    CatalogOff,
+}
+
 /// Like [`recover`], also reporting whether a skipped managed take still needs
-/// the original plan. Its mount point can exist even while its drive is away, and the drive can
-/// go between repairing a take and reading it to place it.
-pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, bool)> {
+/// the original plan, and why. Its mount point can exist even while its drive is away, and the
+/// drive can go between repairing a take and reading it to place it.
+pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, Option<PlanKept>)> {
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
     {
@@ -372,7 +384,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
     let mut missing = open_session_linked(&mut r, &session, links)?;
     let mut s = r.session().clone();
-    let mut keep_plan = false;
+    let mut keep_plan = None;
     let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
     // A session file saved since this autosave (one kept to place a take again) holds newer work:
     // the recovery gets no file, so saving it asks where instead of replacing that work.
@@ -392,7 +404,9 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
         for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed).1 {
-            keep_plan |= unread.managed;
+            if unread.managed {
+                keep_plan.get_or_insert(PlanKept::Away);
+            }
             log::warn!("recovery skipped the take {}", unread.error);
             missing.push(unread.error);
         }
@@ -425,7 +439,7 @@ fn unfinished_takes(
     left: &Leftover,
     s: &Session,
     skipped: &mut Vec<String>,
-    keep_plan: &mut bool,
+    keep_plan: &mut Option<PlanKept>,
 ) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
     let plan = unfinished_plan(left)?;
     let known: Vec<PathBuf> =
@@ -452,7 +466,9 @@ fn unfinished_takes(
                     }
                     Ok(_) => break,
                     Err(err) => {
-                        *keep_plan |= in_media && !deleted_from_connected_folder(&path, &file, &err);
+                        if in_media && !deleted_from_connected_folder(&path, &file, &err) {
+                            keep_plan.get_or_insert_with(|| why_kept(e, &file, &media));
+                        }
                         log::warn!("recovery skipped the take {}: {err}", path.display());
                         skipped.push(format!("{}: {err}", path.display()));
                         break;
@@ -465,7 +481,7 @@ fn unfinished_takes(
                 Ok(false) => break,
                 // The rest of a take in a Media Folder that went away is recovered again from the plan.
                 Err(err) => {
-                    *keep_plan = true;
+                    keep_plan.get_or_insert(PlanKept::Away);
                     log::warn!("recovery skipped the take {}: {err}", next.display());
                     skipped.push(format!("{}: {err}", next.display()));
                     break;
@@ -474,6 +490,23 @@ fn unfinished_takes(
         }
     }
     Some((plan, takes, placed))
+}
+
+/// Why the take at `file` in a Media Folder couldn't be repaired, though it may be later: the
+/// Media Catalog is off, its folder is there but not one of `media` (the connected Media Folders
+/// in use), or its folder isn't connected.
+fn why_kept(e: &Engine, file: &Path, media: &[PathBuf]) -> PlanKept {
+    #[cfg(any(unix, windows))]
+    {
+        if !e.media_catalog.enabled {
+            return PlanKept::CatalogOff;
+        }
+        if file.parent().and_then(|d| std::fs::canonicalize(d).ok()).is_some_and(|d| !media.contains(&d)) {
+            return PlanKept::NotListed;
+        }
+    }
+    let _ = (e, file, media);
+    PlanKept::Away
 }
 
 /// `err`, from repairing the take recorded at `path` (at `file` then), is that it isn't there while
@@ -1156,12 +1189,12 @@ mod tests {
         let recovered = recover_with_status(&mut failed, &left);
         FAIL_TAKE_READS.set(false);
         let (missing, keep_plan) = recovered.unwrap();
-        assert!(keep_plan, "the plan is kept to place the take later");
+        assert!(keep_plan.is_some(), "the plan is kept to place the take later");
         assert!(missing.len() == 1 && missing[0].contains("injected read failure"), "{missing:?}");
         assert!(failed.session().sources.is_empty() && clips(&failed).is_empty());
 
         let mut retried = engine();
-        assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false));
+        assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), None));
         assert_eq!(clips(&retried), [(120, 1_000)], "placed once, where it was recorded");
         let s = retried.session();
         assert_eq!(s.sources.len(), 1);
@@ -1217,14 +1250,14 @@ mod tests {
         assert!(media.is_dir() && !away.exists());
 
         let retried = if reconnect {
-            assert!(!keep_plan && missing.is_empty(), "both parts were available after reconnect: {missing:?}");
+            assert!(keep_plan.is_none() && missing.is_empty(), "both parts were available after reconnect: {missing:?}");
             first
         } else {
-            assert!(keep_plan, "the rest of the take is recovered later");
+            assert!(keep_plan.is_some(), "the rest of the take is recovered later");
             assert!(missing.len() == 1 && missing[0].contains("isn't available"), "{missing:?}");
             assert_eq!(clips(&first), [(120, 1_200)]);
             let mut retried = engine();
-            assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false), "the take ends after its second part");
+            assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), None), "the take ends after its second part");
             retried
         };
         assert_eq!(clips(&retried), [(120, 1_200), (1_320, 400)], "each part once, where it was recorded");
@@ -1298,7 +1331,7 @@ mod tests {
         let left = leftovers(&root).remove(0);
         assert!(left.recording, "the autosave after Stop holds the plan");
         let mut r = engine();
-        assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), false));
+        assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None));
         assert_eq!(clips(&r, vox), [(120, 1_200), (1_320, 400)], "the rest of the take, where it was recorded");
         assert_eq!(clips(&r, gtr), [(120, 500)], "what Stop placed isn't placed again");
         let s = r.session();
@@ -1358,14 +1391,14 @@ mod tests {
         drop(w);
         let left = leftovers(&root).remove(0);
         // A first recovery publishes the take.
-        assert_eq!(recover_with_status(&mut engine(), &left).unwrap(), (Vec::<String>::new(), false));
+        assert_eq!(recover_with_status(&mut engine(), &left).unwrap(), (Vec::<String>::new(), None));
         assert!(!take.exists());
 
         let mut r = engine();
         REFUSE_PUBLICATION.set(true);
         let recovered = recover_with_status(&mut r, &left);
         REFUSE_PUBLICATION.set(false);
-        assert_eq!(recovered.unwrap(), (Vec::<String>::new(), false));
+        assert_eq!(recovered.unwrap(), (Vec::<String>::new(), None));
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
         assert_eq!(clips, [(120, 1_000)]);
         let s = r.session();

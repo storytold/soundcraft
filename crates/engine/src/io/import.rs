@@ -433,10 +433,19 @@ impl From<Decoded> for EngineError {
 #[cfg(any(unix, windows))]
 pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, folder: &Path) -> Result<DecodedImport> {
     folders.check_destination(folder)?;
-    let bytes = read_file(path)?;
     let file = Path::new(path);
     let name = file.file_name().and_then(OsStr::to_str).unwrap_or("Audio");
-    let (info, audio) = decode_import_bytes(name, &bytes, rate)?;
+    // A copy is written whole from memory, so a file too long to hold there is refused up front,
+    // before it is read, and the session import (which converts it to disk) is offered instead.
+    let too_long = || EngineError::Io(format!("{name}: too long to copy into a Media Folder; import it into the session instead"));
+    if matches!(length_at(file, rate), Length::TooLong) {
+        return Err(too_long());
+    }
+    let bytes = read_file(path)?;
+    let (info, audio) = decode_in_memory(name, &bytes, rate).map_err(|d| match d {
+        Decoded::TooLarge(_) => too_long(),
+        Decoded::Failed(e) => e,
+    })?;
     drop(bytes);
     let time_reference = metadata(&info, rate).1;
     let mut bwf = info.bwf.unwrap_or_default();
