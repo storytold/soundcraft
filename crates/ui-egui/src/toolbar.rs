@@ -782,8 +782,9 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     // A mouse tap counts when the button goes down, on the beat, however long it is held; a keyboard or
     // accessibility activation, which has no press of its own, counts when it comes. A click pressed and released
     // in one frame is no longer down on the key but counts as its press.
-    let (now, pressed, released) = ui.input(|i| (i.time * 1000.0, i.pointer.primary_pressed(), i.pointer.primary_released()));
-    if (pressed && (resp.is_pointer_button_down_on() || resp.clicked())) || (resp.clicked() && !released) {
+    let (now, pressed) = ui.input(|i| (i.time * 1000.0, i.pointer.primary_pressed()));
+    let mouse_click = resp.clicked_by(egui::PointerButton::Primary);
+    if (pressed && (resp.is_pointer_button_down_on() || mouse_click)) || (resp.clicked() && !mouse_click) {
         let _ = app.run("event.tap_tempo", json!({"time_ms": now, "at": app.position()}));
     }
     resp.on_hover_text(crate::localization::text("Click on the beat to set the tempo"));

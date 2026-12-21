@@ -148,3 +148,33 @@ fn tab_reaches_the_tap_key_and_its_focus_ring_shows() {
     assert!(focused_on_tap(&r), "Tab never reached the Tap key");
     assert!(ringed(&r), "the focused Tap key shows a focus ring");
 }
+
+#[test]
+fn enter_taps_even_as_the_mouse_button_goes_up_elsewhere() {
+    let mut r = Rig::new();
+    r.app.run("event.tempo", json!({"bpm": 90.0})).unwrap();
+    r.frame(vec![]);
+    let (tap, away) = (r.tap_key(), Pos2::new(1.0, 1.0));
+    let button = |pressed| Event::PointerButton { pos: away, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let focused = |r: &Rig| r.ctx.memory(|m| m.focused()).filter(|id| r.ctx.read_response(*id).is_some_and(|resp| resp.rect.contains(tap)));
+    for _ in 0..300 {
+        if focused(&r).is_some() {
+            break;
+        }
+        r.frame(vec![key(egui::Key::Tab, true)]);
+        r.frame(vec![]);
+    }
+    let id = focused(&r).expect("Tab reaches the Tap key");
+    r.frame(vec![key(egui::Key::Enter, true)]);
+    r.frame(vec![key(egui::Key::Enter, false)]);
+    r.frame(vec![Event::PointerMoved(away), button(true)]);
+    r.ctx.memory_mut(|m| m.request_focus(id));
+    for _ in 3..10 {
+        r.frame(vec![]);
+    }
+    assert_eq!(r.bpm(), 90.0, "one tap so far");
+    assert_eq!(focused(&r), Some(id), "the key still has focus");
+    r.frame(vec![button(false), key(egui::Key::Enter, true)]);
+    assert!((r.bpm() - 120.0).abs() < 1.0, "bpm {}", r.bpm());
+}

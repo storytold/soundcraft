@@ -890,6 +890,10 @@ impl Engine {
             // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;
             self.merge_start = None;
+            // Nor does a later tap join its series' step over it, undoable or not.
+            if id != "event.tap_tempo" {
+                self.tap_doc = None;
+            }
         }
         match result {
             Ok(v) => {

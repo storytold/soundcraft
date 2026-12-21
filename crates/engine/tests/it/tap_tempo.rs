@@ -169,3 +169,21 @@ fn a_tap_after_undoing_the_series_does_not_join_the_next_edit() {
     assert!(e.undo());
     assert_eq!(bpm(&e), 80.0, "undoing the tap keeps the edit before it");
 }
+
+/// A change with no undo step of its own (a track's real-time MIDI transpose) still ends the series' step, so
+/// undoing the next tap goes back to the tempo before that tap.
+#[test]
+fn a_document_change_without_an_undo_step_ends_the_series_step() {
+    let mut e = Engine::default();
+    let track = e.execute("track.new", &json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
+    tap(&mut e, 0.0);
+    tap(&mut e, 600.0);
+    let steps = e.undo_history().len();
+    let before = e.session_arc();
+    e.execute("event.midi_rtp", &json!({"tracks": [track], "transpose": 3})).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&before, &e.session_arc()), "the transpose changes the document");
+    assert_eq!(e.undo_history().len(), steps, "and adds no undo step");
+    tap(&mut e, 1_100.0);
+    assert!(e.undo());
+    assert!((bpm(&e) - 100.0).abs() < 1e-6, "bpm {}", bpm(&e));
+}

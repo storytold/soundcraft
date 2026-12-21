@@ -172,7 +172,7 @@ fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
     e.session_mut().tempo.set_tempo(event, bpm).map_err(|err| bad(id, err.to_string()))?;
     // The first change of a series is an undo step; later taps join it while that step is still the
     // last one and no undone edit waits in redo. View changes in between (follow-scroll during
-    // playback) make no undo step, so they don't split the series; another edit does.
+    // playback) don't split the series; any other change to the document does.
     let joins = e.redo.is_empty() && e.tap_doc.as_ref().is_some_and(|d| e.undo.last().is_some_and(|step| Arc::ptr_eq(&step.doc, d)));
     if !joins {
         e.push_undo("Tap Tempo", Arc::clone(&before));
