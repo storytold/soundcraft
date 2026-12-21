@@ -75,19 +75,26 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "new_session",
             "New Session",
-            "Start a new session (optionally the built-in demo).",
+            "Start a new session: blank, the built-in demo, or from a saved template.",
             json!({
                 "name": {"type": "string"},
-                "sample_rate": {"type": "integer"},
-                "template": {"type": "string", "enum": ["blank", "demo"]},
+                "sample_rate": {
+                    "type": ["integer", "null"],
+                    "description": "Sample rate in Hz. A saved template keeps its own rate: leave it out or pass null.",
+                },
+                "template": {
+                    "type": "string",
+                    "description": "\"blank\" (default), \"demo\" for the built-in demo, or the path of a saved template (.scraft).",
+                },
                 "bit_depth": {
                     "anyOf": [{"type": "integer"}, {"type": "string"}],
                     "enum": [16, 24, 32, "16", "24", "32", "32f"],
-                    "description": "Session bit depth: 16, 24 (default), or 32 (float, also \"32f\").",
+                    "description": "Session bit depth: 16, 24, or 32 (float, also \"32f\"). Left out, a blank or demo session is 24-bit and a saved template keeps its own depth.",
                 },
             }),
             &[],
-            Effect::Replaces,
+            // A saved template is a session file read from disk, as `open_session` reads one.
+            Effect::Files,
         ),
         tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
         tool(
@@ -101,9 +108,17 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "import_audio",
             "Import Audio",
-            "Import an audio file (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF) onto a new or existing track (link: true to play it from where it is instead of copying it; media_folder: the path of a Media Folder to copy it into instead of the session).",
-            json!({"path": {"type": "string"}, "track": {"type": ["string", "integer"]}, "at": {}, "link": {"type": "boolean"}, "media_folder": {"type": "string"}}),
-            &["path"],
+            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them; media_folder: the path of a Media Folder to copy them into instead of the session.",
+            json!({
+                "path": {"type": "string"},
+                "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "track": {"type": ["string", "integer"]},
+                "at": {},
+                "new_tracks": {"type": "boolean", "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
+                "link": {"type": "boolean"},
+                "media_folder": {"type": "string"},
+            }),
+            &[],
             Effect::Files,
         ),
         tool(
@@ -188,8 +203,43 @@ fn error_result(e: &str) -> Value {
     json!({"content": [{"type": "text", "text": e}], "isError": true})
 }
 
+/// The engine places each import at the same position, overwriting earlier clips on a shared destination.
+fn check_import_audio_args(args: &Value) -> Result<(), String> {
+    // A null argument is an omitted one, as in the engine.
+    let present = |key: &str| args.get(key).filter(|value| !value.is_null());
+    let path = present("path");
+    if path.is_some_and(|path| !path.is_string()) {
+        return Err("`path` must be a string".into());
+    }
+    let paths = match present("paths") {
+        Some(paths) => {
+            let paths = paths.as_array().ok_or("`paths` must be an array of strings")?;
+            if let Some(index) = paths.iter().position(|path| !path.is_string()) {
+                return Err(format!("entry {} in `paths` must be a string", index + 1));
+            }
+            paths.len()
+        }
+        None => 0,
+    };
+    // An empty list beside a `path` names no source.
+    if path.is_some() && paths > 0 {
+        return Err("supply either `path` or `paths`, not both".into());
+    }
+    let count = usize::from(path.is_some()) + paths;
+    if count == 0 {
+        return Err("`path` or `paths` required".into());
+    }
+    if count > 1 && (present("track").is_some() || args.get("new_tracks").and_then(Value::as_bool) == Some(false)) {
+        return Err("import one file at a time onto an existing track".into());
+    }
+    Ok(())
+}
+
 impl<B: Backend> SoundcraftTools<B> {
     fn exec(&mut self, cmd: &str, params: Value) -> Result<Value, String> {
+        if cmd == "file.import_audio" {
+            check_import_audio_args(&params).map_err(|err| format!("bad parameters for `{cmd}`: {err}"))?;
+        }
         self.backend.call("engine.execute", json!({"command": cmd, "params": params}))
     }
 
@@ -347,7 +397,7 @@ mod tests {
         assert_eq!(tools.len(), tool_definitions().len());
         let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
         let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke", "ui_set"];
-        let file_readers = ["open_session", "import_audio"];
+        let file_readers = ["new_session", "open_session", "import_audio"];
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name} has no title");

@@ -503,6 +503,34 @@ fn draw_note_value_icon(painter: &Painter, rect: Rect, value: NoteValue, dotted:
     }
 }
 
+/// A note value's id in `view.grid` and `view.nudge`, before any dotted (`.`) or triplet (`t`) mark.
+pub(crate) fn note_value_id(value: NoteValue) -> &'static str {
+    match value {
+        NoteValue::Bar => "1 bar",
+        NoteValue::Whole => "whole",
+        NoteValue::Half => "1/2",
+        NoteValue::Quarter => "1/4",
+        NoteValue::Eighth => "1/8",
+        NoteValue::Sixteenth => "1/16",
+        NoteValue::ThirtySecond => "1/32",
+        NoteValue::SixtyFourth => "1/64",
+    }
+}
+
+/// A note value's translated name, as the grid menus show it.
+pub(crate) fn note_value_name(value: NoteValue) -> &'static str {
+    match value {
+        NoteValue::Bar => crate::localization::text("1 bar"),
+        NoteValue::Whole => crate::localization::text("Whole note"),
+        NoteValue::Half => crate::localization::text("1/2 note"),
+        NoteValue::Quarter => crate::localization::text("1/4 note"),
+        NoteValue::Eighth => crate::localization::text("1/8 note"),
+        NoteValue::Sixteenth => crate::localization::text("1/16 note"),
+        NoteValue::ThirtySecond => crate::localization::text("1/32 note"),
+        NoteValue::SixtyFourth => crate::localization::text("1/64 note"),
+    }
+}
+
 /// Shows the complete Grid or Nudge increment, scale, and follow-mode menu.
 fn value_menu(app: &mut SoundApp, resp: &egui::Response, cmd: &str, current: GridValue, follow_main: bool, clips_markers: bool, allow_clips: bool) {
     egui::Popup::menu(resp).show(|ui| {
@@ -519,16 +547,7 @@ fn value_menu(app: &mut SoundApp, resp: &egui::Response, cmd: &str, current: Gri
                     _ => "",
                 };
                 for value in NoteValue::ALL {
-                    let id = match value {
-                        NoteValue::Bar => "1 bar",
-                        NoteValue::Whole => "whole",
-                        NoteValue::Half => "1/2",
-                        NoteValue::Quarter => "1/4",
-                        NoteValue::Eighth => "1/8",
-                        NoteValue::Sixteenth => "1/16",
-                        NoteValue::ThirtySecond => "1/32",
-                        NoteValue::SixtyFourth => "1/64",
-                    };
+                    let id = note_value_id(value);
                     menu_note_value(ui, app, cmd, selected == value, value, json!(format!("{id}{suffix}")));
                 }
                 ui.separator();
@@ -536,16 +555,7 @@ fn value_menu(app: &mut SoundApp, resp: &egui::Response, cmd: &str, current: Gri
                     GridValue::Note { value, dotted, triplet } => (value, dotted, triplet),
                     _ => (NoteValue::Sixteenth, false, false),
                 };
-                let base = match value {
-                    NoteValue::Bar => "1 bar",
-                    NoteValue::Whole => "whole",
-                    NoteValue::Half => "1/2",
-                    NoteValue::Quarter => "1/4",
-                    NoteValue::Eighth => "1/8",
-                    NoteValue::Sixteenth => "1/16",
-                    NoteValue::ThirtySecond => "1/32",
-                    NoteValue::SixtyFourth => "1/64",
-                };
+                let base = note_value_id(value);
                 menu_modifier(ui, app, cmd, dotted, "Dotted", "·", json!(if dotted { base.to_string() } else { format!("{base}.") }));
                 menu_modifier(ui, app, cmd, triplet, "Triplet", "3", json!(if triplet { base.to_string() } else { format!("{base}t") }));
             }

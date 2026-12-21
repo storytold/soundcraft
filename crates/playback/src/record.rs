@@ -420,8 +420,8 @@ struct TakeWriter {
     live: Arc<Mutex<LiveTake>>,
 }
 
-/// A new take file at `path`, its folder made if needed when `files` may create it
-/// ([`TakeFiles::create_parent`]); never one that's there already.
+/// A new take file at `path`; never one that's there already. Its folder is made if missing only
+/// when the take may do so ([`TakeFiles::create_parent`]), for each of its files.
 fn create_take_file(path: &Path, files: &TakeFiles) -> Result<File, String> {
     let made = if files.create_parent { path.parent().map_or(Ok(()), std::fs::create_dir_all) } else { Ok(()) };
     made.and_then(|()| File::create_new(path)).map_err(|e| format!("{}: {e}", path.display()))
@@ -546,25 +546,6 @@ mod tests {
         drop(TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
-    }
-
-    /// A session take whose folder goes away while it records makes the folder again for its next
-    /// file, as it did for its first; a take in a Media Folder stops there instead.
-    #[cfg(unix)]
-    #[test]
-    fn a_session_take_makes_its_folder_again_for_its_next_file() {
-        for create_parent in [true, false] {
-            let dir = std::env::temp_dir().join(format!("soundcraft-take-folder-gone-{create_parent}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let files = TakeFiles { create_parent, samples: 100, ..ONE_FILE };
-            let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
-            std::fs::remove_dir_all(&dir).unwrap();
-            take.write(&[0.5; 300], 1);
-            assert_eq!(part(&dir.join("Gtr_01.wav"), 2).exists(), create_parent);
-            assert_eq!(take.error.is_none(), create_parent, "{:?}", take.error);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 
     #[test]
@@ -794,6 +775,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The `n`-th file of a take, in a `parts` folder beside the first file's, so that folder can
+    /// go away while the first file stays open (which some systems don't allow for its own).
+    fn part_beside(first: &Path, n: usize) -> PathBuf {
+        let parts = first.parent().unwrap().with_file_name("parts");
+        parts.join(part(first, n).file_name().unwrap())
+    }
+
+    /// A folder that goes away between a take's files: an ordinary session take makes it again
+    /// for its next file, a Media Folder take never does and stops with the error instead.
+    #[test]
+    fn only_a_session_take_makes_its_folder_again_for_its_next_file() {
+        let root = std::env::temp_dir().join(format!("soundcraft-take-folder-gone-{}", std::process::id()));
+        for create_parent in [true, false] {
+            let _ = std::fs::remove_dir_all(&root);
+            let (first, parts) = (root.join("take").join("Vox_01.wav"), root.join("parts"));
+            std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&parts).unwrap();
+            let files = TakeFiles { create_parent, samples: 100, part: part_beside, header };
+            let mut take = TakeWriter::create(TrackId(1), vec![0], first.clone(), 48_000, files).unwrap();
+            take.write(&[0.25; 100], 1);
+            std::fs::remove_dir(&parts).unwrap();
+            take.write(&[0.5; 50], 1);
+            take.write_header();
+            let next = part_beside(&first, 2);
+            assert_eq!(decode(&first), [vec![0.25; 100]], "the full first file is kept either way");
+            if create_parent {
+                assert!(take.error.is_none(), "{:?}", take.error);
+                assert_eq!((take.full.as_slice(), &take.path), ([first.clone()].as_slice(), &next));
+                assert_eq!(decode(&next), [vec![0.5; 50]]);
+            } else {
+                assert!(take.error.as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "{:?}", take.error);
+                assert!(!parts.exists(), "a missing Media Folder is never made again");
+            }
+            drop(take);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_take_sums_itself_up_for_drawing_while_it_records() {
         let dir = std::env::temp_dir().join(format!("soundcraft-live-take-{}", std::process::id()));
@@ -826,6 +845,9 @@ pub struct InputRing {
     rate: u32,
     /// Most samples kept: half a second of input, or 24 000 frames when the rate is unknown.
     cap: usize,
+    /// Tests: `keep_latest` acts as if the input callback held the lock.
+    #[cfg(test)]
+    pub(crate) busy: std::sync::atomic::AtomicBool,
 }
 
 impl InputRing {
@@ -837,6 +859,8 @@ impl InputRing {
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
             cap: frames * ch,
+            #[cfg(test)]
+            busy: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -847,6 +871,34 @@ impl InputRing {
                 s.data.pop_front();
             }
         }
+    }
+
+    /// Drop everything buffered, so monitoring that starts later begins with fresh input instead
+    /// of up to half a second of stale frames. Skipped if the input callback holds the lock.
+    pub fn clear(&self) {
+        if let Ok(mut s) = self.state.try_lock() {
+            s.data.clear();
+            s.phase = 0.0;
+        }
+    }
+
+    /// Drop all but the newest input for `frames` session frames at `session_rate` (rounded up to
+    /// whole input frames), so monitoring that starts again begins with fresh input. Works in place, no
+    /// allocation. False, changing nothing, if the input callback holds the lock.
+    pub fn keep_latest(&self, frames: usize, session_rate: u32) -> bool {
+        #[cfg(test)]
+        if self.busy.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut s) = self.state.try_lock() else { return false };
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
+        let keep = ((frames as f64 * step).ceil() as usize).saturating_mul(ch);
+        let excess = s.data.len().saturating_sub(keep);
+        // Whole frames only, so the channels stay in step.
+        s.data.drain(..excess - excess % ch);
+        s.phase = 0.0;
+        true
     }
 
     /// Fill `out` (planar, at `session_rate`) with up to `frames` frames, converting from the

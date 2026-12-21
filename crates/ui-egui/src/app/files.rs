@@ -6,6 +6,7 @@ impl SoundApp {
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        self.pending_send_pre_fader.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -13,6 +14,8 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        // A plan kept from a Stop that couldn't read a take is the old session's.
+        self.take_plan = None;
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
@@ -49,7 +52,8 @@ impl SoundApp {
             return;
         }
         self.autosaved_rev = self.engine.revision;
-        if !self.engine.is_dirty() {
+        // (a plan kept from a Stop that couldn't read a take is autosaved even with nothing else)
+        if !self.engine.is_dirty() && self.take_plan.is_none() {
             self.release_autosave(false);
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -79,8 +83,23 @@ impl SoundApp {
         self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
     }
 
+    /// Persist an unplaced take before the session holding its track IDs can be replaced.
+    /// A failed write leaves the old session and plan in place; the caller must not switch.
+    pub(crate) fn preserve_unplaced_take(&mut self) -> Result<bool, String> {
+        if self.take_plan.is_none() || self.engine.transport.recording {
+            return Ok(false);
+        }
+        self.capture_plugin_states();
+        if self.write_autosave() {
+            return Ok(true);
+        }
+        let message = crate::localization::text("Could not preserve the unplaced recording. The session was not changed.").to_owned();
+        self.ui.status = message.clone();
+        Err(message)
+    }
+
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
-    pub(super) fn release_autosave(&mut self, keep: bool) {
+    pub(crate) fn release_autosave(&mut self, keep: bool) {
         if let Some(w) = &self.autosaver {
             w.close(keep);
         }
@@ -88,13 +107,14 @@ impl SoundApp {
 
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
     /// launch, unless the user quit with SoundCraft's Quit; a take still recording is finished
-    /// and always stays.
+    /// and always stays. The plan of a take Stop couldn't read always stays too, Quit or not:
+    /// without it nothing knows where to place the take.
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording;
         if recording {
             self.stop_play();
         }
-        let keep = self.has_unsaved_changes() && (recording || !self.quit_requested);
+        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {
             self.capture_plugin_states();
             self.write_autosave();
@@ -129,9 +149,15 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
-        self.close_autosave();
+        let Ok(keep_current_take) = self.preserve_unplaced_take() else { return };
+        if !keep_current_take {
+            self.close_autosave();
+        }
         match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
             Ok((missing, keep_plan)) => {
+                if keep_current_take {
+                    self.release_autosave(true);
+                }
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
                 if self.write_autosave() && !keep_plan {

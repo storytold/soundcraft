@@ -114,10 +114,11 @@ The two flags (VectorCraft and the other Craft apps take the same ones, so one c
 works across the suite) keep the agent to the folders you give it:
 
 - Every file a command reads must lie inside a **read root**: `open_session`, `session.open`,
-  `import_audio` and `file.import_audio`, `file.import_midi`, `file.import_video`,
-  `file.import_clip_groups`, `file.import_session_data`, `track.load_preset` and
-  `mix.sampler_load`. The media a session file names is read too, so an opened session whose
-  audio paths lead outside the read roots loads without that audio and lists it under `missing`.
+  `new_session` and `session.new` with a saved template's path, `import_audio` and
+  `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
+  `file.import_session_data`, `track.load_preset` and `mix.sampler_load`. The media a session
+  file names is read too, so an opened session whose audio paths lead outside the read roots loads
+  without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
   root.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
@@ -184,8 +185,8 @@ files it was given rather than guarding against other software on the computer.
 | `execute` | Run one command with JSON params. |
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
 | `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
-| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `open_session` returns `missing`: the media files that could not be loaded (empty when all are found). `save_session` won't save over another existing file unless `replace` is true. |
-| `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. `link: true` plays the file from where it is; `media_folder` copies it into that Media Folder instead of the session. |
+| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded (empty when all are found). `save_session` won't save over another existing file unless `replace` is true. |
+| `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; `link` (play the files from where they are instead of copying them); and `media_folder` (copy them into that Media Folder instead of the session). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. |
 | `parity` | Feature-parity report. |
 | `agent_folders` | The folders this session may open and save files in (`read_folder`, `write_folder`), or that it isn't confined. |
