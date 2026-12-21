@@ -554,6 +554,8 @@ pub struct SoundApp {
     pub(crate) wave_editor: Option<wave_editor::Editor>,
     #[cfg(any(unix, windows))]
     pending_paste: Option<soundcraft_engine::cmd::waveform::PendingPasteReceiver>,
+    #[cfg(any(unix, windows))]
+    pending_warp: Option<app::WarpCheck>,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
