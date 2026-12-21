@@ -101,6 +101,8 @@ impl SoundApp {
     /// `raw` is the frame's input, as the hook is given it.
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
         let mac = ctx.os().is_mac();
+        let modal = crate::os_dialog::take_modal(ctx);
+        crate::os_dialog::block_main_window(ctx, modal.is_some());
         // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
         // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting. Follow System
         // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
@@ -111,13 +113,14 @@ impl SoundApp {
         let os = (self.ui.theme == crate::theme::ThemeMode::System).then(|| crate::theme::os_theme(ctx, raw.system_theme));
         self.frame_os_theme = os.map(|os| (ctx.cumulative_frame_nr(), os));
         let light = crate::theme::wants_light(self.ui.theme, os.flatten());
-        embed::before_input(ctx, |output| self.frame_input(output, mac, light));
+        embed::before_input(ctx, |output| self.frame_input(output, mac, light, modal));
     }
 
     /// The root values of this frame. SoundCraft registers its commands with the runtime only for the command palette
     /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
     /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, _output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+    /// A modal dialog in a window of its own (`os_dialog`) blocks the app's other windows.
+    fn frame_input(&mut self, _output: FrameOutput, mac: bool, light: bool, modal: Option<egui::ViewportId>) -> FrameInput {
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
         // take SoundCraft's own theme, so they draw with its colours in both modes.
@@ -130,7 +133,7 @@ impl SoundApp {
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
         }
-        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host))
+        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host)).app_modal(modal)
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app

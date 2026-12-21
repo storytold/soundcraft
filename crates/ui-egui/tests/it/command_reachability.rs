@@ -146,6 +146,30 @@ fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
 }
 
 #[test]
+fn preferences_is_greyed_out_while_unsaved_work_is_offered() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    app.leftovers.push(soundcraft_engine::autosave::Leftover {
+        dir: std::env::temp_dir(),
+        name: "Song".into(),
+        origin: None,
+        saved: std::time::SystemTime::now(),
+        recording: false,
+    });
+    assert!(!preferences(&app), "Recover Unsaved Work is modal");
+}
+
+#[test]
+fn preferences_is_greyed_out_while_a_framework_dialog_is_open() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    app.framework_dialogs.open(craft_update::stack_dialogs::UpdateCheckDialog::new("0.0.0"));
+    assert!(!preferences(&app), "the update check's dialog is modal");
+}
+
+#[test]
 fn monitor_input_on_record_enabled_tracks_follows_low_latency_monitoring_and_shows_its_state() {
     let id = "options.monitor_record_enabled_input";
     assert!(menu_commands().contains(id), "the option is a leaf of the Options menu, not only a literal in the UI source");
