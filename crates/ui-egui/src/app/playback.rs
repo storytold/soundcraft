@@ -992,6 +992,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A bounce or an export while a punch is in its tail (the control channel can ask at once
+    /// after Stop) writes the punch too: the take is placed first.
+    #[test]
+    fn a_bounce_or_export_during_a_punch_tail_places_the_take_first() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-bounce-in-tail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for (id, file) in [("file.bounce_mix", "Tail.wav"), ("file.export_session_text", "Tail.txt")] {
+            let mut app = app_punching(-480);
+            app.stop_play();
+            assert!(app.take_tail.is_some());
+            let _ = app.run(id, json!({"path": dir.join(file).to_string_lossy()}));
+            assert!(app.take_tail.is_none() && app.take_plan.is_none(), "{id}: finished before it ran");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A document replaced through the command path (the control channel calls `run` with no
     /// dialog) finishes the punch in its tail first, in the document it was recorded in.
     #[test]
