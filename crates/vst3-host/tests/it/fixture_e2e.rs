@@ -4,7 +4,7 @@
 
 use soundcraft_dsp::{Category, Taper, Unit};
 
-use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
+use crate::common::{fixture_dir, fixture_received_freq, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
@@ -147,6 +147,28 @@ fn params_set_on_the_audio_thread_never_reach_the_controller() {
     .join()
     .unwrap();
     assert!((p.param("12").unwrap() - 2000.0).abs() < 0.01);
+}
+
+/// The normalized value the processor receives for a logarithmic parameter ("Freq",
+/// 20 * 1000^n Hz) maps back, through the plugin's own curve, to within a tenth of a cent of the
+/// frequency that was set, also between the points the host sampled the curve at.
+#[test]
+fn log_param_reaches_the_processor_at_the_frequency_set() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    let tenth_cent = 2f64.ln() / 12_000.0;
+    for hz in [31.7f32, 440.0, 1234.5, 8765.4, 15_000.0] {
+        // Off the host's sample grid (129 points over 0..=1), where it interpolates.
+        let grid = f64::from(hz / 20.0).ln() / 1000f64.ln() * 128.0;
+        assert!((grid - grid.round()).abs() > 0.1, "{hz} Hz is on the grid");
+        assert!(p.set_param("12", hz));
+        p.process(&mut io, 64);
+        let n = fixture_received_freq();
+        assert!((0.0..=1.0).contains(&n), "{hz} Hz: received {n}");
+        let heard = 20.0 * 1000f64.powf(n);
+        assert!((heard / f64::from(hz)).ln().abs() < tenth_cent, "{hz} Hz: the processor got {heard} Hz");
+    }
 }
 
 #[test]

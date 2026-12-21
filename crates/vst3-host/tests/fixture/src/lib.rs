@@ -93,6 +93,9 @@ thread_local! {
     static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last normalized Freq (12) value the Fixture Gain processor received on this thread;
+    /// NaN until one arrives.
+    static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::NAN) };
 }
 
 /// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
@@ -108,6 +111,13 @@ extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain:
 #[unsafe(no_mangle)]
 extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
+}
+
+/// Test hook: the last normalized Freq value the Fixture Gain processor received in `process` on
+/// this thread (NaN when none), so tests can check what the host's conversion sent.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_received_freq() -> f64 {
+    RECEIVED_FREQ.with(|c| c.get())
 }
 
 fn log_call(call: &'static str) {
@@ -271,6 +281,7 @@ impl IAudioProcessorTrait for GainProcessor {
                 match unsafe { q.getParameterId() } {
                     7 => self.gain.store(v.to_bits(), Ordering::Relaxed),
                     3 => self.mode.store(v.to_bits(), Ordering::Relaxed),
+                    12 => RECEIVED_FREQ.with(|c| c.set(v)),
                     _ => {}
                 }
             }

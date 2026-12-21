@@ -74,6 +74,16 @@ pub fn set_fixture_echo_memory(enabled: bool) {
     unsafe { set(enabled) };
 }
 
+/// The last normalized Freq value the fixture gain processor received on this thread (NaN when
+/// none yet).
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn fixture_received_freq() -> f64 {
+    type Received = unsafe extern "C" fn() -> f64;
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    let get: libloading::Symbol<Received> = unsafe { lib.get(b"fixture_received_freq\0") }.expect("fixture_received_freq symbol");
+    unsafe { get() }
+}
+
 /// The fixture's `setActive`/`setProcessing` calls made on the calling thread since the last
 /// call, oldest first. The host already loaded the library; opening it again shares that copy.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it

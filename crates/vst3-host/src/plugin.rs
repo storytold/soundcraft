@@ -775,6 +775,25 @@ mod tests {
             let got = fall.normalized(plain).unwrap();
             assert!((got - n).abs() < 1e-4, "n {n}: got {got}");
         }
+        // Between the samples, where the cubic does the work, both still invert within the
+        // normalized distance of a tenth of a cent on the log knob (straight lines between the
+        // samples would not).
+        let tenth_cent = 2f64.ln() / 12_000.0 / 1000f64.ln();
+        let last = (CURVE_SAMPLES - 1) as f64;
+        let chord = Curve { slopes: Vec::new(), ..Curve::new(&log) };
+        let mut chord_worst = 0.0f64;
+        for k in 0..CURVE_SAMPLES - 1 {
+            for f in [0.13, 0.37, 0.5, 0.71, 0.93] {
+                let n = (k as f64 + f) / last;
+                let plain = 20.0 * 1000f64.powf(n);
+                let got = curve.normalized(plain).unwrap();
+                assert!((got - n).abs() < tenth_cent, "log, off-grid n {n}: got {got}");
+                let got = fall.normalized(20_020.0 - plain).unwrap();
+                assert!((got - n).abs() < tenth_cent, "falling, off-grid n {n}: got {got}");
+                chord_worst = chord_worst.max((chord.normalized(plain).unwrap() - n).abs());
+            }
+        }
+        assert!(chord_worst > tenth_cent, "the off-grid points are where interpolation matters");
         // A flat in the curve does not produce a slope; the value before it is kept monotone.
         let mut flat = log.clone();
         flat[40] = flat[39];
