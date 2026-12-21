@@ -211,6 +211,7 @@ fn show_wave(app: &mut SoundApp, ctx: &egui::Context) {
         let (next, msg) = delivery.poll(ctx);
         app.master_delivery = next.map(|delivery| (owner, delivery));
         if let Some(msg) = msg {
+            app.local_master_status.clone_from(&msg);
             if let Some(ed) = app.wave_editor.as_mut() {
                 if app.master_delivery.is_none() {
                     ed.studio.lab.export = None;
@@ -628,6 +629,7 @@ impl Editor {
         } else {
             "Drag on the waveform for time or on the spectrum for time and frequency. Scroll to zoom."
         };
+        crate::control::report_pixels(app, ui.ctx(), &self.message);
         ui.small(if self.message.is_empty() { text(note) } else { &self.message });
     }
 

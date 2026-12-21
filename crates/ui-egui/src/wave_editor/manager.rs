@@ -276,8 +276,15 @@ impl Editor {
             }
         }
         if app.engine.transport.recording && !m.queue.is_empty() {
-            m.queue.clear();
-            self.message = text("Stop recording first").to_string();
+            // Leave queued clips in order. When recording stops the ordinary
+            // admission checks below still validate the session and each clip.
+            ui.label(crate::localized_format!("Stem queue paused during recording. Clips waiting {}", m.queue.len()));
+            if ui.button(text("Cancel remaining clips")).clicked()
+                && let Some(message) = m.cancel_remaining()
+            {
+                self.message = message;
+                self.attempts = self.attempts.wrapping_add(1);
+            }
             return;
         }
         if let Some((p, queued_serial, queued)) = m.queue.pop_front() {
@@ -401,6 +408,37 @@ pub(super) fn poll_setup(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.status = msg.clone();
     app.ui.announcement = msg;
     app.ui.announcements += 1;
+}
+
+#[test]
+fn recording_pauses_the_stem_queue_and_rechecks_waiting_clips_on_resume() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let mut clips = app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio());
+    let shown = clips.next().unwrap().id;
+    let waiting = clips.next().unwrap().id;
+    let mut editor = Editor::new(&app, shown).unwrap();
+    let manager = &mut editor.studio.manager;
+    for id in [waiting, shown] {
+        manager.queue.push_back((json!({"clip":id.0}), app.engine.session_serial(), app.engine.session_arc()));
+    }
+    app.engine.transport.recording = true;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_ui_state(|ui, (editor, app): &mut (Editor, SoundApp)| editor.poll_manager(ui, app), (editor, app));
+    h.run_steps(2);
+    let (editor, app) = h.state_mut();
+    let manager = &mut editor.studio.manager;
+    assert!(manager.active.is_none());
+    assert_eq!(manager.queue.iter().map(|(p, _, _)| p["clip"].as_u64().unwrap()).collect::<Vec<_>>(), [waiting.0, shown.0]);
+    // Both have changed while paused. Neither may start processing.
+    for id in [waiting, shown] {
+        app.engine.session_mut().find_clip_mut(id).unwrap().stretch = 2.;
+    }
+    app.engine.transport.recording = false;
+    h.run_steps(3);
+    let (editor, _) = h.state();
+    assert!(!editor.studio.manager.running());
+    assert!(editor.message.contains(&format!("#{}", shown.0)));
 }
 
 #[test]

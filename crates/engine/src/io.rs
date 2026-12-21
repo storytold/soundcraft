@@ -121,6 +121,24 @@ struct ExportDirectory {
     _guards: Vec<std::fs::File>,
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "android", target_os = "freebsd", target_vendor = "apple")))]
+#[test]
+fn waveform_scoped_export_traverses_a_search_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let ancestor = root.path().join("traverse");
+    let output = ancestor.join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[&output]).unwrap();
+    let path = output.join("selection.wav");
+    let permissions = ancestor.metadata().unwrap().permissions();
+    std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let result = crate::file_access::confine(roots.as_ref(), || publish_new(&path, b"selection"));
+    std::fs::set_permissions(&ancestor, permissions).unwrap();
+    result.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"selection");
+}
+
 #[cfg(any(unix, windows))]
 impl ExportDirectory {
     fn bind(dir: &Path) -> Result<Option<Self>> {
@@ -135,16 +153,37 @@ impl ExportDirectory {
 
     #[cfg(unix)]
     fn open(dir: &Path) -> std::io::Result<Self> {
-        use rustix::fs::{Mode, OFlags, openat};
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use rustix::io::Errno;
+        use std::os::fd::{AsFd, BorrowedFd};
         use std::os::unix::fs::MetadataExt;
-        // Walk from / without following links introduced after canonicalization.
-        let mut handle = std::fs::File::open("/")?;
+        // Traversal needs search permission, including at the filesystem root.
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        #[cfg(target_os = "linux")]
+        let required = flags;
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia", target_os = "emscripten"))]
         let flags = flags | OFlags::PATH;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "aix"
+        ))]
+        let flags = flags | OFlags::from_bits_retain(libc::O_SEARCH as u32);
+        let open_dir = |parent: BorrowedFd<'_>, name: &std::ffi::OsStr| {
+            match openat(parent, name, flags, Mode::empty()) {
+                // Older kernels may reject the search flag. Keep the same
+                // component and link checks when retrying the old read mode.
+                Err(Errno::INVAL | Errno::NOTSUP) if flags != required => openat(parent, name, required, Mode::empty()),
+                result => result,
+            }
+        };
+        let mut handle = open_dir(CWD, std::ffi::OsStr::new("/"))?;
         for name in dir.strip_prefix("/").map_err(std::io::Error::other)? {
-            handle = openat(&handle, name, flags, Mode::empty())?.into();
+            handle = open_dir(handle.as_fd(), name)?;
         }
+        let handle = std::fs::File::from(handle);
         let open = handle.metadata()?;
         let entry = std::fs::symlink_metadata(dir)?;
         if !entry.is_dir() || (open.dev(), open.ino()) != (entry.dev(), entry.ino()) {
@@ -281,10 +320,13 @@ fn publish_staged(file: tempfile::NamedTempFile, path: &Path) -> Result<(PathBuf
 
 fn publish_checked(mut file: tempfile::NamedTempFile, path: &Path) -> Result<(PathBuf, Option<String>)> {
     file.disable_cleanup(true);
-    #[cfg(unix)]
-    let binding = ExportDirectory::bind(file.path().parent().ok_or_else(|| EngineError::Io("Missing export folder".into()))?)?;
-    #[cfg(windows)]
-    let _binding = ExportDirectory::bind(file.path().parent().ok_or_else(|| EngineError::Io("Missing export folder".into()))?)?;
+    #[cfg(any(unix, windows))]
+    let _binding =
+        file.path().parent().ok_or_else(|| EngineError::Io("Missing export folder".into())).and_then(ExportDirectory::bind).inspect_err(|_| {
+            if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+                file.disable_cleanup(false);
+            }
+        })?;
     if !matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
         return Err(EngineError::Io("Export file changed during publication".into()));
     }
@@ -324,7 +366,7 @@ fn publish_checked(mut file: tempfile::NamedTempFile, path: &Path) -> Result<(Pa
         })
     };
     #[cfg(unix)]
-    let published = if let Some(dir) = &binding {
+    let published = if let Some(dir) = &_binding {
         if let Err(e) = dir.publish(&file, &target) {
             if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
                 file.disable_cleanup(false);
@@ -445,6 +487,30 @@ fn waveform_publish_checks_the_open_file_and_never_replaces_output() {
     publish_new(&path, b"first").unwrap();
     assert!(publish_new(&path, b"second").is_err());
     assert_eq!(std::fs::read(path).unwrap(), b"first");
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_binding_failure_only_cleans_up_the_verified_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("export.wav");
+    let denied = crate::file_access::AutomationRoots::none();
+    for replaced in [false, true] {
+        let file = stage_bytes(dir.path(), b"private").unwrap();
+        let name = file.path().to_owned();
+        if replaced {
+            std::fs::rename(&name, dir.path().join("moved")).unwrap();
+            std::fs::write(&name, b"unrelated").unwrap();
+        }
+        let result = crate::file_access::confine(Some(&denied), || publish_staged(file, &output));
+        assert!(result.is_err());
+        assert!(!output.exists());
+        if replaced {
+            assert_eq!(std::fs::read(name).unwrap(), b"unrelated");
+        } else {
+            assert!(!name.exists());
+        }
+    }
 }
 
 // Keep failed writes private. Never unlink the public destination by name.

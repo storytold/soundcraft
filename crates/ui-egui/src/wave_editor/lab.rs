@@ -432,6 +432,7 @@ impl MasterDelivery {
                 let mut retry = false;
                 let mut skip = false;
                 egui::Window::new(text("WAV verification")).id(egui::Id::unique("master-verification-retry")).collapsible(false).show(ctx, |ui| {
+                    crate::control::local_pixels(ctx);
                     ui.label(crate::localized_format!("WAV published to {}. Verification is pending.", job.path.display()));
                     retry = ui.button(text("Retry verification")).clicked();
                     skip = ui.button(text("Leave WAV unverified")).clicked();
@@ -452,6 +453,19 @@ impl MasterDelivery {
 #[cfg(test)]
 mod verification_tests {
     use super::*;
+    #[test]
+    fn master_delivery_marks_its_report_local_even_after_the_editor_closes() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let (send, ready) = mpsc::channel();
+        let report = "Check the output in private/master.wav";
+        send.send(Err(report.to_owned())).unwrap();
+        app.master_delivery = Some((app.wave_generation, MasterDelivery(Delivery::Publishing(ready))));
+        super::super::show(&mut app, &egui::Context::default());
+        assert_eq!(app.local_master_status, report);
+        assert_eq!(app.ui.announcement, report);
+        assert_eq!(app.ui.status, report);
+    }
+
     #[test]
     fn pending_publication_keeps_quit_from_abandoning_the_result() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());

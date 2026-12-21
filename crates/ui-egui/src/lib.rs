@@ -555,11 +555,14 @@ pub struct SoundApp {
     #[cfg(any(windows, unix))]
     karaoke_delivery: Option<wave_editor::KaraokeDelivery>,
     master_delivery: Option<(u64, wave_editor::MasterDelivery)>,
+    local_master_status: String,
     wave_origin: Option<i64>,
     wave_was_running: bool,
     pub(crate) wave_editor: Option<wave_editor::Editor>,
     #[cfg(any(unix, windows))]
     pending_paste: Option<soundcraft_engine::cmd::waveform::PendingPasteReceiver>,
+    #[cfg(any(unix, windows))]
+    pending_warp: Option<app::WarpCheck>,
     rack_audition: bool,
     batch_deliveries: Vec<wave_editor::Delivery>,
     local_batch_status: String,

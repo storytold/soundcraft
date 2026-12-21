@@ -100,6 +100,7 @@ impl Editor {
                 });
                 self.poll_lab(ui, app);
                 if !self.message.is_empty() {
+                    crate::control::report_pixels(app, ui.ctx(), &self.message);
                     ui.label(&self.message);
                 }
             });
