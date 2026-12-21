@@ -489,6 +489,11 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 /// suspension turned off, so resuming brings back exactly those.
 pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
 
+/// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
+fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+    format!("{GROUPS_SUSPENDED}.{}", group.0)
+}
+
 /// Whether Suspend All Groups is on. A group turned on since then is active all the same.
 pub fn groups_suspended(s: &Session) -> bool {
     s.edit.flag(GROUPS_SUSPENDED)
@@ -499,7 +504,6 @@ pub fn groups_suspended(s: &Session) -> bool {
 /// kept in the session's edit flags, so they are saved with the session and undone with the edit.
 fn suspend_all_groups(e: &mut Engine, p: &Value) -> Result<Value> {
     const SUSPENDED: &str = GROUPS_SUSPENDED;
-    let was = |g: &Group| format!("{SUSPENDED}.{}", g.id.0);
     let suspended = groups_suspended(e.session());
     let suspend = match p.get("suspend") {
         None => !suspended,
@@ -512,13 +516,13 @@ fn suspend_all_groups(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     if suspend {
         for g in s.groups.iter_mut().filter(|g| g.active) {
-            s.edit.set_flag(&was(g), true);
+            s.edit.set_flag(&suspended_flag(g.id), true);
             g.active = false;
         }
         s.edit.set_flag(SUSPENDED, true);
     } else {
         for g in &mut s.groups {
-            g.active |= s.edit.flag(&was(g));
+            g.active |= s.edit.flag(&suspended_flag(g.id));
         }
         s.edit.flags.retain(|f| f != SUSPENDED && !f.starts_with(&format!("{SUSPENDED}.")));
     }
@@ -758,6 +762,10 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let color = s.next_track_color();
+    // Turned off by Suspend All Groups, the source comes back on resuming: so does its copy.
+    if s.edit.flag(&suspended_flag(g)) {
+        s.edit.set_flag(&suspended_flag(id), true);
+    }
     s.groups.push(Group { id, name: name.clone(), letter, color, ..copy });
     Ok(json!({"group": id, "name": name, "letter": letter.to_string()}))
 }
@@ -2380,6 +2388,23 @@ mod tests {
         let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
         assert_eq!(r["suspended"].as_bool(), Some(false), "the reset leaves the groups suspended");
         assert_eq!(active(&e), [true, true]);
+    }
+
+    /// #1991: a copy made during a suspension comes back with its source; a copy of a group that was off stays off.
+    #[test]
+    fn a_group_duplicated_during_a_suspension_resumes_as_its_source_does() {
+        let mut e = crate::demo::demo_engine();
+        let on = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "On"})).unwrap()["group"].clone();
+        let off = e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Off"})).unwrap()["group"].clone();
+        e.execute("track.group_toggle", &json!({"group": off})).unwrap();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for g in [on, off] {
+            e.execute("track.group_duplicate", &json!({"group": g})).unwrap();
+        }
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&e), [false; 4]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, false, true, false]);
     }
 
     /// #1991: asking for the state the groups are already in changes nothing, so it adds no undo step.
