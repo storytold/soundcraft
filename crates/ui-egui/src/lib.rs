@@ -519,6 +519,8 @@ pub struct SoundApp {
     pass_moved: bool,
     /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
     pass_ended: bool,
+    /// Where the playing pass stops by itself: the end of its play range, `None` without one.
+    play_end: Option<Samples>,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
