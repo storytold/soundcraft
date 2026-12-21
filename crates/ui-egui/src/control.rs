@@ -145,6 +145,7 @@ pub(crate) struct PendingShot {
     /// The roots the request ran under (an agent's folders), in force again when the file is
     /// written after the frame.
     roots: Option<Arc<AutomationRoots>>,
+    agent: bool,
     /// Geometry the request was admitted with; a change before completion cancels and retries.
     geometry: CaptureGeometry,
     /// Session identity at admission. A different document never receives these pixels.
@@ -935,6 +936,7 @@ fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Resul
         reply: Some(req.reply.clone()),
         path: path.map(str::to_string),
         roots: file_access::current(),
+        agent: req.agent.is_some(),
         geometry,
         document: app.doc_epoch,
         deadline: app.clock_now() + SHOT_TIMEOUT,
@@ -946,6 +948,23 @@ fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Resul
     });
     ctx.request_repaint();
     Ok(())
+}
+
+fn local_pixels_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("soundcraft.control.local_pixels", ctx.viewport_id()))
+}
+
+/// Mark the pass that actually paints local output. A later widget can
+/// replace the status or close the report before captures are issued.
+pub(crate) fn local_pixels(ctx: &egui::Context) {
+    let (key, pass) = (local_pixels_key(ctx), ctx.cumulative_pass_nr());
+    ctx.data_mut(|d| d.insert_temp(key, pass));
+}
+
+pub(crate) fn status_pixels(app: &SoundApp, ctx: &egui::Context) {
+    if !app.local_batch_status.is_empty() && app.ui.status.contains(&app.local_batch_status) {
+        local_pixels(ctx);
+    }
 }
 
 /// Issue admitted screenshots from a known UI pass: after layout, with fonts ready and only when the
@@ -962,6 +981,8 @@ pub fn issue_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.clock_now();
     let geometry = app.capture_geometry(ctx);
     let document = app.doc_epoch;
+    let key = local_pixels_key(ctx);
+    let local = ctx.data(|d| d.get_temp::<u64>(key)) == Some(ctx.cumulative_pass_nr());
     let mut in_flight = app.pending_shots.iter().filter(|s| s.issued).count();
     let mut remaining: usize = app.pending_shots.iter().map(|s| s.reserved_bytes).sum();
     let mut keep = Vec::with_capacity(app.pending_shots.len());
@@ -981,6 +1002,10 @@ pub fn issue_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if geometry.focused != shot.geometry.focused {
             shot.fail("screenshot canceled: focus changed");
+            continue;
+        }
+        if local && shot.agent {
+            shot.fail("screenshot unavailable: local details are visible");
             continue;
         }
         if in_flight >= MAX_IN_FLIGHT_SHOTS {
