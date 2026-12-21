@@ -254,6 +254,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
+    /// The Media Folder Import Audio copies its file to, instead of into the session.
+    import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
@@ -546,7 +548,6 @@ impl Dialogs {
             return false;
         }
         self.after_save = None;
-        self.link_audio = false;
         let mut home = default_dir();
         // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
         if id == "session.save_template"
@@ -583,7 +584,10 @@ impl Dialogs {
                     dither: false,
                 }
             }
-            "file.import_audio" => Dialog::PathPrompt { cmd: id.into(), title: "Import Audio".into(), path: home, key: "path".into() },
+            "file.import_audio" => {
+                (self.link_audio, self.import_folder) = (false, None);
+                Dialog::PathPrompt { cmd: id.into(), title: "Import Audio".into(), path: home, key: "path".into() }
+            }
             "file.import_midi" => Dialog::PathPrompt { cmd: id.into(), title: "Import MIDI".into(), path: home, key: "path".into() },
             "session.open" => Dialog::PathPrompt { cmd: id.into(), title: "Open Session".into(), path: home, key: "path".into() },
             "session.save" if e.path.is_some() => return false,
@@ -770,6 +774,35 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
     });
 }
 
+/// Import Audio's choice of where its file is copied: the session, or one of the Media Folders.
+#[cfg(any(unix, windows))]
+fn import_folder(app: &mut SoundApp, ui: &mut egui::Ui) -> Option<std::path::PathBuf> {
+    use crate::localization::text;
+    let catalog = &app.engine.media_catalog;
+    // A name that isn't Unicode can't be given to the command.
+    let folders: Vec<&std::path::PathBuf> = catalog.folders.iter().filter(|f| catalog.enabled && f.to_str().is_some()).collect();
+    let chosen = &mut app.dialogs.import_folder;
+    if chosen.as_ref().is_some_and(|f| !folders.contains(&f)) {
+        *chosen = None;
+    }
+    if folders.is_empty() {
+        return None;
+    }
+    let shown = chosen.as_ref().map_or_else(|| text("The session's folder").to_owned(), |f| f.display().to_string());
+    egui::ComboBox::from_label(text("Copy to")).selected_text(shown).width(300.0).truncate().show_ui(ui, |ui| {
+        ui.selectable_value(chosen, None, text("The session's folder"));
+        for folder in folders {
+            ui.selectable_value(chosen, Some(folder.clone()), folder.display().to_string());
+        }
+    });
+    chosen.clone()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
@@ -781,6 +814,8 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         );
         if app.dialogs.link_audio {
             params["link"] = json!(true);
+        } else if let Some(folder) = import_folder(app, ui) {
+            params["media_folder"] = json!(folder);
         }
     }
     let mut picked = None;
@@ -985,21 +1020,34 @@ fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) {
+/// Filter keys before both the default action and egui's focused buttons see them.
+/// Return whether the window can use a fresh Enter for its default action.
+fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) -> bool {
     if !floating {
-        return;
+        return true;
     }
+    let owns_enter = floating_window_owns_enter(app, ctx);
+    let mac = ctx.os().is_mac();
     // The floating window stays open with its button focused, so a held Enter (or Space) would
     // press that button again on every repeat and rerun its scan. Only a fresh press counts.
     ctx.input_mut(|i| {
-        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. } => false,
+            // Enter stays out of the session shortcuts while Strip Silence floats.
+            // Its Go to End chord must not edit audio instead.
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if owns_enter => {
+                !crate::shortcuts::go_to_end_chord(*modifiers, mac)
+            }
+            _ => true,
+        })
     });
     // A fresh Enter or Space it cannot claim (a click this pass landed outside it) must not reach
     // its own focused button either: egui takes the key as a click on that button before the
     // outside press clears its focus. Keys aimed at other windows' controls are left alone.
-    if focus_in_floating_window(app, ctx) && !floating_window_owns_enter(app, ctx) {
+    if !owns_enter && focus_in_floating_window(app, ctx) {
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
     }
+    owns_enter
 }
 
 /// The title bar text of dialog `d`, in English: the window translates it.
@@ -1088,12 +1136,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let title = dialog_title(&d).to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
+    let owns_enter = filter_floating_dialog_keys(app, ctx, d.floats());
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
-    let enter = !first_frame
-        && ctx.input(fresh_enter)
-        && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
-        && (!d.floats() || floating_window_owns_enter(app, ctx));
+    let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
     let esc = crate::framework::escape_pressed(ctx);
     // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
     // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
@@ -1116,7 +1162,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     } else {
         window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
     };
-    filter_floating_dialog_keys(app, ctx, d.floats());
     let shown = window.hidden_when(shared, &mut hidden).show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
             if esc {
