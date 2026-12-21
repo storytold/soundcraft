@@ -1,7 +1,7 @@
 //! Edit menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, has_clipboard, has_range, has_selection, has_tracks,
-    i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, flag_param, has_clipboard, has_range, has_selection,
+    has_tracks, i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
 };
 use soundcraft_time::Samples;
 
@@ -89,14 +89,30 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().edit.selected_tracks.pop();
             Ok(json!({}))
         }),
-        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+D"), "{tracks?, start?, end?}", has_range, duplicate),
-        cmd!("edit.repeat", "Repeat...", ["Edit"], Some("Alt+R"), "{count: n}", has_range, repeat),
+        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+D"), "{tracks?, start?, end?, timebase?: samples|ticks}", has_range, duplicate),
+        cmd!(
+            "edit.repeat",
+            "Repeat...",
+            ["Edit"],
+            Some("Alt+R"),
+            "{count: integer 1..999, tracks?, start?, end?, timebase?: samples|ticks}",
+            has_range,
+            repeat
+        ),
         cmd!("edit.shift", "Shift...", ["Edit"], Some("Alt+H"), "{by: samples|{seconds}, later?: bool}", has_range, shift),
         cmd!("edit.insert_silence", "Insert Silence", ["Edit"], Some("Cmd+Shift+E"), "{tracks?, start?, end?}", has_range, insert_silence),
         cmd!("edit.separate", "At Selection", ["Edit", "Separate"], Some("Cmd+E"), "{tracks?, at?|start/end}", has_selection, separate),
         cmd!("edit.separate_on_grid", "On Grid", ["Edit", "Separate"], None, "{tracks?, start?, end?}", has_range, separate_on_grid),
         cmd!("edit.separate_at_transients", "At Transients", ["Edit", "Separate"], None, "{sensitivity?: 0..1}", has_range, separate_at_transients),
-        cmd!("edit.heal", "Heal Separation", ["Edit"], Some("Cmd+H"), "{tracks?, start?, end?}", has_selection, heal),
+        cmd!(
+            "edit.heal",
+            "Heal Separation",
+            ["Edit"],
+            Some("Cmd+H"),
+            "{tracks?, start?, end?} — returns healed count and skipped pair reasons",
+            has_selection,
+            heal
+        ),
         cmd!("edit.trim_to_selection", "To Selection", ["Edit", "Trim"], Some("Cmd+T"), "{tracks?, start?, end?}", has_range, trim_to_selection),
         cmd!("edit.trim_start_to_insertion", "Start to Insertion", ["Edit", "Trim"], Some("Alt+Shift+7"), "{tracks?, at?}", has_selection, |e, p| {
             trim_edge(e, p, true)
@@ -106,7 +122,8 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("edit.trim_to_file_boundaries", "To File Boundaries", ["Edit", "Trim"], None, "{clips?}", has_selection, trim_to_file),
         cmd!("edit.trim_to_fill_selection", "To Fill Selection", ["Edit", "Trim"], None, "{}", has_range, trim_to_fill),
-        cmd!("edit.mute_clips", "Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, mute_clips),
+        cmd!("edit.mute_clips", "Mute", ["Edit"], None, "{clips?}", has_selection, mute_clips),
+        cmd!("edit.invert_clip_mute", "Invert Clip Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, invert_clip_mute),
         cmd!(
             "edit.copy_to_new_playlist",
             "New Playlist",
@@ -175,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance}",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none",
             has_selection,
             move_clips
         ),
@@ -303,6 +320,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         for t in &tracks {
             cut_track(s, *t, range, sh, follow);
         }
+        retain_existing_clip_selection(s);
         s.edit.selection = soundcraft_time::Range::point(range.start);
         cb.cut_from = Some(range.start);
     }
@@ -369,6 +387,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A Shuffle replacement can remove clips even when the clipboard held only silence.
+    if pasted != 0 || (replace.is_some() && !cb.tracks.is_empty()) {
+        retain_existing_clip_selection(s);
+    }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
     Ok(json!({"pasted": pasted}))
@@ -383,13 +405,27 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     if range.is_empty() && !ids.is_empty() {
         n = ops::remove_clips(s, &ids, sh);
-        s.edit.selected_clips.clear();
     } else {
         for t in &tracks {
             n += ops::clear_range(s, *t, range, sh).len();
         }
     }
+    retain_existing_clip_selection(s);
     Ok(json!({"removed": n}))
+}
+
+fn retain_existing_clip_selection(s: &mut Session) {
+    let mut missing: std::collections::HashSet<_> = s.edit.selected_clips.iter().copied().collect();
+    if missing.is_empty() {
+        return;
+    }
+    // Like find_clip, inspect only the active playlist of each track.
+    for clip in s.tracks.iter().flat_map(|track| track.clips()) {
+        if missing.remove(&clip.id) && missing.is_empty() {
+            return;
+        }
+    }
+    s.edit.selected_clips.retain(|id| !missing.contains(id));
 }
 
 fn reset_clip_gain(e: &mut Engine, p: &Value, _id: &str) -> Result<Value> {
@@ -583,48 +619,11 @@ fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "edit.duplicate", p)?;
-    let range = range_param(e, "edit.duplicate", p)?;
-    if range.is_empty() {
-        return Err(bad("edit.duplicate", "selection is empty"));
-    }
-    let sh = shuffle(e.session());
-    let follow = e.session().edit.automation_follows_edit;
-    let s = e.session_mut();
-    let mut n = 0;
-    for t in &tracks {
-        let clips = ops::copy_range(s, *t, range);
-        n += ops::paste(s, *t, range.end, &clips, range.len(), sh).map_err(|why| bad("edit.duplicate", why))?.len();
-        if follow && let Some(tr) = s.track_mut(*t) {
-            for l in &mut tr.automation {
-                let pts: Vec<_> = l.points.iter().filter(|p| range.contains(p.at)).copied().collect();
-                for pt in pts {
-                    l.set_point(pt.at + range.len(), pt.value);
-                }
-            }
-        }
-    }
-    s.edit.selection = range.shifted(range.len());
-    Ok(json!({"clips": n}))
+    crate::selection_repeat::run(e, p, crate::selection_repeat::Kind::Duplicate)
 }
 
 fn repeat(e: &mut Engine, p: &Value) -> Result<Value> {
-    let count = i64_or(p, "count", 1).clamp(1, 999);
-    let tracks = tracks_required(e, "edit.repeat", p)?;
-    let range = range_param(e, "edit.repeat", p)?;
-    if range.is_empty() {
-        return Err(bad("edit.repeat", "selection is empty"));
-    }
-    let sh = shuffle(e.session());
-    let s = e.session_mut();
-    for t in &tracks {
-        let clips = ops::copy_range(s, *t, range);
-        for k in 1..=count {
-            let at = range.start.saturating_add(range.len().saturating_mul(k));
-            ops::paste(s, *t, at, &clips, range.len(), sh).map_err(|why| bad("edit.repeat", why))?;
-        }
-    }
-    Ok(json!({"repeats": count}))
+    crate::selection_repeat::run(e, p, crate::selection_repeat::Kind::Repeat)
 }
 
 fn shift(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -714,11 +713,14 @@ fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.heal", p)?;
     let mut r = range_param(e, "edit.heal", p)?;
     if r.is_empty() {
-        r = soundcraft_time::Range::new(r.start - 1, r.start + 1);
+        r = soundcraft_time::Range::new(r.start.saturating_sub(1), r.start.saturating_add(1));
     }
-    let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::heal(s, *t, r)).sum();
-    Ok(json!({"healed": n}))
+    let plan = ops::plan_heal(e.session(), &tracks, r);
+    let result = json!(plan.report);
+    if plan.report.healed > 0 {
+        plan.apply(e.session_mut());
+    }
+    Ok(result)
 }
 
 fn trim_to_selection(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -804,6 +806,22 @@ fn mute_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"muted": any_unmuted, "clips": ids.len()}))
+}
+
+/// Invert each clip independently so a second invocation restores a mixed selection.
+fn invert_clip_mute(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = clip_ids_param(e, p).into_iter().filter(|id| seen.insert(*id) && e.session().find_clip(*id).is_some()).collect();
+    if ids.is_empty() {
+        return Ok(json!({"clips": 0}));
+    }
+    let s = e.session_mut();
+    for id in &ids {
+        if let Some(c) = s.find_clip_mut(*id) {
+            c.muted = !c.muted;
+        }
+    }
+    Ok(json!({"clips": ids.len()}))
 }
 
 fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -993,6 +1011,9 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     let first = ops::first_movable(s, &ids);
+    let copy = flag_param(p, "edit.move_clips", "copy")?;
+    // A copy leaves the clips, so their edges stay grid points it can snap to.
+    let excluded: &[ClipId] = if copy { &[] } else { &ids };
     let delta = match (position_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
         (Some(by), _) => by,
         (None, Some(to)) => to.saturating_sub(first.map_or(0, |c| c.start)),
@@ -1001,14 +1022,42 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let mode = s.edit.edit_mode;
     let delta = match first {
         Some(_) if mode.is_grid() && p.get("to").is_some() && delta == 0 && dest.iter().all(|(from, to)| from == to) => 0,
-        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, &ids),
+        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, excluded),
         _ => delta,
     };
     let effective_delta = first.map_or(delta, |clip| delta.max(clip.start.saturating_neg()));
+    let stays = dest.iter().all(|(from, to)| from == to);
+    if copy {
+        let by = if mode == EditMode::Shuffle { delta } else { effective_delta };
+        // A copy needs somewhere else to go: one landing on its clip would only replace it. In
+        // Shuffle that is every clip's group landing back on the slot it starts at.
+        let home = |(d, first): (TrackId, Samples)| ops::shuffle_slot(s, d, first.saturating_add(delta), &[]) == first;
+        let lands_home = if mode == EditMode::Shuffle { ops::shuffle_groups(s, &ids, &dest).into_iter().all(home) } else { by == 0 };
+        // Nothing to copy (every clip locked or gone) is no edit, so it leaves the undo and redo
+        // history alone.
+        if first.is_none() || lands_home && stays {
+            return Ok(json!({"moved": 0, "by": 0, "copy": true, "clips": []}));
+        }
+        e.name_undo("Copy Clips");
+        let s = e.session_mut();
+        let copies = if mode == EditMode::Shuffle {
+            ops::shuffle_copy(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
+        } else {
+            ops::copy_clips(s, &ids, effective_delta, &dest)
+        };
+        if !copies.is_empty() {
+            // The copies are what the next edit acts on: their range and tracks too, not the
+            // originals' (a Cut would take an original otherwise).
+            let mut ed = s.edit.clone();
+            select_clip_ids(s, &mut ed, copies.clone());
+            s.edit = ed;
+        }
+        return Ok(json!({"moved": copies.len(), "by": by, "copy": true, "clips": copies.iter().map(|c| c.0).collect::<Vec<_>>()}));
+    }
     let s = e.session_mut();
     let n = if mode == EditMode::Shuffle {
         ops::shuffle_clips(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
-    } else if effective_delta == 0 && dest.iter().all(|(from, to)| from == to) {
+    } else if effective_delta == 0 && stays {
         0
     } else {
         ops::move_clips(s, &ids, effective_delta, &dest)
@@ -1025,7 +1074,18 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("edit.trim_clip", "pass `start` and/or `end`"));
     }
     let sh = shuffle(e.session());
-    let c = ops::trim_clip(e.session_mut(), id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
+    let s = e.session_mut();
+    let previous = s.edit.selection;
+    // A matching range on another track, or across tracks, is still an independent time selection.
+    let follows = s.edit.selected_clips.as_slice() == [id]
+        && s.find_clip(id).is_some_and(|(track, clip)| s.edit.selected_tracks.as_slice() == [track] && clip.range() == previous);
+    let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
+    if follows {
+        s.edit.selection = c.range();
+        if s.edit.link_timeline_edit && s.edit.timeline_selection == previous {
+            s.edit.timeline_selection = c.range();
+        }
+    }
     Ok(json!({"start": c.start, "end": c.end()}))
 }
 
@@ -1053,6 +1113,7 @@ fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, ClipContent, TrackId, TrackKind};
+    use soundcraft_time::Range;
 
     #[test]
     fn targeted_fade_curvature_saves_reopens_and_undoes_without_changing_lengths() {
@@ -1258,6 +1319,72 @@ mod tests {
 
     fn bounds(e: &Engine, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
         e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.source_offset())).collect()
+    }
+
+    #[test]
+    fn trim_clip_preserves_independent_edit_ranges_and_selected_clips() {
+        for (selected, span) in
+            [(vec![0], Range::new(20_000, 25_000)), (vec![0, 1], Range::new(20_000, 45_000)), (vec![1], Range::new(40_000, 45_000))]
+        {
+            let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0), (40_000, 5_000, 0)]);
+            let selected: Vec<_> = selected.into_iter().map(|i| ids[i]).collect();
+            e.execute("edit.select", &json!({"clips": selected})).unwrap();
+            // A time selection can coexist with selected clip IDs.
+            e.session_mut().edit.selection = span;
+            e.session_mut().edit.timeline_selection = span;
+            e.execute("edit.trim_clip", &json!({"clip": ids[0], "end": 27_000})).unwrap();
+            let edit = &e.session().edit;
+            assert_eq!(edit.selection, span);
+            assert_eq!(edit.timeline_selection, span);
+            assert_eq!(edit.selected_clips, selected);
+            assert_eq!(edit.selected_tracks, [t]);
+            assert_eq!(bounds(&e, t), [(20_000, 27_000, 0), (40_000, 45_000, 0)]);
+        }
+    }
+
+    #[test]
+    fn trim_clip_only_moves_the_matching_range_on_its_own_track() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+
+        let (engine, track, ids) = trim_session(&[(20_000, 10_000, 0)]);
+        let mut session = engine.session().clone();
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let original = Range::new(20_000, 30_000);
+        let trimmed = Range::new(20_000, 27_000);
+
+        for (tracks, expected) in [(vec![track], trimmed), (vec![other], original), (vec![track, other], original)] {
+            let mut e = Engine::new(session.clone());
+            e.execute("options.link_timeline_edit", &json!({"value": true})).unwrap();
+            e.execute("edit.select", &json!({"clips": ids})).unwrap();
+            e.execute("edit.select", &json!({"tracks": tracks})).unwrap();
+
+            let check = |e: &Engine, range, clip_end| {
+                let edit = &e.session().edit;
+                assert_eq!(edit.selection, range);
+                assert_eq!(edit.timeline_selection, range);
+                assert_eq!(edit.selected_tracks, tracks);
+                assert_eq!(edit.selected_clips, ids);
+                assert_eq!(bounds(e, track), [(20_000, clip_end, 0)]);
+            };
+            check(&e, original, 30_000);
+            e.execute("edit.trim_clip", &json!({"clip": ids[0], "end": 27_000})).unwrap();
+            check(&e, expected, 27_000);
+            assert_eq!(e.execute("edit.undo", &json!({})).unwrap(), json!({"undone": true}));
+            check(&e, original, 30_000);
+        }
+    }
+
+    #[test]
+    fn trim_clip_leaves_the_unlinked_timeline_range_alone() {
+        let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0)]);
+        e.execute("edit.select", &json!({"tracks": [t], "start": 0, "end": 10_000})).unwrap();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        e.execute("edit.select", &json!({"clips": ids})).unwrap();
+        let timeline = e.session().edit.timeline_selection;
+        e.execute("edit.trim_clip", &json!({"clip": ids[0], "start": 22_000})).unwrap();
+        let s = e.session();
+        assert_eq!(s.edit.selection, s.find_clip(ids[0]).unwrap().1.range());
+        assert_eq!(s.edit.timeline_selection, timeline);
     }
 
     #[test]

@@ -190,6 +190,88 @@ fn wav_bounces_carry_their_timecode_position_as_a_bwf_time_reference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A pre-fader send keeps sending when its track is soloed out, so a stem must not pick up what
+/// another track sends to a return it shares: a silent track's stem stays silent.
+#[test]
+fn a_silent_tracks_stem_stays_silent_when_another_track_sends_pre_fader_to_a_shared_return() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize / 4;
+    let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let drums = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Drums"));
+    let vocal = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vocal"));
+    let source = soundcraft_engine::io::add_source(s, "drums", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "drums", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, drums, clip);
+    let verb = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    let ret = s.track_mut(ret).unwrap();
+    ret.mixer.input = soundcraft_model::Route::Bus(verb);
+    ret.mixer.output = soundcraft_model::Route::Main;
+    for id in [drums, vocal] {
+        let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(verb));
+        send.level_db = 0.0;
+        send.pre_fader = true;
+        s.track_mut(id).unwrap().mixer.sends[0] = Some(send);
+    }
+    let dir = scratch("bounce-stems-shared-return");
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let files = bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, frames as i64), &opts).unwrap();
+    let peak_of = |name: &str| {
+        let path = files.iter().find(|f| f.ends_with(&format!("{name}.wav"))).unwrap();
+        craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.peak()
+    };
+    assert!(peak_of("Drums") > 0.01, "the Drums stem has its audio");
+    assert_eq!(peak_of("Vocal"), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An aux that makes sound of its own (a Signal Generator insert) and sends pre-fader to a return
+/// is solo-muted in every stem that does not feed it, so it must not put its signal into them.
+#[test]
+fn a_stem_does_not_pick_up_the_pre_fader_send_of_a_solo_muted_aux() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize / 4;
+    let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let drums = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Drums"));
+    let vocal = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vocal"));
+    let source = soundcraft_engine::io::add_source(s, "drums", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "drums", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, drums, clip);
+    let verb = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    let ret = s.track_mut(ret).unwrap();
+    ret.mixer.input = soundcraft_model::Route::Bus(verb);
+    ret.mixer.output = soundcraft_model::Route::Main;
+    let tone = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Tone"));
+    let tone = s.track_mut(tone).unwrap();
+    tone.mixer.inserts[0] = Some(soundcraft_model::Insert::new("signal_generator"));
+    tone.mixer.output = soundcraft_model::Route::None;
+    let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(verb));
+    send.level_db = 0.0;
+    send.pre_fader = true;
+    tone.mixer.sends[0] = Some(send.clone());
+    // The silent Vocal track also feeds the return, so the return sounds in its stem.
+    for id in [drums, vocal] {
+        s.track_mut(id).unwrap().mixer.sends[0] = Some(send.clone());
+    }
+    let dir = scratch("bounce-stems-aux-send");
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let files = bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, frames as i64), &opts).unwrap();
+    let peak_of = |name: &str| {
+        let path = files.iter().find(|f| f.ends_with(&format!("{name}.wav"))).unwrap();
+        craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.peak()
+    };
+    assert!(peak_of("Drums") > 0.01, "the Drums stem has its audio");
+    assert_eq!(peak_of("Vocal"), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     let e = soundcraft_engine::demo::demo_engine();
@@ -226,5 +308,23 @@ fn demo_bounce_levels_are_pinned() {
     let _ = std::fs::remove_dir_all(&dir);
     for (g, pin) in got.iter().zip(PINNED) {
         assert!(g.iter().zip(pin).all(|(v, p)| (v - f32::from_bits(p)).abs() < 1e-3), "{got:?}");
+    }
+}
+
+#[test]
+fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
+    use craft_audio::EncodeFormat;
+    use soundcraft_engine::Engine;
+    use soundcraft_time::MAX_POSITION;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("delivery.wav");
+    std::fs::write(&path, b"previous delivery").unwrap();
+    let engine = Engine::default();
+    let opts = EncodeOptions::new(EncodeFormat::Wav);
+    for range in [Range { start: 2, end: 1 }, Range { start: i64::MIN, end: i64::MAX }, Range { start: MAX_POSITION, end: MAX_POSITION + 1 }] {
+        assert!(Bounce::new(engine.session_arc(), &path, range, &opts, None, false, false).is_err(), "{range:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous delivery");
+        assert_eq!(folder.path().read_dir().unwrap().count(), 1, "no staging file");
     }
 }

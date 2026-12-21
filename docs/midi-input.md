@@ -94,7 +94,13 @@ place it up to its lateness early, but never before what was played ahead of it:
 order things were played in.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
+kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
+with the session. System Exclusive and real-time messages are not currently recorded, so their
+filter settings do not change a take. A filter change during recording applies to the next pass,
+so it cannot remove notes already played in this one.
+Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
+play incoming messages independently of this recording filter.
 
 ## If something is lost
 
@@ -113,3 +119,6 @@ shows how many messages were dropped.
 
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
 and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+
+`setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
+checkboxes do; the reply lists each device's `name`, `enabled` and `open`.

@@ -254,6 +254,9 @@ mod tests {
             frames: frames as u64,
             sample_rate: 48_000,
             format: FileFormat::Wav,
+            media_identity: None,
+            original_media_identity: None,
+            reference: Default::default(),
             time_reference: 0,
             unsaved: false,
         });
