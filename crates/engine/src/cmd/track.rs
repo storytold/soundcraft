@@ -1146,17 +1146,17 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
 }
 
 /// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
-/// join that track's folder; with nothing selected they stay at the end. Masters stay last.
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last. The
+/// engine then keeps each folder's block whole (see [`crate::folders`]).
 fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
         return;
     };
-    let mut parent = s.track(anchor).and_then(|t| t.folder);
+    let parent = s.track(anchor).and_then(|t| t.folder);
     let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
     s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
     let anchor_at = s.track_index(anchor).unwrap_or(s.tracks.len());
-    // Below the anchor's last member, wherever its members sit: unrelated rows between them stay where they are.
-    let mut at = s.tracks.iter().rposition(|t| t.id == anchor || in_folder(s, t.id, anchor)).map_or(s.tracks.len(), |i| i + 1);
+    let mut at = crate::folders::track_block(s, anchor).map_or(s.tracks.len(), |block| block.end);
     // Above the master faders when one is selected or they come after the anchor; a master moved above a
     // selected track does not pull new tracks up.
     let anchor_is_master = s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master);
@@ -1164,14 +1164,6 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
         && (anchor_is_master || master >= anchor_at)
     {
         at = at.min(master);
-    }
-    // Moved up past the anchor's own folder row, they join the nearest enclosing folder still above them, if any.
-    if at <= anchor_at {
-        // The depth cap guards against a cyclic folder chain in a hostile session file.
-        for _ in 0..64 {
-            let Some(folder) = parent.filter(|&f| s.track_index(f).is_none_or(|i| i >= at)) else { break };
-            parent = s.track(folder).and_then(|t| t.folder);
-        }
     }
     let bus = parent.and_then(|folder| folder_bus(s, folder));
     for (offset, mut track) in moved.into_iter().enumerate() {

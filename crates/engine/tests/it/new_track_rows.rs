@@ -186,28 +186,6 @@ fn a_master_fader_above_the_selection_does_not_move_new_tracks_up() {
     assert_eq!(names(&e), ["Main", "A", "B", "New", "C"]);
 }
 
-/// A selected folder whose members are not contiguous gets new tracks below its last member, not between them.
-#[test]
-fn new_tracks_go_below_the_last_member_of_a_folder_with_rows_between_its_members() {
-    let mut e = Engine::default();
-    let a = add(&mut e, "A");
-    let b = add(&mut e, "B");
-    let c = add(&mut e, "C");
-    let made = e.execute("track.move_to_new_folder", &json!({"tracks": [a.0, b.0], "name": "F"})).unwrap();
-    let folder = e.session().tracks.iter().find(|t| t.id.0 == made["folder"].as_u64().unwrap()).unwrap().id;
-    // An unrelated track sits between the two members.
-    let tracks = &mut e.session_mut().tracks;
-    let at = tracks.iter().position(|t| t.id == c).unwrap();
-    let moved = tracks.remove(at);
-    let b_at = tracks.iter().position(|t| t.id == b).unwrap();
-    tracks.insert(b_at, moved);
-    assert_eq!(names(&e), ["F", "A", "C", "B"]);
-    e.session_mut().edit.selected_tracks = vec![folder];
-    e.execute("track.new", &json!({"name": "New"})).unwrap();
-    assert_eq!(names(&e), ["F", "A", "C", "B", "New"]);
-    assert_eq!(e.session().tracks[4].folder, None);
-}
-
 /// With several master faders, selecting a later one still puts new tracks above all of them.
 #[test]
 fn a_selected_later_master_keeps_new_tracks_above_every_master() {
@@ -222,11 +200,11 @@ fn a_selected_later_master_keeps_new_tracks_above_every_master() {
     assert_eq!(names(&e), ["A", "New", "M1", "M2"]);
 }
 
-/// A selected master fader inside a folder takes new tracks above the masters: outside the folder when that is
-/// above the folder's row, inside it otherwise.
+/// A selected master fader inside a folder takes new tracks into that folder, right above it, whether or not
+/// another master comes before the folder.
 #[test]
-fn a_selected_master_inside_a_folder_never_leaves_new_tracks_above_their_folder() {
-    for (masters, order, inside) in [(&["M1", "M2"][..], &["A", "New", "M1", "F", "M2"][..], false), (&["M2"], &["A", "F", "New", "M2"], true)] {
+fn a_selected_master_inside_a_folder_gets_new_tracks_above_it_in_that_folder() {
+    for (masters, order) in [(&["M1", "M2"][..], &["A", "M1", "F", "New", "M2"][..]), (&["M2"], &["A", "F", "New", "M2"])] {
         let mut e = Engine::default();
         add(&mut e, "A");
         for name in masters {
@@ -240,7 +218,24 @@ fn a_selected_master_inside_a_folder_never_leaves_new_tracks_above_their_folder(
         e.execute("track.new", &json!({"name": "New"})).unwrap();
         assert_eq!(names(&e), order);
         let new = e.session().track_by_name("New").unwrap();
-        let expected = if inside { (Some(folder), bus) } else { (None, soundcraft_model::Route::Main) };
-        assert_eq!((new.folder, new.mixer.output.clone()), expected, "{order:?}");
+        assert_eq!((new.folder, new.mixer.output.clone()), (Some(folder), bus), "{order:?}");
     }
+}
+
+/// A folder selected inside another one gets new tracks below its whole block, in the outer folder.
+#[test]
+fn a_selected_nested_folder_gets_new_tracks_below_its_block_in_the_outer_folder() {
+    let mut e = Engine::default();
+    let a = add(&mut e, "A");
+    let b = add(&mut e, "B");
+    add(&mut e, "C");
+    e.execute("track.move_to_new_folder", &json!({"tracks": [a.0], "name": "Inner"})).unwrap();
+    let inner = e.session().track_by_name("Inner").unwrap().id;
+    e.execute("track.move_to_new_folder", &json!({"tracks": [inner.0, b.0], "name": "Outer"})).unwrap();
+    let outer = e.session().track_by_name("Outer").unwrap().id;
+    assert_eq!(names(&e), ["Outer", "Inner", "A", "B", "C"]);
+    e.session_mut().edit.selected_tracks = vec![inner];
+    e.execute("track.new", &json!({"name": "New"})).unwrap();
+    assert_eq!(names(&e), ["Outer", "Inner", "A", "New", "B", "C"]);
+    assert_eq!(e.session().track_by_name("New").unwrap().folder, Some(outer));
 }
