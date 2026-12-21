@@ -554,8 +554,10 @@ fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at:
         let r = if at < sel.start { Range::new(at, sel.end) } else { Range::new(sel.start, at) };
         json!({"start": r.start, "end": r.end})
     } else if extend && !s.edit.selected_tracks.is_empty() {
-        let tracks: Vec<u64> = s.edit.selected_tracks.iter().chain([&track]).map(|t| t.0).collect();
-        json!({"tracks": tracks, "start": sel.start.min(at), "end": sel.end.max(at)})
+        let mut wanted = std::collections::HashSet::from([track.0]);
+        wanted.extend(super::drag::edit_group_members(s, &wanted).into_iter().chain(s.edit.selected_tracks.iter().map(|t| t.0)));
+        let tracks: Vec<u64> = s.tracks.iter().map(|t| t.id.0).filter(|t| wanted.contains(t)).collect();
+        json!({"tracks": tracks, "start": sel.start.min(at), "end": sel.end.max(at), "exact": true})
     } else {
         json!({"tracks": [track.0], "start": at})
     };
