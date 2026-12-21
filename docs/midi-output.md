@@ -19,7 +19,7 @@ Each MIDI and instrument track has a **MIDI output** selector:
 - in the Mix window, at the bottom of the I/O section;
 - in the Edit window's I/O column (**View › Edit Window Views › I/O**), under the audio output;
 - for an instrument track, also in the Edit window's Instruments column (**View › Edit Window
-  Views › Instruments**), under the instrument, as in Pro Tools.
+  Views › Instruments**), under the instrument, as in an established DAW.
 
 Click it and choose a port, then a channel from 1 to 16. **No MIDI output** stops the track
 sending. A new track sends nothing until you choose.
@@ -47,7 +47,7 @@ sending. A new track sends nothing until you choose.
   port, such as "DIN (3)", and its tracks need choosing again.
 - A port that is unplugged stays chosen and reads **(unavailable)** on the selector, in the
   warning colour (orange) the Playback Engine window uses for a MIDI input that could not be
-  opened ("unavailable" is the word Pro Tools uses for missing hardware, and SoundCraft for a
+  opened ("unavailable" is the word an established DAW uses for missing hardware, and SoundCraft for a
   missing audio device). Where the strip is too narrow for the whole text, it ends in "…" and
   hovering the selector shows the port, channel and **unavailable** in full. The status line
   says the same, in the current language, and names the tracks that play to the port, such as
@@ -74,9 +74,9 @@ Choosing an output does not change the track's instrument plug-in or audio outpu
 with an instrument and an external output plays both, the same notes on each.
 
 To hear an external synth whose audio comes back into the interface, add an Aux Input track whose
-input is the synth's return (Pro Tools Reference Guide p740, step 3). An instrument track has no
-audio input in SoundCraft yet, so the Pro Tools way of monitoring the return on the instrument
-track itself (p740, step 2) is not available.
+input is the synth's return. An instrument track has no audio input in SoundCraft yet, so
+monitoring the return on the instrument track itself, as an established DAW does, is not
+available.
 
 ## 2. What is sent
 
@@ -103,7 +103,7 @@ track itself (p740, step 2) is not available.
 - **MIDI Track Offsets** move a track's notes earlier or later, for the instrument and the
   external output alike. Use a negative offset for a device that is slow to sound. The offsets are
   set with the `event.midi_track_offsets` command for now: the Event › MIDI Track Offsets window
-  (Pro Tools p1061) is not there yet, and the menu item opens nothing.
+  is not there yet, and the menu item opens nothing.
 - **Delay compensation**: Setup › Preferences › MIDI › Delay Compensation for External Devices ›
   **MIDI Notes and Controllers** (on by default) delays what the clips play by the audio
   interface's output latency and the mixer's plug-in delay, so the notes sound with the audio.
