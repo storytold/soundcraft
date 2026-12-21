@@ -150,7 +150,7 @@ impl SoundApp {
                 Ok((takes, Some(at))) => (takes, Some(at)),
                 Ok((takes, None)) => {
                     // The input waits for a callback of an earlier try: the pass starts once it is
-                    // armed (`poll_arming`, from the next frame on).
+                    // armed (`poll_arming`, after each frame's transport requests).
                     self.record_arming = Some(takes);
                     return;
                 }
@@ -518,7 +518,6 @@ impl SoundApp {
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
-        self.poll_arming();
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
             match r {
@@ -608,6 +607,9 @@ impl SoundApp {
                 TransportRequest::AllNotesOff => {}
             }
         }
+        // After the requests: a Stop, a second Record or a new document gives up a pass waiting
+        // to be armed before it is retried.
+        self.poll_arming();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();

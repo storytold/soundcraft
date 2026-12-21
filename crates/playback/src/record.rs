@@ -207,6 +207,10 @@ pub struct Recorder {
     seen: (u64, Instant),
     /// Takes waiting to be armed ([`Recorder::arm`] said [`Armed::Waiting`]).
     arming: Option<Arming>,
+    /// The count of an input callback that took the input as armed and had not ended when it was
+    /// disarmed: no arming arms the input before it has ended, also after the takes that waited
+    /// for it were given up.
+    stalled: Option<u64>,
 }
 
 /// What [`Recorder::arm`] and [`Recorder::retry_arm`] did.
@@ -220,13 +224,12 @@ pub enum Armed {
 }
 
 /// How long arming waits at most for an input callback of an earlier arming to end, before
-/// recording fails.
+/// recording fails. A callback found ended on a later try arms the input then.
 pub const ARM_WAIT: Duration = Duration::from_millis(500);
 
-/// Takes whose arming waits for the input callback counted `stalled` to end, since `since`.
+/// Takes whose arming waits, since `since`, for an input callback to end (`Recorder::stalled`).
 struct Arming {
     takes: Vec<TakeWriter>,
-    stalled: u64,
     since: Instant,
 }
 
@@ -369,6 +372,7 @@ impl Recorder {
             writer: None,
             seen,
             arming: None,
+            stalled: None,
         })
     }
 
@@ -390,21 +394,15 @@ impl Recorder {
     }
 
     /// Arm the takes waiting since [`Self::arm`] said [`Armed::Waiting`], once the input callback
-    /// they wait for has ended. After [`ARM_WAIT`] they are given up: their files are removed and
-    /// recording fails.
+    /// they wait for has ended. When it still runs [`ARM_WAIT`] after [`Self::arm`], they are
+    /// given up: their files are removed and recording fails.
     pub fn retry_arm(&mut self, playhead: &dyn Fn() -> i64) -> Result<Armed, String> {
         let Some(a) = self.arming.take() else { return Err("no recording is waiting to start".into()) };
-        if !self.shared.callback_ended(a.stalled) {
-            if a.since.elapsed() >= ARM_WAIT {
-                return Err(give_up(a.takes));
-            }
-            self.arming = Some(a);
-            return Ok(Armed::Waiting);
-        }
         self.try_arm(a.takes, a.since, playhead)
     }
 
-    /// Give up the takes waiting to be armed, and remove their files.
+    /// Give up the takes waiting to be armed, and remove their files. The input callback they
+    /// waited for, if it still runs, holds off the next arming as well.
     pub fn cancel_arm(&mut self) {
         if let Some(a) = self.arming.take() {
             give_up(a.takes);
@@ -412,14 +410,26 @@ impl Recorder {
     }
 
     fn try_arm(&mut self, takes: Vec<TakeWriter>, since: Instant, playhead: &dyn Fn() -> i64) -> Result<Armed, String> {
-        let at = match self.shared.arm_still(playhead) {
-            Ok(at) => at,
-            Err(_) if since.elapsed() >= ARM_WAIT => return Err(give_up(takes)),
-            Err(stalled) => {
-                log::info!("recording: an input callback of an earlier arming still runs; arming waits for it");
-                self.arming = Some(Arming { takes, stalled, since });
-                return Ok(Armed::Waiting);
+        if self.stalled.is_some_and(|s| self.shared.callback_ended(s)) {
+            self.stalled = None;
+        }
+        let armed = match self.stalled {
+            Some(_) => None,
+            None => match self.shared.arm_still(playhead) {
+                Ok(at) => Some(at),
+                Err(stalled) => {
+                    log::info!("recording: an input callback of an earlier arming still runs; arming waits for it");
+                    self.stalled = Some(stalled);
+                    None
+                }
+            },
+        };
+        let Some(at) = armed else {
+            if since.elapsed() >= ARM_WAIT {
+                return Err(give_up(takes));
             }
+            self.arming = Some(Arming { takes, since });
+            return Ok(Armed::Waiting);
         };
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
@@ -736,6 +746,7 @@ mod tests {
             writer: None,
             seen: (0, Instant::now()),
             arming: None,
+            stalled: None,
         }
     }
 
@@ -846,6 +857,70 @@ mod tests {
         assert!(!path.exists() && r.arming.is_none(), "a Stop gives the waiting take up");
         shared.inside.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 7_000), Ok(Armed::At(7_000)), "arms again after");
+        r.finish();
+    }
+
+    /// A callback held up past a take that was given up (Record or Stop pressed again, or the
+    /// wait ran out) still holds its block: the next arming waits for it too, so that block never
+    /// starts the next take early.
+    #[test]
+    fn a_callback_still_held_up_after_a_take_was_given_up_holds_off_the_next_arming() {
+        for way in ["cancel", "finish", "timeout"] {
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+            let mut r = recorder(&shared);
+            assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting), "{way}");
+            match way {
+                "cancel" => r.cancel_arm(),
+                "finish" => assert_eq!(r.finish(), (Vec::new(), None)),
+                _ => {
+                    if let Some(a) = &mut r.arming {
+                        a.since = Instant::now().checked_sub(ARM_WAIT).unwrap_or(a.since);
+                    }
+                    assert!(r.retry_arm(&|| 5_000).is_err(), "{way}");
+                }
+            }
+            assert!(r.arming.is_none(), "{way}");
+            // Armed again with the playhead standing still, while the held callback still runs.
+            assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 7_000), Ok(Armed::Waiting), "{way}: the next take waits");
+            assert!(!shared.armed.load(Ordering::SeqCst), "{way}: the input stays unarmed");
+            assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::Waiting), "{way}");
+            // The held callback hands its block on and ends; then the input is armed, clean.
+            shared.capture(&[0.5; 256], &mut 0);
+            shared.inside.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::At(7_000)), "{way}");
+            assert_eq!(shared.ring.tail.load(Ordering::Acquire), shared.ring.head.load(Ordering::Acquire), "{way}: nothing held is kept");
+            r.finish();
+        }
+    }
+
+    /// A held-up callback found ended only on a try after [`ARM_WAIT`] (a late UI frame): there is
+    /// nothing left to wait for, and the take is armed then, where the playhead stands.
+    #[test]
+    fn a_callback_found_ended_after_the_wait_arms_the_take_then() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        if let Some(a) = &mut r.arming {
+            a.since = Instant::now().checked_sub(ARM_WAIT).unwrap_or(a.since);
+        }
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 8_000), Ok(Armed::At(8_000)));
+        r.finish();
+    }
+
+    /// Two held-up callbacks in a row: the take waits for the second as well, within one wait.
+    #[test]
+    fn a_take_waits_for_a_second_held_up_callback_within_the_same_wait() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        let since = r.arming.as_ref().map(|a| a.since);
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&held_up(&shared)), Ok(Armed::Waiting), "held up again");
+        assert_eq!(r.arming.as_ref().map(|a| a.since), since, "the wait is not started over");
+        assert!(!shared.armed.load(Ordering::SeqCst));
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 9_000), Ok(Armed::At(9_000)));
         r.finish();
     }
 
