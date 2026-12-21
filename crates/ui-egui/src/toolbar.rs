@@ -268,7 +268,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         let s = app.engine.session();
         (s.edit.main_counter, s.edit.sub_counter.unwrap_or(TimeFormat::Samples), s.edit.selection)
     };
-    let pos = app.position();
+    let pos = app.engine.counter_position();
     let (whole, _) = ui.allocate_exact_size(vec2(318.0 + SOLO_COLUMN, 64.0), Sense::hover());
     ui.painter().rect(whole, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
     // The readouts keep their places; the clear-solos key takes a column at the right edge.
