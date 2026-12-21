@@ -22,7 +22,7 @@
 
 use crate::Vst3Descriptor;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -501,7 +501,7 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::NotStarted(format!("cannot start the plugin scanner: {e}")),
+        Err(e) => return Outcome::NotStarted(format!("{NOT_STARTED} {e}")),
     };
     // Read on another thread, so a large shell plugin's answer can't fill the pipe and block the
     // helper. Never joined: it ends at end of file, at the answer or at the output limit.
@@ -514,7 +514,7 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
         .map(|out| std::thread::Builder::new().name("plugin-scan-read".into()).spawn(move || read_result(out, &tx, &reader_cancel)));
     if !matches!(reader, Some(Ok(_))) {
         stop(&mut child);
-        return Outcome::NotStarted("cannot start the plugin scanner: no output reader".to_string());
+        return Outcome::NotStarted(format!("{NOT_STARTED} no output reader"));
     }
     // Whatever happens, the reader stops soon after this returns, even if a process the plugin
     // started keeps the pipe open.
@@ -582,34 +582,47 @@ pub(crate) enum CacheUse {
     WriteOnly,
     /// Neither read nor write the cache (a scan of given folders, which leaves the cache alone).
     None,
+    /// Use what is cached for unchanged files, and save these files' results, keeping every other file's entry (a
+    /// scan of some of the files: the new and changed ones, or those within reach).
+    Update,
+    /// Ignore what is cached for these files, and save their fresh results, keeping every other file's entry (one
+    /// file read again).
+    Refresh,
 }
 
-/// Scans `bundles` in helpers (or from the cache) and returns every descriptor found, in file
-/// order. Needs [`enable`].
-pub(crate) fn scan(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Vst3Descriptor> {
-    let Some(config) = CONFIG.get() else { return Vec::new() };
+/// What a scan's message begins with when the scanner couldn't start a helper for a file.
+const NOT_STARTED: &str = "cannot start the plugin scanner:";
+
+/// Is `why`, a failure kept for a file, one of a helper that could not be started? That is not the plugin's doing,
+/// so a later scan reads the file again.
+pub(crate) fn failed_to_start(why: &str) -> bool {
+    why.contains(NOT_STARTED)
+}
+
+/// Scans `bundles` in helpers (or from the cache): what each holds, or why it wasn't read, in file order. Needs
+/// [`enable`].
+pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<Vec<Vst3Descriptor>, String>> {
+    let Some(config) = CONFIG.get() else {
+        return bundles.iter().map(|_| Err("the plugin scan helpers are off".into())).collect();
+    };
+    // Nothing to read (a scan for new plugins that found none): no worker starts, and the cache on disk is left as it is.
+    if bundles.is_empty() {
+        return Vec::new();
+    }
     let started = Instant::now();
     start_progress(bundles.len());
     let cache = match (&config.cache, cache_use) {
-        (Some(p), CacheUse::ReadWrite) => read_cache(p),
+        (Some(p), CacheUse::ReadWrite | CacheUse::Update) => read_cache(p),
         _ => HashMap::new(),
     };
     let stamps: Vec<Option<Stamp>> = bundles.iter().map(|b| stamp(b)).collect();
-    let mut outcomes: Vec<Option<Outcome>> = vec![None; bundles.len()];
-    let mut todo = Vec::new();
-    for (i, b) in bundles.iter().enumerate() {
-        match (cache.get(b), stamps.get(i).copied().flatten()) {
-            (Some(e), Some(s)) if e.stamp == s => {
-                if let Some(slot) = outcomes.get_mut(i) {
-                    *slot = Some(e.outcome.clone());
-                }
-                step_progress();
-            }
-            _ => todo.push(i),
-        }
-    }
+    let (mut outcomes, todo) = from_cache(bundles, &cache, &stamps);
     let cached = bundles.len().saturating_sub(todo.len());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_WORKERS).min(todo.len().max(1));
+    for _ in 0..cached {
+        step_progress();
+    }
+    // No worker for a scan the cache answers whole.
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_WORKERS).min(todo.len());
     let next = AtomicUsize::new(0);
     let fresh: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -638,34 +651,49 @@ pub(crate) fn scan(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Vst3Descript
             *slot = Some(o);
         }
     }
-    let mut found = Vec::new();
+    let mut found = 0usize;
+    let mut results = Vec::with_capacity(bundles.len());
     let mut entries = Vec::new();
     let (mut failed, mut crashed) = (0usize, 0usize);
     for ((bundle, outcome), stamp) in bundles.iter().zip(outcomes).zip(stamps) {
-        let Some(outcome) = outcome else { continue };
+        let Some(outcome) = outcome else {
+            results.push(Err(format!("{} was not scanned", bundle.display())));
+            continue;
+        };
         match &outcome {
-            Outcome::Found(ds) => found.extend(ds.iter().cloned()),
+            Outcome::Found(ds) => {
+                found = found.saturating_add(ds.len());
+                results.push(Ok(ds.clone()));
+            }
             Outcome::Failed(e) => {
                 failed = failed.saturating_add(1);
                 log::warn!("{e}");
+                results.push(Err(e.clone()));
             }
 
             Outcome::Crashed(how) => {
                 crashed = crashed.saturating_add(1);
-                log::warn!("VST3 plugin {} crashed the plugin scanner ({how}); skipped until it changes or plugins are rescanned", bundle.display());
+                let why =
+                    format!("VST3 plugin {} crashed the plugin scanner ({how}); skipped until it changes or plugins are rescanned", bundle.display());
+                log::warn!("{why}");
+                results.push(Err(why));
             }
             Outcome::NotStarted(e) => {
                 failed = failed.saturating_add(1);
-                log::warn!("VST3 plugin {} was not scanned: {e}", bundle.display());
+                let why = format!("VST3 plugin {} was not scanned: {e}", bundle.display());
+                log::warn!("{why}");
+                results.push(Err(why));
                 continue;
             }
             Outcome::TimedOut => {
                 crashed = crashed.saturating_add(1);
-                log::warn!(
+                let why = format!(
                     "VST3 plugin {} did not finish loading within {} s and was skipped until it changes or plugins are rescanned",
                     bundle.display(),
                     TIMEOUT.as_secs()
                 );
+                log::warn!("{why}");
+                results.push(Err(why));
             }
         }
         // A clean refusal is not kept: it can come from a missing dependency, which the user may
@@ -677,24 +705,72 @@ pub(crate) fn scan(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Vst3Descript
             entries.push(CacheEntry { path: NativePath(bundle.clone()), stamp, outcome });
         }
     }
-    if let Some(p) = &config.cache
-        && cache_use != CacheUse::None
-    {
-        write_cache(p, entries);
+    if let Some(p) = &config.cache {
+        match cache_use {
+            CacheUse::None => {}
+            CacheUse::ReadWrite | CacheUse::WriteOnly => write_cache(p, entries),
+            // Some of the files, all answered by the cache: it is as it should be already.
+            CacheUse::Update if todo.is_empty() => {}
+            // Some of the files: every other file's entry is kept as it is on disk now.
+            CacheUse::Update | CacheUse::Refresh => {
+                let mut kept = read_cache(p);
+                let read: HashSet<&PathBuf> = bundles.iter().collect();
+                kept.retain(|path, _| !read.contains(path));
+                write_cache(p, kept.into_values().chain(entries).collect());
+            }
+        }
     }
     log::info!(
         "VST3 scan: {} plugins from {} files ({} from the cache, {failed} failed, {crashed} crashed or hung) in {:.1} s",
-        found.len(),
+        found,
         bundles.len(),
         cached,
         started.elapsed().as_secs_f64()
     );
-    found
+    results
+}
+
+/// The answers the cache holds for `bundles` (a file unchanged since: the same stamp), by position, and the positions
+/// of the files it doesn't answer, which must be read.
+fn from_cache(bundles: &[PathBuf], cache: &HashMap<PathBuf, CacheEntry>, stamps: &[Option<Stamp>]) -> (Vec<Option<Outcome>>, Vec<usize>) {
+    let mut outcomes: Vec<Option<Outcome>> = vec![None; bundles.len()];
+    let mut todo = Vec::new();
+    for (i, b) in bundles.iter().enumerate() {
+        match (cache.get(b), stamps.get(i).copied().flatten()) {
+            (Some(e), Some(s)) if e.stamp == s => {
+                if let Some(slot) = outcomes.get_mut(i) {
+                    *slot = Some(e.outcome.clone());
+                }
+            }
+            _ => todo.push(i),
+        }
+    }
+    (outcomes, todo)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file the cache answers (unchanged since) is not read again; one it doesn't is.
+    #[test]
+    fn a_file_the_cache_answers_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("sc-cache-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (known, new) = (dir.join("known.bin"), dir.join("new.bin"));
+        std::fs::write(&known, b"x").unwrap();
+        std::fs::write(&new, b"y").unwrap();
+        let bundles = vec![known.clone(), new];
+        let stamps: Vec<Option<Stamp>> = bundles.iter().map(|b| stamp(b)).collect();
+        let entry = CacheEntry { path: NativePath(known.clone()), stamp: stamps[0].unwrap(), outcome: Outcome::Found(Vec::new()) };
+        let cache: HashMap<PathBuf, CacheEntry> = [(known, entry)].into_iter().collect();
+        let (outcomes, todo) = from_cache(&bundles, &cache, &stamps);
+        assert_eq!(todo, vec![1], "only the file the cache doesn't answer is read");
+        assert!(outcomes[0].is_some() && outcomes[1].is_none());
+        let (_, todo) = from_cache(&bundles[..1], &cache, &stamps[..1]);
+        assert!(todo.is_empty(), "a scan the cache answers reads nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn worker_main_ignores_other_arguments() {
