@@ -91,16 +91,43 @@ link stays. An existing file that is not an input is replaced without asking.
 - The automation roots (`--automation-read-root`, `--automation-write-root`) are flags only. No
   variable grants file access.
 
-`SOUNDCRAFT_CONFIG_DIR`, `SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND`
-(Linux) and `RUST_LOG` configure the desktop app (see the [README](../README.md#logs) and
-[the control protocol](control-protocol.md)), not the CLI. `soundcraft --help` lists them.
-An empty variable counts as unset (RFC-0012 rule 1.7), except `SOUNDCRAFT_CONFIG_DIR`: empty means
-no settings folder.
+`run` and `script` use the same settings folder for plugin preferences and the CLI's own
+`cli-plugin-scan` cache. When a command requests VST3 or CLAP discovery, the CLI reuses
+scan results when the bundle path and the binary's size and modification time match.
+The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CLI cache.
+
+With persistence enabled, listing plugins can use the cache. Before creating the first
+instance of a plugin ID, the CLI runs one extra helper on the selected bundle to confirm
+that it provides that ID, even after a fresh scan. This includes creating an instance
+to read its parameters. Later instances of the same ID in that process reuse the check.
+
+A plugin that crashes the scanner or times out stays skipped across runs until one of
+those values changes or you force a rescan. If the helper reports a load error or
+cannot start, the next run that requests discovery retries the plugin. If you fixed a
+dependency or replaced a binary without changing its size or modification time,
+refresh that format's results with
+`soundcraft-cli run --cmd 'engine.vst3_plugins={"rescan":true}'` or
+`soundcraft-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
+The rescan returns the fresh results for that call. If another scan finishes writing
+later or the cache cannot be saved, the next call may still see older results.
+Wait for other scans to finish, check that the settings folder is writable and
+repeat the rescan. A separate limitation affects plugin paths that are not valid
+Unicode. One such path can prevent saving the entire cache for that format,
+even after a successful rescan.
+
+`SOUNDCRAFT_CONFIG_DIR` selects the settings folder. An empty value or `SOUNDCRAFT_NO_PREFS=1`
+disables persistence. Without an override, Stable uses the user profile or a writable
+`SoundCraftData` beside the executable in portable mode. Nightly needs an explicit
+`SOUNDCRAFT_CONFIG_DIR` to persist these settings.
+
+The desktop app also reads `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND` (Linux) and
+`RUST_LOG` (see the [README](../README.md#logs) and [the control protocol](control-protocol.md)).
+`soundcraft --help` lists them.
 
 `SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS` and `SOUNDCRAFT_WAYLAND` are on/off switches with
 one rule: `1/on/true/yes` is on, `0/off/false/no` is off (any case, spaces ignored), and unset or
-blank is the default (off). A value that isn't one of these spellings is ignored (the default applies) and logs a warning that
-names the variable.
+blank is the default (off). A value that isn't one of these spellings is ignored (the default applies).
+The desktop app logs a warning that names the variable.
 
 ## Desktop app launch flags
 

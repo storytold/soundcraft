@@ -583,11 +583,17 @@ impl Bounce {
         normalize: bool,
         fold_stereo: bool,
     ) -> Result<Bounce> {
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
+        // Literal ranges can bypass the command parser. Do not allow an invalid window to
+        // become a zero-length render or leave no headroom for the render's latency tail.
+        if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
+            return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
+        }
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
-            return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
+            return Err(bad("bounces are limited to 4 hours"));
         }
         let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
-        crate::file_access::check_write(path).map_err(EngineError::Io)?;
         let requested_path = path.to_path_buf();
         let path = if cfg!(target_arch = "wasm32") {
             path.to_path_buf()

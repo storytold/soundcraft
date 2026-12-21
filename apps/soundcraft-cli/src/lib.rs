@@ -17,6 +17,7 @@ mod session;
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use clap::CommandFactory;
 
@@ -62,14 +63,20 @@ where
     T: Into<OsString>,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    run_with_scanner(&args, out, err, |_| {})
+}
+
+/// Like [`run`], letting the binary configure its process-wide plugin scanners before dispatch.
+/// A scanner with no cache folder still runs in a helper process.
+pub fn run_with_scanner(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write, enable: impl FnOnce(Option<PathBuf>)) -> i32 {
     // The Launcher's Nightly protocol belongs to the GUI alone. Refuse it here, with a usage error,
     // before the subcommand is parsed: `soundcraft-cli` never opens a profile root or a window.
-    if let Some(flag) = launcher_protocol_flag(&args) {
+    if let Some(flag) = launcher_protocol_flag(args) {
         let _ = writeln!(err, "soundcraft-cli: {flag} belongs to SoundCraft Nightly; this is the command-line tool");
         return 2;
     }
     // Help and the version (`help`, `-h`, `<subcommand> --help`, `-V`) come back as errors too.
-    let cli = match parse(&args) {
+    let cli = match parse(args) {
         Ok(cli) => cli,
         Err(e) => {
             let to: &mut dyn Write = if e.use_stderr() { err } else { out };
@@ -77,7 +84,10 @@ where
             return e.exit_code();
         }
     };
-    match dispatch(cli.command, out, err) {
+    let settings = session_settings(&cli.command, session::settings_dir);
+    // A scan replaces the catalog it writes. Keep the CLI's searches separate from the desktop's.
+    enable(settings.as_ref().map(|dir| dir.join("cli-plugin-scan")));
+    match dispatch(cli.command, settings.as_deref(), out, err) {
         Ok(()) => 0,
         Err(e) => {
             outln!(err, "error: {e}");
@@ -86,12 +96,21 @@ where
     }
 }
 
-fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+/// Only these local commands have a settings folder for the whole run. MCP applies its roots
+/// per call, so it must never give the process-wide scanners access to that folder.
+fn session_settings(command: &Command, resolve: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    match command {
+        Command::Run(_) | Command::Script(_) => resolve(),
+        _ => None,
+    }
+}
+
+fn dispatch(command: Command, settings: Option<&Path>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     match command {
         Command::Info(a) => info(&a, out, err)?,
         Command::Convert(a) => convert(&a, out)?,
-        Command::Run(a) => run_cmds(&a, out, err)?,
-        Command::Script(a) => script(&a, out, err)?,
+        Command::Run(a) => run_cmds(&a, settings, out, err)?,
+        Command::Script(a) => script(&a, settings, out, err)?,
         Command::Commands(a) => commands(&a, out),
         Command::Describe(a) => describe(&a, out)?,
         Command::App(a) => app(&a, out)?,
@@ -104,6 +123,34 @@ fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn only_local_sessions_resolve_persistent_scan_settings() -> Result<(), clap::Error> {
+        // Even looking up the directory can write a probe beside a portable executable.
+        let cases: &[(&[&str], bool)] = &[
+            (&["run"], true),
+            (&["script", "commands.txt"], true),
+            (&["mcp", "--headless"], false),
+            (&["mcp", "--connect", "1"], false),
+            (&["app", "--port", "1", "engine.vst3_plugins"], false),
+            (&["plugins"], false),
+        ];
+        for &(args, local) in cases {
+            let cli = parse(&args.iter().map(OsString::from).collect::<Vec<_>>())?;
+            let settings = session_settings(&cli.command, || {
+                assert!(local, "{args:?} must not probe a profile for scans");
+                Some(PathBuf::from("profile"))
+            });
+            assert_eq!(settings.is_some(), local, "{args:?}");
+            assert_eq!(session_settings(&cli.command, || None), None, "no settings folder: {args:?}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
