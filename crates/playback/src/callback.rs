@@ -1187,6 +1187,8 @@ pub(crate) struct Side {
     rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
+    /// The track name each editor was last given (see [`Side::name_tracks`]).
+    named: HashMap<(TrackId, usize), String>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     /// Instances that refused their stored state: saves keep that state until the plugin's editor
@@ -1208,6 +1210,7 @@ impl Side {
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
+            named: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
             garbage,
@@ -1250,8 +1253,24 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.named.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
+        }
+    }
+
+    /// Tells each editor the name of its track: a new editor, and every editor of a renamed track.
+    pub(crate) fn name_tracks(&mut self, s: &Session) {
+        if self.editors.is_empty() {
+            return;
+        }
+        let names: HashMap<TrackId, &str> = s.tracks.iter().map(|t| (t.id, t.name.as_str())).collect();
+        for (key, e) in &mut self.editors {
+            let Some(&name) = names.get(&key.0) else { continue };
+            if self.named.get(key).is_none_or(|n| n != name) {
+                e.set_track_name(name);
+                self.named.insert(*key, name.to_string());
+            }
         }
     }
 }
@@ -1308,6 +1327,7 @@ impl Side {
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
     pub(crate) fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
         let _ = e.state_changed();
+        self.named.remove(&key);
         self.editors.insert(key, e);
     }
 
@@ -1388,6 +1408,7 @@ impl Side {
                 out.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
             }
         }
+        self.name_tracks(s);
         out
     }
 }

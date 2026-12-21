@@ -82,6 +82,12 @@ impl X {
         let _ = self.conn.flush();
     }
 
+    /// Names the window for the window manager's title bar.
+    fn set_title(&self, w: Window, title: &str) {
+        let _ = self.conn.change_property8(PropMode::REPLACE, w, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
+        let _ = self.conn.change_property8(PropMode::REPLACE, w, self.net_wm_name, self.utf8, title.as_bytes());
+    }
+
     /// Fixes the window's size for the window manager (plugins resize through the frame).
     fn size_hints(&self, w: Window, width: u32, height: u32) {
         let (width, height) = (width as i32, height as i32);
@@ -112,8 +118,7 @@ impl HostWindow {
         x.conn
             .create_window(x11rb::COPY_DEPTH_FROM_PARENT, id, x.root, 0, 0, width, height, 0, WindowClass::INPUT_OUTPUT, x.visual, &aux)
             .map_err(|e| err(&e))?;
-        let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
-        let _ = x.conn.change_property8(PropMode::REPLACE, id, x.net_wm_name, x.utf8, title.as_bytes());
+        x.set_title(id, title);
         let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"soundcraft\0SoundCraft\0");
         let _ = x.conn.change_property32(PropMode::REPLACE, id, x.wm_protocols, AtomEnum::ATOM, &[x.wm_delete]);
         x.size_hints(id, width.into(), height.into());
@@ -145,6 +150,12 @@ impl HostWindow {
         let _ = x.conn.configure_window(self.id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = x.conn.flush();
         self.shown.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_title(&self, title: &str) {
+        let Some(x) = x().filter(|_| on_main_thread()) else { return };
+        x.set_title(self.id, title);
+        let _ = x.conn.flush();
     }
 
     /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.

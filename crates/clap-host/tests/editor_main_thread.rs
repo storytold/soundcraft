@@ -45,9 +45,15 @@ fn main() {
     p.prepare(48_000.0, 64, 2);
     let mut ed = p.editor().expect("editor handle");
     assert!(!ed.is_open());
+    // `clap.track-info`: told it changed, the plugin asks for the track's name; the floating
+    // editor's title names the track, and both follow a rename (the fixture logs what it gets).
+    ed.set_track_name("Kick");
     ed.open().expect("open on the main thread");
     assert!(ed.is_open());
     ed.open().expect("opening again just raises it");
+    ed.set_track_name("Snare");
+    let told: Vec<String> = WARNINGS.lock().unwrap().iter().filter_map(|w| w.strip_prefix("clap plugin: ").map(str::to_string)).collect();
+    assert_eq!(told, ["track name: Kick", "title: Kick — Fixture Gain", "track name: Snare", "title: Snare — Fixture Gain"]);
     // The fixture "edits" the gain in its GUI; the edit arrives as an output event of the next
     // block and is reported (in SoundCraft units) by idle.
     let io = block(&mut p);
