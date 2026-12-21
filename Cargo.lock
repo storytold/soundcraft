@@ -6853,6 +6853,7 @@ dependencies = [
  "soundcraft-time",
  "soundcraft-video",
  "soundcraft-vst3-host",
+ "tempfile",
  "toml",
  "unicode-segmentation",
  "web-time",
