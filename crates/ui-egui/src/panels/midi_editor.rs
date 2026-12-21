@@ -1148,7 +1148,9 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         } else {
             0
         };
-        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() {
+        // Not while a note drag is held: the drag names its note by index, and a nudge or a Delete
+        // changes which note that index names, so the release would edit another note (#2849).
+        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
             let moved = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
@@ -1156,6 +1158,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         }
     }
     if !app.midi.selected.is_empty()
+        && app.midi.drag.is_none()
         && !crate::framework::widget_has_keyboard(ui.ctx())
         && ui.input(|i| {
             // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).

@@ -83,3 +83,101 @@ fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
     assert!(legacy.0 == standard.0, "Ctrl+Insert, Shift+Delete and Shift+Insert edited the session differently");
     assert_eq!(legacy.1, standard.1, "the note selection");
 }
+
+mod during_a_trim {
+    use egui::{CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+    use serde_json::json;
+    use soundcraft_model::{ClipContent, ClipId};
+    use soundcraft_ui_egui::{Services, SoundApp};
+
+    fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) -> CursorIcon {
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        out.platform_output.cursor_icon
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    /// (start, length) of each note, in clip order.
+    fn notes(app: &SoundApp, clip: u64) -> Vec<(i64, i64)> {
+        match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (n.start, n.length)).collect(),
+            _ => panic!("MIDI clip required"),
+        }
+    }
+
+    /// Holds a trim on the middle note's end, presses `key` `times` part way, releases: the note that
+    /// took the trimmed note's place in the clip keeps its length (#2849).
+    fn trim_with(key: Key, times: usize) {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.ui.show_midi_editor = true;
+        let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
+        app.run("edit.select", json!({"clips": [clip]})).unwrap();
+        app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        for _ in 0..6 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+        // Three notes on three pitches, so no trim is held back by a neighbour of the same pitch.
+        let rows = [(200.0, 40.0), (300.0, 60.0), (400.0, 80.0)];
+        for (x, y) in rows {
+            let at = pos2(body.left() + x, body.top() + y);
+            frame(&ctx, &mut app, vec![Event::PointerMoved(at)]);
+            frame(&ctx, &mut app, vec![button(at, true)]);
+            frame(&ctx, &mut app, vec![button(at, false)]);
+        }
+        let before = notes(&app, clip);
+        assert_eq!(before.len(), 3, "Draw adds a note per click");
+        app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
+        app.midi.selected.clear();
+        frame(&ctx, &mut app, vec![]);
+        // The rightmost point on the middle note's row that shows the trim cursor is in its end zone.
+        let y = body.top() + rows[1].1;
+        let end = (0..200)
+            .map(|dx| pos2(body.left() + rows[1].0 + dx as f32, y))
+            .filter(|&p| frame(&ctx, &mut app, vec![Event::PointerMoved(p)]) == CursorIcon::ResizeHorizontal)
+            .last()
+            .expect("the middle note has a trim zone");
+        frame(&ctx, &mut app, vec![Event::PointerMoved(end)]);
+        frame(&ctx, &mut app, vec![button(end, true)]);
+        for step in 1..=8 {
+            frame(&ctx, &mut app, vec![Event::PointerMoved(end + vec2(step as f32 * 10.0, 0.0))]);
+        }
+        assert!(app.midi.drag.as_ref().is_some_and(|d| d.trim.is_some() && d.index == 1), "{key:?}: a trim on the middle note is held");
+        for pressed in [true, false].repeat(times) {
+            frame(&ctx, &mut app, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+        let release = end + vec2(80.0, 0.0);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(release)]);
+        frame(&ctx, &mut app, vec![button(release, false)]);
+        frame(&ctx, &mut app, vec![]);
+        let after = notes(&app, clip);
+        for (i, n) in before.iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            let kept = after.iter().any(|a| a == n);
+            assert!(kept, "{key:?}: note {n:?} changed; before {before:?}, after {after:?}");
+        }
+    }
+
+    #[test]
+    fn delete_while_trimming_changes_no_other_note() {
+        trim_with(Key::Delete, 1);
+    }
+
+    #[test]
+    fn an_arrow_nudge_while_trimming_changes_no_other_note() {
+        // Twice: one grid step can leave the nudged note level with the next, which keeps the order.
+        trim_with(Key::ArrowRight, 2);
+    }
+}
