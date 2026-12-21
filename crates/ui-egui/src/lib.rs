@@ -483,6 +483,10 @@ pub(crate) struct DeferredOpen {
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
     until: web_time::Instant,
+    /// The input frames the take must hold to cover the punch as it is placed, and how long past
+    /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
+    frames: Option<u64>,
+    bound: web_time::Instant,
     /// The MIDI pass the stop ended, and the loop the transport was playing round.
     midi_pass: Option<u64>,
     play_loop: Option<Range>,
