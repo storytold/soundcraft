@@ -110,6 +110,37 @@ fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
     assert!(note.contains(new.name) && note.contains(old.name), "the replaced plugin is named: {note}");
 }
 
+/// #2563: dropped on the slot that already holds it, or picked in the browser aimed at that slot, a plugin keeps its
+/// settings, and the note doesn't say it was inserted.
+#[test]
+fn a_plugin_given_to_the_slot_that_holds_it_keeps_its_settings() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let p = built_in(false);
+    let param = p.params.first().expect("a built-in effect with a parameter");
+    let value = if param.default == param.max { param.min } else { param.max };
+    for dropped in [true, false] {
+        let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+        let track = h.state().engine.session().tracks[0].id;
+        h.state_mut().run("mix.insert", json!({"track": track.0, "slot": 2, "plugin": p.id, "params": {param.id: value}})).unwrap();
+        browse(&mut h, p.name);
+        if dropped {
+            let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Insert C for Voice"));
+            drag(&mut h, from, to);
+        } else {
+            h.state_mut().plugin_browser.open_for(soundcraft_ui_egui::plugin_browser::Target::Insert(track, 2));
+            h.run_steps(3);
+            for key in [egui::Key::ArrowDown, egui::Key::Enter] {
+                h.key_press(key);
+                h.run_steps(3);
+            }
+        }
+        let note = h.state().plugin_browser.note.clone();
+        let held = h.state().engine.session().tracks[0].mixer.inserts[2].clone().unwrap();
+        assert_eq!(held.params.get(param.id).copied(), Some(value), "dropped: {dropped} ({note})");
+        assert!(note.contains("already in insert C on Voice"), "dropped: {dropped}: {note}");
+    }
+}
+
 #[test]
 fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
     let _hosts = crate::plugin_manager::stable_hosts();

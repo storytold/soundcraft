@@ -347,7 +347,8 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
 /// it (`SoundApp::open_inserted`). With [`SELECTED_TRACKS`] or [`ALL_TRACKS`] held it goes in the
 /// same slot on the selected tracks (the clicked one too) or on every track instead, opens no
-/// window, and the status line says how many tracks took it and why the others didn't.
+/// window, and the status line says how many tracks took it and why the others didn't. The plugin the
+/// slot already holds is only opened: inserting it again would reset its settings (#2563).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
     let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
@@ -358,6 +359,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         }
     };
     match tracks {
+        None if holds_plugin(app, id, slot, plugin) => app.defer_open((id, slot), true, false),
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = e,
@@ -372,6 +374,11 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         },
     }
     ui.close();
+}
+
+/// Whether insert `slot` on track `id` already holds `plugin`.
+pub(crate) fn holds_plugin(app: &SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
+    app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()).is_some_and(|i| i.plugin == plugin)
 }
 
 /// How to insert on more tracks than the slot's own, as the slot and its picker describe it.

@@ -337,6 +337,14 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         app.plugin_browser.note = note;
         return;
     }
+    if let DropTarget::Insert(t, slot) = target
+        && crate::mix_window::holds_plugin(app, t, slot, &drag.plugin)
+    {
+        let note = already_there(&drag.name, &name(app, t), slot);
+        app.ui.status.clone_from(&note);
+        app.plugin_browser.note = note;
+        return;
+    }
     // A drop on a filled slot replaces what is there: the note says which plugin went.
     let replaced = match target {
         DropTarget::Insert(t, slot) => app
@@ -371,6 +379,17 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     app.ui.status.clone_from(&note);
     app.plugin_browser.note = note;
     app.plugin_browser.stale = true;
+}
+
+/// The note for a plugin picked for, or dropped on, the slot that already holds it: nothing is inserted, because a
+/// new insert would put its settings back to their defaults (#2563).
+fn already_there(plugin: &str, track: &str, slot: usize) -> String {
+    crate::localized_format!(
+        "{plugin} is already in insert {slot} on {track}: its settings are kept",
+        plugin = plugin,
+        slot = slot_letter(slot),
+        track = track
+    )
 }
 
 /// The dragged plugin's name beside the pointer, so it is clear what a drop will insert.
@@ -527,7 +546,7 @@ pub(crate) fn slot_letter(slot: usize) -> String {
 /// Insert the plugin (with a preset applied, when one is given) on the slot the browser was opened for, else on the
 /// selected track: an effect in its first free insert, an instrument as the track's instrument. The result, or why
 /// not, goes to the live region and the status line.
-/// Returns whether the plugin went in.
+/// Returns whether the plugin went in (or was already in the slot aimed at, which keeps it as it is).
 pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) -> bool {
     let instrument = plugin.instrument();
     if preset.is_some() && instrument {
@@ -545,6 +564,17 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
             app.ui.status.clone_from(&app.plugin_browser.note);
             return false;
         }
+    }
+    // With a preset the pick asks for other settings, so that one goes on.
+    if let (Some(Target::Insert(t, slot)), false, None) = (app.plugin_browser.target, instrument, preset)
+        && crate::mix_window::holds_plugin(app, t, slot, &plugin.id)
+    {
+        let track = app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
+        app.plugin_browser.note = already_there(&plugin.name, &track, slot);
+        app.ui.status.clone_from(&app.plugin_browser.note);
+        app.plugin_browser.target = None;
+        app.plugin_browser.empty_only = false;
+        return true;
     }
     let command = if instrument { "mix.instrument" } else { "mix.insert" };
     let params = match (app.plugin_browser.target, instrument) {
