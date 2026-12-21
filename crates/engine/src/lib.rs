@@ -706,6 +706,8 @@ impl Engine {
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         self.merge_start = None;
+        // The next edit's step can restore this same document, so a later tap must not take it for the series' own.
+        self.tap_doc = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.zoom_fit.forget_gone(&cur, &self.doc);

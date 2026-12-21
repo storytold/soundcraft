@@ -155,3 +155,17 @@ fn an_edit_between_taps_starts_a_new_undo_step() {
     tap(&mut e, 1_100.0);
     assert_eq!(e.undo_history().len(), 3, "history: {:?}", e.undo_history());
 }
+
+/// Undoing the series ends its step: an edit made next is its own step, and a later tap doesn't join it.
+#[test]
+fn a_tap_after_undoing_the_series_does_not_join_the_next_edit() {
+    let mut e = Engine::default();
+    tap(&mut e, 0.0);
+    tap(&mut e, 600.0);
+    assert!(e.undo());
+    e.execute("event.tempo", &json!({"bpm": 80.0, "at": 0})).unwrap();
+    tap(&mut e, 1_100.0);
+    assert!((bpm(&e) - 60_000.0 / 550.0).abs() < 1e-6, "bpm {}", bpm(&e));
+    assert!(e.undo());
+    assert_eq!(bpm(&e), 80.0, "undoing the tap keeps the edit before it");
+}
