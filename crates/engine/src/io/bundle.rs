@@ -35,7 +35,7 @@ fn session_bundle_within(session: &Session, limits: BundleLimits) -> Result<(Vec
 /// Save as a bundle named after `path`'s file name, delivered through the host ([`write_file`]).
 pub(super) fn save_session_bundle(e: &mut Engine, path: &str) -> Result<usize> {
     let stem = Path::new(path).file_stem().and_then(OsStr::to_str).filter(|x| !x.is_empty()).map(str::to_string);
-    let mut s = e.session().clone();
+    let mut s = std::sync::Arc::unwrap_or_clone(crate::cmd::waveform::session_for_save(e));
     if let Some(stem) = stem {
         s.name = stem;
     }

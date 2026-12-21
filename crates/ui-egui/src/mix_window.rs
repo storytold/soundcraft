@@ -38,6 +38,7 @@ pub fn strip_width(narrow: bool) -> f32 {
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     if !app.ui.status.is_empty() {
+        crate::control::status_pixels(app, ui.ctx());
         let t = Tokens::current();
         // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
         let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);

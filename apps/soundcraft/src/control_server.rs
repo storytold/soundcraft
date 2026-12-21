@@ -20,8 +20,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -210,8 +210,38 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -
     Ok(true)
 }
 
+/// The UI and the queue deadline race to clear the same pending flag. Once
+/// admitted, an offline command keeps its reply slot until the result arrives
+/// or the channel closes. Other waveform commands get one extra interval.
+fn wait_for_reply(
+    rx: Receiver<Value>,
+    pending: Option<Arc<AtomicBool>>,
+    offline: bool,
+    interval: Duration,
+    mut keep_alive: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<Value> {
+    let mut admitted = false;
+    loop {
+        match rx.recv_timeout(interval) {
+            Ok(reply) => return Ok(reply),
+            Err(error) => {
+                if !admitted && pending.as_ref().is_none_or(|flag| flag.swap(false, Ordering::AcqRel)) {
+                    return Ok(json!({"ok":false,"error":"timeout"}));
+                }
+                if error == RecvTimeoutError::Disconnected || (admitted && !offline) {
+                    return Ok(json!({"ok":false,"error":"Operation admitted but result unknown. Inspect before retrying."}));
+                }
+                admitted = true;
+                if offline {
+                    keep_alive()?;
+                }
+            }
+        }
+    }
+}
+
 /// Sign the connection in with `token` ([`sign_in`]), then answer newline-delimited JSON requests: bound each line,
-/// forward it to the UI thread with a 90 s reply deadline, and stop at EOF, invalid UTF-8, a closed request queue, a
+/// forward it to the UI thread with a 90 s admission deadline, and stop at EOF, invalid UTF-8, a closed request queue, a
 /// connection idle for [`IDLE_TIMEOUT`] (closed without a reply) or a line that isn't a request (see [`parse_request`]). That line gets one
 /// error reply first.
 fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: &str, limits: Limits) {
@@ -246,28 +276,16 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
         }
         let reply = match parse_request(line) {
             Ok((id, method, params)) => {
-                // Local CPU inference can outlive the default timeout by several
-                // minutes. A premature timeout may prompt a duplicate edit.
-                let timeout = if matches!(method.as_str(), "engine.execute" | "command")
-                    && params.get("command").or_else(|| params.get("id")).and_then(|v| v.as_str()) == Some("clip.wave_stems")
-                {
-                    Duration::from_secs(3600)
-                } else {
-                    Duration::from_secs(90)
-                };
+                let offline = soundcraft_automation::offline_request(&method, &params);
                 let (mut req, rrx) = ControlRequest::new(method, params);
                 let pending = req.bind_waveform(&ctx);
                 match tx.try_send(req) {
                     Ok(()) => {
                         ctx.request_repaint();
-                        let mut r = match rrx.recv_timeout(timeout) {
-                            Ok(result) => result,
-                            Err(_) if pending.is_some_and(|flag| !flag.swap(false, std::sync::atomic::Ordering::AcqRel)) => {
-                                // Already running: never report a timeout for a write that can still commit.
-                                rrx.recv_timeout(if timeout.as_secs() == 3600 { Duration::from_secs(5) } else { timeout })
-                                    .unwrap_or_else(|_| json!({"ok":false,"error":"Operation admitted but result unknown. Inspect before retrying."}))
-                            }
-                            Err(_) => json!({"ok":false,"error":"timeout"}),
+                        // Leading JSON whitespace keeps a bounded socket read alive
+                        // while preserving one complete reply line per request.
+                        let Ok(mut r) = wait_for_reply(rrx, pending, offline, Duration::from_secs(90), || out.write_all(b" ")) else {
+                            break;
                         };
                         if let Some(o) = r.as_object_mut() {
                             o.insert("id".into(), id);
@@ -333,6 +351,51 @@ fn parse_request(line: &str) -> Result<(Value, String, Value), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offline_request_that_loses_admission_cannot_start_late() {
+        let (mut req, rx) = ControlRequest::new("engine.execute", json!({"command":"clip.wave_stems"}));
+        let pending = req.bind_waveform(&egui::Context::default()).unwrap();
+        let reply = wait_for_reply(rx, Some(pending.clone()), true, Duration::ZERO, || Err(std::io::ErrorKind::BrokenPipe.into())).unwrap();
+        assert_eq!(reply["error"], "timeout");
+        assert!(!pending.swap(false, Ordering::AcqRel), "the queue timeout withdrew the request");
+    }
+
+    #[test]
+    fn admitted_offline_work_delivers_the_real_outcome_across_multiple_intervals() {
+        for outcome in [json!({"ok":true,"result":{"tracks":[4,5]}}), json!({"ok":false,"error":"processor failed"})] {
+            let (mut req, rx) = ControlRequest::new("command", json!({"id":"clip.wave_stems"}));
+            let pending = req.bind_waveform(&egui::Context::default()).unwrap();
+            assert!(pending.swap(false, Ordering::AcqRel));
+            let mut intervals = 0;
+            let reply = wait_for_reply(rx, Some(pending), true, Duration::ZERO, || {
+                intervals += 1;
+                if intervals == 3 {
+                    req.reply.send(outcome.clone()).unwrap();
+                }
+                assert!(intervals <= 3);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(reply, outcome);
+        }
+    }
+
+    #[test]
+    fn loss_of_the_admitted_reply_is_unconfirmed_and_a_closed_socket_releases_the_slot() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        let admitted = || Some(Arc::new(AtomicBool::new(false)));
+        let reply = wait_for_reply(rx, admitted(), true, Duration::ZERO, || Ok(())).unwrap();
+        assert!(reply["error"].as_str().unwrap().contains("Inspect before retrying"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lost = wait_for_reply(rx, admitted(), true, Duration::ZERO, || Err(std::io::ErrorKind::BrokenPipe.into()));
+        assert!(lost.is_err());
+        assert!(tx.send(Value::Null).is_err());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let ordinary = wait_for_reply(rx, admitted(), false, Duration::ZERO, || Err(std::io::ErrorKind::BrokenPipe.into())).unwrap();
+        assert_eq!(ordinary, reply, "other waveform commands retain a bounded wait");
+    }
 
     #[test]
     fn lines_are_read_up_to_the_limit() {

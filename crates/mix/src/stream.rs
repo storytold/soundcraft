@@ -77,6 +77,9 @@ enum Backing {
 /// thread reads ahead of what the audio thread plays, so the audio thread never waits on a file.
 pub struct StreamedAudio {
     identity: std::sync::OnceLock<Arc<std::fs::File>>,
+    // A private PCM copy has no pathname. Its read grant is still bound
+    // to the original recording. Never use that file for decoding or save.
+    snapshot_origin: std::sync::OnceLock<(PathBuf, Arc<std::fs::File>)>,
     path: PathBuf,
     /// The file as opened when the take was registered. Every read (playback blocks, whole-file
     /// and span decodes) goes through this handle with positional reads, so a file replaced at the
@@ -153,6 +156,27 @@ impl StreamedAudio {
     /// The open file behind this stream, when its decoder supplied one.
     pub fn backing_file(&self) -> Option<&std::fs::File> {
         self.identity.get().map(Arc::as_ref)
+    }
+
+    /// Propagate only the original read identity to a verified anonymous copy.
+    pub fn bind_snapshot_origin(&self, source: &Self) {
+        if self.path.as_os_str().is_empty() && self.identity.get().is_none() {
+            if let Some(origin) = source.snapshot_origin.get() {
+                let _ = self.snapshot_origin.set(origin.clone());
+            } else if let Some(file) = source.identity.get()
+                && !source.path.as_os_str().is_empty()
+            {
+                let _ = self.snapshot_origin.set((source.path.clone(), file.clone()));
+            }
+        }
+    }
+
+    /// Path and file to authorize together before a scoped read.
+    pub fn read_identity(&self) -> Option<(&Path, &std::fs::File)> {
+        if let Some((path, file)) = self.snapshot_origin.get() {
+            return Some((path, file));
+        }
+        Some((self.path(), self.backing_file()?))
     }
 
     /// Per channel, the (min, max) of each run of [`OVERVIEW_FRAMES`] frames.
@@ -815,7 +839,7 @@ pub fn open_streamed_audio(
 }
 
 /// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
-fn open_streamed_audio_until(
+pub fn open_streamed_audio_until(
     path: &Path,
     rate: u32,
     min_samples: u64,
@@ -913,6 +937,7 @@ fn register(
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
     let st = Arc::new(StreamedAudio {
         identity: Default::default(),
+        snapshot_origin: Default::default(),
         path: path.to_path_buf(),
         backing,
         rate,
