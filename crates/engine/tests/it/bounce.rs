@@ -365,7 +365,7 @@ fn converted_bounce_preserves_channels_output_meter_and_timecode() {
         .execute(
             "file.bounce_mix",
             &serde_json::json!({
-                "path":path, "sample_rate":delivery, "start":from, "end":to, "bit_depth":"32f", "dither":false,
+                "path":path, "sample_rate":delivery, "start":from, "end":to, "bit_depth":"32f", "dither":false, "normalize":true,
             }),
         )
         .unwrap();
@@ -380,6 +380,7 @@ fn converted_bounce_preserves_channels_output_meter_and_timecode() {
     assert_eq!(decoded.channels.len(), 6);
     let peaks: Vec<_> = decoded.channels.iter().map(|ch| ch.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
     assert!(peaks.windows(2).all(|p| p[1] > p[0]));
+    assert!((peaks.last().unwrap() - soundcraft_dsp::db_to_gain(-0.1)).abs() < 1e-6);
     let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(delivery as f32, 6);
     meter.process(&decoded.channels, decoded.frames());
     assert_eq!(result["lufs"].as_f64(), Some(f64::from(meter.integrated_lufs())));
@@ -408,4 +409,38 @@ fn cancel_converted_bounce_preserves_destination() {
     assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
+    use craft_audio::EncodeFormat;
+    use soundcraft_engine::Engine;
+    use soundcraft_time::MAX_POSITION;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("delivery.wav");
+    std::fs::write(&path, b"previous delivery").unwrap();
+    let engine = Engine::default();
+    let opts = EncodeOptions::new(EncodeFormat::Wav);
+    for range in [Range { start: 2, end: 1 }, Range { start: i64::MIN, end: i64::MAX }, Range { start: MAX_POSITION, end: MAX_POSITION + 1 }] {
+        assert!(Bounce::new(engine.session_arc(), &path, range, &opts, None, false, false).is_err(), "{range:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous delivery");
+        assert_eq!(folder.path().read_dir().unwrap().count(), 1, "no staging file");
+    }
+}
+
+#[test]
+fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("long.wav");
+    let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
+    let delivery =
+        soundcraft_engine::io::BounceDelivery { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), normalize: true, fold_stereo: true };
+    let range = Range::new(0, e.session().sample_rate.samples(3600.0));
+    let mut bounce = Bounce::new_at_rate(e.session_arc(), &path, range, &opts, None, delivery).unwrap();
+    assert_eq!(bounce.frames(), 44_100 * 3600);
+    assert!(bounce.step(|| false).unwrap().is_none());
+    drop(bounce);
+    assert_eq!(folder.path().read_dir().unwrap().count(), 0);
 }

@@ -10,6 +10,8 @@ rendered and optionally folded first. The result is converted before normalizati
 and before the output-rate loudness and true-peak measurements. WAV time references
 are expressed in samples at the delivery rate.
 
-Conversion uses bounded buffers. A range that cannot be represented or exceeds
-the conversion budget is refused instead of being rendered at the wrong rate
-or partially exported. Cancel stops the job without publishing a partial delivery.
+Conversion streams fixed-size render blocks through the shared resampler. When
+normalization is selected, a first converted pass measures the peak and a second
+converted pass applies the resulting gain. The normal four-hour range limit and
+the chosen format’s file-size limits still apply. Cancel stops the job without
+publishing a partial delivery.
