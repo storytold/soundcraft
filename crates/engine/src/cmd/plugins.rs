@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Catalog",
             [],
             None,
-            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan). Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
+            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan), and reads the system's list of Audio Units again. Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
             always,
             |e, p| warned(e, p, list)
         ),
@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Plugins",
             [],
             None,
-            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: plugins in the files scanned, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
+            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while; a scan by mode also reads the system's list of Audio Units again (they have no files: new counts the ones not listed before, all every one) → {scanned: plugins in the files scanned, and the Audio Units counted, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
             always,
             |e, p| warned(e, p, scan)
         ),
@@ -108,6 +108,17 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
+
+/// Reads the system's list of Audio Units again and counts what the scan took in: every unit with `all` or when no
+/// list had been made yet, otherwise the units that weren't listed before. Listing loads no plugin.
+fn audio_units_taken_in(all: bool) -> usize {
+    let known: std::collections::HashSet<String> = if all || soundcraft_au_host::listings() == 0 {
+        std::collections::HashSet::new()
+    } else {
+        soundcraft_au_host::scan().into_iter().map(|d| d.id).collect()
+    };
+    soundcraft_au_host::rescan().iter().filter(|d| !known.contains(&d.id)).count()
+}
 
 /// Does this build have the format's plugins? Audio Units are macOS only, and the web build hosts no CLAP or VST3.
 fn available(format: Format) -> bool {
@@ -381,6 +392,9 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     if vst3_on {
         let read = soundcraft_vst3_host::scan_reporting(all);
         (files, scanned, failed) = (files + read.files, scanned + read.plugins, failed + read.failures);
+    }
+    if policy.format_on(Format::Au) && available(Format::Au) {
+        scanned += audio_units_taken_in(all);
     }
     // Of this scan's files, not every failure on record (plugins.list failures): the ones an earlier scan found and
     // this one kept as they were weren't tried.
@@ -1964,5 +1978,52 @@ mod tests {
         assert!(file.exists(), "the file stays for a later read");
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Apple's own Audio Units ship with every Mac. A scan reads the system's list again (so a unit installed while
+    /// SoundCraft runs is found) and a plain list answers from the list already made. Other tests in this binary scan
+    /// too, so the count is only ever compared with what it was before.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_scan_lists_the_systems_audio_units_again_and_a_plain_list_does_not() {
+        let mut e = Engine::default();
+        e.set_settings_dir(&settings_dir("au-rescan"));
+        let units = |e: &mut Engine, p: Value| e.execute("plugins.list", &p).unwrap()["plugins"].as_array().map_or(0, Vec::len);
+        let first = units(&mut e, json!({"format": "au"}));
+        assert!(first > 0, "Apple's own units are always there");
+
+        // Only the Audio Units are scanned here: the other hosts would load every plugin installed on this Mac.
+        for format in ["clap", "vst3"] {
+            e.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
+        }
+        let listed = soundcraft_au_host::listings();
+        let all = e.execute("plugins.scan", &json!({"mode": "all"})).unwrap();
+        assert!(soundcraft_au_host::listings() > listed, "plugins.scan reads the system's list again");
+        assert_eq!(all["scanned"], json!(first), "mode all counts every unit: {all}");
+        assert_eq!(e.execute("plugins.scan", &json!({})).unwrap()["scanned"], json!(0), "and a scan for new ones none: all were listed");
+
+        let listed = soundcraft_au_host::listings();
+        let before = e.plugin_marks.changes();
+        assert_eq!(units(&mut e, json!({"format": "au", "scan": true})), first, "nothing was installed in between");
+        assert!(soundcraft_au_host::listings() > listed, "a scanning list reads it again too");
+        assert!(e.plugin_marks.changes() > before, "and open windows are told");
+
+        // With the format switched off nothing of it is read.
+        e.execute("plugins.set_format", &json!({"format": "au", "on": false})).unwrap();
+        assert_eq!(e.execute("plugins.scan", &json!({"mode": "all"})).unwrap()["scanned"], json!(0));
+    }
+
+    /// The id a list gives for an Audio Unit is the one `mix.insert` takes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_listed_audio_unit_inserts_by_its_id() {
+        let mut e = Engine::default();
+        e.set_settings_dir(&settings_dir("au-insert"));
+        let list = e.execute("plugins.list", &json!({"format": "au", "search": "AUBandpass"})).unwrap();
+        let bandpass = list["plugins"].as_array().and_then(|a| a.iter().find(|d| d["id"] == "au:aufx:bpas:appl")).cloned().unwrap_or_default();
+        assert_eq!(bandpass["kind"], json!("effect"), "Apple AUBandpass is listed as an effect: {list}");
+        e.execute("track.new", &json!({})).unwrap();
+        let t = e.session().tracks[0].id.0;
+        let r = e.execute("mix.insert", &json!({"track": t, "plugin": bandpass["id"]}));
+        assert_eq!(r.map(|v| v["plugin"].clone()), Ok(json!("au:aufx:bpas:appl")));
     }
 }

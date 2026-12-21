@@ -243,15 +243,8 @@ pub fn rescan() -> Vec<AuDescriptor> {
     api::rescan()
 }
 
-/// Whether this platform can host Audio Units at all. Where it cannot, `scan` is empty because
-/// nothing can be listed, not because nothing is installed.
-pub fn supported() -> bool {
-    cfg!(target_os = "macos")
-}
-
 /// How many times the system's Audio Units have been listed since the process started: once for
-/// the first `scan`, once more for each `rescan`. For tests of the cache.
-#[doc(hidden)]
+/// the first `scan`, once more for each `rescan`. Zero: no list has been made yet.
 pub fn listings() -> u64 {
     api::listings()
 }
