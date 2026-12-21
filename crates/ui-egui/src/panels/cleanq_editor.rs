@@ -297,6 +297,8 @@ struct Cx<'a> {
     geo: Geo,
     graph: Rect,
     sr: f64,
+    /// The insert plays one channel (a mono track): a Side band changes nothing there.
+    mono: bool,
     c: CleanQColours,
 }
 
@@ -312,6 +314,10 @@ impl Cx<'_> {
     }
     fn place_colour(&self, place: i32) -> Color32 {
         self.c.places[place.clamp(0, 4) as usize]
+    }
+    /// The band is switched on and changes this insert's sound, so it counts toward the sum.
+    fn heard(&self, b: &BandV) -> bool {
+        b.active() && q::place_heard(b.place, self.mono)
     }
 }
 
@@ -492,8 +498,11 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     let bar = Rect::from_min_size(ed.min, vec2(ed.width(), TOP_BAR_H));
     let graph = Rect::from_min_max(pos2(ed.min.x, bar.bottom()), ed.max);
     let plot = Rect::from_min_max(pos2(graph.min.x, graph.min.y + EDGE_INSET), pos2(graph.max.x, graph.max.y - SCALE_H - EDGE_INSET));
-    let sr = app.engine.session().sample_rate.as_f64();
-    let cx = Cx { tid, slot, ins, bands: bands_of(ins), geo: Geo { plot, range: f64::from(st.range) }, graph, sr, c };
+    let s = app.engine.session();
+    let sr = s.sample_rate.as_f64();
+    // As playback prepares the insert: one channel on a mono track (not a mono instrument).
+    let mono = s.track(tid).is_some_and(|t| soundcraft_mix::strip_processing_format(t, soundcraft_mix::main_channels(s)).channels() == 1);
+    let cx = Cx { tid, slot, ins, bands: bands_of(ins), geo: Geo { plot, range: f64::from(st.range) }, graph, sr, mono, c };
     if st.selected.is_some_and(|s| cx.band(s).is_none()) && st.drag.is_none() {
         st.selected = None;
     }

@@ -75,6 +75,13 @@ pub const PLACE_MID: i32 = 3;
 pub const PLACE_SIDE: i32 = 4;
 pub const NUM_PLACES: i32 = 5;
 
+/// Whether a band placed at `place` changes the sound on one channel (`mono`) or two. On one
+/// channel the side signal is silent, so a Side band changes nothing there; every other place
+/// acts on it (Left and Right as Stereo, see [`CleanQDsp::set_mono`]).
+pub fn place_heard(place: i32, mono: bool) -> bool {
+    !(mono && place == PLACE_SIDE)
+}
+
 pub const ON_FREE: i32 = 0;
 pub const ON_BYPASSED: i32 = 1;
 pub const ON_ACTIVE: i32 = 2;
@@ -1306,8 +1313,7 @@ impl CleanQDsp {
                 let mut g = 0.0;
 
                 for b in &self.bands {
-                    // On one channel the side signal is silent, so a Side band changes nothing.
-                    if b.used && b.active && !(self.mono && b.place == PLACE_SIDE) {
+                    if b.used && b.active && place_heard(b.place, self.mono) {
                         g += band_mag_db(b, w);
                     }
                 }

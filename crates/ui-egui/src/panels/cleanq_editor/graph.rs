@@ -33,7 +33,8 @@ fn fill_to(p: &Painter, line: &[Pos2], base: f32, col: Color32) {
     p.add(Shape::mesh(mesh));
 }
 
-/// The per-band curves and their sum. A band's curve is recomputed only when one of its own
+/// The per-band curves and the sum of the bands heard (a Side band is silent on a mono track, as
+/// in playback and Auto Gain). A band's curve is recomputed only when one of its own
 /// settings, the width or the rate changes; the sum is re-added from the kept curves.
 fn curves(cx: &Cx, st: &mut Editor) {
     use std::hash::{Hash, Hasher};
@@ -60,7 +61,7 @@ fn curves(cx: &Cx, st: &mut Editor) {
     st.total.clear();
     st.total.resize(steps + 1, 0.0);
     for (b, bc) in cx.bands.iter().zip(st.curves.iter()) {
-        if b.used() && b.active() {
+        if b.used() && cx.heard(b) {
             for (t, v) in st.total.iter_mut().zip(&bc.db) {
                 *t += if v.is_finite() { *v } else { 0.0 };
             }
@@ -130,7 +131,7 @@ pub(super) fn paint(ui: &Ui, cx: &Cx, st: &mut Editor) {
     for (slot, bc) in st.curves.iter().enumerate() {
         let Some(b) = cx.band(slot) else { continue };
         let sel = st.selected == Some(slot);
-        let col = if b.active() { cx.band_colour(slot) } else { al(cx.band_colour(slot), 0.25) };
+        let col = if cx.heard(&b) { cx.band_colour(slot) } else { al(cx.band_colour(slot), 0.25) };
         let pts: Vec<Pos2> = bc.db.iter().enumerate().map(|(i, db)| pos2(xs(i), geo.gy(f64::from(*db)))).collect();
         p.add(Shape::line(pts, Stroke::new(if sel { 1.6 } else { 1.1 }, al(col, if sel { 0.95 } else { 0.5 }))));
     }
