@@ -72,6 +72,12 @@ fn track_under(rows: &[(u64, [f32; 4])], tl: Rect, p: Pos2) -> Option<TrackId> {
     rows.iter().min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1))).map(|(i, _)| TrackId(*i))
 }
 
+// An empty clear range erases the entire lane. The final possible point
+// can change value but has no representable one-sample range to clear.
+fn breakpoint_position(s: &Session, from: Samples, at: Samples, after: Samples, before: Samples) -> Samples {
+    if from >= soundcraft_time::MAX_POSITION { from } else { snap(s, at).clamp(after, before.max(after)) }
+}
+
 /// Points a clip drag at `to_track` and the time `at`, as a copy while Alt is held.
 fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: u64, to_track: Option<TrackId>, at: Samples) {
     if let Some(t) = to_track {
@@ -83,12 +89,6 @@ fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: 
     let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
     drag.copy = alt;
     drag.delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
-}
-
-// An empty clear range erases the entire lane. The final possible point
-// can change value but has no representable one-sample range to clear.
-fn breakpoint_position(s: &Session, from: Samples, at: Samples, after: Samples, before: Samples) -> Samples {
-    if from >= soundcraft_time::MAX_POSITION { from } else { snap(s, at).clamp(after, before.max(after)) }
 }
 
 /// Runs before anything is painted, against the last frame's layout.
