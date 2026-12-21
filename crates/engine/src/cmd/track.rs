@@ -1155,16 +1155,13 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let parent = s.track(anchor).and_then(|t| t.folder);
     let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
     s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
-    let anchor_at = s.track_index(anchor).unwrap_or(s.tracks.len());
-    let mut at = crate::folders::track_block(s, anchor).map_or(s.tracks.len(), |block| block.end);
-    // Above the master faders when one is selected or they come after the anchor; a master moved above a
-    // selected track does not pull new tracks up.
-    let anchor_is_master = s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master);
-    if let Some(master) = s.tracks.iter().position(|t| t.kind == TrackKind::Master)
-        && (anchor_is_master || master >= anchor_at)
-    {
-        at = at.min(master);
-    }
+    // Below the anchor's block, or above the master faders beside a selected master.
+    let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
+        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+    } else {
+        crate::folders::track_block(s, anchor).map(|block| block.end)
+    };
+    let at = at.unwrap_or(s.tracks.len());
     let bus = parent.and_then(|folder| folder_bus(s, folder));
     for (offset, mut track) in moved.into_iter().enumerate() {
         track.folder = parent;

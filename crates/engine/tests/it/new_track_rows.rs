@@ -239,3 +239,20 @@ fn a_selected_nested_folder_gets_new_tracks_below_its_block_in_the_outer_folder(
     assert_eq!(names(&e), ["Outer", "Inner", "A", "New", "B", "C"]);
     assert_eq!(e.session().track_by_name("New").unwrap().folder, Some(outer));
 }
+
+/// With a master above the folder and a member before the selected master, new tracks still go right above it.
+#[test]
+fn a_selected_master_after_other_members_gets_new_tracks_right_above_it() {
+    let mut e = Engine::default();
+    let a = add(&mut e, "A");
+    for name in ["M1", "M2"] {
+        e.execute("track.new", &json!({"kind": "master", "name": name})).unwrap();
+    }
+    let (m1, m2) = (e.session().track_by_name("M1").unwrap().id, e.session().track_by_name("M2").unwrap().id);
+    e.execute("track.move_to_new_folder", &json!({"tracks": [a.0, m2.0], "name": "F"})).unwrap();
+    e.execute("track.move", &json!({"track": m1.0, "to": 0, "folder": null})).unwrap();
+    assert_eq!(names(&e), ["M1", "F", "A", "M2"]);
+    e.session_mut().edit.selected_tracks = vec![m2];
+    e.execute("track.new", &json!({"name": "New"})).unwrap();
+    assert_eq!(names(&e), ["M1", "F", "A", "New", "M2"]);
+}
