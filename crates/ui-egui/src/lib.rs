@@ -735,6 +735,9 @@ pub struct SoundApp {
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,
+    /// The playback speed when the last take was finished (tests only, with a player).
+    #[cfg(test)]
+    take_finished_at_speed: Option<f32>,
 }
 
 #[cfg(test)]

@@ -447,6 +447,10 @@ impl SoundApp {
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
         // The audio thread writes down what was played up to the stop; the clips wait for that.
+        #[cfg(test)]
+        {
+            self.take_finished_at_speed = self.player.as_ref().map(|p| p.speed());
+        }
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
@@ -731,6 +735,9 @@ impl SoundApp {
                     self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
+                    // As for PlayFrom: a punch in its tail is finished first, while the pass it
+                    // takes in still plays at the speed it was recorded at.
+                    self.settle_take_tail();
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
                     }
@@ -1018,6 +1025,26 @@ mod tests {
             app.engine.transport_requests.push(jump.clone());
             app.handle_transport(1.0 / 60.0);
             assert!(app.take_tail.is_none() && app.take_plan.is_none(), "{jump:?}: the take was finished before the jump");
+        }
+    }
+
+    /// Half-Speed Playback during a punch's tail finishes the take before the pass slows down:
+    /// the input would otherwise take in the output at half speed for the end of the punch.
+    #[test]
+    fn half_speed_while_playing_finishes_the_take_still_in_its_tail_at_full_speed() {
+        let mut app = app_punching(-480);
+        let player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.play(0, None, None);
+        app.player = Some(player);
+        app.finish_recording();
+        assert!(app.take_tail.is_some(), "punched out, the take in its tail");
+        app.engine.transport_requests.push(TransportRequest::HalfSpeed);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "the take was finished");
+        assert_eq!(app.take_finished_at_speed, Some(1.0), "the take was finished before the pass slowed down");
+        assert!(app.player.as_ref().is_some_and(|p| (p.speed() - 0.5).abs() < 1e-3), "then half-speed playback");
+        if let Some(p) = &app.player {
+            p.stop();
         }
     }
 
