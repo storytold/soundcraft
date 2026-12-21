@@ -89,6 +89,15 @@ class PackSetupTests(unittest.TestCase):
 
 
 class AudioTests(unittest.TestCase):
+    def test_zero_mix_never_calls_foreground(self):
+        helpers = runpy.run_path(str(ROOT / "io/processor.py"))
+        voice = runpy.run_path(str(ROOT / "cmd/waveform/studio_voice.py"), init_globals=helpers)
+        process = voice["process"]
+        isolation = mock.Mock(side_effect=AssertionError("Zero mix must skip inference"))
+        with mock.patch.dict(process.__globals__, foreground=isolation):
+            process(np.zeros((2, 256), dtype=np.float32), SR, {"ai": True, "amount": 0})
+        isolation.assert_not_called()
+
     def test_dry_voice_skips_isolation(self):
         x = np.linspace(-.75, .75, 512, dtype=np.float32).reshape(2, -1)
         y, report = render("studio_voice", x, ai=True, amount=0)
@@ -170,6 +179,41 @@ class AudioTests(unittest.TestCase):
         parts = y.reshape(6,1,SR)
         assert np.allclose(parts.sum(axis=0),x,atol=1e-6)
         assert np.std(parts[2]) > np.std(parts[0])
+
+
+class ConcurrentSetupTests(unittest.TestCase):
+    def test_only_one_installer_can_copy_a_pack_and_termination_releases_the_lock(self):
+        # Stop at the first weight copy. Never create an environment or download anything.
+        worker = """
+import runpy
+import sys
+from unittest import mock
+script, base, pack, mode = sys.argv[1:]
+sys.argv = [script, base, pack]
+def copy(*args):
+    print("copying", flush=True)
+    if mode == "wait":
+        sys.stdin.readline()
+    raise SystemExit(42)
+with mock.patch("shutil.copyfile", side_effect=copy), mock.patch("urllib.request.urlopen", side_effect=AssertionError):
+    runpy.run_path(script)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / "hdemucs.pt").write_bytes(b"existing model")
+            command = [sys.executable, "-I", "-B", "-c", worker, str(ROOT / "cmd/waveform/install_pack.py"), directory]
+            with subprocess.Popen([*command, "six", "wait"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as first:
+                try:
+                    self.assertEqual(first.stdout.readline().strip(), "copying")
+                    second = subprocess.run([*command, "speech", "try"], capture_output=True, timeout=30)
+                    self.assertEqual(second.returncode, 75, second.stderr)
+                    self.assertEqual(second.stdout, b"")
+                finally:
+                    first.kill()
+            retry = subprocess.run([*command, "speech", "try"], capture_output=True, timeout=30)
+            self.assertEqual(retry.returncode, 42, retry.stderr)
+            self.assertEqual(retry.stdout.strip(), b"copying")
+            self.assertFalse((base / "active-pack").exists())
 
 
 if __name__ == "__main__":

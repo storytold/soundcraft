@@ -19,6 +19,8 @@ mod lab;
 pub(crate) use lab::MasterDelivery;
 #[cfg(any(windows, unix))]
 mod manager;
+#[cfg(any(windows, unix))]
+pub(crate) use manager::KaraokeDelivery;
 mod master;
 mod rack;
 mod rhythm;
@@ -190,6 +192,8 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let before = app.ui.announcements;
     show_wave(app, ctx);
     if soundcraft_engine::file_access::current().is_none_or(|r| r.is_local()) {
+        #[cfg(any(windows, unix))]
+        manager::poll_delivery(app, ctx, before);
         batch::poll_deliveries(app, ctx, before);
     }
 }

@@ -229,6 +229,9 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// Simulate a port reopening between the loss snapshot and the queue bound.
+    #[cfg(test)]
+    pub(crate) before_prefix: Option<Box<dyn FnOnce() + Send>>,
     /// Simulate a device publishing more input just after the queue bound was read.
     #[cfg(test)]
     pub(crate) after_prefix: Option<Box<dyn FnOnce() + Send>>,
@@ -313,6 +316,8 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
+            #[cfg(test)]
+            before_prefix: None,
             #[cfg(test)]
             after_prefix: None,
             unsent: MeterSnapshot::default(),
@@ -642,6 +647,26 @@ impl AudioState {
     fn capture_midi(&mut self, callback: i64, speed: f64, pass: Pass) -> Samples {
         let Some(feed) = &self.midi else { return pass.pos };
         self.capture_midi_prefix(callback, speed, pass, usize::MAX, MidiLosses::take(feed))
+    }
+    fn midi_prefix(&mut self, feed: &midi::MidiFeed) -> Option<(usize, MidiLosses)> {
+        // A close publishes its flag before a reopened port can enqueue a note.
+        // Check after acquiring the queue bound, without advancing the consumer.
+        // Retry once, leaving a still-changing prefix and its flags for later.
+        for _ in 0..2 {
+            let losses = MidiLosses::take(feed);
+            #[cfg(test)]
+            if let Some(hook) = self.before_prefix.take() {
+                hook();
+            }
+            let limit = feed.queued_input();
+            if !feed.loss_pending() {
+                return Some((limit, losses));
+            }
+            if losses.ports != 0 {
+                feed.put_back_lost(losses.ports);
+            }
+        }
+        None
     }
     fn capture_midi_prefix(&mut self, callback: i64, speed: f64, pass: Pass, limit: usize, losses: MidiLosses) -> Samples {
         let lag = self.heard_lag(pass.rate, speed);
@@ -987,8 +1012,7 @@ impl AudioState {
             // published prefix promptly. A new pass cannot append a note
             // to that prefix after we check the transport.
             let writers = feed.hold_writers();
-            let losses = MidiLosses::take(&feed);
-            let limit = feed.queued_input();
+            let prefix = self.midi_prefix(&feed);
             #[cfg(test)]
             if let Some(hook) = self.after_prefix.take() {
                 hook();
@@ -1001,11 +1025,13 @@ impl AudioState {
             if defer {
                 self.deferred_take = true;
             }
-            if !defer && (!self.deferred_take || (self.audition && !self.recording && !pending)) {
-                let pass = Pass { record: pass.record || (pending && pass.playing), begun: pending || pass.begun, ..pass };
-                let _ = self.capture_midi_prefix(callback, age_speed, pass, limit, losses);
-            } else if losses.ports != 0 {
-                feed.put_back_lost(losses.ports);
+            if let Some((limit, losses)) = prefix {
+                if !defer && (!self.deferred_take || (self.audition && !self.recording && !pending)) {
+                    let pass = Pass { record: pass.record || (pending && pass.playing), begun: pending || pass.begun, ..pass };
+                    let _ = self.capture_midi_prefix(callback, age_speed, pass, limit, losses);
+                } else if losses.ports != 0 {
+                    feed.put_back_lost(losses.ports);
+                }
             }
         }
         let (owed, reach) = (self.midi_wraps, self.midi_reach);

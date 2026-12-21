@@ -95,6 +95,8 @@ impl SoundApp {
             wave_picker: false,
             #[cfg(any(windows, unix))]
             model_setup: None,
+            #[cfg(any(windows, unix))]
+            karaoke_delivery: None,
             master_delivery: None,
             wave_origin: None,
             wave_was_running: false,
@@ -325,7 +327,7 @@ impl SoundApp {
         let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
         ctx.request_repaint_after_secs(if editors { 0.03 } else { 1.0 });
         crate::control::drain_screenshots(self, ctx);
-        if hidden && self.master_delivery.is_some() {
+        if hidden && self.wave_export_pending() {
             // Publication and verification outlive the editor and are polled at paint time.
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }

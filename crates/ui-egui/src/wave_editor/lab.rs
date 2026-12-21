@@ -372,8 +372,15 @@ enum Delivery {
 }
 pub(crate) struct MasterDelivery(Delivery);
 impl SoundApp {
+    pub(crate) fn wave_export_pending(&self) -> bool {
+        #[cfg(any(windows, unix))]
+        if self.karaoke_delivery.is_some() {
+            return true;
+        }
+        self.master_delivery.is_some()
+    }
     pub(crate) fn wait_for_master_delivery(&mut self) -> bool {
-        if self.master_delivery.is_none() {
+        if !self.wave_export_pending() {
             return false;
         }
         self.quit_requested = false;

@@ -9,9 +9,16 @@ use std::sync::{
 struct Active {
     id: u64,
     output: Option<std::path::PathBuf>,
+    roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>,
     flag: Arc<AtomicBool>,
     percent: Arc<AtomicUsize>,
     started: std::time::Instant,
+    result: mpsc::Receiver<Result<stems::Prepared, String>>,
+}
+// Publication can outlive the editor or even its document. The application
+// keeps the receiver, while the originating manager owns track installation.
+pub(crate) struct KaraokeDelivery {
+    id: u64,
     result: mpsc::Receiver<Result<stems::Prepared, String>>,
 }
 impl Drop for Active {
@@ -23,6 +30,7 @@ impl Drop for Active {
 pub(super) struct Manager {
     queue: std::collections::VecDeque<(Value, u64, Arc<soundcraft_model::Session>)>,
     active: Option<Active>,
+    publishing: Option<u64>,
     selected: Vec<u64>,
     six: bool,
     gpu: bool,
@@ -34,7 +42,7 @@ pub(super) struct Manager {
 }
 impl Manager {
     pub(super) fn running(&self) -> bool {
-        self.active.is_some() || !self.queue.is_empty()
+        self.active.is_some() || self.publishing.is_some() || !self.queue.is_empty()
     }
     pub(super) fn cancel_remaining(&mut self) -> Option<String> {
         let ids = self
@@ -45,11 +53,52 @@ impl Manager {
             .chain(self.queue.drain(..).filter_map(|(p, _, _)| p["clip"].as_u64()))
             .map(|id| format!("#{id}"))
             .collect::<Vec<_>>();
-        (!ids.is_empty()).then(|| crate::localized_format!("Stem queue stopped. Unfinished clips {}", ids.join(", ")))
+        let mut messages = Vec::new();
+        if !ids.is_empty() {
+            messages.push(crate::localized_format!("Stem queue stopped. Unfinished clips {}", ids.join(", ")));
+        }
+        if let Some(id) = self.publishing.take() {
+            messages.push(crate::localized_format!("Finishing karaoke WAV for clip #{} without installing tracks", id));
+        }
+        (!messages.is_empty()).then(|| messages.join(" · "))
+    }
+    fn admit(&mut self, app: &mut SoundApp, active: &Active, path: std::path::PathBuf, data: stems::Prepared) -> Result<(), String> {
+        if active.flag.load(Ordering::Relaxed) || app.quit_requested || app.karaoke_delivery.is_some() {
+            return Err(text("Separation cancelled").to_owned());
+        }
+        data.validate_install(&app.engine).map_err(|e| e.to_string())?;
+        let roots = active.roots.clone();
+        let (tx, result) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let outcome = soundcraft_engine::file_access::confine(roots.as_ref(), || data.publish_karaoke(&path));
+                let _ = tx.send(outcome.map_err(|e| e.to_string()));
+            })
+            .map_err(|e| e.to_string())?;
+        self.publishing = Some(active.id);
+        app.karaoke_delivery = Some(KaraokeDelivery { id: active.id, result });
+        Ok(())
+    }
+    fn completed(&mut self, v: &Value) -> String {
+        self.warning = v["export_warning"].as_str().unwrap_or_default().to_owned();
+        let mut message =
+            crate::localized_format!("{} muted tracks on {}", v["stems"].as_array().map_or(0, Vec::len), v["device"].as_str().unwrap_or_default());
+        if !self.warning.is_empty() {
+            message.push_str(" — ");
+            message.push_str(&self.warning);
+        }
+        message
     }
     fn setup_ui(&mut self, ui: &mut Ui, msg: &mut String, app: &mut SoundApp) {
         let installed = *self.installed.get_or_insert_with(stems::models);
         ui.label(text("Local models. Setup downloads packages and weights. Allow several GB. See docs/audio-tools.md."));
+        // Permission to process a clip never authorizes installing software.
+        #[cfg(windows)]
+        let local = soundcraft_engine::file_access::current().is_none() && !crate::control::gesture_pending(app) && !app.synthetic_pointer_active;
+        #[cfg(windows)]
+        if !local {
+            ui.label(text("Start model installation from the local window."));
+        }
         for (i, (pack, label)) in
             [("base", "HDemucs and processors"), ("six", "Guitar and piano"), ("speech", "Whisper tiny")].into_iter().enumerate()
         {
@@ -61,17 +110,14 @@ impl Manager {
                 #[cfg(windows)]
                 if ui
                     .add_enabled(
-                        app.model_setup.is_none() && (i == 0 || installed[0]),
+                        local && app.model_setup.is_none() && (i == 0 || installed[0]),
                         egui::Button::new(text(if installed[i] { "Check setup" } else { "Install" })),
                     )
                     .clicked()
                 {
                     let (tx, rx) = mpsc::channel();
-                    let scope = soundcraft_engine::file_access::current();
                     match std::thread::Builder::new().spawn(move || {
-                        soundcraft_engine::file_access::confine(scope.as_ref(), || {
-                            let _ = tx.send(stems::install_pack(pack).map_err(|e| e.to_string()));
-                        })
+                        let _ = tx.send(stems::install_pack(pack).map_err(|e| e.to_string()));
                     }) {
                         Ok(_) => {
                             app.model_setup = Some(rx);
@@ -81,7 +127,7 @@ impl Manager {
                     }
                 }
                 #[cfg(not(windows))]
-                let _ = (pack, &msg);
+                let _ = (pack, &msg, &app);
             });
         }
     }
@@ -115,7 +161,7 @@ impl Editor {
         ui.add_enabled_ui(!m.running(), |ui| {
             ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message, app));
         });
-        if m.running() || app.model_setup.is_some() {
+        if m.running() || app.model_setup.is_some() || app.karaoke_delivery.is_some() {
             return;
         }
         ui.checkbox(&mut m.six, text("Six stems including guitar and piano"));
@@ -159,7 +205,16 @@ impl Editor {
     }
     pub(super) fn poll_manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         let m = &mut self.studio.manager;
-        if app.model_setup.is_some() {
+        if let Some(id) = m.publishing {
+            ui.label(crate::localized_format!("Publishing karaoke WAV for clip #{}", id));
+            if !m.queue.is_empty() && ui.button(text("Cancel remaining clips")).clicked() {
+                self.message = crate::localized_format!("Stem queue stopped. Unfinished clips {}", m.queue.len());
+                self.attempts = self.attempts.wrapping_add(1);
+                m.queue.clear();
+            }
+            return;
+        }
+        if app.model_setup.is_some() || app.karaoke_delivery.is_some() {
             return;
         }
         if let Some(active) = m.active.take() {
@@ -195,9 +250,20 @@ impl Editor {
                     return;
                 }
                 Err(_) => Err(text("Processor interrupted").to_string()),
-                // Staging and encoding ran on the worker. Validate, publish, and
-                // install in one turn, with no intervening edit or recording start.
-                Ok(result) => result.and_then(|data| data.install_with_export(&mut app.engine, active.output.as_deref()).map_err(|e| e.to_string())),
+                Ok(Ok(data)) => {
+                    if let Some(path) = active.output.clone() {
+                        match m.admit(app, &active, path, data) {
+                            Ok(()) => {
+                                ui.ctx().request_repaint();
+                                return;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        data.install(&mut app.engine).map_err(|e| e.to_string())
+                    }
+                }
+                Ok(Err(err)) => Err(err),
             };
             self.attempts = self.attempts.wrapping_add(1);
             match result {
@@ -206,21 +272,7 @@ impl Editor {
                     ui.ctx().request_repaint();
                     return;
                 }
-                Ok(v) => {
-                    m.warning.clear();
-                    if let Some(warning) = v["export_warning"].as_str() {
-                        m.warning = warning.to_string();
-                    }
-                    self.message = crate::localized_format!(
-                        "{} muted tracks on {}",
-                        v["stems"].as_array().map_or(0, Vec::len),
-                        v["device"].as_str().unwrap_or_default()
-                    );
-                    if !m.warning.is_empty() {
-                        self.message.push_str(" — ");
-                        self.message.push_str(&m.warning);
-                    }
-                }
+                Ok(v) => self.message = m.completed(&v),
             }
         }
         if app.engine.transport.recording && !m.queue.is_empty() {
@@ -257,7 +309,8 @@ impl Editor {
             let id = p["clip"].as_u64().unwrap_or_default();
             let output = (!folder.trim().is_empty()).then(|| std::path::Path::new(&folder).join(format!("karaoke-{id}.wav")));
             let destination = output.clone();
-            let scope = soundcraft_engine::file_access::current();
+            let roots = soundcraft_engine::file_access::current();
+            let scope = roots.clone();
             match std::thread::Builder::new().spawn(move || {
                 soundcraft_engine::file_access::confine(scope.as_ref(), || {
                     let res = stems::extended(serial, source, p, || cancel.load(Ordering::Relaxed), |v| progress.store(v, Ordering::Relaxed));
@@ -269,7 +322,7 @@ impl Editor {
                 })
             }) {
                 Ok(_) => {
-                    m.active = Some(Active { id, output, flag, percent, started: std::time::Instant::now(), result });
+                    m.active = Some(Active { id, output, roots, flag, percent, started: std::time::Instant::now(), result });
                     ui.ctx().request_repaint();
                 }
                 Err(e) => {
@@ -279,6 +332,52 @@ impl Editor {
             }
         }
     }
+}
+
+pub(super) fn poll_delivery(app: &mut SoundApp, ctx: &egui::Context, before: u64) {
+    let Some(delivery) = &app.karaoke_delivery else { return };
+    let outcome = match delivery.result.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        Err(_) => Err(text("Check the output before retrying").to_owned()),
+        Ok(result) => result,
+    };
+    let id = delivery.id;
+    app.karaoke_delivery = None;
+    finish_delivery(app, id, outcome, before);
+    ctx.request_repaint();
+}
+
+fn finish_delivery(app: &mut SoundApp, id: u64, outcome: Result<stems::Prepared, String>, before: u64) {
+    let mut owner = app.wave_editor.as_mut().filter(|ed| ed.studio.manager.publishing == Some(id));
+    let message = outcome
+        .and_then(|data| {
+            let (path, warning) = data.karaoke_publication().ok_or_else(|| text("Check the output before retrying").to_owned())?;
+            let published = crate::localized_format!("Karaoke WAV published at {}", path.display());
+            if let Some(editor) = owner.as_mut() {
+                // Recording, the source clip or the document may have changed after admission.
+                let v = data.install(&mut app.engine).map_err(|e| e.to_string())?;
+                Ok(format!("{published} · {}", editor.studio.manager.completed(&v)))
+            } else {
+                let mut status = format!("{published} · {}", text("Tracks were not installed"));
+                if let Some(warning) = warning {
+                    status.push_str(" — ");
+                    status.push_str(warning);
+                }
+                Ok(status)
+            }
+        })
+        .unwrap_or_else(|err| err);
+    let message = format!("#{id} · {message}");
+    if let Some(editor) = owner {
+        editor.studio.manager.publishing = None;
+        editor.message.clone_from(&message);
+    }
+    app.ui.status = if app.ui.announcements != before { format!("{} · {message}", app.ui.status) } else { message };
+    app.local_batch_status.clone_from(&app.ui.status);
+    app.ui.announce_status();
 }
 
 pub(super) fn poll_setup(app: &mut SoundApp, ctx: &egui::Context) {
@@ -313,8 +412,15 @@ fn stretching_the_displayed_clip_keeps_the_stem_queue_until_explicit_close() {
     let mut editor = Editor::new(&app, shown).unwrap();
     let (tx, result) = mpsc::channel();
     let flag = Arc::new(AtomicBool::new(false));
-    editor.studio.manager.active =
-        Some(Active { id: work.0, output: None, flag: flag.clone(), percent: Arc::default(), started: std::time::Instant::now(), result });
+    editor.studio.manager.active = Some(Active {
+        id: work.0,
+        output: None,
+        roots: None,
+        flag: flag.clone(),
+        percent: Arc::default(),
+        started: std::time::Instant::now(),
+        result,
+    });
     app.wave_editor = Some(editor);
     app.engine.session_mut().find_clip_mut(shown).unwrap().stretch = 2.;
     let mut h = egui_kittest::Harness::builder()
@@ -327,4 +433,119 @@ fn stretching_the_displayed_clip_keeps_the_stem_queue_until_explicit_close() {
     assert!(flag.load(Ordering::Relaxed));
     assert!(h.state().ui.announcement.contains(&format!("#{}", work.0)));
     assert!(tx.send(Err("late result".to_string())).is_err());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn scripted_audio_gestures_cannot_install_or_recheck_models() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let manager = Manager { installed: Some([true, false, false]), ..Manager::default() };
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_ui_state(|ui, (manager, app): &mut (Manager, SoundApp)| manager.setup_ui(ui, &mut String::new(), app), (manager, app));
+    h.run_steps(2);
+    assert!(!h.get_by_label("Check setup").accesskit_node().is_disabled());
+    assert!(h.get_all_by_label("Install").any(|n| !n.accesskit_node().is_disabled()));
+    h.state_mut().1.synthetic.push(egui::Event::Copy);
+    h.run_steps(2);
+    assert!(h.get_by_label("Check setup").accesskit_node().is_disabled());
+    assert!(h.get_all_by_label("Install").all(|n| n.accesskit_node().is_disabled()));
+    h.state_mut().1.synthetic.clear();
+    let local_control = soundcraft_engine::file_access::AutomationRoots::local();
+    soundcraft_engine::file_access::confine(Some(&local_control), || h.run_steps(2));
+    assert!(h.get_by_label("Check setup").accesskit_node().is_disabled());
+}
+
+#[cfg(test)]
+mod karaoke {
+    use super::*;
+
+    fn staged(path: &std::path::Path) -> (SoundApp, Editor, Active, stems::Prepared) {
+        let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let id = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
+        let editor = Editor::new(&app, id).unwrap();
+        let params = json!({"clip":id.0,"start":1,"end":64});
+        let data = stems::prepare(app.engine.session_serial(), app.engine.session_arc(), params, || false).unwrap().stage_karaoke(path).unwrap();
+        let active = Active {
+            id: id.0,
+            output: Some(path.to_owned()),
+            roots: None,
+            flag: Arc::default(),
+            percent: Arc::default(),
+            started: std::time::Instant::now(),
+            result: mpsc::channel().1,
+        };
+        (app, editor, active, data)
+    }
+
+    #[test]
+    fn cancellation_recording_and_stale_sources_prevent_karaoke_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("karaoke.wav");
+        for reason in ["cancel", "record", "changed"] {
+            let (mut app, mut editor, active, data) = staged(&path);
+            match reason {
+                "cancel" => active.flag.store(true, Ordering::Relaxed),
+                "record" => app.engine.transport.recording = true,
+                _ => app.engine.session_mut().find_clip_mut(editor.clip).unwrap().start += 1,
+            }
+            assert!(editor.studio.manager.admit(&mut app, &active, path.clone(), data).is_err());
+            assert!(app.karaoke_delivery.is_none());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn karaoke_publication_holds_the_queue_and_reports_failure_after_close() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let id = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
+        let mut editor = Editor::new(&app, id).unwrap();
+        editor.studio.manager.publishing = Some(id.0);
+        editor.studio.manager.queue.push_back((json!({"clip":u64::MAX}), app.engine.session_serial(), app.engine.session_arc()));
+        app.wave_editor = Some(editor);
+        let (tx, result) = mpsc::channel();
+        app.karaoke_delivery = Some(KaraokeDelivery { id: id.0, result });
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| super::super::show(app, ui.ctx()), app);
+        h.run_steps(2);
+        assert_eq!(h.state().wave_editor.as_ref().unwrap().studio.manager.queue.len(), 1);
+        h.state_mut().run("window.waveform_editor", json!({"value":false})).unwrap();
+        tx.send(Err("Destination exists".to_owned())).unwrap();
+        h.run_steps(2);
+        assert!(h.state().ui.announcement.contains("Destination exists"));
+        assert!(h.state().karaoke_delivery.is_none());
+    }
+
+    #[test]
+    fn published_karaoke_is_reported_even_if_the_editor_closes_or_recording_starts() {
+        for change in ["none", "record", "replace"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("karaoke.wav");
+            let (mut app, mut editor, active, data) = staged(&path);
+            let tracks = app.engine.session().tracks.len();
+            editor.studio.manager.admit(&mut app, &active, path.clone(), data).unwrap();
+            app.wave_editor = Some(editor);
+            assert!(app.run("app.quit", json!({})).is_err());
+            match change {
+                "record" => app.engine.transport.recording = true,
+                "replace" => {
+                    app.document_replaced();
+                    // A new editor with the same numeric clip ID must not inherit the job.
+                    app.run("window.waveform_editor", json!({"clip":active.id})).unwrap();
+                }
+                _ => {}
+            }
+            let delivery = app.karaoke_delivery.take().unwrap();
+            let result = delivery.result.recv().unwrap();
+            let before = app.ui.announcements;
+            finish_delivery(&mut app, delivery.id, result, before);
+            assert!(path.exists());
+            assert!(app.ui.announcements > before && app.ui.announcement.contains("karaoke.wav"));
+            assert_eq!(app.ui.announcement.contains("Tracks were not installed"), change != "none");
+            assert_eq!(app.engine.session().tracks.len() > tracks, change == "none");
+            assert!(!app.wave_editor.as_ref().unwrap().studio.manager_running());
+        }
+    }
 }

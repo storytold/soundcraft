@@ -61,15 +61,24 @@ impl Prepared {
     }
     pub fn publish_karaoke(mut self, path: &std::path::Path) -> Result<Self> {
         let temp = self.staged.take().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
-        self.published = Some((path.to_owned(), temp.publish(path)?));
+        self.published = Some(temp.publish_to(path)?);
         Ok(self)
     }
+    pub fn karaoke_publication(&self) -> Option<(&std::path::Path, Option<&str>)> {
+        self.published.as_ref().map(|(path, warning)| (path.as_path(), warning.as_deref()))
+    }
     pub fn install_with_export(mut self, e: &mut Engine, output: Option<&std::path::Path>) -> Result<Value> {
-        self.validate_install(e).map_err(|err| {
-            if let Some((path, _)) = &self.published { bad(ID, format!("Karaoke WAV published at {}. {err}", path.display())) } else { err }
-        })?;
+        let publication = self.published.take();
+        let report = |err| match &publication {
+            Some((path, warning)) => {
+                let warning = warning.as_ref().map_or_else(String::new, |w| format!(" {w}"));
+                bad(ID, format!("Karaoke WAV published at {}.{warning} Tracks were not installed. {err}", path.display()))
+            }
+            None => err,
+        };
+        self.validate_install(e).map_err(report)?;
         let p = self.params.clone();
-        let mut warning = self.published.take().and_then(|(_, w)| w);
+        let mut warning = None;
         if let Some(path) = output {
             let temp = self.staged.take().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
             warning = temp.publish(path)?;
@@ -78,8 +87,8 @@ impl Prepared {
         e.prepared_stems = Some(self);
         let result = e.execute(ID, &p);
         e.prepared_stems = None;
-        let mut result = result?;
-        if let Some(msg) = warning {
+        let mut result = result.map_err(report)?;
+        if let Some(msg) = warning.or_else(|| publication.and_then(|(_, w)| w)) {
             result["export_warning"] = json!(msg);
         }
         Ok(result)
@@ -132,6 +141,9 @@ pub fn models() -> [bool; 3] {
 #[cfg(windows)]
 pub fn install_pack(pack: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
+    if crate::file_access::current().is_some() {
+        return Err(bad(ID, "Start model installation from the local window."));
+    }
     let err = || bad(ID, "Setup failed. Check Python 3.12, storage and network, or see docs/audio-tools.md");
     let dir = environment().ok_or_else(err)?;
     if !matches!(pack, "base" | "speech" | "six") {
@@ -149,6 +161,9 @@ pub fn install_pack(pack: &str) -> Result<()> {
         .arg(pack)
         .status()
         .map_err(|_| err())?;
+    if status.code() == Some(75) {
+        return Err(bad(ID, "Model setup already running. Try again after it finishes."));
+    }
     if !status.success() {
         return Err(err());
     }

@@ -552,12 +552,14 @@ pub struct SoundApp {
     wave_picker: bool,
     #[cfg(any(windows, unix))]
     model_setup: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    #[cfg(any(windows, unix))]
+    karaoke_delivery: Option<wave_editor::KaraokeDelivery>,
     master_delivery: Option<(u64, wave_editor::MasterDelivery)>,
     wave_origin: Option<i64>,
     wave_was_running: bool,
     pub(crate) wave_editor: Option<wave_editor::Editor>,
     #[cfg(any(unix, windows))]
-    pending_paste: Option<std::sync::mpsc::Receiver<soundcraft_engine::cmd::waveform::PendingPaste>>,
+    pending_paste: Option<soundcraft_engine::cmd::waveform::PendingPasteReceiver>,
     rack_audition: bool,
     batch_deliveries: Vec<wave_editor::Delivery>,
     local_batch_status: String,

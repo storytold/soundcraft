@@ -16,14 +16,28 @@ base = Path(sys.argv[1])
 pack = sys.argv[2]
 base.mkdir(parents=True, exist_ok=True)
 marker = base / "active-pack"
-previous = marker.read_text("ascii") if marker.exists() else ""
-if previous and not re.fullmatch("pack-[0-9a-f]{32}",previous):
-    raise ValueError("Invalid active environment")
-source = base / previous
 # Never let pip change the working installation. Keep old versions available
 # for running processors, and publish by replacing one small pointer file.
 root = base / ("pack-" + uuid.uuid4().hex)
 py = root / "Scripts/python.exe"
+
+
+def lock_setup():
+    # Keep one writer from reading the active pack until the previous one
+    # has published. The OS releases the lock even if setup is terminated.
+    if os.name == "nt":
+        try:
+            return os.open(base / ".setup.lock", os.O_CREAT | os.O_EXCL | os.O_TEMPORARY | os.O_RDWR)
+        except FileExistsError:
+            sys.exit(75)
+    import fcntl
+    fd = os.open(base, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        sys.exit(75)
+    return fd
 
 
 def pip(*args):
@@ -78,8 +92,14 @@ def prepare():
     imports = {"base":"torch,torchaudio,numpy,scipy,pyworld","six":"demucs","speech":"whisper"}
     subprocess.run([py,"-I","-c","import " + imports[pack]],check=True)
 
+lock = lock_setup()
 created = False
+pending = None
 try:
+    previous = marker.read_text("ascii") if marker.exists() else ""
+    if previous and not re.fullmatch("pack-[0-9a-f]{32}", previous):
+        raise ValueError("Invalid active environment")
+    source = base / previous
     root.mkdir()
     created = True
     for name in ("hdemucs.pt", "tiny.pt", "six.th"):
@@ -87,12 +107,17 @@ try:
             shutil.copyfile(source / name, root / name)
     prepare()
     with tempfile.NamedTemporaryFile(dir=base,delete=False) as pointer:
+        pending = Path(pointer.name)
         pointer.write(root.name.encode("ascii"))
         pointer.flush()
         os.fsync(pointer.fileno())
-    os.replace(pointer.name,marker)
-except Exception:
-    # A failed mkdir may indicate an existing pack. Only remove our own.
-    if created:
+    os.replace(pending, marker)
+except BaseException:
+    if pending is not None:
+        pending.unlink(missing_ok=True)
+    # An interrupt can land after the pointer has already been replaced.
+    if created and (not marker.exists() or marker.read_text("ascii") != root.name):
         shutil.rmtree(root, ignore_errors=True)
     raise
+finally:
+    os.close(lock)
