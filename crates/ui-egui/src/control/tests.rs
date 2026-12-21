@@ -1188,6 +1188,28 @@ fn scoped_inspection_keeps_layouts_without_transient_messages() {
 }
 
 #[test]
+fn scoped_master_reports_stay_local_while_other_status_remains_visible() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    a.local_master_status = "Check private/master.wav".into();
+    a.local_batch_status = "Batch finished".into();
+    a.ui.status = format!("Finished · {}", a.local_master_status);
+    a.ui.announce_status();
+    assert!(!inspect_for_control(&a, &ctx, true).to_string().contains("private/master.wav"));
+    assert!(inspect_for_control(&a, &ctx, false).to_string().contains("private/master.wav"));
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (tx, rx) = channel();
+    let req = ControlRequest::for_agent("ui.screenshot".into(), json!({}), tx, scope);
+    run_request(&mut a, &ctx, &req);
+    let frame = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(take_callbacks(&frame).is_empty());
+    assert_eq!(rx.try_recv().unwrap()["ok"], false);
+    a.ui.status = "Ready".into();
+    assert_eq!(inspect_for_control(&a, &ctx, true)["status"], "Ready");
+}
+
+#[test]
 fn local_report_pixels_only_block_agent_captures_of_the_affected_pass() {
     let (mut a, ctx) = (app(), egui::Context::default());
     crate::framework::install_headless(&ctx);

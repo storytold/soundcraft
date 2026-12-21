@@ -514,10 +514,10 @@ fn inspect_for_control(app: &SoundApp, ctx: &egui::Context, scoped: bool) -> Val
             }
         }
     }
-    if scoped && !app.local_batch_status.is_empty() {
+    if scoped {
         for path in ["/status", "/ui/status", "/ui/announcement"] {
             if let Some(field) = v.pointer_mut(path)
-                && field.as_str().is_some_and(|s| s.contains(&app.local_batch_status))
+                && field.as_str().is_some_and(|s| local_report(app, s))
             {
                 *field = json!("");
             }
@@ -961,10 +961,18 @@ pub(crate) fn local_pixels(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(key, pass));
 }
 
-pub(crate) fn status_pixels(app: &SoundApp, ctx: &egui::Context) {
-    if !app.local_batch_status.is_empty() && app.ui.status.contains(&app.local_batch_status) {
+fn local_report(app: &SoundApp, value: &str) -> bool {
+    [&app.local_batch_status, &app.local_master_status].into_iter().any(|message| !message.is_empty() && value.contains(message))
+}
+
+pub(crate) fn report_pixels(app: &SoundApp, ctx: &egui::Context, message: &str) {
+    if local_report(app, message) {
         local_pixels(ctx);
     }
+}
+
+pub(crate) fn status_pixels(app: &SoundApp, ctx: &egui::Context) {
+    report_pixels(app, ctx, &app.ui.status);
 }
 
 /// Issue admitted screenshots from a known UI pass: after layout, with fonts ready and only when the
