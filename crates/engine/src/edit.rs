@@ -636,18 +636,9 @@ fn join_gain_env(l: &mut Clip, r: &Clip) {
 /// Move clips by `delta`, overwriting what they land on; `dest` sends whole tracks of them
 /// elsewhere (see [`destinations`]). Same-track moves clamped to zero leave all material intact.
 pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> usize {
-    move_clips_with_pieces(s, ids, delta, dest, Vec::new())
-}
-
-/// [`move_clips`], with `pieces` (new clips, each on its track at its place before the move)
-/// moved by `delta` too and landing in the same pass, so a moved clip and a piece that overlap,
-/// like a crossfade, keep each other; they stop at 0 like the clips. Returns how many clips and
-/// pieces were placed.
-pub fn move_clips_with_pieces(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)], pieces: Vec<(TrackId, Clip)>) -> usize {
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
     // Limit the shift before removing any clips, so a stationary edit cannot overwrite overlaps.
-    let starts = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c)).chain(pieces.iter().map(|(_, c)| c));
-    let limit = starts.map(|c| c.start.saturating_neg()).max();
+    let limit = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start.saturating_neg()).max();
     let delta = delta.max(limit.unwrap_or(0));
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return 0;
@@ -666,7 +657,6 @@ pub fn move_clips_with_pieces(s: &mut Session, ids: &[ClipId], delta: Samples, d
             });
         }
     }
-    moving.extend(pieces);
     let n = moving.len();
     let placed = moving.into_iter().map(|(tid, mut c)| {
         c.start = c.start.saturating_add(delta);
