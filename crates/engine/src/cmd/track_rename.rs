@@ -3,6 +3,7 @@
 use super::{CommandSpec, Engine, Result, TrackId, Value, bad, tracks_required};
 use serde::Deserialize;
 use serde_json::json;
+use soundcraft_model::{Route, TrackKind};
 use std::collections::{HashMap, HashSet};
 
 const APPLY: &str = "track.batch_rename";
@@ -357,10 +358,22 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let value = plan.value();
     if plan.rows.iter().any(|r| r.old != r.name) {
-        let names: HashMap<TrackId, String> = plan.rows.into_iter().map(|r| (r.id, r.name)).collect();
-        for track in &mut e.session_mut().tracks {
+        let names: HashMap<TrackId, String> = plan.rows.into_iter().filter(|r| r.old != r.name).map(|r| (r.id, r.name)).collect();
+        let session = e.session_mut();
+        let mut folder_buses = Vec::new();
+        for track in &mut session.tracks {
             if let Some(name) = names.get(&track.id) {
                 track.name.clone_from(name);
+                if let (TrackKind::Folder, Route::Bus(bus)) = (track.kind, &track.mixer.input) {
+                    folder_buses.push((*bus, name));
+                }
+            }
+        }
+        // Use the same collision policy as single-track rename. IDs and routing stay intact.
+        for (bus, name) in folder_buses {
+            let bus_name = super::track::unique_folder_bus_name(session, &format!("{name} Bus"), Some(bus));
+            if let Some(bus) = session.busses.iter_mut().find(|candidate| candidate.id == bus) {
+                bus.name = bus_name;
             }
         }
     }
@@ -415,6 +428,24 @@ mod tests {
         assert!(e.undo_label().is_none());
         e.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(e.session(), &expected);
+    }
+
+    #[test]
+    fn batch_rename_routing_folder_matches_single_rename_and_undoes_bus_label() {
+        let mut e = Engine::new(Session::default());
+        let created = e.execute("track.new", &json!({"kind":"folder","name":"Drums"})).unwrap();
+        let folder = created["tracks"][0].as_u64().unwrap();
+        let Route::Bus(bus) = e.session().track(TrackId(folder)).unwrap().mixer.input else { panic!("routing folder needs a bus") };
+        let other = e.session_mut().add_bus("Live Drums Bus", ChannelFormat::Stereo);
+        let before = e.session_arc();
+        let mut single = Engine::new((*before).clone());
+        single.execute("track.rename", &json!({"track":folder,"name":"Live Drums"})).unwrap();
+        e.execute(APPLY, &json!({"tracks":[folder],"add":{"prefix":"Live "}})).unwrap();
+        assert_eq!(e.session().bus(bus).unwrap().name, single.session().bus(bus).unwrap().name);
+        assert_eq!(e.session().bus(other).unwrap().name, "Live Drums Bus");
+        assert_eq!(e.session().track(TrackId(folder)).unwrap().mixer.input, Route::Bus(bus));
+        assert!(e.undo());
+        assert_eq!(e.session(), before.as_ref());
     }
 
     #[test]

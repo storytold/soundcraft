@@ -44,7 +44,7 @@ counts scalars rather than user-perceived grapheme clusters; combining marks can
 
 This is a bounded track workflow. Range cropping, middle insertion, numbering at arbitrary positions,
 alphabetic numbering, regex, presets, clip/file renaming, and Score/MIDI context menu entries remain
-future work. It does not rename I/O buses or synchronize related bus labels.
+future work. A changed routing folder also renames its summing bus using the same unique-label policy as single-track rename, without changing bus IDs or routes. Other I/O labels are unchanged.
 
 ## Revision history
 

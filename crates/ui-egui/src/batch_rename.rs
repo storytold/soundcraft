@@ -30,6 +30,7 @@ pub struct BatchRename {
     preview_params: Value,
     preview: Value,
     error: String,
+    announced_error: String,
 }
 
 impl BatchRename {
@@ -61,6 +62,7 @@ impl BatchRename {
             preview_params: Value::Null,
             preview: Value::Null,
             error: String::new(),
+            announced_error: String::new(),
         })
     }
 
@@ -126,7 +128,24 @@ impl BatchRename {
                 }
             }
         }
+        self.announce_error(ctx);
         true
+    }
+
+    fn announce_error(&mut self, ctx: &egui::Context) {
+        let message = if !self.error.is_empty() {
+            error_text(&self.error)
+        } else if let Some(error) = self.preview["rows"].as_array().into_iter().flatten().find_map(|row| row["error"].as_str()) {
+            text(error).to_string()
+        } else {
+            String::new()
+        };
+        if message != self.announced_error {
+            if !message.is_empty() {
+                craft_ui::runtime::access::announce(ctx, &message, craft_ui::runtime::access::Politeness::Polite);
+            }
+            self.announced_error = message;
+        }
     }
 
     /// Returns Cancel and the captured Apply parameters, respectively.
@@ -247,9 +266,11 @@ pub fn open_for_track(app: &mut SoundApp, id: TrackId) -> bool {
     app.dialogs.open_for_command(&app.engine, "track.batch_rename")
 }
 
-pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId) {
+pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: egui::Id) {
     if ui.button(text("Batch Rename Tracks…")).clicked() {
-        open_for_track(app, id);
+        if open_for_track(app, id) {
+            app.dialogs.return_focus_to(opener);
+        }
         ui.close();
     }
 }
@@ -427,6 +448,8 @@ mod tests {
         assert!(crate::menus::tree().iter().find(|n| n.label == "Track").unwrap().children.iter().any(|n| n.path == "Track > Batch Rename Tracks"));
         assert_eq!(crate::menus::command_for_path("Track > Batch Rename Tracks", &[]), Some("track.batch_rename".into()));
         assert!(crate::menus::invoke_shortcut_dialog(&mut app, "track.batch_rename"));
+        let opener = egui::Id::new("batch-rename-opener");
+        app.dialogs.return_focus_to(opener);
         let before = app.engine.session_arc();
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx, false);
@@ -444,6 +467,7 @@ mod tests {
         };
         frame(&ctx, input, |ui| crate::dialogs::show(&mut app, ui));
         assert!(app.dialogs.open.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(opener));
         assert!(std::sync::Arc::ptr_eq(&before, &app.engine.session_arc()));
         assert!(!app.engine.is_dirty());
         assert!(app.engine.undo_label().is_none());
