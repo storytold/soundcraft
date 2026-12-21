@@ -324,8 +324,8 @@ impl SoundApp {
 
     /// The count-off before the transport starts from stop at `at`, if Options › Count Off is on:
     /// the bars Setup › Click/Countoff sets (`countoff_bars`), in the meter and at the tempo in
-    /// force at `at`. A play pass counts off too, unless Click/Countoff keeps the count-off for
-    /// recording.
+    /// force at `at`. A play pass counts off too only when Click/Countoff does not keep the
+    /// count-off for recording (new sessions keep it for recording).
     fn countoff_for(&self, at: Samples, record: bool) -> Option<CountOff> {
         let s = self.engine.session();
         let e = &s.edit;
@@ -1453,6 +1453,7 @@ mod tests {
         let mut app = armed("audio");
         app.run("mix.record_arm", json!({"value": false})).unwrap();
         app.run("options.countoff", json!({"value": true})).unwrap();
+        app.run("setup.click_countoff", json!({"countoff_only_record": false})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
         assert!(app.countoff_left() > 0 && !app.engine.transport.recording);
@@ -1699,6 +1700,7 @@ mod tests {
         let mut app = armed("instrument");
         app.run("mix.record_arm", json!({"value": false})).unwrap();
         app.run("options.countoff", json!({"value": true})).unwrap();
+        app.run("setup.click_countoff", json!({"countoff_only_record": false})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
         assert!(app.countoff_left() > 0 && !app.engine.transport.recording);

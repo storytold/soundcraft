@@ -521,6 +521,36 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A new session counts off only for record passes; a session opened keeps the choice it was saved
+/// with, and one saved before the choice existed (no flag) counts off Play too, as it did.
+#[test]
+fn new_sessions_count_off_only_for_recording_and_opened_ones_keep_their_choice() {
+    let only = |e: &Engine| e.session().edit.flag("click.countoff_only_record");
+    let mut e = Engine::default();
+    assert!(only(&e));
+    for (id, p) in [("session.new", json!({})), ("session.new", json!({"template": "demo"})), ("session.close", json!({}))] {
+        e.execute("setup.click_countoff", &json!({"countoff_only_record": false})).unwrap();
+        e.execute(id, &p).unwrap();
+        assert!(only(&e), "{id} {p}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("sc-countoff-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Play.scraft");
+    e.execute("setup.click_countoff", &json!({"countoff_only_record": false})).unwrap();
+    e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut opened = Engine::default();
+    opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(!only(&opened), "opening a session turned its count-off for Play off");
+    // A template keeps the choice it was saved with too.
+    let template = dir.join("Play template.scraft");
+    e.execute("session.save_as", &json!({"path": template.to_string_lossy()})).unwrap();
+    opened.execute("session.new", &json!({"template": template.to_string_lossy()})).unwrap();
+    assert!(!only(&opened), "a template lost its count-off for Play");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two seconds of a stereo tone at 44.1 kHz as FLAC: a compressed file that is "long" once a test
 /// lowers the import limit (issue #675).
 fn tone_flac(dir: &std::path::Path, name: &str) -> String {

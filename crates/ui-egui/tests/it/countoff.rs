@@ -96,26 +96,30 @@ fn record_ready_and_play_count_off_two_bars_then_record_from_the_insertion() {
 }
 
 #[test]
-fn f12_and_play_count_off_too_unless_the_count_off_is_only_for_recording() {
+fn a_new_session_counts_off_only_for_recording_and_play_counts_off_too_when_asked() {
     let mut h = counting();
-    key(&mut h, Key::F12, Modifiers::NONE);
-    assert!(counting_off(&mut h), "F12 from stop counts off");
-    assert!(h.state().engine.transport.recording);
-    click(&mut h, "transport.stop");
-    click(&mut h, "transport.play");
-    assert!(counting_off(&mut h), "Play counts off too, not only a record pass");
-    assert!(!h.state().engine.transport.recording);
-    click(&mut h, "transport.stop");
-    h.state_mut().run("setup.click_countoff", json!({"countoff_only_record": true})).unwrap();
+    // A new session counts off only for a record pass: Play starts at once.
+    let only = |h: &mut Harness<'_, SoundApp>| h.state_mut().run("setup.click_countoff", json!({})).unwrap()["countoff_only_record"].as_bool();
+    assert_eq!(only(&mut h), Some(true), "a new session counts off only for recording");
     click(&mut h, "transport.play");
     assert!(!counting_off(&mut h) && h.state().is_playing(), "only when recording: Play starts at once");
     // Punching in while playing never counts off.
     click(&mut h, "transport.record_ready");
     assert!(!counting_off(&mut h) && h.state().engine.transport.recording, "punched in at once");
     click(&mut h, "transport.stop");
+    key(&mut h, Key::F12, Modifiers::NONE);
+    assert!(counting_off(&mut h), "F12 from stop counts off");
+    assert!(h.state().engine.transport.recording);
+    click(&mut h, "transport.stop");
     click(&mut h, "transport.record_ready");
     click(&mut h, "transport.play");
-    assert!(counting_off(&mut h), "a record pass still counts off");
+    assert!(counting_off(&mut h), "a record pass counts off");
+    click(&mut h, "transport.stop");
+    // With the choice off, Play counts off too.
+    h.state_mut().run("setup.click_countoff", json!({"countoff_only_record": false})).unwrap();
+    click(&mut h, "transport.play");
+    assert!(counting_off(&mut h), "Play counts off too, not only a record pass");
+    assert!(!h.state().engine.transport.recording);
 }
 
 #[test]
@@ -160,6 +164,8 @@ fn the_count_off_comes_before_the_pre_roll_and_the_punch() {
 #[test]
 fn the_count_off_follows_the_meter_and_tempo_at_the_start_and_the_bar_count() {
     let mut h = counting();
+    // Play counts off too, so the count-off can be read without recording.
+    h.state_mut().run("setup.click_countoff", json!({"countoff_only_record": false})).unwrap();
     {
         let s = h.state_mut().engine.session_mut();
         let bar3 = s.tempo.bar_start_tick(3);

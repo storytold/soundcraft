@@ -400,13 +400,15 @@ impl Default for Engine {
     }
 }
 
-/// View settings a new session starts with on top of the session format's defaults: Clip Gain
-/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with (except Monitor Input on Record-Enabled Tracks, which starts
-/// off on open: see `open_with_armed_input_monitoring_off`), so this is only for sessions made
-/// here, never ones opened.
+/// View settings and options a new session starts with on top of the session format's defaults:
+/// Clip Gain Info is on, so every audio clip shows its clip gain fader from the start, and the
+/// count-off is only for record passes, so Play starts at once. A saved session keeps the flags it
+/// was saved with (except Monitor Input on Record-Enabled Tracks, which starts off on open: see
+/// `open_with_armed_input_monitoring_off`), so this is only for sessions made here, never ones
+/// opened: one saved without the count-off flag counts off Play too, as it did.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
+    s.edit.set_flag("click.countoff_only_record", true);
 }
 
 impl Engine {

@@ -83,6 +83,9 @@ punch-in point. What you play during the count-off is heard but not recorded, ex
 held when recording starts: it is recorded from the start point, as after a pre-roll. Stop during
 the count-off records nothing. Record pressed again during the count-off punches out of the pass
 before it starts: it records nothing either, but the count-off and playback go on, out of record.
+A new session counts off only for record passes, so Play starts at once; turn
+`countoff_only_record` off in Setup › Click/Countoff to count off Play too. A session saved
+without that setting keeps counting off Play.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
