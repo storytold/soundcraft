@@ -70,7 +70,7 @@ fn the_window_loads_a_picked_response_names_it_and_clears_it() {
     assert_eq!(h.state().engine.undo_label(), Some("Load Impulse Response"));
     let _ = h.get_by_label("stone hall · 0.50 s · stereo · 48.0 kHz");
     // The reverb's own controls are below it.
-    let _ = h.get_by_label("Pre-Delay");
+    assert!(h.query_all_by_label("Pre-Delay").next().is_some());
 
     h.get_by_label("Clear Impulse Response").click();
     h.run_steps(3);
