@@ -963,6 +963,26 @@ struct SavedSamples {
     digest: Option<blake3::Hash>,
 }
 type CopyDigests = std::collections::HashMap<*const SourceAudio, SavedSamples>;
+
+/// Keep verified PCM independent of the original file while a paste waits for
+/// the window. An anonymous file bounds memory and disappears with the last
+/// document/undo reference. No filesystem path can reopen this private take.
+#[cfg(any(windows, unix))]
+pub(crate) fn paste_snapshot(st: &soundcraft_mix::StreamedAudio, rate: u32, digest: blake3::Hash) -> Result<Arc<SourceAudio>> {
+    let file = tempfile::tempfile().map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut copy = SavedSamples::default();
+    let writer = encode_streamed(std::io::BufWriter::new(file), st, rate, Some(&mut copy)).map_err(EngineError::Io)?;
+    if copy.digest != Some(digest) {
+        return Err(EngineError::Io("Recording changed while preparing Paste".into()));
+    }
+    let file = Arc::new(writer.into_inner().map_err(|e| EngineError::Io(e.to_string()))?);
+    let decoder =
+        craft_audio::Decoder::open(file.clone(), Some("wav"), &craft_audio::DecodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+    soundcraft_mix::open_streamed_audio(Path::new(""), rate, 0, file, Some("wav".into()), decoder)
+        .map_err(EngineError::Io)?
+        .ok_or_else(|| EngineError::Io("Unable to stream the private clipboard take".into()))
+}
+
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
 fn write_session(session: &Session, path: &str, overwrite: bool, _copies: &mut CopyDigests) -> Result<(Session, usize, PathBuf)> {
