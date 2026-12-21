@@ -24,8 +24,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| move_to(e, 0, TransportRequest::ReturnToZero)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
-        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, false)),
-        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, true)),
+        cmd!(noundo "transport.rewind", "Rewind", [], None, "{from?: position, seconds?: number} (default: previous bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, false)),
+        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{from?: position, seconds?: number} (default: next bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, true)),
         cmd!(noundo "transport.locate", "Locate", [], None, "{at: position}", always, |e, p| {
             let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?;
             locate(e, at.max(0))
@@ -37,7 +37,12 @@ pub fn specs() -> Vec<CommandSpec> {
 fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
     let bars = params.get("seconds").is_none() && session.edit.main_counter == TimeFormat::BarsBeats;
-    let position = if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) { session.edit.playhead } else { cur(e) };
+    let command = if forward { "transport.fast_forward" } else { "transport.rewind" };
+    let position = match position_param(e, command, params, "from")? {
+        Some(at) => at.max(0),
+        None if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) => session.edit.playhead,
+        None => cur(e),
+    };
     let at = if bars {
         adjacent_bar(session, position.clamp(0, MAX_POSITION), forward)
     } else {

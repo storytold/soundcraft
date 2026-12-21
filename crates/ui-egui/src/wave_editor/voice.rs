@@ -19,10 +19,15 @@ impl Editor {
             ui.selectable_value(&mut v.duck, false, text("Level voice"));
             ui.selectable_value(&mut v.duck, true, text("Duck music"));
         });
+        let mut ready = !v.duck;
         if v.duck {
-            ui.label(text("Dialogue source on the timeline"));
-            for c in app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio() && c.id != self.clip) {
+            ui.label(text("Select an unstretched dialogue clip. Consolidate stretched audio first."));
+            for c in app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio() && c.id != self.clip && c.stretch == 1.0) {
                 ui.radio_value(&mut v.id, c.id.0, format!("{} #{}", c.name, c.id.0));
+                ready |= v.id == c.id.0;
+            }
+            if !ready {
+                v.id = 0;
             }
             ui.add(egui::Slider::new(&mut v.depth, 1.0..=36.0).text(text("Reduction (dB)")));
         } else {
@@ -35,6 +40,38 @@ impl Editor {
         if let (Some(a), Some(b)) = (p.as_object_mut(), self.params(op).as_object()) {
             a.extend(b.clone());
         }
-        self.actions(ui, app, &p);
+        ui.add_enabled_ui(ready, |ui| self.actions(ui, app, &p));
     }
+}
+
+#[test]
+fn duck_requires_a_current_unstretched_dialogue_clip() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let clips: Vec<_> = app
+        .engine
+        .session()
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips())
+        .filter(|c| c.is_audio())
+        .take(3)
+        .map(|c| (c.id, format!("{} #{}", c.name, c.id.0)))
+        .collect();
+    let mut ed = Editor::new(&app, clips[0].0).unwrap();
+    ed.studio.voice.duck = true;
+    ed.studio.voice.id = clips[1].0.0;
+    app.engine.session_mut().find_clip_mut(clips[1].0).unwrap().stretch = 2.0;
+    let mut h = Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_ui_state(|ui, (ed, app): &mut (Editor, SoundApp)| ed.voice_panel(ui, app), (ed, app));
+    h.run_steps(2);
+    assert!(h.query_by_label(&clips[1].1).is_none());
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.get_by_label(&clips[2].1).click();
+    h.run_steps(2);
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
 }

@@ -109,6 +109,9 @@ pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn
     }
     let stamps = stamp(&source, &params)?;
     let input = files::interval(&source, &params)?;
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
+    }
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
         return Err(bad(EDIT, "Select at least 128 samples at 8 to 192 kHz"));
     }

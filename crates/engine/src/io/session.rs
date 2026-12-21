@@ -658,6 +658,33 @@ mod save_tests {
         assert!(std::sync::Arc::ptr_eq(&second.clipboard.retained_audio[&src].1, &first.clipboard.retained_audio[&src].1));
     }
     #[test]
+    fn pending_paste_only_checks_audio_needed_for_placement() {
+        use crate::cmd::waveform::PendingPaste;
+        let dir = Scratch::new("paste-subset");
+        let n = 4 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, n);
+        let _threshold = StreamThreshold::set(1024);
+        let mut e = reopen(&path);
+        let track = e.session().tracks[0].id.0;
+        e.execute("edit.copy", &json!({"tracks":[track],"start":0,"end":64})).unwrap();
+        e.clipboard.audio_detached = true;
+        e.clipboard.tracks[0][0].start = 24;
+        let early = json!({"tracks":[track],"start":10,"end":34});
+        assert!(PendingPaste::start(&e, "edit.paste_repeat_to_fill", &early).unwrap().is_none());
+        e.clipboard.tracks.insert(0, vec![]);
+        for id in ["edit.paste", "edit.paste_merge_midi"] {
+            assert!(PendingPaste::start(&e, id, &early).unwrap().is_none());
+        }
+        let second = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let wide = json!({"tracks":[track,second.0],"start":10,"end":35});
+        let job = PendingPaste::start(&e, "edit.paste_repeat_to_fill", &wide).unwrap().unwrap().recv().unwrap();
+        e.zoom_mut().scroll = 501;
+        job.install(&mut e).unwrap();
+        assert_eq!(e.session().edit.zoom.scroll, 501);
+        assert_eq!(e.session().track(second).unwrap().clips()[0].length, 1);
+    }
+
+    #[test]
     fn changed_stream_alias_is_rejected_even_when_the_stamp_matches() {
         use std::io::{Seek, SeekFrom, Write};
         let original = Scratch::new("alias-original");
@@ -688,7 +715,14 @@ mod save_tests {
         assert_eq!(current.revision, rev);
         let job = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &paste).unwrap().unwrap().recv().unwrap();
         job.install(&mut current).unwrap();
-        current.execute("edit.paste", &paste).unwrap();
+        // Keep the first pasted clip alive while checking the synchronous path.
+        current.execute("edit.paste", &json!({"tracks":[track.0],"at":n+128})).unwrap();
+        let before = current.session().sources.len();
+        let queued = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &json!({"tracks":[track.0],"at":n+256}))
+            .unwrap()
+            .unwrap()
+            .recv()
+            .unwrap();
         let st = soundcraft_mix::streamed(current.session().pool.get(src).unwrap()).unwrap();
         let mut file = std::fs::OpenOptions::new().write(true).open(st.path()).unwrap();
         let meta = file.metadata().unwrap();
@@ -697,6 +731,13 @@ mod save_tests {
         file.sync_all().unwrap();
         file.set_modified(meta.modified().unwrap()).unwrap();
         drop(file);
+        queued.install(&mut current).unwrap();
+        assert_eq!(before, current.session().sources.len(), "a second paste reuses its sealed take");
+        let placed = current.session().track(track).unwrap().clips().iter().find(|c| c.start == (n + 256) as i64).unwrap().source().unwrap();
+        let placed_audio = current.session().pool.get(placed).unwrap();
+        let original_audio = first.session().pool.get(src).unwrap();
+        assert!(crate::cmd::waveform::matching_audio(placed_audio, original_audio));
+        assert!(!crate::cmd::waveform::matching_audio(placed_audio, current.session().pool.get(src).unwrap()));
         let revision = current.revision;
         assert!(current.execute("edit.paste", &paste).is_err());
         assert_eq!(current.revision, revision);

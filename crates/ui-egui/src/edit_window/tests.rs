@@ -2679,6 +2679,22 @@ fn test_clip(id: u64, start: Samples, len: Samples) -> Clip {
 }
 
 #[test]
+fn crossfade_index_preserves_nested_overlaps_and_equal_starts() {
+    let long = test_clip(1, 0, 200);
+    let short = test_clip(2, 20, 10);
+    let a = test_clip(3, 60, 30);
+    let b = test_clip(4, 60, 20);
+    let c = test_clip(5, 70, 20);
+    let d = test_clip(6, 200, 40);
+    for (sorted, clips) in [(true, [&long, &short, &a, &b, &c, &d]), (false, [&a, &short, &d, &long, &b, &c])] {
+        let partner = super::clips::crossfade_partners(&clips, sorted, true);
+        assert_eq!(partner(a.start).map(|p| p.id), Some(long.id));
+        assert_eq!(partner(c.start).map(|p| p.id), Some(b.id));
+        assert!(partner(d.start).is_none());
+    }
+}
+
+#[test]
 fn cut_is_found_among_the_playlist_neighbours() {
     // Selection never enters: it recolours the body, so a selected clip gets the same edges as any other.
     let clips = [test_clip(1, 0, 100), test_clip(2, 100, 100), test_clip(3, 200, 100), test_clip(4, 400, 50)];
@@ -6490,20 +6506,4 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     h.run_steps(2);
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
-}
-
-#[test]
-fn crossfade_index_preserves_nested_overlaps_and_equal_starts() {
-    let long = test_clip(1, 0, 200);
-    let short = test_clip(2, 20, 10);
-    let a = test_clip(3, 60, 30);
-    let b = test_clip(4, 60, 20);
-    let c = test_clip(5, 70, 20);
-    let d = test_clip(6, 200, 40);
-    for (sorted, clips) in [(true, [&long, &short, &a, &b, &c, &d]), (false, [&a, &short, &d, &long, &b, &c])] {
-        let partner = super::clips::crossfade_partners(&clips, sorted, true);
-        assert_eq!(partner(a.start).map(|p| p.id), Some(long.id));
-        assert_eq!(partner(c.start).map(|p| p.id), Some(b.id));
-        assert!(partner(d.start).is_none());
-    }
 }

@@ -78,8 +78,16 @@ pub(super) fn apply(channels: &mut [Vec<f32>], range: std::ops::Range<usize>, ch
 /// Update only the isolated monitor track. Its sample storage is shared
 /// across snapshots, so moving a slider never renders the selection again.
 pub fn live(session: &mut soundcraft_model::Session, value: &Value) -> Result<()> {
+    use soundcraft_model::{ChannelFormat, TrackKind};
     let slots = parse(value)?;
-    let [track] = session.tracks.as_mut_slice() else { return Err(bad(EDIT, "Expected a single preview track")) };
+    let track = match session.tracks.as_mut_slice() {
+        [track] => track,
+        [track, master] if master.kind == TrackKind::Master => track,
+        _ => return Err(bad(EDIT, "Expected a single preview track")),
+    };
+    let [clip] = track.clips() else { return Err(bad(EDIT, "Expected a single preview clip")) };
+    let gain_db = clip.gain_db;
+    let id = clip.id;
     let inserts = &mut track.mixer.inserts;
     if slots.len() > inserts.len() {
         return Err(bad(EDIT, format!("Live preview supports up to {} inserts", inserts.len())));
@@ -94,6 +102,14 @@ pub fn live(session: &mut soundcraft_model::Session, value: &Value) -> Result<()
             }
         }
         *dest = Some(insert);
+    }
+    // Apply renders raw samples, then the clip gain. Use the isolated
+    // monitor's master fader so all inserts stay available and boosts
+    // above the audio track fader's +12 dB ceiling survive.
+    if gain_db != 0. {
+        let master = session.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        session.track_mut(master).ok_or_else(|| bad(EDIT, "Missing preview master"))?.mixer.volume_db = gain_db;
+        session.find_clip_mut(id).ok_or_else(|| bad(EDIT, "Missing preview clip"))?.gain_db = 0.;
     }
     Ok(())
 }
