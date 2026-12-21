@@ -147,6 +147,10 @@ fn lfe_lowpass(e: &mut Engine, p: &Value) -> Result<Value> {
         if hz != 0.0 && !(f64::from(low)..=f64::from(high)).contains(&hz) {
             return Err(bad(id, format!("`hz` must be 0 (off) or from {low} to {high}")));
         }
+        // Set to what it is already, nothing changes: no step to undo, and Redo stays.
+        if e.session().edit.values.get(soundcraft_mix::LFE_LOWPASS_KEY).copied().unwrap_or(0.0) == hz {
+            return Ok(json!({"hz": hz}));
+        }
         let values = &mut e.session_mut().edit.values;
         if hz == 0.0 {
             values.remove(soundcraft_mix::LFE_LOWPASS_KEY);
@@ -279,5 +283,20 @@ mod lfe_lowpass_tests {
         e.execute("mix.lfe_lowpass", &json!({"hz": 80})).unwrap();
         assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}));
         assert!(!e.session().edit.values.contains_key(soundcraft_mix::LFE_LOWPASS_KEY), "off leaves nothing in the session file");
+    }
+
+    /// Set to what it is already, the low-pass changes nothing: no step is added, and what was
+    /// undone can still be redone.
+    #[test]
+    fn setting_the_lfe_low_pass_to_what_it_is_keeps_redo() {
+        let mut e = Engine::default();
+        e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}), "off already");
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 120.0, "Redo was kept");
+        let steps = e.undo_history().len();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
+        assert_eq!(e.undo_history().len(), steps, "and no step was added");
     }
 }

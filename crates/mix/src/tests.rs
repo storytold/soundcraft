@@ -3290,6 +3290,64 @@ fn the_lfe_low_pass_of_a_send_forgets_the_bus_it_was_sent_to_before() {
     assert_eq!(lfe_after(&second), 0.0, "the other bus was sent nothing");
 }
 
+/// A track whose output is moved to a bus takes none of what its low-pass filtered for the main mix
+/// along: the bus gets what the track plays from then on, as it does with the low-pass off.
+#[test]
+fn the_lfe_low_pass_of_an_output_forgets_where_it_went_before() {
+    let (mut s, t) = surround_session_with_sine(60.0, 512);
+    let bus = s.add_bus("Sub", ChannelFormat::Surround51);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Surround51, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let mut moved = s.clone();
+    moved.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+    let lfe_after = |then: &Session| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        eng.render(&s, 0, 512, &mut out);
+        assert!(out[3].iter().any(|x| x.abs() > 0.05), "the track reaches the LFE");
+        // The clip has ended: nothing new goes out.
+        out.iter_mut().for_each(|c| c.fill(0.0));
+        eng.render(then, 512, 512, &mut out);
+        out[3].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(lfe_after(&s) > 0.001, "left where it is, the low-pass rings out in the main mix");
+    assert_eq!(lfe_after(&moved), 0.0, "the bus was sent nothing");
+}
+
+/// Live input heard through the low-pass is not rung out after rendering paused
+/// ([`MixEngine::forget_live_input`]): monitoring that starts again begins from silence.
+#[test]
+fn the_lfe_low_pass_forgets_live_input_when_rendering_pauses() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    s.outputs[0].format = ChannelFormat::Surround51;
+    let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let tr = s.track_mut(armed).unwrap();
+    tr.mixer.record_arm = true;
+    tr.mixer.input = Route::Hardware("In 1".into());
+    tr.mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let lfe_after_pause = |forget: bool| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.monitor_only = true;
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        eng.input = vec![vec![0.25; 512]];
+        eng.render(&s, 0, 512, &mut out);
+        assert!(out[3].iter().any(|x| x.abs() > 0.05), "the input reaches the LFE");
+        if forget {
+            eng.forget_live_input();
+        }
+        eng.input = vec![vec![0.0; 512]];
+        eng.render(&s, 0, 512, &mut out);
+        out[3].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(lfe_after_pause(false) > 0.001, "still rendering, the low-pass rings out");
+    assert_eq!(lfe_after_pause(true), 0.0, "after a pause it starts from silence");
+}
+
 /// A 5.1 track's own LFE channel goes to the LFE one for one: it is not a panner send, so the
 /// low-pass leaves it alone.
 #[test]

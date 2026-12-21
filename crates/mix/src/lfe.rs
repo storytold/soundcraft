@@ -102,7 +102,7 @@ impl LfeFeed {
         self.stages.iter_mut().for_each(Biquad::reset);
     }
 
-    /// A send's feed goes to `to` (a number that stands for its bus) from here on. Sent elsewhere
+    /// A feed goes to `to` (a number that stands for its bus, or for the main mix) from here on. Sent elsewhere
     /// before, it forgets the audio that went through: the low-pass would ring on with it in a
     /// bus that was never sent it.
     pub(crate) fn aim(&mut self, to: u64) {
