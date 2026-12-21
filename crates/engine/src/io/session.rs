@@ -689,6 +689,54 @@ mod save_tests {
     }
 
     #[test]
+    fn pending_paste_keeps_explicit_destinations_across_selection_changes() {
+        use crate::cmd::waveform::PendingPaste;
+        let dir = Scratch::new("paste-placement");
+        let frames = 4 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 2, frames);
+        let _threshold = StreamThreshold::set(1024);
+        let mut e = reopen(&path);
+        let track = e.session().tracks[0].id;
+        let other = e.session().tracks[1].id;
+        let source = e.session().sources[1].id;
+        e.execute("edit.copy", &json!({"track":track.0,"start":0,"end":64})).unwrap();
+        e.clipboard.audio_detached = true;
+        let pending = |e: &Engine, cmd: &str, params| PendingPaste::start(e, cmd, &params).unwrap().unwrap().recv().unwrap();
+        for (command, at, params) in [
+            ("edit.paste", frames, json!({"tracks":[track.0],"at":frames})),
+            ("edit.paste_merge_midi", frames + 64, json!({"track":track.0,"at":frames+64})),
+            ("edit.paste_repeat_to_fill", frames + 128, json!({"tracks":[track.0],"start":frames+128,"end":frames+192})),
+            ("edit.paste_repeat_to_fill", frames + 192, json!({"track":track.0,"start":frames+192,"length":64})),
+            ("edit.paste", frames + 256, json!({"track":track.0,"at":frames+256})),
+        ] {
+            let job = pending(&e, command, params);
+            e.execute("edit.select", &json!({"track":other.0,"start":at-frames+42,"sources":[source.0]})).unwrap();
+            if at == frames {
+                save_session(&mut e, &path).unwrap();
+            }
+            job.install(&mut e).unwrap();
+            assert!(e.session().track(track).unwrap().clips().iter().any(|clip| clip.start == at as i64), "{command}");
+            assert_eq!(e.session().track(other).unwrap().clips().len(), 1);
+        }
+
+        for (command, params) in [
+            ("edit.paste", json!({"at":frames})),
+            ("edit.paste_merge_midi", json!({"tracks":[track.0]})),
+            ("edit.paste_repeat_to_fill", json!({"track":track.0,"start":null,"end":128})),
+        ] {
+            e.execute("edit.select", &json!({"track":track.0,"start":0})).unwrap();
+            let job = pending(&e, command, params);
+            e.execute("edit.select", &json!({"track":other.0,"start":42})).unwrap();
+            assert!(job.install(&mut e).is_err(), "{command} depends on the selection");
+        }
+        let job = pending(&e, "edit.paste", json!({"tracks":[track.0],"at":frames}));
+        e.session_mut().edit.selection = Range::point(99);
+        let clip = e.session().track(track).unwrap().clips()[0].id;
+        e.session_mut().find_clip_mut(clip).unwrap().start += 1;
+        assert!(job.install(&mut e).is_err(), "a selection change must not hide a playlist edit");
+    }
+
+    #[test]
     fn in_place_saves_keep_pending_paste_only_when_its_destination_is_unchanged() {
         use crate::cmd::waveform::PendingPaste;
         let dir = Scratch::new("paste-save");
@@ -742,7 +790,9 @@ mod save_tests {
         current.clipboard = first.clipboard.clone();
         current.clipboard.audio_detached = true;
         let paste = serde_json::json!({"tracks":[track.0],"at":n});
-        let delayed = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &paste).unwrap().unwrap().recv().unwrap();
+        // Without an explicit insertion point the move below changes the destination.
+        let insertion = serde_json::json!({"tracks":[track.0]});
+        let delayed = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &insertion).unwrap().unwrap().recv().unwrap();
         current.session_mut().edit.selection = Range::point(42);
         assert!(delayed.install(&mut current).is_err());
         let held = crate::cmd::waveform::PendingPaste::start(&current, "edit.paste", &paste).unwrap().unwrap().recv().unwrap();
