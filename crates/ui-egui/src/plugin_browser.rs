@@ -338,7 +338,7 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         return;
     }
     if let DropTarget::Insert(t, slot) = target
-        && crate::mix_window::holds_plugin(app, t, slot, &drag.plugin)
+        && crate::mix_window::keep_held(app, t, slot, &drag.plugin)
     {
         let note = already_there(&drag.name, &name(app, t), slot);
         app.ui.status.clone_from(&note);
@@ -567,7 +567,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     }
     // With a preset the pick asks for other settings, so that one goes on.
     if let (Some(Target::Insert(t, slot)), false, None) = (app.plugin_browser.target, instrument, preset)
-        && crate::mix_window::holds_plugin(app, t, slot, &plugin.id)
+        && crate::mix_window::keep_held(app, t, slot, &plugin.id)
     {
         let track = app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
         app.plugin_browser.note = already_there(&plugin.name, &track, slot);

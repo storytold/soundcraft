@@ -359,7 +359,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         }
     };
     match tracks {
-        None if holds_plugin(app, id, slot, plugin) => app.defer_open((id, slot), true, false),
+        None if keep_held(app, id, slot, plugin) => app.defer_open((id, slot), true, false),
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = e,
@@ -376,9 +376,22 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     ui.close();
 }
 
-/// Whether insert `slot` on track `id` already holds `plugin`.
-pub(crate) fn holds_plugin(app: &SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
-    app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()).is_some_and(|i| i.plugin == plugin)
+/// Whether insert `slot` on track `id` already holds `plugin`, so a pick of it keeps the insert and
+/// its settings. A hosted plugin with no live instance (missing when the session opened, installed
+/// since) is made again from its stored state, as picking it again always did.
+pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
+    let Some(held) = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()).filter(|i| i.plugin == plugin) else {
+        return false;
+    };
+    let dead = soundcraft_mix::is_third_party(plugin) && app.player.as_ref().is_some_and(|p| p.state_generation(id, slot).is_none());
+    if dead {
+        let state = held.state.clone();
+        // The slot's own state, given on purpose: the player loads it into a new instance.
+        if let Err(e) = app.run("mix.insert_state", json!({"track": id.0, "slot": slot, "state": state})) {
+            log::warn!("reloading {plugin}: {e}");
+        }
+    }
+    true
 }
 
 /// How to insert on more tracks than the slot's own, as the slot and its picker describe it.
