@@ -486,6 +486,7 @@ fn main() -> eframe::Result {
             app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
+            app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
             app.extra.ui_scale = prefs.ui_scale;
             app.ui = prefs;
             // The Nightly window has no control server: no inherited port, no stable token file.
