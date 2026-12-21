@@ -29,8 +29,8 @@ pub(crate) struct PluginSlot {
     /// Last values pushed to the plugin, with their keys, in the insert's parameter-map order.
     applied: Vec<(String, f32)>,
     /// The plugin's own value of a key before the host first wrote it, by a stored override or by a
-    /// lane for a key the insert does not store; `None` when it could not be read then. Sent back
-    /// once neither drives the key any more, so undoing the override or clearing the lane does not
+    /// lane for a key the insert does not store; `None` when it could not be read then, kept so it is
+    /// never read again. A `Some` is sent back once neither drives the key any more, so undoing the override or clearing the lane does not
     /// leave the live plugin there, and a value the host wrote is never taken for the plugin's own.
     prior: HashMap<String, Option<f32>>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
@@ -825,9 +825,10 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, driven: i
         if ins.params.contains_key(k) || driven(k) {
             return true;
         }
-        if let Some(v) = v {
-            slot.plugin.set_param(k, *v);
-        }
+        // An unreadable first value stays recorded as unreadable: a later override must not
+        // read back a value the host wrote and take it for the plugin's own.
+        let Some(v) = v else { return true };
+        slot.plugin.set_param(k, *v);
         false
     });
     slot.prior = prior;
@@ -1093,8 +1094,13 @@ mod apply_params_tests {
         }
         ins.params.clear();
         apply_params(&mut slot, &ins, tr, 0, 0);
+        // A later override, after the first one went: the value it reads is still the host's.
+        ins.params.insert("gain".into(), 0.9);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
         let log = sets.lock().unwrap().clone();
-        assert_eq!(log, [0.3, 0.6], "no restore to a value the host wrote: {log:?}");
+        assert_eq!(log, [0.3, 0.6, 0.9], "no restore to a value the host wrote: {log:?}");
     }
 
     /// A lane drives a key the insert does not store, an override takes it over, then both go: the plugin is back at its
