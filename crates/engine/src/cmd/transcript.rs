@@ -245,6 +245,8 @@ pub struct TranscribeJob {
     stop: AtomicBool,
     /// Thousandths of the clips' length heard so far.
     done: AtomicU32,
+    /// False while the recogniser hears a clip.
+    preparing: AtomicBool,
 }
 
 /// The transcription `transcript.clips` runs for `p`: the clips checked (audio, not too long to
@@ -281,7 +283,16 @@ pub fn transcribe_job(e: &Engine, p: &Value) -> Result<TranscribeJob> {
     }
     // the audio is shared, not copied: this copies the session's lists, not its sound
     let session = s.clone();
-    Ok(TranscribeJob { recogniser, opts, rate, session, clips, stop: AtomicBool::new(false), done: AtomicU32::new(0) })
+    Ok(TranscribeJob {
+        recogniser,
+        opts,
+        rate,
+        session,
+        clips,
+        stop: AtomicBool::new(false),
+        done: AtomicU32::new(0),
+        preparing: AtomicBool::new(true),
+    })
 }
 
 impl TranscribeJob {
@@ -293,6 +304,12 @@ impl TranscribeJob {
     /// How much of the clips has been heard, 0 to 1.
     pub fn progress(&self) -> f32 {
         self.done.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    /// True while the job checks and loads the model or renders the next clip: [`Self::progress`]
+    /// counts what was heard, so it stands still until the recogniser starts on the clip.
+    pub fn preparing(&self) -> bool {
+        self.preparing.load(Ordering::Relaxed)
     }
 
     /// Ask a running job to stop; it returns an error saying so.
@@ -340,7 +357,9 @@ impl TranscribeJob {
         for c in &self.clips {
             self.stopped()?;
             let len = (c.range.end - c.range.start).max(1) as f64;
+            self.preparing.store(true, Ordering::Relaxed);
             let speech = self.prepare(c)?;
+            self.preparing.store(false, Ordering::Relaxed);
             let mut heard = |part: f32, _: &str| {
                 let at = (before + f64::from(part.clamp(0.0, 1.0)) * len) / total;
                 self.done.store((at * 1000.0) as u32, Ordering::Relaxed);

@@ -138,6 +138,8 @@ pub fn step(app: &mut SoundApp) {
         });
         app.transcription.download = None;
         app.transcription.models = None;
+        // a list still being read may have looked before the model was there
+        app.transcription.listing = None;
     }
     if let Some(r) = app.transcription.listing.as_ref().and_then(|r| finished(&r.done)) {
         app.transcription.listing = None;
@@ -188,7 +190,8 @@ fn give_focus_back(t: &mut TranscriptionState, ctx: &egui::Context) {
     }
 }
 
-/// Whether a button was pressed by the pointer or a fresh Enter or Space. egui presses a focused
+/// Whether a button was pressed by the pointer, an accessibility action (a screen reader's click)
+/// or a fresh Enter or Space. egui presses a focused
 /// button on a repeated key too, so an Enter still held from the menu that started the job would
 /// otherwise press it at once (Stop, and Download, Remove or Close as Speech Models opens).
 fn pressed_on_purpose(ui: &egui::Ui, button: &egui::Response) -> bool {
@@ -196,7 +199,8 @@ fn pressed_on_purpose(ui: &egui::Ui, button: &egui::Response) -> bool {
         return button.clicked();
     }
     ui.input(|i| {
-        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, .. }))
+        i.has_accesskit_action_request(button.id, egui::accesskit::Action::Click)
+            || i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, .. }))
     })
 }
 
@@ -238,7 +242,9 @@ fn progress(app: &mut SoundApp, ctx: &egui::Context) {
         ui.set_width(320.0);
         let title = crate::localized_format!("Transcribing {n} clips", n = job.clip_count());
         ui.label(egui::RichText::new(&title).font(bold(13.0)));
-        let bar = ui.add(egui::ProgressBar::new(job.progress()));
+        // what was heard is counted, not the model's check and load or a clip's render: say so meanwhile
+        let preparing = job.preparing();
+        let bar = ui.add(egui::ProgressBar::new(job.progress()).animate(preparing));
         bar.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &title));
         ui.horizontal(|ui| {
             let button = ui.button(crate::localization::text("Stop"));
@@ -247,7 +253,8 @@ fn progress(app: &mut SoundApp, ctx: &egui::Context) {
                 t.progress_focused = true;
             }
             stop |= pressed_on_purpose(ui, &button);
-            ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
+            let at = if preparing { crate::localization::text("Preparing…").to_owned() } else { format!("{:.0}%", job.progress() * 100.0) };
+            ui.label(egui::RichText::new(at).color(Tokens::current().text_dim));
         });
     });
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -360,9 +367,9 @@ fn models_window(app: &mut SoundApp, ctx: &egui::Context) {
     let open = open && !closed;
     app.transcription.show_models = open;
     // once the list is there: the buttons above Close change its id when the list arrives, so a
-    // focus given while it is read would be lost
-    let listed = app.transcription.models.is_some();
-    if let Some(first) = first.filter(|_| open && listed && !app.transcription.models_focused) {
+    // focus given while it is read would be lost. While clips are heard the focus is Stop's.
+    let ready = app.transcription.models.is_some() && app.transcription.transcribe.is_none();
+    if let Some(first) = first.filter(|_| open && ready && !app.transcription.models_focused) {
         take_focus(&mut app.transcription, ctx, &first);
         app.transcription.models_focused = true;
     }
@@ -593,6 +600,105 @@ mod tests {
             b.is_focused() && ["Download", "Remove", "Close"].iter().any(|l| name.starts_with(l))
         });
         assert!(inside, "a button of Speech Models has the focus again");
+    }
+
+    /// Whether a button of Speech Models (the first Download or Remove, or else Close) has the focus.
+    fn speech_models_has_the_focus(h: &Harness<'static, SoundApp>) -> bool {
+        use egui_kittest::kittest::NodeT;
+        h.get_all_by_role(egui::accesskit::Role::Button).any(|b| {
+            let name = b.accesskit_node().label().unwrap_or_default();
+            b.is_focused() && ["Download", "Remove", "Close"].iter().any(|l| name.starts_with(l))
+        })
+    }
+
+    /// A list being read when a transcription starts arrives behind the progress window: Stop keeps
+    /// the focus, and Speech Models takes it once the transcription ends.
+    #[test]
+    fn a_model_list_that_arrives_late_leaves_the_focus_on_stop() {
+        let mut h = harness(true);
+        h.run_steps(2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.state_mut().transcription.listing = Some(Running { job: Arc::new(None), done: rx });
+        h.state_mut().run("window.speech_models", serde_json::json!({"value": true})).unwrap();
+        h.state_mut().run("ui.transcribe_clips", serde_json::json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.get_by_label("Stop").is_focused(), "Stop takes the focus");
+        tx.send(Ok(model_list(None))).unwrap();
+        until_listed(&mut h);
+        h.run_steps(3);
+        assert!(h.get_by_label("Stop").is_focused(), "the list took the focus from Stop");
+        h.key_press(egui::Key::Escape);
+        until_done(&mut h);
+        h.run_steps(3);
+        assert!(speech_models_has_the_focus(&h), "Speech Models has the focus after the transcription");
+    }
+
+    /// A list read before a download ended does not know the model is there: it is dropped.
+    #[test]
+    fn a_model_list_older_than_a_finished_download_is_dropped() {
+        let mut h = harness(false);
+        h.run_steps(2);
+        let app = h.state_mut();
+        app.engine.speech_models = Some(std::env::temp_dir().join("soundcraft-speech-models-unused"));
+        let download = download_job(&app.engine, &serde_json::json!({})).unwrap();
+        let (downloaded, done) = std::sync::mpsc::channel();
+        app.transcription.download = Some(Running { job: Arc::new(download), done });
+        let (listed, done) = std::sync::mpsc::channel();
+        app.transcription.listing = Some(Running { job: Arc::new(None), done });
+        downloaded.send(Ok(serde_json::json!({}))).unwrap();
+        step(app);
+        // the old list may also arrive after the download's end was collected
+        let _ = listed.send(Ok(serde_json::json!({"models": []})));
+        step(app);
+        assert!(app.transcription.models.is_none(), "the old list was kept");
+        assert!(app.transcription.listing.is_none(), "a new list can be read");
+    }
+
+    /// A screen reader presses a button with an accessibility action: no pointer and no key.
+    #[test]
+    fn an_accessibility_click_presses_stop_and_close() {
+        let mut h = harness(true);
+        h.run_steps(2);
+        h.state_mut().run("ui.transcribe_clips", serde_json::json!({})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("Stop").click_accesskit();
+        until_done(&mut h);
+        h.state_mut().run("window.speech_models", serde_json::json!({"value": true})).unwrap();
+        until_listed(&mut h);
+        h.run_steps(3);
+        let close = h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Close").last().unwrap();
+        close.click_accesskit();
+        h.run_steps(2);
+        assert!(!h.state().transcription.show_models, "Close did nothing");
+    }
+
+    /// Until the recogniser hears a clip there is no share of it to show, so the window says it is
+    /// preparing instead of standing at a percentage.
+    #[test]
+    fn the_progress_window_says_when_it_prepares() {
+        let mut h = harness(true);
+        h.run_steps(2);
+        let app = h.state_mut();
+        // a job that is made but not run is still preparing
+        let job = transcribe_job(&app.engine, &serde_json::json!({})).unwrap();
+        let (tx, done) = std::sync::mpsc::channel();
+        app.transcription.transcribe = Some(Running { job: Arc::new(job), done });
+        h.run_steps(2);
+        assert!(h.query_by_label("Preparing…").is_some(), "nothing says the audio is being prepared");
+        tx.send(Err("stopped".into())).unwrap();
+        until_done(&mut h);
+        h.state_mut().run("ui.transcribe_clips", serde_json::json!({})).unwrap();
+        for _ in 0..500 {
+            h.step();
+            if h.query_by_label("Preparing…").is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(h.state().transcription.transcribing(), "the stand-in is still hearing the clip");
+        assert!(h.query_by_label("Preparing…").is_none(), "it still says preparing while a clip is heard");
+        h.key_press(egui::Key::Escape);
+        until_done(&mut h);
     }
 
     #[test]
