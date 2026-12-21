@@ -4,7 +4,7 @@
 //! are muxed with the bundled MP4/MOV writer.
 
 use crate::bitstream::{BitWriter, escape_rbsp};
-use crate::isobmff::{AvcConfig, Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use crate::isobmff::{AvcConfig, Brand, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use crate::{Result, VideoError};
 use std::io::Cursor;
 
@@ -111,6 +111,22 @@ pub fn frame_color(i: usize) -> [u8; 3] {
 /// H.264 MP4 of `mb_w` × `mb_h` macroblocks, `n` frames at `fps` (integer), an IDR picture every
 /// `gop` frames; `color(frame, mb_x, mb_y)` gives each macroblock's Y'CbCr.
 pub fn h264_mp4_with(n: usize, gop: usize, mb_w: usize, mb_h: usize, fps: u32, color: &dyn Fn(usize, usize, usize) -> [u8; 3]) -> Result<Vec<u8>> {
+    h264_mp4_tracks(n, gop, [mb_w, mb_h], fps, color, &[])
+}
+
+/// [`h264_mp4`] with a soundtrack: `sound` is its stereo frames, 16-bit at 48 kHz.
+pub fn h264_mp4_with_sound(n: usize, gop: usize, sound: &[[i16; 2]]) -> Result<Vec<u8>> {
+    h264_mp4_tracks(n, gop, [MB_W, MB_H], 24, &|i, _, _| frame_color(i), sound)
+}
+
+fn h264_mp4_tracks(
+    n: usize,
+    gop: usize,
+    [mb_w, mb_h]: [usize; 2],
+    fps: u32,
+    color: &dyn Fn(usize, usize, usize) -> [u8; 3],
+    sound: &[[i16; 2]],
+) -> Result<Vec<u8>> {
     let (mb_w, mb_h) = (mb_w.clamp(1, 120), mb_h.clamp(1, 68));
     let fps = fps.clamp(1, 240);
     let avcc = AvcConfig::new(vec![sps(mb_w, mb_h)], vec![pps()], 4);
@@ -126,6 +142,12 @@ pub fn h264_mp4_with(n: usize, gop: usize, mb_w: usize, mb_h: usize, fps: u32, c
         let au = length_prefixed(&pcm_picture(idr, frame_num, mb_w, mb_h, &|x, y| color(i, x, y)));
         frame_num += 1;
         mw.write_sample(t, WriteSample { data: &au, duration: 100, composition_offset: 0, is_sync: idr }).map_err(err)?;
+    }
+    if !sound.is_empty() {
+        let pcm = PcmConfig { bits: 16, float: false, big_endian: false, signed: true, channels: 2, sample_rate: 48_000.0 };
+        let a = mw.add_track(TrackConfig::new(SampleEntry::pcm(pcm), 48_000)).map_err(err)?;
+        let bytes: Vec<u8> = sound.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        mw.write_sample(a, WriteSample { data: &bytes, duration: 0, composition_offset: 0, is_sync: true }).map_err(err)?;
     }
     Ok(mw.finish().map_err(err)?.into_inner())
 }

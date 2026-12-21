@@ -594,6 +594,30 @@ mod tests {
         assert!(app.engine.session().videos.is_empty());
     }
 
+    /// A movie with a soundtrack: the sound is decoded off the UI thread with the picture, both land at the position
+    /// given, the sound on an audio track of its own, and one undo takes both away.
+    #[test]
+    fn a_movie_with_a_soundtrack_imports_in_the_background_as_one_undo_step() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let sound: Vec<[i16; 2]> = (0..24_000).map(|i| [((i as f32 * 0.05).sin() * 8_000.0) as i16; 2]).collect();
+        let mp4 = movie("with-sound.mp4", soundcraft_video::synth::h264_mp4_with_sound(30, 10, &sound).unwrap());
+        start_video(&mut app, json!({"path": mp4, "at": 4_800}));
+        assert!(app.engine.session().tracks.is_empty(), "nothing is placed before the movie is read");
+        settle(&mut app, &ctx);
+        assert!(app.ui.status.starts_with("Imported with-sound.mp4"), "{}", app.ui.status);
+        let s = app.engine.session();
+        let video = s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Video).expect("a Video track");
+        assert_eq!(video.clips()[0].start, 4_800);
+        let audio = s.tracks.iter().find(|t| t.kind != soundcraft_model::TrackKind::Video).expect("an audio track for the soundtrack");
+        assert_eq!(audio.clips()[0].start, 4_800);
+        assert_eq!(s.sources[0].frames, 24_000, "the whole soundtrack");
+        assert_eq!((s.videos.len(), s.sources.len(), s.tracks.len()), (1, 1, 2));
+        app.run("edit.undo", json!({})).unwrap();
+        let s = app.engine.session();
+        assert!(s.tracks.is_empty() && s.videos.is_empty(), "one undo step takes the picture and the sound away");
+    }
+
     /// A movie is chosen for the session that was open: opened meanwhile, another session does not get it, whether
     /// the movie was still waiting or already being read. An audio file queued with it still imports.
     #[test]
