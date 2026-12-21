@@ -267,4 +267,58 @@ mod tests {
         assert_eq!(at, 13_480);
         std::fs::remove_dir_all(&d).unwrap();
     }
+    /// A track imported from another session brings its reverb's response along, under a source of
+    /// this session: the donor's source id means nothing here, and may be another sound's.
+    #[test]
+    fn a_track_imported_from_another_session_keeps_its_response() {
+        let d = dir("import-track");
+        let (mut donor, t) = clicked(&d);
+        let ir = d.join("room.wav");
+        wav(&ir, 48_000, vec![click(4800, 480, 1.0)]);
+        donor.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
+        let name = donor.session().tracks.last().unwrap().name.clone();
+        let theirs = donor.session().tracks.last().unwrap().mixer.inserts[0].as_ref().unwrap().sample.unwrap();
+        let path = d.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        // Into an empty session, and into one whose own audio is under the donor's source ids.
+        let mut crowded = Engine::default();
+        let other = d.join("other.wav");
+        wav(&other, 48_000, vec![click(48_000, 10, 0.25)]);
+        for _ in 0..3 {
+            crowded.execute("file.import_audio", &json!({"path": other.to_string_lossy()})).unwrap();
+        }
+        assert!(crowded.session().source(theirs).is_some(), "the test wants the donor's id taken here");
+        for (mut e, alone) in [(Engine::default(), true), (crowded, false)] {
+            let r = e.execute("file.import_session_data", &json!({"path": path, "tracks": [name]})).unwrap();
+            assert_eq!(r["missing"], json!([]), "{r}");
+            let held =
+                e.session().tracks.iter().rev().find_map(|t| t.mixer.inserts.first()?.as_ref()?.sample).expect("the reverb still names a response");
+            assert_eq!(e.session().source(held).map(|s| s.name.as_str()), Some("room"), "and it is the donor's, not a sound of this session");
+            assert!(e.session().pool.get(held).is_some(), "with its audio");
+            // Heard where nothing else plays: the click comes back later, through the room.
+            let (at, level) = loudest(&e, 1);
+            assert!(!alone || (level > 0.1 && at > 1000), "the imported track plays through the room: {level} at {at}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A template keeps the reverb and its settings, and no response: the audio does not go with it.
+    #[test]
+    fn a_template_keeps_the_reverb_without_its_response() {
+        let d = dir("template");
+        let (mut e, t) = clicked(&d);
+        let ir = d.join("room.wav");
+        wav(&ir, 48_000, vec![click(4800, 480, 1.0)]);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
+        let path = d.join("with-reverb.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_template", &json!({"path": path})).unwrap();
+        let mut fresh = Engine::default();
+        fresh.execute("session.new", &json!({"template": path})).unwrap();
+        let reverb = fresh.session().tracks.iter().find_map(|t| t.mixer.inserts.first()?.clone()).expect("the reverb is in the template");
+        assert_eq!(reverb.plugin, "ir_reverb");
+        assert_eq!(reverb.sample, None, "it names no source: a template has none");
+        assert!(fresh.session().sources.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
