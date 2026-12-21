@@ -114,10 +114,11 @@ fn download_model(e: &mut Engine, p: &Value) -> Result<Value> {
     // the download reads and writes there itself, so the automation roots are checked first
     crate::file_access::check_write(models::model_dir(&dir, m)).map_err(|err| bad(cmd, err))?;
     check_model_read(&dir, m).map_err(|err| bad(cmd, err))?;
-    // a build that can download runs the download even when every file is there: it verifies them
-    // without fetching them again, and writes the record of where they came from, which an
-    // interrupted download does not leave
-    if cfg!(feature = "speech-download") || !models::installed(&dir, m) {
+    // every file may be there without the record of where they came from, which an interrupted
+    // download does not leave: a build that can download then runs the download again, which
+    // verifies the files without fetching them and writes the record
+    let recorded = !cfg!(feature = "speech-download") || crate::io::file_found(models::model_dir(&dir, m).join("manifest.json"));
+    if !recorded || !models::installed(&dir, m) {
         fetch(&dir, m).map_err(|err| bad(cmd, format!("{}: {err}", m.name)))?;
     }
     // removed or changed by another program meanwhile: not a success

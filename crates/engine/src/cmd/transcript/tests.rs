@@ -85,6 +85,28 @@ fn removing_a_model_leaves_other_files_alone() {
     assert!(folder.join("notes.txt").exists(), "a file the catalogue does not list was deleted");
 }
 
+/// A link with a model file's name is left alone and does not stop the rest from being removed,
+/// also when it leads outside the write roots.
+#[cfg(unix)]
+#[test]
+fn removing_a_model_leaves_a_link_alone_and_goes_on() {
+    let (mut e, _) = engine_with_clip(0);
+    let tmp = tempfile::tempdir().unwrap();
+    let (models_dir, outside) = (tmp.path().join("speech-models"), tmp.path().join("outside.bin"));
+    let m = models::find(models::DEFAULT_MODEL).unwrap();
+    let folder = models::model_dir(&models_dir, m);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&outside, b"mine").unwrap();
+    let link = folder.join(m.files[0].name);
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    std::fs::write(folder.join("manifest.json"), b"{}").unwrap();
+    e.speech_models = Some(models_dir.clone());
+    let roots = crate::file_access::AutomationRoots::new(&[models_dir.as_path()], &[models_dir.as_path()]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || e.execute("transcript.remove_model", &json!({}))).unwrap();
+    assert!(!folder.join("manifest.json").exists(), "the link stopped the removal");
+    assert!(link.is_symlink() && outside.exists(), "the link or what it leads to was deleted");
+}
+
 /// A model folder outside the write roots is refused the same whether a model is there or not, so
 /// the refusal does not tell a confined agent which files exist.
 #[test]
