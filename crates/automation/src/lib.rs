@@ -96,6 +96,13 @@ impl Headless {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
                 }
                 let p = params.get("params").cloned().unwrap_or(json!({}));
+                // A headless agent's file scope never grants permission to
+                // start an external audio processor, including live fallback.
+                if matches!(id, "clip.wave_process" | "clip.wave_analyze")
+                    || (id == "clip.wave_stems" && matches!(p["backend"].as_str(), Some("demucs" | "extended")))
+                {
+                    return Err("Start audio processors in the local editor".into());
+                }
                 if id == "file.wave_batch" {
                     check_wave_batch(&self.engine, &p)?;
                 }
@@ -583,6 +590,19 @@ mod tests {
         let conn = connect(&addr, timeout).unwrap();
         let e = sign_in_with_any(conn, &addr, timeout, &[stale], "where").map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("where"), "{e}");
+    }
+
+    #[test]
+    fn headless_keeps_external_audio_processors_local() {
+        let mut h = Headless::new(Engine::default());
+        for (command, backend) in
+            [("clip.wave_process", ""), ("clip.wave_analyze", ""), ("clip.wave_stems", "demucs"), ("clip.wave_stems", "extended")]
+        {
+            for (method, key) in [("engine.execute", "command"), ("command", "id")] {
+                let result = h.call(method, json!({(key):command, "params":{"backend":backend}}));
+                assert!(matches!(result, Err(ref why) if why.contains("local editor")), "{result:?}");
+            }
+        }
     }
 
     #[test]

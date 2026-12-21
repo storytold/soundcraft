@@ -505,6 +505,14 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn inspect_for_control(app: &SoundApp, ctx: &egui::Context, scoped: bool) -> Value {
     let mut v = app.inspect(ctx);
+    // Older layouts can still carry status text from an earlier operation.
+    if scoped && let Some(configs) = v.pointer_mut("/ui/configurations").and_then(Value::as_array_mut) {
+        for config in configs {
+            if let Some(status) = config.pointer_mut("/1/status") {
+                *status = json!("");
+            }
+        }
+    }
     if scoped && !app.local_batch_status.is_empty() {
         for path in ["/status", "/ui/status", "/ui/announcement"] {
             if let Some(field) = v.pointer_mut(path)
@@ -709,7 +717,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             {
                 return Some(err("Analyze smaller groups of clips"));
             }
-            if (req.agent.is_some() || params.get("waveform_revision").is_some())
+            if (cfg!(target_arch = "wasm32") || req.agent.is_some() || params.get("waveform_revision").is_some())
                 && (id.starts_with("clip.wave") || id.starts_with("file.wave") || id == "window.waveform_editor")
                 && params["waveform_revision"].as_u64() != Some(app.engine.waveform_revision())
             {
@@ -779,7 +787,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 Some(id) if id == "clip.wave_stems" => err("Use a bounded clip.wave_stems command or start separation locally"),
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) if id == "window.waveform_editor" && req.agent.is_some() => err("Open the waveform editor locally"),
-                Some(id) if id == "window.waveform_editor" => {
+                Some(id) if matches!(id.as_str(), "window.waveform_editor" | "window.close" | "window.hide_floating") => {
                     if let Err(msg) = app.run(&id, json!({})) {
                         return Some(err(msg));
                     }
@@ -883,6 +891,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Ok(()) => return None,
             Err(e) => err(e),
         },
+        "app.quit" if app.wait_for_master_delivery() => err(app.ui.status.clone()),
         "app.quit" => {
             app.quit_requested = true;
             ok(json!({}))

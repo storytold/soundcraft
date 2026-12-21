@@ -137,13 +137,20 @@ pub fn samples(s: &Session, id: ClipId) -> Result<Vec<Vec<f32>>> {
 
 fn selection_shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Result<Shape> {
     let main = shape(p, range.clone(), rate)?;
-    let Some(more) = p.get("additional") else { return Ok(main) };
-    let paths = more.as_array().filter(|v| v.len() <= 8).ok_or_else(|| bad(EDIT, "At most eight additional selections"))?;
-    let mut shapes = vec![main];
-    for points in paths {
-        shapes.push(shape(&json!({"points":points}), range.clone(), rate)?);
+    let selection = if let Some(more) = p.get("additional") {
+        let paths = more.as_array().filter(|v| v.len() <= 8).ok_or_else(|| bad(EDIT, "At most eight additional selections"))?;
+        let mut shapes = vec![main];
+        for points in paths {
+            shapes.push(shape(&json!({"points":points}), range.clone(), rate)?);
+        }
+        Shape::Union(shapes)
+    } else {
+        main
+    };
+    if !selection.has_frequency_extent() {
+        return Err(bad(EDIT, "Draw a wider spectral selection"));
     }
-    Ok(Shape::Union(shapes))
+    Ok(selection)
 }
 
 fn shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Result<Shape> {
@@ -396,12 +403,10 @@ fn disturbs_fade(s: &Session, id: ClipId, from: i64, end: Option<i64>, right: bo
         && s.track(tid).is_some_and(|t| t.clips().iter().any(|o| o.id != id && o.start <= c.start && o.end() > c.start.saturating_add(from)))
 }
 fn preserve_warp_original(s: &mut Session, id: ClipId) {
-    // Once the warp link is gone, retain its original as ordinary project media.
-    if let Some(src) = s.edit.values.get(&format!("elastic.{}.src", id.0)).copied() {
-        s.edit.values.remove(&format!("wave_private.{}", src as u64));
-    }
-    for part in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len", "split_at", "split_frames"] {
-        s.edit.values.remove(&format!("elastic.{}.{part}", id.0));
+    let source = s.edit.values.get(&format!("elastic.{}.src", id.0)).copied();
+    super::clip::clear_warp(s, id);
+    if let Some(src) = source {
+        super::clip::preserve_original(s, soundcraft_model::SourceId(src as u64));
     }
 }
 fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -830,14 +835,21 @@ fn process_area(
 // the source list, even when it came from an earlier waveform edit.
 pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
     let s = e.session();
-    if !s.edit.values.keys().any(|k| k.starts_with("elastic.") && k.ends_with(".src")) {
+    if !before.edit.values.keys().any(|k| k.starts_with("elastic.") && k.ends_with(".src")) {
         return;
     }
     let index = |doc: &Session| doc.all_clips().filter_map(|c| Some((c.id, c.source()?))).collect::<std::collections::BTreeMap<_, _>>();
     let old = index(before);
     let mut stale = Vec::new();
+    let mut displaced = std::collections::BTreeSet::new();
     for c in s.all_clips() {
         let id = c.id;
+        if let Some(&prior) = old.get(&id)
+            && c.source() != Some(prior)
+            && before.edit.values.get(&format!("elastic.{}.render", id.0)) == Some(&(prior.0 as f64))
+        {
+            displaced.insert(prior);
+        }
         let key = format!("elastic.{}.src", id.0);
         if let (Some(a), Some(b), Some(src)) = (old.get(&id), c.source(), s.edit.values.get(&key))
             && before.edit.values.get(&key) == Some(src)
@@ -852,7 +864,10 @@ pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
         super::clip::clear_warp(s, id);
         // A bake is irreversible once the session is reopened. Promote its
         // original to ordinary Clip List media, independent of the undo stack.
-        s.edit.values.remove(&format!("wave_private.{source}"));
+        super::clip::preserve_original(s, soundcraft_model::SourceId(source));
+    }
+    for source in displaced {
+        retire_private(e, Some(source));
     }
 }
 
@@ -887,7 +902,7 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
     }
 }
 
-// Keep plausible detached references until a paste can verify their audio.
+// A numeric source ID and the shape alone can also match a different project.
 pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::SourceAudio) -> bool {
     for audio in [a, b] {
         if let Some(stream) = soundcraft_mix::streamed(audio)
@@ -899,10 +914,8 @@ pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_m
     if a.buffer.sample_rate != b.buffer.sample_rate {
         return false;
     }
-    // During unrelated cleanup prefer retaining a potential match to
-    // synchronously decoding an entire detached recording.
     if soundcraft_mix::streamed(a).is_some() || soundcraft_mix::streamed(b).is_some() {
-        return dimensions(a) == dimensions(b);
+        return audio_digest(a, Some(b)).is_some();
     }
     a.buffer.channels == b.buffer.channels
 }
@@ -932,7 +945,8 @@ impl SampleDigest {
         let mut bytes = Vec::with_capacity(n.checked_mul(4)?);
         for (hash, ch) in self.channels.iter_mut().zip(block) {
             bytes.clear();
-            bytes.extend(ch.iter().flat_map(|x| x.to_le_bytes()));
+            // Sample comparison treats the two signs of silence as equal.
+            bytes.extend(ch.iter().flat_map(|&x| if x == 0. { 0f32.to_le_bytes() } else { x.to_le_bytes() }));
             hash.update(&bytes);
         }
         Some(())
@@ -958,7 +972,7 @@ fn copy_digest_is_independent_of_decoder_packet_sizes() {
     split.update(&[vec![1.0], vec![0.0]]).unwrap();
     split.update(&[vec![0.25, 0.5], vec![0.75, 0.5]]).unwrap();
     let mut whole = SampleDigest::new(48000, 2);
-    whole.update(&[vec![1.0, 0.25, 0.5], vec![0.0, 0.75, 0.5]]).unwrap();
+    whole.update(&[vec![1.0, 0.25, 0.5], vec![-0.0, 0.75, 0.5]]).unwrap();
     let digest = whole.finish(3).unwrap();
     assert_eq!(split.finish(3), Some(digest));
     let mut changed = SampleDigest::new(48000, 2);
@@ -1001,7 +1015,11 @@ pub(crate) fn check_saved_copy(a: &std::sync::Arc<soundcraft_model::SourceAudio>
     if let Some(st) = soundcraft_mix::streamed(a) {
         authorize_stream(&st).ok()?;
     }
-    (audio_digest(a, None) == Some(digest)).then(|| crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest })
+    (audio_digest(a, None) == Some(digest)).then(|| crate::VerifiedStream {
+        audio: std::sync::Arc::downgrade(a),
+        digest,
+        snapshot: Default::default(),
+    })
 }
 pub(crate) fn verified_copy(
     original: &soundcraft_model::SourceAudio,
@@ -1020,7 +1038,7 @@ pub(crate) fn verified_copy(
         authorize_stream(&st).ok()?;
     }
     let digest = audio_digest(original, Some(a))?;
-    Some(crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest })
+    Some(crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest, snapshot: Default::default() })
 }
 #[cfg(not(any(unix, windows)))]
 fn stream_stamp(_: &soundcraft_model::SourceAudio) -> Option<(u64, std::time::SystemTime)> {
@@ -1100,6 +1118,35 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
 pub(crate) struct CheckedRecording {
     media: crate::ClipboardAudio,
     stamp: Option<(u64, std::time::SystemTime)>,
+    snapshot: Option<std::sync::Arc<soundcraft_model::SourceAudio>>,
+}
+#[cfg(any(unix, windows))]
+impl CheckedRecording {
+    fn prepare(s: &Session, id: soundcraft_model::SourceId, mut media: crate::ClipboardAudio, detached: bool) -> Result<Self> {
+        use std::sync::Arc;
+        // A stamp can veto a change, never authorize one. Capture it before
+        // reading, including aliases that resolve_audio may subsequently select.
+        let stamps = std::iter::once(id)
+            .chain(media.2.iter().map(|(key, _)| *key))
+            .filter_map(|key| s.pool.get(key))
+            .chain(std::iter::once(&media.1))
+            .map(|a| (Arc::as_ptr(a), stream_stamp(a)))
+            .collect::<Vec<_>>();
+        resolve_audio(s, id, &mut media, detached)?;
+        let stamp = stamps.iter().find(|(ptr, _)| *ptr == Arc::as_ptr(&media.1)).and_then(|(_, value)| *value);
+        let mut snapshot = None;
+        if let Some(proof) = &mut media.5
+            && let Some(stream) = soundcraft_mix::streamed(&media.1)
+        {
+            let audio = match proof.snapshot.upgrade() {
+                Some(audio) => audio,
+                None => crate::io::paste_snapshot(&stream, media.1.buffer.sample_rate, proof.digest)?,
+            };
+            proof.snapshot = Arc::downgrade(&audio);
+            snapshot = Some(audio);
+        }
+        Ok(Self { media, stamp, snapshot })
+    }
 }
 pub(crate) type PasteChecks = std::collections::BTreeMap<soundcraft_model::SourceId, Result<CheckedRecording>>;
 /// A local paste may need to compare two long recordings. Resolve the
@@ -1120,7 +1167,17 @@ impl PendingPaste {
         if !matches!(command, "edit.paste" | "edit.paste_merge_midi" | "edit.paste_repeat_to_fill") || crate::file_access::current().is_some() {
             return Ok(None);
         }
-        let cb = &e.clipboard;
+        if e.clipboard.retained_audio.is_empty() {
+            return Ok(None);
+        }
+        let tracks = super::tracks_required(e, command, params).map_err(|err| err.to_string())?;
+        let limit = if command == "edit.paste_repeat_to_fill" {
+            let range = super::range_param(e, command, params).map_err(|err| err.to_string())?;
+            Some(range.end.saturating_sub(range.start))
+        } else {
+            None
+        };
+        let cb = super::edit::paste_subset(e, tracks.len(), limit);
         if !cb.retained_audio.iter().any(|(id, m)| {
             let here = e.session().pool.get(*id);
             let reused = here.is_some_and(|a| std::sync::Arc::ptr_eq(a, &m.1));
@@ -1133,7 +1190,7 @@ impl PendingPaste {
         }
         let mut job = Self {
             source: e.session_arc(),
-            clipboard: cb.clone(),
+            clipboard: e.clipboard.clone(),
             serial: e.session_serial(),
             revision: e.revision,
             command: command.to_owned(),
@@ -1143,11 +1200,9 @@ impl PendingPaste {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .spawn(move || {
-                for (id, m) in &job.clipboard.retained_audio {
-                    let mut copy = m.clone();
-                    let proof = resolve_audio(&job.source, *id, &mut copy, job.clipboard.audio_detached)
-                        .map(|()| CheckedRecording { stamp: stream_stamp(&copy.1), media: copy });
-                    job.checked.insert(*id, proof);
+                for (id, copy) in cb.retained_audio {
+                    let proof = CheckedRecording::prepare(&job.source, id, copy, job.clipboard.audio_detached);
+                    job.checked.insert(id, proof);
                 }
                 let _ = tx.send(job);
             })
@@ -1158,7 +1213,18 @@ impl PendingPaste {
         if e.transport.recording
             || e.revision != self.revision
             || e.session_serial() != self.serial
-            || !std::sync::Arc::ptr_eq(&self.source, &e.session_arc())
+            // View changes copy the session without changing its revision.
+            // Check the audio handles themselves, independent of zoom/scroll.
+            || self.checked.keys().any(|id| {
+                let aliases = self.clipboard.retained_audio[id].2.iter().map(|(key, _)| key);
+                std::iter::once(id).chain(aliases).any(|key| {
+                    match (self.source.pool.get(*key), e.session().pool.get(*key)) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+                        _ => true,
+                    }
+                })
+            })
             || e.clipboard != self.clipboard
             || crate::file_access::current().is_some()
         {
@@ -1188,6 +1254,9 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
                     return Err(bad("edit.paste", "Recording changed while pasting. Copy again."));
                 }
                 *media = proof.media;
+                if let Some(snapshot) = proof.snapshot {
+                    media.1 = snapshot;
+                }
             } else {
                 resolve_audio(e.session(), source, media, cb.audio_detached)?;
             }
@@ -1220,7 +1289,9 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         };
         // Keep the proof established during comparison, never a later file stamp.
         if let Some(entry) = e.clipboard.retained_audio.get_mut(&old) {
-            entry.remember(id, &media.1);
+            if !media.5.as_ref().is_some_and(|p| std::ptr::eq(p.snapshot.as_ptr(), std::sync::Arc::as_ptr(&media.1))) {
+                entry.remember(id, &media.1);
+            }
             entry.5 = media.5.clone();
         }
         remap.insert(old, id);
@@ -1399,6 +1470,24 @@ mod tests {
         assert_eq!(e.session().tracks.len(), 1);
     }
     #[test]
+    fn waveform_live_saturation_applies_clip_gain_after_the_rack() {
+        let (mut e, id, _) = fixture();
+        for db in [-12., 18.] {
+            e.session_mut().find_clip_mut(id).unwrap().gain_db = db;
+            let p = json!({"clip":id.0,"start":0,"end":4,"operation":"rack","rack":[{"id":"saturator"}]});
+            let (mut live, range) = monitor(e.session(), &p, "before").unwrap();
+            let (after, _) = monitor(e.session(), &p, "after").unwrap();
+            let expected = soundcraft_mix::render_range(&after, range, 64);
+            rack::live(&mut live, &json!([{"id":"invert"}])).unwrap();
+            rack::live(&mut live, &p["rack"]).unwrap();
+            let actual = soundcraft_mix::render_range(&live, range, 64);
+            assert!(expected[0].iter().any(|v| v.abs() > 0.01));
+            for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                assert!((a - b).abs() < 1e-5, "live {a}, offline {b}, gain {db} dB");
+            }
+        }
+    }
+    #[test]
     fn waveform_live_inserts_follow_bypass_without_editing() {
         let (e, a, _) = fixture();
         let before = samples(e.session(), a).unwrap();
@@ -1553,6 +1642,19 @@ mod tests {
         e.clipboard = crate::Clipboard::default();
         collect_private(&mut e);
         assert!(e.session().pool.get(source).is_none());
+    }
+    #[test]
+    fn waveform_dry_repair_requires_frequency_extent_across_the_selection() {
+        let (mut e, id, _) = fixture();
+        let mut p = json!({"clip":id.0,"start":0,"end":3,"operation":"repair","strength":0,"points":[[0,100],[1,100],[2,100]]});
+        assert!(monitor(e.session(), &p, "after").is_err());
+        assert!(e.execute(EDIT, &p).is_err());
+        p["additional"] = json!([[[0, 300], [2, 300], [3, 300]]]);
+        assert!(monitor(e.session(), &p, "difference").is_err());
+        assert!(e.execute(EDIT, &p).is_err());
+        p["additional"] = json!([[[0, 300], [2, 900], [3, 300]]]);
+        monitor(e.session(), &p, "after").unwrap();
+        assert_eq!(e.execute(EDIT, &p).unwrap()["unchanged"], true);
     }
     #[test]
     fn waveform_dry_repair_needs_no_context_or_document_change() {

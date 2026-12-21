@@ -54,6 +54,9 @@ impl Render {
     }
 
     pub(super) fn check_master_inputs(&self) -> Result<()> {
+        if stamp(&self.source, &self.params)? != self.stamps {
+            return Err(bad(EDIT, "Recording changed during processing"));
+        }
         if let Some(expected) = self.input_digest {
             let live = files::interval(&self.source, &self.params)?;
             if sample_digest(&live.channels, 0..live.channels[0].len())? != expected {
@@ -67,10 +70,12 @@ impl Render {
         self.source.sample_rate.hz()
     }
     pub fn current(&self, e: &Engine) -> bool {
-        if self.serial != e.session_serial() || stamp(e.session(), &self.params).ok().as_ref() != Some(&self.stamps) {
-            return false;
-        }
-        if e.transport.recording {
+        self.session_matches(e) && stamp(e.session(), &self.params).ok().as_ref() == Some(&self.stamps)
+    }
+
+    /// Check only live session state. Master delivery checks the files on its worker.
+    pub fn session_matches(&self, e: &Engine) -> bool {
+        if self.serial != e.session_serial() || e.transport.recording {
             return false;
         }
         if Arc::ptr_eq(&self.source, &e.session_arc()) {
@@ -133,6 +138,9 @@ pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn
     }
     let stamps = stamp(&source, &params)?;
     let input = files::interval(&source, &params)?;
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
+    }
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
         return Err(bad(EDIT, "Select at least 128 samples at 8 to 192 kHz"));
     }

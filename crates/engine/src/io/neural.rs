@@ -48,7 +48,11 @@ pub(crate) fn active_pack(base: std::path::PathBuf) -> std::path::PathBuf {
     }
     base
 }
-fn worker(needs_model: bool) -> Result<Command> {
+/// A render keeps the same interpreter and weights even if setup switches
+/// the active marker while a long clip is being processed.
+pub(crate) struct ModelPack(std::path::PathBuf);
+
+pub(crate) fn pin_pack() -> Result<ModelPack> {
     if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(fail("Start the local processor outside automation"));
     }
@@ -58,10 +62,17 @@ fn worker(needs_model: bool) -> Result<Command> {
         .filter(|p| p.is_absolute())
         .ok_or_else(unavailable)?;
     let dir = root.join(if cfg!(windows) { "SoundCraft/demucs" } else { ".local/share/soundcraft/demucs" });
-    let dir = active_pack(dir);
+    Ok(ModelPack(active_pack(dir)))
+}
+
+fn worker(pack: &ModelPack, needs_model: bool) -> Result<Command> {
+    if crate::file_access::current().is_some_and(|r| !r.is_local()) {
+        return Err(fail("Start the local processor outside automation"));
+    }
+    let dir = &pack.0;
     let python = dir.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
     if !super::file_found(&python) || (needs_model && !super::file_found(dir.join("hdemucs.pt"))) {
-        return Err(unavailable());
+        return Err(fail("Install the local Hybrid Demucs environment first (docs/neural-stems.md)"));
     }
     let mut cmd = Command::new(python);
     #[cfg(windows)]
@@ -92,15 +103,12 @@ fn finish_worker(child: &mut std::process::Child, started: std::time::Instant, c
 
 fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
     let unavailable = || fail("Hybrid Demucs unavailable");
-    let mut child = worker(true)?
-        .args(["-I", "-B", "-c", include_str!("demucs.py")])
-        .arg(input.len().to_string())
-        .arg(input[0].len().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| unavailable())?;
+    let mut cmd = worker(&pin_pack()?, true)?;
+    cmd.args(["-I", "-B", "-c", include_str!("demucs.py")]).arg(input.len().to_string()).arg(input[0].len().to_string());
+    if cancel() {
+        return Err(fail("Separation cancelled"));
+    }
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| unavailable())?;
     let mut sink = child.stdin.take().ok_or_else(unavailable)?;
     let source = child.stdout.take().ok_or_else(unavailable)?;
     let failure = || fail("Hybrid Demucs failed. Check the model checksum, runtime and available memory.");
@@ -206,7 +214,25 @@ fn read_samples(source: &mut impl Read, channels: &mut [Vec<f32>]) -> io::Result
     }
     Ok(())
 }
+fn studio_voice_needs_model(p: &serde_json::Value) -> Result<bool> {
+    let enabled = match p.get("ai") {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| fail("Expected boolean ai"))?,
+    };
+    Ok(enabled && p["amount"].as_f64() != Some(0.))
+}
+
 pub(crate) fn render(
+    data: &AudioBuffer,
+    p: &serde_json::Value,
+    script: &str,
+    cancel: impl Fn() -> bool,
+) -> Result<(serde_json::Value, Vec<Vec<f32>>)> {
+    render_in_pack(&pin_pack()?, data, p, script, cancel)
+}
+
+pub(crate) fn render_in_pack(
+    pack: &ModelPack,
     data: &AudioBuffer,
     p: &serde_json::Value,
     script: &str,
@@ -218,14 +244,17 @@ pub(crate) fn render(
         return Err(fail("Settings too large"));
     }
     let needs_model = match p["tool"].as_str() {
-        Some("studio_voice") => p["ai"] != false && p["amount"].as_f64() != Some(0.),
+        Some("studio_voice") => studio_voice_needs_model(p)?,
         Some("essential") => p["role"].as_str().unwrap_or("Auto") == "Auto",
         Some("arrange") => p["protect"] == true && p["order"].as_str().is_none_or(|v| v.trim().is_empty()),
         _ => false,
     };
-    let mut cmd = worker(needs_model)?;
+    let mut cmd = worker(pack, needs_model)?;
     let code = format!("{}\n{}\nrun()\n", include_str!("processor.py"), script);
     cmd.args(["-I", "-B", "-c", &code]).arg(input.len().to_string()).arg(input[0].len().to_string()).arg(data.sample_rate.to_string());
+    if cancel() {
+        return Err(fail("Processor cancelled"));
+    }
     let mut child =
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| fail("Cannot start the local processor"))?;
     let mut sink = child.stdin.take().ok_or_else(|| fail("Missing input pipe"))?;
@@ -305,6 +334,41 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_voice_validates_ai_before_requesting_isolation_weights() {
+        use serde_json::json;
+        for invalid in [json!("false"), json!(0), json!(null)] {
+            assert!(studio_voice_needs_model(&json!({"ai": invalid})).is_err());
+            assert!(studio_voice_needs_model(&json!({"ai": invalid, "amount": 0})).is_err());
+        }
+        assert!(studio_voice_needs_model(&json!({})).unwrap());
+        assert!(studio_voice_needs_model(&json!({"ai":true,"amount":0.5})).unwrap());
+        assert!(!studio_voice_needs_model(&json!({"ai":false})).unwrap());
+        assert!(!studio_voice_needs_model(&json!({"ai":true,"amount":0})).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn waveform_segment_workers_keep_the_pack_chosen_at_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("active-pack");
+        let first = format!("pack-{}", "a".repeat(32));
+        let second = format!("pack-{}", "b".repeat(32));
+        for id in [&first, &second] {
+            std::fs::create_dir_all(dir.path().join(id).join("Scripts")).unwrap();
+            std::fs::write(dir.path().join(id).join("Scripts/python.exe"), []).unwrap();
+        }
+        std::fs::write(&marker, &first).unwrap();
+        let pack = ModelPack(active_pack(dir.path().to_path_buf()));
+        let before = worker(&pack, false).unwrap();
+        std::fs::write(&marker, &second).unwrap();
+        let after = worker(&pack, false).unwrap();
+        let next = worker(&ModelPack(active_pack(dir.path().to_path_buf())), false).unwrap();
+        assert_eq!(before.get_program(), after.get_program());
+        assert_eq!(before.get_current_dir(), after.get_current_dir());
+        assert_ne!(before.get_program(), next.get_program());
+    }
     #[test]
     fn waveform_worker_is_reaped_on_cancel_during_exit() {
         const CHILD: &str = "SOUNDCRAFT_TEST_WAIT_FOR_EXIT";

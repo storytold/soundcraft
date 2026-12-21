@@ -67,6 +67,24 @@ fn scaled(i: usize, len: usize, steps: usize) -> usize {
     (i as u64 * len as u64 / steps as u64) as usize
 }
 
+// Keep adjacent Hann windows at most half a transform apart. A single
+// transform per pixel can otherwise miss short sounds in long recordings.
+fn windows_per_column(samples: usize) -> usize {
+    samples.div_ceil(WIDTH * (SIZE / 2)).max(1)
+}
+
+fn column_peaks(analysis: &mut Analysis, audio: &[Vec<f32>], view: &Range<usize>, column: usize) -> [f32; SIZE / 2 + 1] {
+    let windows = windows_per_column(view.len());
+    let mut peaks = [0.0_f32; SIZE / 2 + 1];
+    for i in 0..windows {
+        let frame = view.start + scaled(2 * (column * windows + i) + 1, view.len(), 2 * WIDTH * windows);
+        for (peak, amplitude) in peaks.iter_mut().zip(analysis.magnitudes(audio, frame)) {
+            *peak = peak.max(amplitude);
+        }
+    }
+    peaks
+}
+
 fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
     let (_, clip) = app.engine.session().find_clip(id)?;
     let ClipContent::Audio { source, offset } = clip.content else { return None };
@@ -98,7 +116,7 @@ impl Editor {
 pub(crate) use batch::Delivery;
 pub(crate) fn stop_batch(app: &mut SoundApp) {
     if let Some(mut ed) = app.wave_editor.take() {
-        ed.studio.batch.close(app);
+        ed.close_queues(app);
         app.wave_editor = Some(ed);
     }
 }
@@ -224,13 +242,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
             app.ui.announcement.clone_from(&app.ui.status);
             app.ui.announcements += 1;
         }
-        let old = std::mem::take(&mut ed.studio);
-        ed.studio.rack = old.rack;
-        ed.studio.voice = old.voice;
-        ed.studio.batch = old.batch;
-        if ed.studio.batch.invalidated(ctx, app) {
-            app.wave_editor = Some(ed);
-        }
+        ed.invalidated(ctx, app);
         if app.wave_origin.is_some() {
             app.stop_play();
         }
@@ -296,15 +308,9 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.announcements += 1;
                     app.ui.status = msg;
                 }
-                let old = std::mem::take(&mut ed.studio);
-                ed.studio.rack = old.rack;
-                ed.studio.voice = old.voice;
-                ed.studio.batch = old.batch;
                 app.wave_generation = app.wave_generation.wrapping_add(1);
                 ed.import_pending = false;
-                if ed.studio.batch.invalidated(ctx, app) {
-                    app.wave_editor = Some(ed);
-                }
+                ed.invalidated(ctx, app);
                 return;
             }
         }
@@ -357,12 +363,41 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         }
         app.wave_editor = Some(ed);
     } else {
-        ed.studio.batch.close(app);
+        ed.close_queues(app);
         app.wave_generation = app.wave_generation.wrapping_add(1);
     }
 }
 
 impl Editor {
+    fn close_queues(&mut self, app: &mut SoundApp) {
+        #[cfg(any(windows, unix))]
+        let prior = app.ui.announcements;
+        self.studio.batch.close(app);
+        #[cfg(any(windows, unix))]
+        if let Some(msg) = self.studio.manager.cancel_remaining() {
+            app.ui.status = if app.ui.announcements != prior { format!("{} · {msg}", app.ui.status) } else { msg };
+            app.local_batch_status.clone_from(&app.ui.status);
+            app.ui.announce_status();
+        }
+    }
+
+    fn invalidated(mut self, ctx: &egui::Context, app: &mut SoundApp) {
+        let old = std::mem::take(&mut self.studio);
+        self.studio.rack = old.rack;
+        self.studio.voice = old.voice;
+        self.studio.batch = old.batch;
+        let keep = self.studio.batch.invalidated(ctx, app);
+        #[cfg(any(windows, unix))]
+        if old.manager.running() {
+            // The displayed clip can disappear while other clips are being separated.
+            self.studio.manager = old.manager;
+            self.poll_detached_manager(ctx, app);
+        }
+        if keep || self.studio.manager_running() {
+            app.wave_editor = Some(self);
+        }
+    }
+
     fn new(app: &SoundApp, clip: ClipId) -> Result<Self, String> {
         Self::at_page(app, clip, 0)
     }
@@ -718,11 +753,10 @@ impl Editor {
         let tex = self.spectrum.get_or_insert_with(|| {
             ctx.load_texture("Clip spectrum", egui::ColorImage::filled([WIDTH, HEIGHT], ink(0.0)), egui::TextureOptions::LINEAR)
         });
-        let count = (WIDTH - self.column).min(48);
+        let count = (WIDTH - self.column).min((48 / windows_per_column(self.view.len())).max(1));
         let mut strip = egui::ColorImage::filled([count, HEIGHT], Color32::BLACK);
         for x in 0..count {
-            let frame = self.view.start + scaled(self.column + x, self.view.len(), WIDTH);
-            let bins = self.analysis.magnitudes(&self.audio, frame);
+            let bins = column_peaks(&mut self.analysis, &self.audio, &self.view, self.column + x);
             let edge = |i: usize| ((i as f32 / HEIGHT as f32).powi(2) * (SIZE / 2) as f32) as usize;
             for y in 0..HEIGHT {
                 let peak = bins[edge(y)..=edge(y + 1)].iter().copied().fold(0.0, f32::max);
@@ -975,6 +1009,21 @@ fn ink(level: f32) -> Color32 {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn a_short_burst_between_sparse_fft_centers_is_visible() {
+        let mut analysis = Analysis::default();
+        let view = 0..WIDTH * SIZE * 2;
+        let mut audio = vec![vec![0.0; view.len()]];
+        // The first and second column starts both lie outside the burst's reach.
+        for (sample, value) in audio[0].iter_mut().enumerate().take(SIZE).skip(SIZE * 3 / 4) {
+            *value = (std::f32::consts::TAU * sample as f32 / 32.0).sin();
+        }
+        let loud = column_peaks(&mut analysis, &audio, &view, 0);
+        let quiet = column_peaks(&mut analysis, &audio, &view, 1);
+        assert!(loud[SIZE / 32] > quiet[SIZE / 32]);
+    }
+
     #[test]
     fn waveform_editor_exposes_band_gain_and_undo_for_the_open_clip() {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());

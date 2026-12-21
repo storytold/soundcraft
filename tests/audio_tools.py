@@ -89,6 +89,12 @@ class PackSetupTests(unittest.TestCase):
 
 
 class AudioTests(unittest.TestCase):
+    def test_dry_voice_skips_isolation(self):
+        x = np.linspace(-.75, .75, 512, dtype=np.float32).reshape(2, -1)
+        y, report = render("studio_voice", x, ai=True, amount=0)
+        np.testing.assert_array_equal(y, x)
+        self.assertFalse(report["ai"])
+
     def test_voice(self):
         t = np.arange(SR)/SR
         x = np.array([.3*np.sin(2*np.pi*32*t) + .1*np.sin(2*np.pi*320*t)])

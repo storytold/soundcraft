@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 struct Active {
+    id: u64,
     output: Option<std::path::PathBuf>,
     flag: Arc<AtomicBool>,
     percent: Arc<AtomicUsize>,
@@ -34,6 +35,17 @@ pub(super) struct Manager {
 impl Manager {
     pub(super) fn running(&self) -> bool {
         self.active.is_some() || !self.queue.is_empty()
+    }
+    pub(super) fn cancel_remaining(&mut self) -> Option<String> {
+        let ids = self
+            .active
+            .take()
+            .map(|job| job.id)
+            .into_iter()
+            .chain(self.queue.drain(..).filter_map(|(p, _, _)| p["clip"].as_u64()))
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>();
+        (!ids.is_empty()).then(|| crate::localized_format!("Stem queue stopped. Unfinished clips {}", ids.join(", ")))
     }
     fn setup_ui(&mut self, ui: &mut Ui, msg: &mut String, app: &mut SoundApp) {
         let installed = *self.installed.get_or_insert_with(stems::models);
@@ -75,6 +87,15 @@ impl Manager {
     }
 }
 impl Editor {
+    pub(super) fn poll_detached_manager(&mut self, ctx: &egui::Context, app: &mut SoundApp) {
+        let before = self.attempts;
+        let message = self.message.clone();
+        egui::Window::new(text("Stem manager")).collapsible(false).show(ctx, |ui| self.poll_manager(ui, app));
+        if (before != self.attempts || message != self.message) && !self.message.is_empty() {
+            app.ui.status.clone_from(&self.message);
+            app.ui.announce_status();
+        }
+    }
     pub(super) fn manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         if self.studio.job.is_some() {
             ui.label(text("Wait for automatic separation to finish."));
@@ -154,9 +175,11 @@ impl Editor {
                 ui.label(crate::localized_format!("First segment, {} s elapsed", elapsed));
             }
             ui.label(crate::localized_format!("Clips waiting {}", m.queue.len()));
-            if ui.button(text("Cancel queue")).clicked() {
-                m.queue.clear();
+            if ui.add_enabled(!active.flag.load(Ordering::Relaxed), egui::Button::new(text("Cancel queue"))).clicked() {
                 active.flag.store(true, Ordering::Relaxed);
+                self.message = crate::localized_format!("Stem queue stopped. Unfinished clips {}", m.queue.len() + 1);
+                self.attempts = self.attempts.wrapping_add(1);
+                m.queue.clear();
             }
             if active.flag.load(Ordering::Relaxed) {
                 if matches!(active.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -179,8 +202,9 @@ impl Editor {
             self.attempts = self.attempts.wrapping_add(1);
             match result {
                 Err(e) => {
-                    m.queue.clear();
-                    self.message = e;
+                    self.message = format!("#{} · {e}", active.id);
+                    ui.ctx().request_repaint();
+                    return;
                 }
                 Ok(v) => {
                     m.warning.clear();
@@ -219,8 +243,9 @@ impl Editor {
                     && a.source().is_some_and(|src| queued.pool.get(src).zip(source.pool.get(src)).is_some_and(|(x, y)| Arc::ptr_eq(x, y)))
             });
             if !same || source.sample_rate != queued.sample_rate {
-                m.queue.clear();
-                self.message = text("Queued recording changed. Select the clips again.").to_owned();
+                self.message = crate::localized_format!("Skipped changed clip #{}", id.0);
+                self.attempts = self.attempts.wrapping_add(1);
+                ui.ctx().request_repaint();
                 return;
             }
             let flag = Arc::new(AtomicBool::new(false));
@@ -244,7 +269,7 @@ impl Editor {
                 })
             }) {
                 Ok(_) => {
-                    m.active = Some(Active { output, flag, percent, started: std::time::Instant::now(), result });
+                    m.active = Some(Active { id, output, flag, percent, started: std::time::Instant::now(), result });
                     ui.ctx().request_repaint();
                 }
                 Err(e) => {
@@ -277,4 +302,29 @@ pub(super) fn poll_setup(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.status = msg.clone();
     app.ui.announcement = msg;
     app.ui.announcements += 1;
+}
+
+#[test]
+fn stretching_the_displayed_clip_keeps_the_stem_queue_until_explicit_close() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let mut clips = app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio());
+    let shown = clips.next().unwrap().id;
+    let work = clips.next().unwrap().id;
+    let mut editor = Editor::new(&app, shown).unwrap();
+    let (tx, result) = mpsc::channel();
+    let flag = Arc::new(AtomicBool::new(false));
+    editor.studio.manager.active =
+        Some(Active { id: work.0, output: None, flag: flag.clone(), percent: Arc::default(), started: std::time::Instant::now(), result });
+    app.wave_editor = Some(editor);
+    app.engine.session_mut().find_clip_mut(shown).unwrap().stretch = 2.;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_ui_state(|ui, app: &mut SoundApp| super::show(app, ui.ctx()), app);
+    h.run_steps(2);
+    assert!(!flag.load(Ordering::Relaxed));
+    assert!(h.state().wave_editor.as_ref().unwrap().studio.manager_running());
+    h.state_mut().run("window.waveform_editor", json!({"value":false})).unwrap();
+    assert!(flag.load(Ordering::Relaxed));
+    assert!(h.state().ui.announcement.contains(&format!("#{}", work.0)));
+    assert!(tx.send(Err("late result".to_string())).is_err());
 }
