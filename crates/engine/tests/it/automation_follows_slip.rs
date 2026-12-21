@@ -218,3 +218,87 @@ fn overlapping_clips_cleared_together_leave_one_line_over_both() {
         }
     }
 }
+
+/// Lock the clip from `setup` (time lock, or edit lock).
+fn lock(e: &mut Engine, id: ClipId, time: bool) {
+    let c = e.session_mut().find_clip_mut(id).unwrap();
+    if time {
+        c.time_locked = true;
+    } else {
+        c.edit_locked = true;
+    }
+}
+
+#[test]
+fn clear_and_cut_keep_the_rides_under_a_locked_clip_they_leave_in_place() {
+    for time in [true, false] {
+        for (cmd, mode) in [("edit.clear", "slip"), ("edit.cut", "slip"), ("edit.cut", "shuffle")] {
+            let what = format!("{cmd} in {mode}, {} lock", if time { "time" } else { "edit" });
+            let (mut e, t, id) = setup(true);
+            run(&mut e, "automation.set_point", json!({"track": t.0, "param": "pan", "at": 72_000, "value": 0.5}));
+            lock(&mut e, id, time);
+            run(&mut e, "edit.mode", json!({"mode": mode}));
+            let before = points(&e, t);
+            let pan = e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).map(|l| l.points.clone());
+            let out = e.execute(cmd, &json!({"tracks": [t.0], "start": CLIP.0, "end": CLIP.1})).unwrap();
+            if cmd == "edit.clear" {
+                assert_eq!(out["removed"], 0, "{what}: the locked clip is not removed");
+            }
+            assert!(e.session().find_clip(id).is_some_and(|(_, c)| (c.start, c.end()) == CLIP), "{what}: the locked clip stays whole");
+            assert_eq!(points(&e, t), before, "{what}: the volume points under the locked clip stay");
+            assert_eq!(e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).map(|l| l.points.clone()), pan, "{what}: so do the pan points");
+        }
+    }
+}
+
+#[test]
+fn a_clear_past_a_locked_clip_flattens_only_the_parts_it_removes() {
+    let (mut e, t, id) = setup(true);
+    run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": 30_000, "value": -6.0}));
+    run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": 108_000, "value": -6.0}));
+    lock(&mut e, id, true);
+    let range = (24_000, 114_000);
+    let under: Vec<(i64, f32)> = (CLIP.0..=CLIP.1).step_by(6_000).map(|at| (at, value(&e, t, at))).collect();
+    let left = (value(&e, t, range.0), value(&e, t, CLIP.0));
+    let right = (value(&e, t, CLIP.1), value(&e, t, range.1));
+    run(&mut e, "edit.clear", json!({"tracks": [t.0], "start": range.0, "end": range.1}));
+    for (at, v) in &under {
+        assert!(close(value(&e, t, *at), *v), "under the locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
+    }
+    assert!(points(&e, t).iter().any(|p| p.0 == 60_000) && points(&e, t).iter().any(|p| p.0 == 84_000), "the locked clip's points stay");
+    assert_flat(&e, t, (range.0, CLIP.0), left, "the part before the locked clip");
+    assert_flat(&e, t, (CLIP.1, range.1), right, "the part after the locked clip");
+}
+
+#[test]
+fn locked_clips_over_both_edges_keep_their_rides_and_undo_brings_the_gap_back() {
+    for (cmd, mode) in [("edit.clear", "slip"), ("edit.cut", "slip"), ("edit.cut", "shuffle")] {
+        let (mut e, t, id) = setup(true);
+        let late = (144_000, 192_000);
+        let s = e.session_mut();
+        let other = s.new_clip_id();
+        let mut c = Clip::audio(other, "d", SourceId(8), 200_000, late.0, late.1 - late.0);
+        c.edit_locked = true;
+        s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(c);
+        run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": 156_000, "value": -9.0}));
+        lock(&mut e, id, true);
+        run(&mut e, "edit.mode", json!({"mode": mode}));
+        let before = points(&e, t);
+        let range = (72_000, 168_000);
+        let kept: Vec<(i64, f32)> = before.iter().copied().filter(|(at, _)| (CLIP.0..CLIP.1).contains(at) || (late.0..late.1).contains(at)).collect();
+        let under: Vec<(i64, f32)> = (CLIP.0..CLIP.1).chain(late.0..late.1).step_by(4_000).map(|at| (at, value(&e, t, at))).collect();
+        run(&mut e, cmd, json!({"tracks": [t.0], "start": range.0, "end": range.1}));
+        let what = format!("{cmd} in {mode}");
+        for p in &kept {
+            assert!(points(&e, t).contains(p), "{what}: the point {p:?} under a locked clip went: {:?}", points(&e, t));
+        }
+        if mode == "slip" {
+            for (at, v) in &under {
+                assert!(close(value(&e, t, *at), *v), "{what}: under a locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
+            }
+        }
+        assert!(!points(&e, t).iter().any(|p| p.0 > CLIP.1 && p.0 < late.0), "{what}: the gap between the locked clips keeps no inner points");
+        run(&mut e, "edit.undo", json!({}));
+        assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+    }
+}

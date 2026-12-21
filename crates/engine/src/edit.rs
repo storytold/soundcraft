@@ -521,6 +521,36 @@ pub fn flatten_automation(s: &mut Session, track: TrackId, start: Samples, end: 
     }
 }
 
+/// The parts of `[start, end)` on `track` that no time- or edit-locked clip covers, in order.
+/// [`clear_range`] leaves those clips whole where they are, so their automation stays with them.
+pub fn unlocked_spans(s: &Session, track: TrackId, start: Samples, end: Samples) -> Vec<(Samples, Samples)> {
+    let mut locks: Vec<(Samples, Samples)> = s
+        .track(track)
+        .map(|t| t.clips().iter().filter(|c| locked(c) && c.start < end && c.end() > start).map(|c| (c.start, c.end())).collect())
+        .unwrap_or_default();
+    locks.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = start;
+    for (lock_start, lock_end) in locks {
+        if lock_start > at {
+            out.push((at, lock_start));
+        }
+        at = at.max(lock_end);
+    }
+    if at < end {
+        out.push((at, end));
+    }
+    out
+}
+
+/// [`flatten_automation`] for a range that [`clear_range`] clears: the parts a locked clip covers
+/// keep their curve, since the clip stays.
+pub fn flatten_unlocked(s: &mut Session, track: TrackId, start: Samples, end: Samples) {
+    for (from, to) in unlocked_spans(s, track, start, end) {
+        flatten_automation(s, track, from, to);
+    }
+}
+
 /// [`flatten_automation`] over the spans that clips leave on `track`. Overlapping spans, as a
 /// crossfaded pair leaves, merge first and become one straight line over the place they cover, so
 /// every edge value comes from the curve before the edit and the result does not depend on order.

@@ -334,13 +334,19 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
 }
 
 /// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`. Outside
-/// Shuffle the range keeps a straight line between the curve's values at its edges.
+/// Shuffle the range keeps a straight line between the curve's values at its edges. A locked clip
+/// stays where it is (see [`ops::clear_range`]), and so does the automation over it.
 fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, follow: bool) {
     if follow && !sh {
-        ops::flatten_automation(s, t, r.start, r.end);
-    } else if follow && let Some(tr) = s.track_mut(t) {
-        for l in &mut tr.automation {
-            l.clear_range(r.start, r.end);
+        ops::flatten_unlocked(s, t, r.start, r.end);
+    } else if follow {
+        let spans = ops::unlocked_spans(s, t, r.start, r.end);
+        if let Some(tr) = s.track_mut(t) {
+            for l in &mut tr.automation {
+                for (from, to) in &spans {
+                    l.clear_range(*from, *to);
+                }
+            }
         }
     }
     ops::clear_range(s, t, r, sh);
@@ -422,7 +428,7 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         for t in &tracks {
             if !sh {
-                ops::flatten_automation(s, *t, range.start, range.end);
+                ops::flatten_unlocked(s, *t, range.start, range.end);
             }
             n += ops::clear_range(s, *t, range, sh).len();
         }
