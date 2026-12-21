@@ -63,9 +63,13 @@ fn server(read: Option<&Path>, write: Option<&Path>) -> Server<Headless> {
 
 /// One `execute` call: whether it failed and the text of the result.
 fn run(s: &mut Server<Headless>, command: &str, params: Value) -> (bool, String) {
+    call_tool(s, "execute", json!({"command": command, "params": params}))
+}
+
+fn call_tool(s: &mut Server<Headless>, tool: &str, arguments: Value) -> (bool, String) {
     let r = s
         .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "execute", "arguments": {"command": command, "params": params}}}))
+            "params": {"name": tool, "arguments": arguments}}))
         .unwrap();
     let res = &r["result"];
     (res["isError"].as_bool().unwrap(), res["content"][0]["text"].as_str().unwrap().to_string())
@@ -111,6 +115,7 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
     let p = |f: &str| s(dir.join(name(f)));
     vec![
         ("session.open", json!({"path": p("song.scraft")})),
+        ("session.new", json!({"template": p("song.scraft")})),
         ("file.import_audio", json!({"path": p("tone.wav")})),
         ("file.import_audio", json!({"paths": [p("tone.wav")]})),
         ("file.import_midi", json!({"path": p("keys.mid")})),
@@ -118,6 +123,7 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
         ("file.import_clip_groups", json!({"path": p("group.scgrp")})),
         ("file.import_session_data", json!({"path": p("song.scraft")})),
         ("track.load_preset", json!({"path": p("bass.json"), "tracks": ["Bass"]})),
+        ("session.templates", json!({"folder": s(dir)})),
     ]
 }
 
@@ -153,6 +159,7 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     // A missing movie inside the root is an ordinary error, not a refusal.
     let (failed, text) = run(&mut srv, "file.import_video", json!({"path": s(f.read.join("movie.mp4"))}));
     assert!(failed && !text.contains("read root"), "{text}");
+    ok(&mut srv, "session.new", json!({"template": s(f.read.join("song.scraft"))}));
     ok(&mut srv, "session.open", json!({"path": s(f.read.join("song.scraft"))}));
     // The typed tools take the same path through the same checks.
     let r = srv
@@ -161,6 +168,91 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
         .unwrap();
     assert_eq!(r["result"]["isError"], true);
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("outside the read root"));
+}
+
+#[test]
+fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
+    let f = fixture("named-import");
+    let first = f.read.join("tone.wav");
+    let second = f.read.join("second.wav");
+    std::fs::copy(&first, &second).unwrap();
+    let paths = json!([s(&first), s(&second)]);
+    let mut srv = server(Some(&f.read), Some(&f.write));
+
+    let creation = |srv: &mut Server<Headless>, name| -> Value {
+        let result = ok(srv, "track.new", json!({"name": name}));
+        serde_json::from_str::<Value>(&result).unwrap()["tracks"][0].clone()
+    };
+    let explicit = creation(&mut srv, "Explicit");
+    let selected = creation(&mut srv, "Selected");
+    let import = |srv: &mut Server<Headless>, args| -> Vec<Value> {
+        let (failed, result) = call_tool(srv, "import_audio", args);
+        assert!(!failed, "{result}");
+        serde_json::from_str::<Value>(&result).unwrap()["imported"].as_array().unwrap().iter().map(|entry| entry["track"].clone()).collect()
+    };
+
+    let auto = import(&mut srv, json!({"paths": paths, "at": 480}));
+    assert_eq!(auto.len(), 2);
+    let session = inspect(&mut srv);
+    assert_eq!(session["tracks"].as_array().unwrap().len(), 4);
+    assert_eq!(auto, [session["tracks"][2]["id"].clone(), session["tracks"][3]["id"].clone()]);
+
+    let on_explicit = import(&mut srv, json!({"path": s(&first), "at": 960, "track": explicit, "new_tracks": true}));
+    assert_eq!(on_explicit.as_slice(), std::slice::from_ref(&explicit));
+    ok(&mut srv, "edit.select", json!({"tracks": ["Selected"]}));
+    let on_selected = import(&mut srv, json!({"paths": [s(&second)], "at": 1440, "new_tracks": false}));
+    assert_eq!(on_selected, [selected]);
+
+    let before = inspect(&mut srv);
+    let tracks = before["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 4);
+    for (track, start) in tracks.iter().zip([960, 1440, 480, 480]) {
+        let clips = track["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["start"], start);
+    }
+
+    let files_before = listing(&f.base);
+    let single_target = "import one file at a time onto an existing track";
+    for (args, expected) in [
+        (json!({"paths": paths, "new_tracks": false}), single_target),
+        (json!({"paths": paths, "track": explicit, "new_tracks": true}), single_target),
+        (json!({"paths": [s(&first), 7, s(&second)]}), "entry 2 in `paths` must be a string"),
+        (json!({"paths": s(&first)}), r#"import_audio: argument `paths` must be of type ["array","null"]"#),
+        (json!({"path": 7}), r#"import_audio: argument `path` must be of type ["string","null"]"#),
+        (json!({"path": s(&first), "paths": [s(&second)]}), "supply either `path` or `paths`, not both"),
+    ] {
+        let (failed, text) = call_tool(&mut srv, "import_audio", args);
+        assert!(failed && text.contains(expected), "{text}");
+        assert_eq!(inspect(&mut srv), before);
+    }
+    refused(&mut srv, "file.import_audio", json!({"paths": paths, "track": explicit}), single_target);
+    assert_eq!(inspect(&mut srv), before);
+    // A null `track` is not an existing track: the engine's own message is given, not the one-file limit.
+    let (failed, text) = call_tool(&mut srv, "import_audio", json!({"paths": paths, "track": null}));
+    assert!(failed && text.contains("`track` must be a track id or name") && !text.contains(single_target), "{text}");
+    assert_eq!(inspect(&mut srv), before);
+    // Null and empty optional arguments are omitted ones.
+    let nulls = import(&mut srv, json!({"paths": paths, "new_tracks": null, "at": 1920}));
+    assert_eq!(nulls.len(), 2);
+    let after_nulls = inspect(&mut srv);
+    assert_eq!(after_nulls["tracks"].as_array().unwrap().len(), 6);
+    for args in [
+        json!({"path": s(&first), "paths": null, "at": 2400}),
+        json!({"path": s(&first), "paths": [], "at": 2400}),
+        json!({"path": null, "paths": [s(&first)], "at": 2400}),
+    ] {
+        assert_eq!(import(&mut srv, args).len(), 1);
+    }
+    assert_eq!(inspect(&mut srv)["tracks"].as_array().unwrap().len(), 9);
+    let (failed, text) = call_tool(&mut srv, "import_audio", json!({"path": null, "paths": []}));
+    assert!(failed && text.contains("`path` or `paths` required"), "{text}");
+    let before = inspect(&mut srv);
+
+    let (failed, denied) = call_tool(&mut srv, "import_audio", json!({"paths": [s(f.outside.join("secret.wav"))]}));
+    assert!(failed && denied.contains("outside the read root") && !denied.contains(SECRET), "{denied}");
+    assert_eq!(inspect(&mut srv), before);
+    assert_eq!(listing(&f.base), files_before);
 }
 
 /// A clip of the demo session.
