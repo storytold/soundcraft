@@ -33,6 +33,16 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say why Consolidate did nothing when every track it was asked for is video.
+    fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
+        if result["consolidated"] == 0
+            && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, "edit.consolidate", params)
+            && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
+        {
+            self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -147,17 +157,11 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
-                }
-                if id == "edit.consolidate"
-                    && v["consolidated"] == 0
-                    && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, id, &params)
-                    && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
-                {
-                    self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
                 }
                 Ok(v)
             }
