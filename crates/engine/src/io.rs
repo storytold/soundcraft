@@ -964,23 +964,50 @@ struct SavedSamples {
 }
 type CopyDigests = std::collections::HashMap<*const SourceAudio, SavedSamples>;
 
+#[cfg(any(unix, windows))]
+pub(crate) fn same_backing_file(a: &soundcraft_mix::StreamedAudio, b: &soundcraft_mix::StreamedAudio) -> bool {
+    let (Some(left), Some(right)) = (a.backing_file(), b.backing_file()) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((left.metadata(), right.metadata()), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(windows)]
+    {
+        let handle = |f: &std::fs::File| same_file::Handle::from_file(f.try_clone()?);
+        matches!((handle(left), handle(right)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
 /// Keep verified PCM independent of the original file while a paste waits for
 /// the window. An anonymous file bounds memory and disappears with the last
 /// document/undo reference. No filesystem path can reopen this private take.
 #[cfg(any(windows, unix))]
-pub(crate) fn paste_snapshot(st: &soundcraft_mix::StreamedAudio, rate: u32, digest: blake3::Hash) -> Result<Arc<SourceAudio>> {
-    let file = tempfile::tempfile().map_err(|e| EngineError::Io(e.to_string()))?;
+pub(crate) fn paste_snapshot(
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    digest: blake3::Hash,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Arc<SourceAudio>> {
+    let storage =
+        |why: String| EngineError::Io(format!("Cannot make a verified copy for Paste. Check temporary storage for the full recording. {why}"));
+    let file = tempfile::tempfile().map_err(|e| storage(e.to_string()))?;
     let mut copy = SavedSamples::default();
-    let writer = encode_streamed(std::io::BufWriter::new(file), st, rate, Some(&mut copy)).map_err(EngineError::Io)?;
+    let writer = encode_streamed_until(std::io::BufWriter::new(file), st, rate, Some(&mut copy), cancelled).map_err(storage)?;
     if copy.digest != Some(digest) {
         return Err(EngineError::Io("Recording changed while preparing Paste".into()));
     }
-    let file = Arc::new(writer.into_inner().map_err(|e| EngineError::Io(e.to_string()))?);
+    let file = Arc::new(writer.into_inner().map_err(|e| storage(e.to_string()))?);
     let decoder =
         craft_audio::Decoder::open(file.clone(), Some("wav"), &craft_audio::DecodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
-    soundcraft_mix::open_streamed_audio(Path::new(""), rate, 0, file, Some("wav".into()), decoder)
+    let audio = soundcraft_mix::open_streamed_audio_until(Path::new(""), rate, 0, file.clone(), Some("wav".into()), decoder, cancelled)
         .map_err(EngineError::Io)?
-        .ok_or_else(|| EngineError::Io("Unable to stream the private clipboard take".into()))
+        .ok_or_else(|| EngineError::Io("Unable to stream the private clipboard take".into()))?;
+    if let Some(snapshot) = soundcraft_mix::streamed(&audio) {
+        snapshot.bind_snapshot_origin(st);
+        snapshot.bind_file(file);
+    }
+    Ok(audio)
 }
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
@@ -1750,11 +1777,25 @@ fn encode_streamed<W: std::io::Write + std::io::Seek>(
     rate: u32,
     copied: Option<&mut SavedSamples>,
 ) -> std::result::Result<W, String> {
+    encode_streamed_until(out, st, rate, copied, &|| false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_streamed_until<W: std::io::Write + std::io::Seek>(
+    out: W,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    copied: Option<&mut SavedSamples>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<W, String> {
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
     let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
     let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
     let mut digest = copied.as_ref().map(|_| crate::cmd::waveform::SampleDigest::new(rate, st.channels()));
     st.for_each_block(&mut |block| {
+        if cancelled() {
+            return Err("Paste cancelled".into());
+        }
         let n = block.first().map_or(0, Vec::len);
         if n > 0 {
             if let Some(h) = &mut digest {

@@ -17,7 +17,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         return save_session_bundle(e, path);
     }
     let mut copies: super::CopyDigests = e.clipboard.retained_audio.values().map(|m| (Arc::as_ptr(&m.1), super::SavedSamples::default())).collect();
-    let (fresh, written, p) = write_session(e.session(), path, false, &mut copies)?;
+    let (fresh, written, p) = write_session(&crate::cmd::waveform::session_for_save(e), path, false, &mut copies)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     let saved = e.session_arc();
@@ -90,13 +90,13 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true, &mut super::CopyDigests::new()).map(|(_, n, _)| n)
+    write_session(&crate::cmd::waveform::session_for_save(e), path, true, &mut super::CopyDigests::new()).map(|(_, n, _)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false, &mut super::CopyDigests::new()).map(|(_, n, _)| n)
+    write_session(&crate::cmd::waveform::session_for_save(e), path, false, &mut super::CopyDigests::new()).map(|(_, n, _)| n)
 }
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
@@ -697,6 +697,13 @@ mod save_tests {
         let mut current = reopen(&copy);
         let track = first.session().tracks[0].id;
         let src = first.session().sources[0].id;
+        {
+            use crate::cmd::waveform::same_recording;
+            let reopened = reopen(&copy);
+            let candidate = current.session().pool.get(src).unwrap();
+            assert!(same_recording(candidate, reopened.session().pool.get(src).unwrap()));
+            assert!(!same_recording(candidate, first.session().pool.get(src).unwrap()));
+        }
         first.execute("edit.copy", &serde_json::json!({"tracks":[track.0],"start":0,"end":64})).unwrap();
         current.clipboard = first.clipboard.clone();
         current.clipboard.audio_detached = true;
@@ -735,9 +742,23 @@ mod save_tests {
         assert_eq!(before, current.session().sources.len(), "a second paste reuses its sealed take");
         let placed = current.session().track(track).unwrap().clips().iter().find(|c| c.start == (n + 256) as i64).unwrap().source().unwrap();
         let placed_audio = current.session().pool.get(placed).unwrap();
+        let private = soundcraft_mix::streamed(placed_audio).unwrap();
+        assert!(private.backing_file().unwrap().metadata().unwrap().modified().is_ok());
+        assert!(private.path().as_os_str().is_empty());
         let original_audio = first.session().pool.get(src).unwrap();
         assert!(crate::cmd::waveform::matching_audio(placed_audio, original_audio));
         assert!(!crate::cmd::waveform::matching_audio(placed_audio, current.session().pool.get(src).unwrap()));
+        // The anonymous take retains the destination grant but reads the
+        // sealed samples even when the file has been rewritten in place.
+        use crate::file_access::{AutomationRoots, confine};
+        let clip = current.session().track(track).unwrap().clips().iter().find(|c| c.start == (n + 256) as i64).unwrap().id;
+        let read = || crate::cmd::waveform::samples(current.session(), clip);
+        let expected = read().unwrap();
+        let allowed = AutomationRoots::new(&[&other.0], &[]).unwrap().unwrap();
+        let denied = AutomationRoots::new(&[&original.0], &[]).unwrap().unwrap();
+        assert_eq!(confine(Some(&AutomationRoots::local()), read).unwrap(), expected);
+        assert_eq!(confine(Some(&allowed), read).unwrap(), expected);
+        assert!(confine(Some(&denied), read).is_err());
         let revision = current.revision;
         assert!(current.execute("edit.paste", &paste).is_err());
         assert_eq!(current.revision, revision);

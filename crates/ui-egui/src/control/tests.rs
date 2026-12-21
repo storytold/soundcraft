@@ -1208,7 +1208,7 @@ fn hidden_paste_requests_paint_until_completion_or_document_replacement() {
     let mut a = app();
     let mut raw = raw_input(800.0, 600.0, 8192);
     raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(true);
-    let (tx, rx) = channel();
+    let (tx, rx) = soundcraft_engine::cmd::waveform::PendingPasteReceiver::channel();
     a.pending_paste = Some(rx);
     for _ in 0..2 {
         let output = ctx.run_logic(&raw, |ctx| a.logic(ctx));
@@ -1216,6 +1216,8 @@ fn hidden_paste_requests_paint_until_completion_or_document_replacement() {
     }
     a.document_replaced();
     assert!(a.pending_paste.is_none());
+    assert!(a.ui.status.contains("Paste canceled"));
+    assert_eq!(a.ui.status, a.ui.announcement);
     drop(tx);
 }
 
@@ -1237,6 +1239,29 @@ fn waveform_control_refuses_stale_and_expired_edits() {
         let result = rx.try_recv().unwrap();
         assert!(result["error"].as_str().unwrap().contains("expired"));
         assert_eq!(a.engine.revision, before);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn scoped_pastes_run_synchronously_while_local_verification_is_pending() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let keys = a.engine.session().track_by_name("Keys").unwrap();
+    let at = keys.clips()[0].start;
+    let track = keys.id.0;
+    a.run("edit.select", json!({"tracks":[track],"start":at,"end":at+48_000})).unwrap();
+    a.run("edit.copy", json!({})).unwrap();
+    let (_tx, rx) = soundcraft_engine::cmd::waveform::PendingPasteReceiver::channel();
+    a.pending_paste = Some(rx);
+    for (id, field) in [("edit.paste_merge_midi", "merged"), ("edit.paste", "pasted"), ("edit.paste_repeat_to_fill", "repeats")] {
+        let params = json!({"tracks":[track], "at":at+96_000, "start":at+96_000, "end":at+144_000});
+        assert!(a.run(id, params.clone()).is_err());
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command":id,"params":params}));
+        run_request(&mut a, &ctx, &req);
+        let result = reply.try_recv().unwrap();
+        assert!(result["result"][field].as_u64().is_some_and(|n| n > 0), "{result}");
+        assert!(a.pending_paste.is_some());
     }
 }
 

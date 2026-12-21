@@ -5,7 +5,10 @@ use soundcraft_model::Session;
 impl SoundApp {
     #[cfg(any(unix, windows))]
     fn start_paste(&mut self, id: &str, params: &Value) -> Option<Result<Value, String>> {
-        if !matches!(id, "edit.paste" | "edit.paste_merge_midi" | "edit.paste_repeat_to_fill") {
+        // Scoped commands run synchronously under the caller's file authority.
+        // Only local background verification competes for this slot.
+        if !matches!(id, "edit.paste" | "edit.paste_merge_midi" | "edit.paste_repeat_to_fill") || soundcraft_engine::file_access::current().is_some()
+        {
             return None;
         }
         let result = if self.pending_paste.is_some() {
