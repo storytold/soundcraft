@@ -246,16 +246,27 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
         }
         let reply = match parse_request(line) {
             Ok((id, method, params)) => {
+                // Local CPU inference can outlive the default timeout by several
+                // minutes. A premature timeout may prompt a duplicate edit.
+                let timeout = if matches!(method.as_str(), "engine.execute" | "command")
+                    && matches!(
+                        params.get("command").or_else(|| params.get("id")).and_then(|v| v.as_str()),
+                        Some("clip.wave_stems" | "clip.wave_analyze" | "clip.wave_process")
+                    ) {
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::from_secs(90)
+                };
                 let (mut req, rrx) = ControlRequest::new(method, params);
                 let pending = req.bind_waveform(&ctx);
                 match tx.try_send(req) {
                     Ok(()) => {
                         ctx.request_repaint();
-                        let mut r = match rrx.recv_timeout(Duration::from_secs(90)) {
+                        let mut r = match rrx.recv_timeout(timeout) {
                             Ok(result) => result,
                             Err(_) if pending.is_some_and(|flag| !flag.swap(false, std::sync::atomic::Ordering::AcqRel)) => {
                                 // Already running: never report a timeout for a write that can still commit.
-                                rrx.recv_timeout(Duration::from_secs(90))
+                                rrx.recv_timeout(if timeout.as_secs() == 3600 { Duration::from_secs(5) } else { timeout })
                                     .unwrap_or_else(|_| json!({"ok":false,"error":"Operation admitted but result unknown. Inspect before retrying."}))
                             }
                             Err(_) => json!({"ok":false,"error":"timeout"}),

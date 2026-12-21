@@ -8,11 +8,12 @@ use std::sync::{
 
 fn render_settings(tool: &str, config: &Value) -> Value {
     let mut settings = config[tool].clone();
-    // Detect notes is a request, never a render parameter.
+    // Detection and the live audition cursor do not affect the rendered notes.
     if tool == "tune"
         && let Some(map) = settings.as_object_mut()
     {
         map.remove("inspect");
+        map.remove("note");
     }
     settings
 }
@@ -23,6 +24,11 @@ fn tune_detection_does_not_invalidate_render_parameters() {
     let first = render_settings("tune", &cfg);
     cfg["tune"]["inspect"] = json!(true);
     assert_eq!(first, render_settings("tune", &cfg));
+    cfg["tune"]["note"] = json!(2);
+    assert_eq!(first, render_settings("tune", &cfg));
+    cfg["tune"]["offsets"] = json!({"1":1.5});
+    assert_ne!(first, render_settings("tune", &cfg));
+    let first = render_settings("tune", &cfg);
     cfg["tune"]["mix"] = json!(0.9);
     assert_ne!(first, render_settings("tune", &cfg));
 }
@@ -41,6 +47,22 @@ impl Drop for Job {
         self.flag.store(true, Ordering::Relaxed);
     }
 }
+impl Action {
+    fn transport_changed(self, app: &SoundApp, generation: u64) -> bool {
+        matches!(self, Self::Preview) && (generation != app.wave_transport || !app.engine.transport_requests.is_empty())
+    }
+}
+
+#[test]
+fn pending_stop_supersedes_processor_audition_but_keeps_an_edit() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let generation = app.wave_transport;
+    assert!(!Action::Preview.transport_changed(&app, generation));
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
+    assert!(Action::Preview.transport_changed(&app, generation));
+    assert!(!Action::Apply.transport_changed(&app, generation));
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Preview,
@@ -96,8 +118,9 @@ impl Editor {
         self.process_buttons(ui, app, "studio_voice");
     }
     pub(super) fn process_buttons(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str) {
+        let single = self.tools.channel != "both";
         ui.horizontal_wrapped(|ui| {
-            if ui.button(text("Original")).clicked() {
+            if ui.button(text(if single { "Original (all channels)" } else { "Original" })).clicked() {
                 if self.studio.lab.job.as_ref().is_some_and(|job| matches!(job.action, Action::Preview)) {
                     self.studio.lab.job = None;
                 }
@@ -105,10 +128,12 @@ impl Editor {
                 original["channel"] = json!("both");
                 self.listen(app, &original, "before");
             }
-            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Preview"))).clicked() {
+            let preview = text(if single { "Preview (all channels)" } else { "Preview" });
+            let apply = text(if single { "Apply (all channels)" } else { "Apply" });
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(preview)).clicked() {
                 self.launch(ui, app, tool, Action::Preview);
             }
-            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Apply"))).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(apply)).clicked() {
                 self.launch(ui, app, tool, Action::Apply);
             }
         });
@@ -200,7 +225,7 @@ impl Editor {
         if self.band.is_some()
             || self.tools.mode != super::Mode::Rectangle
             || job.channel != self.tools.channel
-            || (matches!(job.action, Action::Preview) && job.transport != app.wave_transport)
+            || job.action.transport_changed(app, job.transport)
             || !render.current(&app.engine)
             || p["page"] != self.page
             || p["start"] != self.selection.start
@@ -233,7 +258,11 @@ impl Editor {
         self.attempts = self.attempts.wrapping_add(1);
         self.message = match job.action {
             Action::Analyze => text("Analysis complete").to_string(),
-            Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
+            Action::Preview => render
+                .preview()
+                .map_err(|e| e.to_string())
+                .and_then(|(s, r)| app.monitor_wave(s, r))
+                .map_or_else(|e| e, |_| text("Audition started").to_owned()),
             Action::Apply => match render.install(&mut app.engine) {
                 Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
                 Ok(_) => {

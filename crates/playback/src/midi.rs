@@ -357,9 +357,7 @@ impl MidiFeed {
         self.lost.swap(0, Ordering::AcqRel)
     }
 
-    /// Mark `lost` again, as [`Self::take_lost`] returned it: for tests that play out a loss
-    /// the audio thread learns of one callback late.
-    #[cfg(test)]
+    /// Restore the flags when capture was deferred, retaining any intervening losses.
     pub(crate) fn put_back_lost(&self, lost: u64) {
         self.lost.fetch_or(lost, Ordering::Release);
     }
