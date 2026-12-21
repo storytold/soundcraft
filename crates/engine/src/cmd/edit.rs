@@ -412,6 +412,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     // Copy replaces only the clipboard. Removing project media needs undo.
     if cut {
         super::waveform::collect_private(e);
+        super::waveform::remember_cut_media(e);
     }
     Ok(json!({"clips": n, "length": range.len()}))
 }

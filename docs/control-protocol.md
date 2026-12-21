@@ -14,6 +14,15 @@ input), and every command is reachable from:
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 
+## Pasting from streamed recordings
+
+The desktop can verify a local paste in the background. When a recording needs a
+private copy, allow temporary space for the full recording at four bytes per
+sample per channel, plus the file header. Keeping the full take lets you extend
+the clip beyond the pasted region. Switching projects cancels pending verification.
+Paste commands from the control channel return their own result synchronously,
+even while a local paste is pending.
+
 ## The agents channel
 
 While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
