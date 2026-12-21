@@ -113,6 +113,7 @@ fn up_and_down_move_the_focus_and_escape_returns_to_the_search() {
 
 #[test]
 fn f_marks_the_focused_plugin_and_says_so_in_the_window_and_the_status_line() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     let (id, name) = unique_effect();
     search(&mut h, &name);
@@ -141,6 +142,7 @@ fn h_hides_the_focused_plugin() {
 
 #[test]
 fn insert_with_no_selected_track_says_why_instead_of_failing_quietly() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(false);
     let (_, name) = unique_effect();
     search(&mut h, &name);
@@ -154,6 +156,7 @@ fn insert_with_no_selected_track_says_why_instead_of_failing_quietly() {
 
 #[test]
 fn the_list_is_read_once_not_every_frame() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     let before = h.state().plugin_browser.lists_read();
     h.run_steps(20);
@@ -176,6 +179,7 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
 
 #[test]
 fn a_mark_that_could_not_be_saved_keeps_its_announcement_after_the_list_is_read_again() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     // A settings folder that can't be made: its path runs through a file.
     let base = std::env::temp_dir().join(format!("soundcraft-browser-unsaved-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -196,6 +200,7 @@ fn a_mark_that_could_not_be_saved_keeps_its_announcement_after_the_list_is_read_
 
 #[test]
 fn a_mark_changed_meanwhile_by_an_agent_is_announced_as_the_engine_left_it() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     let (id, name) = unique_effect();
     search(&mut h, &name);
@@ -247,6 +252,7 @@ fn it_opens_as_a_floating_window_and_the_window_menu_toggles_it() {
 
 #[test]
 fn the_result_line_is_a_polite_live_region() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(false);
     let (_, name) = unique_effect();
     search(&mut h, &name);
@@ -258,6 +264,7 @@ fn the_result_line_is_a_polite_live_region() {
 
 #[test]
 fn a_change_from_elsewhere_has_the_open_browser_read_again() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     let (id, _) = unique_effect();
     let before = h.state().plugin_browser.lists_read();
@@ -294,6 +301,7 @@ fn a_search_finds_the_category_as_shown_in_the_interface_language() {
 /// A change made elsewhere that alters what the search matches is announced with the new count.
 #[test]
 fn a_change_from_elsewhere_recounts_the_search_in_the_live_region() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     let (id, name) = unique_effect();
     search(&mut h, &name);

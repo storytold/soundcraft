@@ -260,8 +260,8 @@ pub struct Engine {
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
-    /// Document revision at the last stopped bar step that kept its Edit range.
-    stopped_bar_step_revision: Option<u64>,
+    /// Document revision at the last stopped Main Counter step that kept its Edit range.
+    stopped_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
@@ -426,7 +426,7 @@ impl Engine {
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
-            stopped_bar_step_revision: None,
+            stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
             revision: 1,
@@ -472,7 +472,7 @@ impl Engine {
     /// of the same file at the session's rate places it instead of reading the file again. The
     /// command still checks the path may be read. Only the few newest are kept.
     pub fn offer_import(&mut self, d: io::DecodedImport) {
-        self.imports.retain(|x| x.key != d.key || x.link.is_some() != d.link.is_some());
+        self.imports.retain(|x| x.key != d.key || x.to() != d.to());
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
@@ -496,16 +496,28 @@ impl Engine {
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate
-    /// and the same use (a copy in the session, or a `link`).
-    pub(crate) fn take_import(&mut self, path: &std::path::Path, link: bool) -> Option<io::DecodedImport> {
+    /// and the same use.
+    pub(crate) fn take_import(&mut self, path: &std::path::Path, to: io::ImportTo<'_>) -> Option<io::DecodedImport> {
         let key = io::file_key(path);
         let rate = self.session().sample_rate.hz();
-        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.link.is_some() == link)?;
+        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.to() == to)?;
         Some(self.imports.remove(i))
     }
 
     pub fn session(&self) -> &Session {
         &self.doc
+    }
+
+    /// Position shown by the transport counters and used for the next Main Counter step.
+    /// A stopped step inside a selection moves the playhead without moving the insertion.
+    pub fn counter_position(&self) -> Samples {
+        if self.transport.playing {
+            self.transport.position
+        } else if self.stopped_step_revision == Some(self.revision) {
+            self.session().edit.playhead
+        } else {
+            self.session().edit.selection.start
+        }
     }
 
     /// The height the Edit window draws `t` at: the height Zoom Toggle fitted it to, or its own.
@@ -580,7 +592,7 @@ impl Engine {
         open_with_zoom_toggle_off(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
-        self.stopped_bar_step_revision = None;
+        self.stopped_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
@@ -899,7 +911,7 @@ impl Engine {
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
                     || (self.transport_requests.len() != side_effects.2.len() && !matches!(id, "transport.rewind" | "transport.fast_forward"))
                 {
-                    self.stopped_bar_step_revision = None;
+                    self.stopped_step_revision = None;
                 }
                 cmd::remember_selection(self, &before);
                 if !Arc::ptr_eq(&before, &self.doc) {
