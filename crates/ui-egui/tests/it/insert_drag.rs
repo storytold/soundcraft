@@ -164,7 +164,7 @@ fn stored(app: &SoundApp, t: TrackId) -> Option<Vec<u8>> {
 /// live instance edited from A to B before A is copied back onto it.)
 #[test]
 fn a_copied_state_wins_over_the_live_one_it_replaces() {
-    crate::track_preset_state::common::fixture_dir();
+    crate::track_preset_state::install_clap_fixture();
     let (a, b) = (gain_state(0.5), gain_state(1.5));
     let mut e = soundcraft_engine::Engine::default();
     let mut ids = Vec::new();
@@ -203,7 +203,7 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
 /// keeps the old instance and every later read-back from it is dropped as stale.
 #[test]
 fn a_state_stored_again_unchanged_still_reaches_the_player() {
-    crate::track_preset_state::common::fixture_dir();
+    crate::track_preset_state::install_clap_fixture();
     let a = gain_state(0.5);
     let mut e = soundcraft_engine::Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "stereo"})).unwrap();
