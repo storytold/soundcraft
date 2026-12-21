@@ -15,12 +15,16 @@ mod input;
 mod midi;
 mod playback;
 mod plugins;
+#[cfg(any(unix, windows))]
+mod warp;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::LinkEchoes;
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
+#[cfg(any(unix, windows))]
+pub(crate) use warp::WarpCheck;
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
@@ -87,6 +91,8 @@ impl SoundApp {
             wave_editor: None,
             #[cfg(any(unix, windows))]
             pending_paste: None,
+            #[cfg(any(unix, windows))]
+            pending_warp: None,
             rack_audition: false,
             batch_deliveries: Vec::new(),
             local_batch_status: String::new(),
@@ -329,7 +335,7 @@ impl SoundApp {
             ctx.request_repaint();
         }
         #[cfg(any(unix, windows))]
-        if self.pending_paste.is_some() {
+        if self.pending_paste.is_some() || self.pending_warp.is_some() {
             // Only a UI pass outside a scripted input scope can install the result.
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
@@ -491,6 +497,8 @@ impl SoundApp {
         score_editor::show(self, &ctx);
         palette::show(self, ui);
         dialogs::show(self, ui);
+        #[cfg(any(unix, windows))]
+        self.poll_remove_warp(&ctx);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
