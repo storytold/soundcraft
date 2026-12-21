@@ -114,11 +114,17 @@ fn download_model(e: &mut Engine, p: &Value) -> Result<Value> {
     // the download reads and writes there itself, so the automation roots are checked first
     crate::file_access::check_write(models::model_dir(&dir, m)).map_err(|err| bad(cmd, err))?;
     check_model_read(&dir, m).map_err(|err| bad(cmd, err))?;
-    if models::installed(&dir, m) {
-        return Ok(json!({"model": m.id, "installed": true, "size": m.size()}));
+    // a build that can download runs the download even when every file is there: it verifies them
+    // without fetching them again, and writes the record of where they came from, which an
+    // interrupted download does not leave
+    if cfg!(feature = "speech-download") || !models::installed(&dir, m) {
+        fetch(&dir, m).map_err(|err| bad(cmd, format!("{}: {err}", m.name)))?;
     }
-    fetch(&dir, m).map_err(|err| bad(cmd, format!("{}: {err}", m.name)))?;
-    Ok(json!({"model": m.id, "installed": models::installed(&dir, m), "size": m.size()}))
+    // removed or changed by another program meanwhile: not a success
+    if !models::installed(&dir, m) {
+        return Err(bad(cmd, format!("{}: its files were removed or changed during the download; download it again", m.name)));
+    }
+    Ok(json!({"model": m.id, "installed": true, "size": m.size()}))
 }
 
 /// Download the missing files of `m` into `dir`.

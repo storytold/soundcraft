@@ -1789,11 +1789,12 @@ impl From<StripNames> for soundcraft_model::AutoName {
 
 /// Delete the regular files `names` in `dir` (a link or folder of that name is left alone), then
 /// `dir` itself if nothing else is left in it. Returns the bytes freed. Each file is checked
-/// against the write roots before it goes.
+/// against the write roots before it is looked at, so a refusal does not say whether it exists.
 pub(crate) fn remove_named_files(dir: &Path, names: &[&str]) -> Result<u64> {
     let mut freed = 0;
     for name in names {
         let path = dir.join(name);
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1802,7 +1803,6 @@ pub(crate) fn remove_named_files(dir: &Path, names: &[&str]) -> Result<u64> {
         if !meta.is_file() {
             continue;
         }
-        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
         std::fs::remove_file(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         freed += meta.len();
     }

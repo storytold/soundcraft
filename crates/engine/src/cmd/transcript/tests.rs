@@ -85,6 +85,30 @@ fn removing_a_model_leaves_other_files_alone() {
     assert!(folder.join("notes.txt").exists(), "a file the catalogue does not list was deleted");
 }
 
+/// A model folder outside the write roots is refused the same whether a model is there or not, so
+/// the refusal does not tell a confined agent which files exist.
+#[test]
+fn removing_a_model_outside_the_automation_write_roots_does_not_say_whether_it_is_there() {
+    let (mut e, _) = engine_with_clip(0);
+    let tmp = tempfile::tempdir().unwrap();
+    let (allowed, models_dir) = (tmp.path().join("allowed"), tmp.path().join("settings").join("speech-models"));
+    std::fs::create_dir_all(&allowed).unwrap();
+    e.speech_models = Some(models_dir.clone());
+    let roots = crate::file_access::AutomationRoots::new(&[allowed.as_path()], &[allowed.as_path()]).unwrap();
+    let mut remove =
+        || crate::file_access::confine(roots.as_ref(), || e.execute("transcript.remove_model", &json!({}))).map_err(|err| err.to_string());
+    let missing = remove();
+    let m = models::find(models::DEFAULT_MODEL).unwrap();
+    let folder = models::model_dir(&models_dir, m);
+    std::fs::create_dir_all(&folder).unwrap();
+    for f in m.files {
+        std::fs::write(folder.join(f.name), b"weights").unwrap();
+    }
+    assert!(missing.is_err(), "{missing:?}");
+    assert_eq!(missing, remove(), "the answer depends on whether the model is there");
+    assert!(folder.join(m.files[0].name).exists(), "a file outside the write roots was deleted");
+}
+
 #[test]
 fn a_clip_longer_than_the_recogniser_takes_is_refused_not_cut_short() {
     let (mut e, _) = engine_with_clip(0);
