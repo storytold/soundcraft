@@ -434,6 +434,9 @@ impl SoundApp {
             menus::menu_bar(self, ui);
         }
         // With the Mix window in its own native window, the main window keeps Edit.
+        if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            self.edit_layout.cancel_middle_pan();
+        }
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
