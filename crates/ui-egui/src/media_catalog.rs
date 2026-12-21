@@ -20,7 +20,7 @@ pub struct MediaCatalog {
     page: usize,
     pub(crate) announcement: String,
     scan: Option<Scan>,
-    /// A session was opened: search when it is missing recordings the folders may hold.
+    /// A session was opened, or an AAF imported: search when it is missing recordings the folders may hold.
     look_for_missing: Option<PendingSearch>,
     /// The audio files found, by path.
     files: Vec<MediaFile>,
