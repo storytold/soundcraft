@@ -66,10 +66,13 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
     let id = separate_viewport();
-    ctx.show_viewport_immediate(id, builder, |ui, _class| {
+    ctx.show_viewport_immediate(id, builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
-        // Control gestures go to the main window; a key the host injects here marks the pass itself.
-        crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        // Embedded viewports share the root pass, which already dispatched clipboard chords.
+        // Only a native viewport has its own event stream and needs its own conversion.
+        if class != egui::ViewportClass::EmbeddedWindow {
+            crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        }
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
