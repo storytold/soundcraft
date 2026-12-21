@@ -933,6 +933,66 @@ fn join_gain_env(l: &mut Clip, r: &Clip) {
 /// Move clips by `delta`, overwriting what they land on; `dest` sends whole tracks of them
 /// elsewhere (see [`destinations`]). Same-track moves clamped to zero leave all material intact.
 pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> usize {
+    let follow = follows_moves(s);
+    move_clips_with(s, ids, delta, dest, follow)
+}
+
+/// Whether a move outside Shuffle carries automation: Shuffle leaves it where it is when Nudge or
+/// Shift moves clips without rippling.
+fn follows_moves(s: &Session) -> bool {
+    s.edit.automation_follows_edit && s.edit.edit_mode != soundcraft_model::EditMode::Shuffle
+}
+
+/// The curves of `track`'s lanes with points over a clip's place, as [`move_clips`] reads them.
+fn curves_under(t: &Track, c: &Clip) -> Vec<(AutoParam, Vec<AutomationPoint>)> {
+    t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| (l.param.clone(), curve_over(l, c.start, c.end()))).collect()
+}
+
+/// Moves the clips `order` one at a time, each by what `delta` gives once the ones before it have
+/// moved (`None` or 0 leaves it where it is), as Snap to Next and Previous do. Automation follows as
+/// in [`move_clips`], but for all of them at once: every curve is read before any clip moves, every
+/// place they leave becomes a line, and each curve is then written where its clip landed, so no
+/// clip picks up a curve another one has already moved or flattened. Returns how many clips moved.
+pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnMut(&Session, ClipId) -> Option<Samples>) -> usize {
+    let follow = follows_moves(s);
+    let mut before: Vec<(ClipId, TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)> = Vec::new();
+    if follow {
+        for t in &s.tracks {
+            for c in t.clips().iter().filter(|c| order.contains(&c.id) && !locked(c)) {
+                before.push((c.id, t.id, c.start, c.end(), curves_under(t, c)));
+            }
+        }
+    }
+    let mut moved = 0;
+    let mut landed: Vec<(ClipId, Samples)> = Vec::new();
+    for id in order {
+        let Some(d) = delta(s, *id).filter(|d| *d != 0) else { continue };
+        let was = s.find_clip(*id).map(|(_, c)| c.start);
+        moved += move_clips_with(s, &[*id], d, &[], false);
+        if let (Some(was), Some(now)) = (was, s.find_clip(*id).map(|(_, c)| c.start))
+            && now != was
+        {
+            landed.push((*id, now - was));
+        }
+    }
+    let moved_curves: Vec<_> = landed.iter().filter_map(|(id, by)| before.iter().find(|b| b.0 == *id).map(|b| (b, *by))).collect();
+    let mut left: Vec<TrackId> = moved_curves.iter().map(|(b, _)| b.1).collect();
+    left.sort_unstable_by_key(|t| t.0);
+    left.dedup();
+    for t in left {
+        flatten_spans(s, t, moved_curves.iter().filter(|(b, _)| b.1 == t).map(|(b, _)| (b.2, b.3)).collect());
+    }
+    for ((_, t, start, end, lanes), by) in moved_curves {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        for (param, curve) in lanes {
+            write_curve(tr, param, start.saturating_add(by), end.saturating_sub(*start), curve);
+        }
+    }
+    moved
+}
+
+/// [`move_clips`], carrying automation only when `follow`.
+fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)], follow: bool) -> usize {
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
     // Limit the shift before removing any clips, so a stationary edit cannot overwrite overlaps.
     let limit = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start.saturating_neg()).max();
@@ -940,16 +1000,12 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return 0;
     }
-    // Shuffle leaves automation where it is when Nudge or Shift moves clips without rippling.
-    let follow = s.edit.automation_follows_edit && s.edit.edit_mode != soundcraft_model::EditMode::Shuffle;
     let mut curves: MovedCurves = Vec::new();
     let mut moving: Vec<(TrackId, Clip)> = Vec::new();
     for t in &mut s.tracks {
         if follow {
             for c in t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)) {
-                let lanes =
-                    t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| (l.param.clone(), curve_over(l, c.start, c.end()))).collect();
-                curves.push((t.id, c.start, c.end(), lanes));
+                curves.push((t.id, c.start, c.end(), curves_under(t, c)));
             }
         }
         let tid = t.id;

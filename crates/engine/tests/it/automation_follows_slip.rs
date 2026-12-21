@@ -302,3 +302,40 @@ fn locked_clips_over_both_edges_keep_their_rides_and_undo_brings_the_gap_back() 
         assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
     }
 }
+
+/// What each of `ids` hears at a few offsets from its start.
+fn heard_by(e: &Engine, t: TrackId, ids: &[ClipId]) -> Vec<Vec<f32>> {
+    ids.iter()
+        .map(|id| {
+            let c = e.session().find_clip(*id).unwrap().1;
+            [0, 12_000, 24_000, 36_000, 60_000, c.length - 1].iter().filter(|o| **o < c.length).map(|o| value(e, t, c.start + o)).collect()
+        })
+        .collect()
+}
+
+fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| close(*p, *q)))
+}
+
+#[test]
+fn snap_to_next_and_previous_carry_each_clip_its_own_curve() {
+    for next in [true, false] {
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        // A clip to snap to on the far side.
+        let s = e.session_mut();
+        let far = s.new_clip_id();
+        let at = if next { 240_000 } else { 0 };
+        let pl = s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap();
+        if !next {
+            for c in pl.clips.iter_mut() {
+                c.start += 96_000;
+            }
+        }
+        pl.clips.push(Clip::audio(far, "far", SourceId(8), 500_000, at, 24_000));
+        let heard = heard_by(&e, t, &ids);
+        let cmd = if next { "edit.snap_next" } else { "edit.snap_previous" };
+        run(&mut e, cmd, json!({"clips": [ids[0].0, ids[1].0]}));
+        let starts: Vec<i64> = ids.iter().map(|id| e.session().find_clip(*id).unwrap().1.start).collect();
+        assert!(same(&heard_by(&e, t, &ids), &heard), "{cmd}: each clip hears {:?}, it heard {heard:?} (now at {starts:?})", heard_by(&e, t, &ids));
+    }
+}
