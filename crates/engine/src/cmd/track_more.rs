@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Object / Bed",
             [],
             None,
-            "{tracks?, object?: bool} — routes the tracks as immersive objects (true) or to the bed; toggles when `object` is omitted",
+            "{tracks?, object?: bool} — stores the tracks' object (true) or bed flag, kept with the session; toggles when `object` is omitted. Object routing isn't implemented yet: the flag doesn't change what plays or bounces",
             has_selection,
             |e, p| {
                 let tracks = tracks_required(e, "track.object", p)?;
@@ -37,7 +37,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.edit.set_flag(&key, on);
                     out.push(json!({"track": t.0, "object": on}));
                 }
-                Ok(json!({"tracks": out}))
+                Ok(
+                    json!({"tracks": out, "implemented": false, "note": "object routing isn't implemented yet: the flag is stored but doesn't change what plays or bounces"}),
+                )
             }
         ),
         cmd!(
@@ -210,6 +212,8 @@ fn convert_aux(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(tr) = s.track_mut(*t) {
             tr.kind = TrackKind::Folder;
             tr.folder_open = true;
+            // Start like a new Folder: the Aux Solo Safe default does not carry over.
+            tr.mixer.solo_safe = false;
         }
         let mut members = 0;
         if let Route::Bus(_) = input {
@@ -299,9 +303,15 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         serde_json::from_value(v.get("mixer").cloned().unwrap_or(Value::Null)).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     mixer.sanitize();
     let instrument: Option<Insert> = v.get("instrument").cloned().and_then(|x| serde_json::from_value(x).ok());
+    // Each plugin slot the preset gives other contents (another plugin, settings or state): its
+    // live instance must take them, as for any plugin given to a slot on purpose.
+    let mut replaced = Vec::new();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
+            let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
+            let at = |m: &soundcraft_model::Mixer, i: usize| m.inserts.get(i).cloned().flatten();
+            replaced.extend((0..slots).filter(|&i| at(&tr.mixer, i) != at(&mixer, i)).map(|i| (*t, i)));
             // Routing and live input state are track-specific: a preset must not replace them.
             let keep =
                 (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.input_monitor, tr.mixer.pan.clone());
@@ -315,9 +325,15 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
                 tr.mixer.pan = keep.5;
             }
             if tr.kind == TrackKind::Instrument && instrument.is_some() {
+                if tr.instrument != instrument {
+                    replaced.push((*t, soundcraft_mix::INSTRUMENT_SLOT));
+                }
                 tr.instrument = instrument.clone();
             }
         }
+    }
+    for (t, slot) in replaced {
+        e.replace_plugin_state(t, slot);
     }
     Ok(json!({"tracks": tracks}))
 }
@@ -632,6 +648,19 @@ mod tests {
         assert_eq!(e.session().track(pad).unwrap().folder, Some(verb));
     }
 
+    /// A converted Aux starts as a Folder does: Solo Safe off, even when the Aux was Solo Safe.
+    #[test]
+    fn convert_aux_clears_solo_safe() {
+        let mut e = Engine::default();
+        let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap();
+        assert!(e.session().track(TrackId(aux)).unwrap().mixer.solo_safe, "a new Aux starts Solo Safe");
+        e.execute("edit.select", &json!({"tracks": [aux]})).unwrap();
+        e.execute("track.convert_aux_to_folder", &json!({})).unwrap();
+        let folder = e.session().track(TrackId(aux)).unwrap();
+        assert_eq!(folder.kind, TrackKind::Folder);
+        assert!(!folder.mixer.solo_safe);
+    }
+
     /// A preset transfers persistent mix settings without replacing live destination states.
     #[test]
     fn preset_round_trip() {
@@ -649,6 +678,30 @@ mod tests {
         assert_eq!(hats.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some("compressor"));
         assert_eq!(hats.mixer.volume_db, -5.0);
         assert!(hats.mixer.record_arm && hats.mixer.input_monitor, "loading a preset keeps live input state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset gives the slots it changes their plugin as on purpose, so their live instances
+    /// take it (and anything waiting on the old one lets go); a slot it leaves as it was keeps its
+    /// instance.
+    #[test]
+    fn a_preset_marks_the_plugin_slots_it_replaces() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-gen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+        for (slot, plugin) in [("a", "compressor"), ("b", "chorus")] {
+            e.execute("mix.insert", &json!({"track": "Vox", "slot": slot, "plugin": plugin})).unwrap();
+        }
+        e.execute("edit.select", &json!({"tracks": ["Vox"]})).unwrap();
+        e.execute("track.save_preset", &json!({"path": path})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Vox", "slot": "b", "plugin": "gain"})).unwrap();
+        let vox = e.session().track_by_name("Vox").unwrap().id;
+        let before = (e.state_generation(vox, 0), e.state_generation(vox, 1));
+        e.execute("track.load_preset", &json!({"path": path})).unwrap();
+        assert_eq!(e.state_generation(vox, 0), before.0, "the slot the preset leaves as it was");
+        assert_ne!(e.state_generation(vox, 1), before.1, "the slot it gives another plugin");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
