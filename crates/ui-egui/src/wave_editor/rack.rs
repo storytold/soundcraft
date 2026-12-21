@@ -22,6 +22,7 @@ impl Editor {
                         }
                     }
                     Err(e) => {
+                        self.attempts = self.attempts.wrapping_add(1);
                         self.message = e.to_string();
                         app.stop_play();
                     }
@@ -31,6 +32,7 @@ impl Editor {
             .add_enabled((1..=soundcraft_model::INSERT_SLOTS).contains(&self.studio.rack.slots.len()), egui::Button::new(text("Live preview")))
             .clicked()
         {
+            self.attempts = self.attempts.wrapping_add(1);
             match self.start_live(app, p) {
                 Ok(()) => {
                     self.studio.rack.follow = false;
@@ -152,5 +154,31 @@ impl Editor {
             self.listen(app, &p, "after");
         }
         ui.add_enabled_ui(!self.studio.rack.slots.is_empty(), |ui| self.actions(ui, app, &p));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_live_preview_failures_are_announced_each_time() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let id = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
+    app.run("window.waveform_editor", json!({"clip":id.0})).unwrap();
+    let ed = app.wave_editor.as_mut().unwrap();
+    ed.studio.visible = true;
+    ed.studio.rack.slots.push(Slot { id: "compressor".into(), ..Slot::default() });
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_ui_state(|ui, app: &mut SoundApp| super::show(app, ui.ctx()), app);
+    h.run_steps(3);
+    h.get_by_label("Effect rack").click();
+    h.run_steps(10);
+    for _ in 0..2 {
+        let before = h.state().ui.announcements;
+        h.get_by_label("Live preview").click();
+        h.run_steps(3);
+        assert!(h.state().ui.announcements > before);
+        assert_eq!(h.state().ui.announcement, text("Connect audio output before starting a preview"));
     }
 }
