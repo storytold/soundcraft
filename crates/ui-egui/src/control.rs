@@ -9,14 +9,15 @@
 //! - `ui.click {x,y,button?,count?,mods?}`, `ui.move {x,y}`, `ui.drag {x,y,to_x,to_y,steps?}`
 //! - `ui.scroll {x,y,dx?,dy?,unit?,steps?,mods?}` (trackpad swipe or wheel), `ui.zoom {x,y,factor,steps?}` (pinch)
 //! - `ui.key {key, cmd?, shift?, alt?, ctrl?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}` (PNG; base64 when no path), `ui.set {...UiState fields}`
+//! - `ui.screenshot {path?}` (PNG; base64 when no path), `ui.set {...UiState fields}` (person-only)
 //! - `app.quit`
 //! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
 //!
 //! An agent's request (through the shared agent link, `crate::agents`) runs inside its
 //! agent folders: every file its commands read or write goes through the engine's folder checks
 //! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
-//! has applied it. A screenshot path is checked before the capture, which writes it later.
+//! has applied it. A screenshot path is checked before the capture, and again when the capture writes it
+//! after the frame, under the same folders.
 //!
 //! Scripted-input methods reply only after a UI pass applied their events, and later requests wait
 //! behind that gesture. The connection's one-request-at-a-time reply order therefore also orders an
@@ -52,8 +53,9 @@ pub struct AgentScope {
 /// The control method `soundcraft-cli mcp`'s `agent_folders` tool calls.
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
-/// The UI commands an agent's request may not run: the agent settings choose the agent folders.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings"];
+/// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
+/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
@@ -73,7 +75,7 @@ fn unrestricted_folders() -> Value {
         "read_folder": null,
         "write_folder": null,
         "unrestricted": true,
-        "note": "This channel was opened with --control: its file commands open and save wherever the user can.",
+        "note": "This channel was opened with --control: its file commands open and save anywhere the user can, except that on Windows a network or device path is refused from its text.",
     })
 }
 
@@ -81,11 +83,22 @@ fn unrestricted_folders() -> Value {
 /// `ui.screenshot` writes its file after the frame, outside the request, so its path is checked
 /// here; the other methods' files go through the engine's checks while the request runs.
 fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), String> {
-    let command = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str);
-    if matches!(method, "engine.execute" | "command" | "ui.menu.invoke")
-        && let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(id))
-    {
-        return Err(format!("`{id}` changes what agents may do; only the person can change it, in Preferences › AI Agents"));
+    let command = match method {
+        "ui.set" => Some("ui.set".to_string()),
+        "engine.execute" | "command" => p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).map(str::to_string),
+        "ui.menu.invoke" => p.get("id").and_then(Value::as_str).map(str::to_string).or_else(|| {
+            let path = p.get("path").and_then(Value::as_str)?;
+            soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases())
+        }),
+        _ => None,
+    };
+    if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
+        let reason = if id == "ui.set" {
+            "can change UI paths outside the agent's folder confinement; only the person may set UI state"
+        } else {
+            "changes what agents may do; only the person can change it, in Preferences › AI Agents"
+        };
+        return Err(format!("`{id}` {reason}"));
     }
     if method == "ui.screenshot"
         && let Some(path) = p.get("path").and_then(Value::as_str)
@@ -102,6 +115,9 @@ pub(crate) struct PendingShot {
     /// Taken once the single reply (success, timeout, cancellation or failure) was sent.
     reply: Option<Sender<Value>>,
     path: Option<String>,
+    /// The roots the request ran under (an agent's folders), in force again when the file is
+    /// written after the frame.
+    roots: Option<Arc<AutomationRoots>>,
     /// Geometry the request was admitted with; a change before completion cancels and retries.
     geometry: CaptureGeometry,
     /// Session identity at admission. A different document never receives these pixels.
@@ -499,16 +515,20 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 }
 
 /// Run one request and send its reply, unless it replies later. An agent's request runs inside its
-/// agent folders, and input it queues keeps them until a UI pass has applied it.
+/// agent folders, and input it queues keeps them until a UI pass has applied it. A request on the
+/// person's own channel (`--control`) is not confined: it may reach any file the person can, except
+/// a path written as a network or device path ([`AutomationRoots::local`], which lists what that
+/// check can't see, such as a mapped drive).
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
-    let roots = req.agent.as_ref().map(|scope| scope.roots.clone());
+    let agent_roots = req.agent.as_ref().map(|scope| scope.roots.clone());
+    let roots = Some(agent_roots.clone().unwrap_or_else(AutomationRoots::local));
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
     app.remote_request = true;
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
     app.remote_request = false;
-    if roots.is_some() && gesture_pending(app) {
-        app.agent_input_roots = roots;
+    if agent_roots.is_some() && gesture_pending(app) {
+        app.agent_input_roots = agent_roots;
     }
     match outcome {
         Ok(Some(v)) => {
@@ -558,7 +578,7 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": "{}"}));
+            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": crate::plugin_windows::params_doc(id).unwrap_or("{}")}));
         }
     }
     ok(list)
@@ -629,8 +649,15 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
-                    crate::menus::invoke_menu(app, &id, path);
+                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                        if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
+                            return Some(err(message));
+                        }
+                    } else {
+                        crate::menus::invoke_menu(app, &id, path);
+                    }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 None => err(format!("menu item `{path}` is not implemented yet")),
@@ -763,6 +790,7 @@ fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Resul
         token,
         reply: Some(req.reply.clone()),
         path: path.map(str::to_string),
+        roots: file_access::current(),
         geometry,
         document: app.doc_epoch,
         deadline: app.clock_now() + SHOT_TIMEOUT,
@@ -926,7 +954,8 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
             shot.fail(why);
             continue;
         }
-        shot.reply(encode(&image, shot.path.as_deref(), shot.token));
+        let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));
+        shot.reply(reply);
     }
     app.pending_shots = keep;
     if !app.pending_shots.is_empty() {
@@ -967,16 +996,17 @@ pub fn png_bytes(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
 }
 
 /// Encode a completed screenshot, writing it to `path` or returning base64, and report the image size and request
-/// token.
+/// token. The file is written as every export is (`soundcraft_engine::io::write_file`): checked against the roots in
+/// force, and never through a dangling link, into a file that isn't a regular one, or a hard link.
 fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
     let bytes = match png_bytes(img) {
         Ok(b) => b,
         Err(e) => return err(e),
     };
     match path {
-        Some(p) => match std::fs::write(p, &bytes) {
+        Some(p) => match soundcraft_engine::io::write_file(p, &bytes) {
             Ok(()) => ok(json!({"request": token, "path": p, "width": img.size[0], "height": img.size[1]})),
-            Err(e) => err(format!("{p}: {e}")),
+            Err(e) => err(e),
         },
         None => ok(json!({"request": token, "png_base64": base64(&bytes), "width": img.size[0], "height": img.size[1]})),
     }

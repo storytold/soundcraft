@@ -42,7 +42,7 @@ impl Rig {
     fn frame(&mut self, events: Vec<Event>) {
         let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 900.0))), events, ..Default::default() };
         self.app.raw_input_hook(&self.ctx, &mut raw);
-        self.app.before_input(&self.ctx);
+        self.app.before_input(&self.ctx, &raw);
         self.ctx
             .run_ui(raw, |ui| {
                 self.app.logic(ui.ctx());

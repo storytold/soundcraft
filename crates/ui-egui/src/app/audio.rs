@@ -1,10 +1,13 @@
 use super::{MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
 
 impl SoundApp {
-    /// Whether the meters are live: while playing, and while armed or input-monitored tracks are heard.
+    /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
+    /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
+        let s = self.engine.session();
+        let armed_heard = soundcraft_mix::monitors_armed_input(s);
         self.engine.transport.playing
-            || (self.recorder.is_some() && self.engine.session().tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
+            || (self.recorder.is_some() && s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)))
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
@@ -27,7 +30,9 @@ impl SoundApp {
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        let player = reopen(&mut self.player, &self.ui.audio, || {
+            soundcraft_playback::Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+        });
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
@@ -128,7 +133,9 @@ impl SoundApp {
         }
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        let player = reopen(&mut self.player, &self.ui.audio, || {
+            Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+        });
         self.attach_midi(&player);
         self.player = Some(player);
         self.output_wait_said = false;
@@ -153,10 +160,11 @@ impl SoundApp {
             return;
         }
         // The new player is built from the session: what a plugin editor changed and only the old
-        // player's instances hold yet goes into the session first.
-        self.capture_plugin_states();
+        // player's instances hold yet goes into the session first. A plugin that cannot give its
+        // state now keeps what the session last stored for it, and the user is told which.
+        let unread = self.capture_plugin_states_checked();
         let Some(p) = &self.player else { return };
-        let Some(player) = p.late_output(self.engine.session_arc()) else {
+        let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
             if !p.output_pending() {
                 self.ui.status = crate::localization::text(
                     "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.",
@@ -179,8 +187,32 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         self.ui.status = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
+        if let Some(lost) = unread_settings_status(self.engine.session(), &unread) {
+            self.ui.status = format!("{} {lost}", self.ui.status);
+        }
         self.player = Some(player);
     }
+}
+
+/// What to say about the plugins in `slots`, whose current settings could not be read before the
+/// player they ran in was replaced: each by name and track. `None` when there are none.
+fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
+    let named: Vec<String> = slots
+        .iter()
+        .filter_map(|&(track, slot)| {
+            let t = s.track(track)?;
+            let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
+            let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
+            Some(crate::localized_format!("{name} on {track}", name = name, track = t.name))
+        })
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    Some(crate::localized_format!(
+        "The latest settings of these plugins could not be read, so they are as last saved: {plugins}.",
+        plugins = named.join(", ")
+    ))
 }
 
 /// How long the meters keep the last readings while no audio block arrives. Longer than the
@@ -405,6 +437,25 @@ mod reopen_tests {
             assert_eq!(apply_apply_reconnect(&host, &config(system)), [true, true, true]);
             assert_eq!(host.opened_while_another_was_open.get(), 3, "{system}: each new device opened before the old one closed, as before");
         }
+    }
+}
+
+#[cfg(test)]
+mod unread_settings_tests {
+    use super::unread_settings_status;
+    use serde_json::json;
+
+    #[test]
+    fn plugins_whose_settings_could_not_be_read_are_named_with_their_tracks() {
+        let mut e = soundcraft_engine::Engine::default();
+        let t = e.execute("track.new", &json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+        e.execute("mix.insert", &json!({"track": t, "slot": 2, "plugin": effect.id})).unwrap();
+        let track = soundcraft_model::TrackId(t);
+        assert_eq!(unread_settings_status(e.session(), &[]), None);
+        assert_eq!(unread_settings_status(e.session(), &[(track, 0)]), None, "an empty slot has nothing to name");
+        let said = unread_settings_status(e.session(), &[(track, 2)]).unwrap();
+        assert!(said.contains(&format!("{} on Voice", effect.name)), "{said}");
     }
 }
 
