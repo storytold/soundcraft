@@ -5,6 +5,10 @@ use soundcraft_time::Samples;
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -253,7 +257,7 @@ fn apply_elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         if playback_only && c.stretch == ratio {
             continue;
         }
-        let orig = if playback_only { None } else { warp_original(s, *id, WarpAction::Render)? };
+        let orig = if playback_only { None } else { warp_original(s, *id, None)? };
         let mut base = c.clone();
         if let Some((src, off, len)) = orig {
             base.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
@@ -324,8 +328,108 @@ fn apply_elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"ratio": ratio, "rendered": rendered}))
 }
 
+struct WarpRemoval {
+    staged: Option<soundcraft_model::Session>,
+    restored: usize,
+}
+impl WarpRemoval {
+    fn apply(self, e: &mut Engine) -> Value {
+        if let Some(staged) = self.staged {
+            *e.session_mut() = staged;
+        }
+        json!({"restored": self.restored})
+    }
+}
+
+/// Desktop-only validation of streamed originals. Only the exact document
+/// used for the scan can consume this edit, through the normal undoable command.
+#[cfg(any(windows, unix))]
+pub struct PendingRemoveWarp {
+    serial: u64,
+    source: Arc<soundcraft_model::Session>,
+    params: Value,
+    streams: Vec<(Arc<soundcraft_mix::StreamedAudio>, (u64, std::time::SystemTime))>,
+    removal: WarpRemoval,
+}
+
+#[cfg(any(windows, unix))]
+impl PendingRemoveWarp {
+    pub fn required(e: &Engine, params: &Value) -> bool {
+        let s = e.session();
+        crate::file_access::current().is_none()
+            && clip_ids_param(e, params).into_iter().any(|id| {
+                s.edit
+                    .values
+                    .get(&format!("elastic.{}.src", id.0))
+                    .and_then(|n| s.pool.get(soundcraft_model::SourceId(*n as u64)))
+                    .is_some_and(|audio| soundcraft_mix::streamed(audio).is_some())
+            })
+    }
+
+    fn stamp(stream: &soundcraft_mix::StreamedAudio) -> Result<(u64, std::time::SystemTime)> {
+        let changed = || bad("clip.remove_warp", "The original recording changed or is unavailable. Reopen it before removing the warp.");
+        let file = stream.backing_file().ok_or_else(changed)?;
+        // An internal snapshot has no public path. For a named recording also
+        // ensure a different file has not replaced the open handle's path.
+        if !stream.path().as_os_str().is_empty() && !crate::io::verify_export(file, &crate::io::checked_stream_path(stream.path())?)? {
+            return Err(changed());
+        }
+        let meta = file.metadata().map_err(|_| changed())?;
+        Ok((meta.len(), meta.modified().map_err(|_| changed())?))
+    }
+
+    pub fn prepare(serial: u64, source: Arc<soundcraft_model::Session>, params: Value, cancelled: &AtomicBool) -> Result<Self> {
+        if crate::file_access::current().is_some() {
+            return Err(bad("clip.remove_warp", "Start warp recovery locally"));
+        }
+        let mut streams = Vec::new();
+        let removal = stage_remove_warp(&source, &params, cancelled, |stream| {
+            let stamp = Self::stamp(&stream)?;
+            streams.push((stream, stamp));
+            Ok(())
+        })?;
+        Ok(Self { serial, source, params, streams, removal })
+    }
+
+    pub fn install(self, e: &mut Engine) -> Result<Value> {
+        if crate::file_access::current().is_some()
+            || e.transport.recording
+            || self.serial != e.session_serial()
+            || !Arc::ptr_eq(&self.source, &e.session_arc())
+        {
+            return Err(bad("clip.remove_warp", "The session changed during warp recovery. Try again."));
+        }
+        for (stream, stamp) in &self.streams {
+            if Self::stamp(stream)? != *stamp {
+                return Err(bad("clip.remove_warp", "The original recording changed during warp recovery. Try again."));
+            }
+        }
+        let params = self.params.clone();
+        e.prepared_warp = Some(Box::new(self));
+        let result = e.execute("clip.remove_warp", &params);
+        e.prepared_warp = None;
+        result
+    }
+}
+
 fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    #[cfg(any(windows, unix))]
+    if let Some(job) = e.prepared_warp.take() {
+        return Ok(job.removal.apply(e));
+    }
+    let removal = stage_remove_warp(e.session(), p, &AtomicBool::new(false), |_| Ok(()))?;
+    Ok(removal.apply(e))
+}
+
+fn stage_remove_warp(
+    source: &soundcraft_model::Session,
+    p: &Value,
+    cancelled: &AtomicBool,
+    mut inspect: impl FnMut(Arc<soundcraft_mix::StreamedAudio>) -> Result<()>,
+) -> Result<WarpRemoval> {
+    let check = || if cancelled.load(Ordering::Relaxed) { Err(bad("clip.remove_warp", "Warp recovery cancelled")) } else { Ok(()) };
+    check()?;
+    let ids = super::session_clip_ids(source, p);
     let confirmed = if let Some(value) = p.get("original_frames") {
         let [id] = ids.as_slice() else { return Err(bad("clip.remove_warp", "Confirm one clip at a time")) };
         if p.get("clip").is_some_and(|v| v.as_u64() != Some(id.0))
@@ -333,17 +437,18 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         {
             return Err(bad("clip.remove_warp", "Confirm one clip at a time"));
         }
-        if e.session().find_clip(*id).is_none() {
+        if source.find_clip(*id).is_none() {
             return Err(bad("clip.remove_warp", "Missing clip"));
         }
         Some(value.as_i64().filter(|n| *n > 0).ok_or_else(|| bad("clip.remove_warp", "Expected a positive original frame count"))?)
     } else {
         None
     };
-    let mut staged = e.session().clone();
+    let mut staged = source.clone();
     let s = &mut staged;
     let mut n = 0;
     for id in &ids {
+        check()?;
         if s.find_clip(*id).is_none() {
             continue;
         }
@@ -357,7 +462,23 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         detach_baked_warp(s, *id);
         let missing =
             s.edit.values.get(&format!("elastic.{}.src", id.0)).is_some_and(|id| s.source(soundcraft_model::SourceId(*id as u64)).is_none());
-        let orig = if missing && confirmed.is_none() { None } else { warp_original(s, *id, WarpAction::Restore(confirmed))? };
+        let orig = if missing && confirmed.is_none() { None } else { warp_original(s, *id, confirmed)? };
+        // A re-render reads its own input. Restoration must check that every
+        // block of the original span can be read before replacing the render.
+        if let Some((src, off, len)) = orig
+            && let Some(audio) = s.pool.get(src)
+            && let Some(stream) = soundcraft_mix::streamed(audio)
+        {
+            inspect(stream)?;
+            for start in (0..len as usize).step_by(65536) {
+                check()?;
+                let count = (len as usize - start).min(65536);
+                if !matches!(soundcraft_mix::source_span(audio,off as usize+start,count),Ok(ch) if !ch.is_empty() && ch.iter().all(|c|c.len()==count))
+                {
+                    return Err(bad("clip.remove_warp", "Relink the original recording before removing the warp"));
+                }
+            }
+        }
         let frames = match s.find_clip(*id) {
             Some((_, c)) if c.is_audio() && orig.is_none() && (missing || s.edit.values.contains_key(&format!("clip.len0.{}", id.0))) => {
                 Some(source_frames(s, c)?)
@@ -383,16 +504,14 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         clear_warp(s, *id);
     }
-    if s.edit.values != e.session().edit.values
+    check()?;
+    let changed = s.edit.values != source.edit.values
         || ids.iter().any(|id| {
-            s.find_clip(*id).zip(e.session().find_clip(*id)).is_some_and(|((_, a), (_, b))| {
+            s.find_clip(*id).zip(source.find_clip(*id)).is_some_and(|((_, a), (_, b))| {
                 a.stretch != b.stretch || a.length != b.length || a.source() != b.source() || a.source_offset() != b.source_offset()
             })
-        })
-    {
-        *e.session_mut() = staged;
-    }
-    Ok(json!({"restored": n}))
+        });
+    Ok(WarpRemoval { staged: changed.then_some(staged), restored: n })
 }
 
 // Older builds could leave a complete mapping pointing to the pre-bake
@@ -673,17 +792,12 @@ impl Engine {
     }
 }
 
-enum WarpAction {
-    Render,
-    Restore(Option<Samples>),
-}
-
-fn warp_original(s: &soundcraft_model::Session, id: ClipId, action: WarpAction) -> Result<Option<(soundcraft_model::SourceId, Samples, Samples)>> {
+fn warp_original(
+    s: &soundcraft_model::Session,
+    id: ClipId,
+    choice: Option<Samples>,
+) -> Result<Option<(soundcraft_model::SourceId, Samples, Samples)>> {
     let Some((_, c)) = s.find_clip(id) else { return Ok(None) };
-    let choice = match action {
-        WarpAction::Render => None,
-        WarpAction::Restore(frames) => frames,
-    };
     let Some(map) = WarpMap::resolve(s, id, c.length, choice)? else { return Ok(None) };
     let (off, len) = map.span(c)?;
     if s.source(map.source).is_none()
@@ -697,17 +811,6 @@ fn warp_original(s: &soundcraft_model::Session, id: ClipId, action: WarpAction) 
         && let Some(stream) = soundcraft_mix::streamed(audio)
     {
         super::waveform::authorize_stream(&stream)?;
-        // Re-rendering checks duration and stretch before its single span read.
-        // Remove Warp does not render, so it must check readability here.
-        if matches!(action, WarpAction::Render) {
-            return Ok(Some((map.source, off, len)));
-        }
-        for start in (0..len as usize).step_by(65536) {
-            let count = (len as usize - start).min(65536);
-            if !matches!(soundcraft_mix::source_span(audio,off as usize+start,count),Ok(ch) if !ch.is_empty() && ch.iter().all(|c|c.len()==count)) {
-                return Err(bad("clip.remove_warp", "Relink the original recording before removing the warp"));
-            }
-        }
     }
     Ok(Some((map.source, off, len)))
 }
@@ -951,6 +1054,97 @@ fn quantize_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use serde_json::json;
     use soundcraft_model::{ClipId, TrackId};
+
+    #[cfg(any(windows, unix))]
+    mod streamed_warp {
+        use super::{ClipId, elastic_clip, json};
+        use crate::cmd::PendingRemoveWarp;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        fn fixture(length: i64, read: impl Fn(usize) + Send + Sync + 'static) -> (crate::Engine, ClipId, tempfile::NamedTempFile) {
+            let (mut e, _, id) = elastic_clip(96_000, 500, length);
+            let original = e.session().find_clip(id).unwrap().1.source().unwrap();
+            e.execute("clip.elastic_properties", &json!({"clip":id.0,"ratio":2.})).unwrap();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let audio = soundcraft_mix::open_streamed_mono(file.path(), 48_000, 96_000, move |_, n| {
+                read(n);
+                Ok(vec![0.; n])
+            })
+            .unwrap();
+            soundcraft_mix::streamed(&audio).unwrap().bind_file(Arc::new(file.as_file().try_clone().unwrap()));
+            e.session_mut().pool.insert(original, audio);
+            e.session_mut().edit.selected_clips = vec![id];
+            (e, id, file)
+        }
+
+        #[test]
+        fn normal_and_confirmed_removals_install_without_a_second_scan_and_undo_to_the_render() {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let observed = reads.clone();
+            let (mut e, id, _file) = fixture(12_000, move |n| {
+                observed.fetch_add(n, Ordering::Relaxed);
+            });
+            for frames in [None, Some(12_000), Some(24_000)] {
+                if frames == Some(12_000) {
+                    e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":60})).unwrap();
+                    for field in ["render", "base_len", "base_off"] {
+                        e.session_mut().edit.values.remove(&format!("elastic.{}.{field}", id.0));
+                    }
+                    assert!(e.warp_recovery_choices(id).is_some());
+                    assert!(PendingRemoveWarp::prepare(e.session_serial(), e.session_arc(), json!({}), &AtomicBool::new(false)).is_err());
+                }
+                let params = frames.map_or_else(|| json!({}), |n| json!({"clip":id.0,"original_frames":n}));
+                assert!(PendingRemoveWarp::required(&e, &params));
+                let rendered = e.session().find_clip(id).unwrap().1.clone();
+                let (serial, session) = (e.session_serial(), e.session_arc());
+                reads.store(0, Ordering::Relaxed);
+                let job =
+                    std::thread::spawn(move || PendingRemoveWarp::prepare(serial, session, params, &AtomicBool::new(false))).join().unwrap().unwrap();
+                let count = reads.load(Ordering::Relaxed);
+                assert_eq!(count, frames.unwrap_or(12_000));
+                assert_eq!(job.install(&mut e).unwrap()["restored"], 1);
+                assert_eq!(e.session().find_clip(id).unwrap().1.length, count as i64);
+                assert_eq!(reads.load(Ordering::Relaxed), count);
+                assert!(e.undo());
+                assert_eq!(e.session().find_clip(id).unwrap().1, &rendered);
+            }
+        }
+
+        #[test]
+        fn cancellation_and_stale_results_keep_the_render() {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let stop = cancelled.clone();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let read = seen.clone();
+            let (mut e, id, file) = fixture(72_000, move |n| {
+                read.fetch_add(n, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+            });
+            let rendered = e.session().find_clip(id).unwrap().1.clone();
+            cancelled.store(false, Ordering::Relaxed);
+            seen.store(0, Ordering::Relaxed);
+            let prepare = |e: &crate::Engine, cancel: &AtomicBool| {
+                PendingRemoveWarp::prepare(e.session_serial(), e.session_arc(), json!({"clip":id.0}), cancel)
+            };
+            assert!(prepare(&e, &cancelled).is_err());
+            assert!((1..72_000).contains(&seen.load(Ordering::Relaxed)));
+            let job = prepare(&e, &AtomicBool::new(false)).unwrap();
+            file.as_file().set_len(1).unwrap();
+            assert!(job.install(&mut e).is_err());
+            let job = prepare(&e, &AtomicBool::new(false)).unwrap();
+            e.transport.recording = true;
+            assert!(job.install(&mut e).is_err());
+            e.transport.recording = false;
+            let job = prepare(&e, &AtomicBool::new(false)).unwrap();
+            e.session_mut().edit.selected_clips.clear();
+            assert!(job.install(&mut e).is_err());
+            assert_eq!(e.session().find_clip(id).unwrap().1, &rendered);
+            assert!(e.session().edit.selected_clips.is_empty());
+        }
+    }
 
     #[test]
     fn waveform_safety_offline_original_preserves_render_and_mapping() {

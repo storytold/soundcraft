@@ -14,6 +14,8 @@ mod audiosuite;
 mod auto_rename;
 mod clap;
 mod clip;
+#[cfg(any(windows, unix))]
+pub use clip::PendingRemoveWarp;
 pub(crate) use clip::trim_origin;
 mod clip_list;
 mod clip_more;
@@ -394,6 +396,10 @@ pub fn clip_id(p: &Value, cmd: &str) -> Result<ClipId> {
 }
 
 pub fn clip_ids_param(e: &Engine, p: &Value) -> Vec<ClipId> {
+    session_clip_ids(e.session(), p)
+}
+
+fn session_clip_ids(s: &soundcraft_model::Session, p: &Value) -> Vec<ClipId> {
     if let Some(arr) = p.get("clips").and_then(Value::as_array) {
         // Each clip once, in the order given: a repeated id would otherwise be processed (and,
         // for a render, re-rendered into another source) once per repeat.
@@ -403,7 +409,6 @@ pub fn clip_ids_param(e: &Engine, p: &Value) -> Vec<ClipId> {
     if let Some(n) = p.get("clip").and_then(Value::as_u64) {
         return vec![ClipId(n)];
     }
-    let s = e.session();
     if !s.edit.selected_clips.is_empty() {
         return s.edit.selected_clips.clone();
     }
