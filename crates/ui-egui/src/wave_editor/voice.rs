@@ -21,8 +21,15 @@ impl Editor {
         });
         let mut ready = !v.duck;
         if v.duck {
-            ui.label(text("Select an unstretched dialogue clip. Consolidate stretched audio first."));
-            for c in app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio() && c.id != self.clip && c.stretch == 1.0) {
+            ui.label(text("Select a dialogue clip. Detection follows playback speed and ignores gain and effects."));
+            for c in app
+                .engine
+                .session()
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips())
+                .filter(|c| c.is_audio() && c.id != self.clip && c.stretch.is_finite() && c.stretch > 0.0)
+            {
                 ui.radio_value(&mut v.id, c.id.0, format!("{} #{}", c.name, c.id.0));
                 ready |= v.id == c.id.0;
             }
@@ -45,7 +52,7 @@ impl Editor {
 }
 
 #[test]
-fn duck_requires_a_current_unstretched_dialogue_clip() {
+fn duck_accepts_stretched_dialogue_and_clears_an_invalid_selection() {
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -68,6 +75,10 @@ fn duck_requires_a_current_unstretched_dialogue_clip() {
     let mut h = Harness::builder()
         .with_context_setup(crate::framework::install_headless)
         .build_ui_state(|ui, (ed, app): &mut (Editor, SoundApp)| ed.voice_panel(ui, app), (ed, app));
+    h.run_steps(2);
+    assert!(h.query_by_label(&clips[1].1).is_some());
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.state_mut().1.engine.session_mut().find_clip_mut(clips[1].0).unwrap().stretch = 0.0;
     h.run_steps(2);
     assert!(h.query_by_label(&clips[1].1).is_none());
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
