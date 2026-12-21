@@ -121,14 +121,14 @@ works across the suite) keep the agent to the folders you give it:
   `file.import_session_data`, `track.load_preset` and `mix.sampler_load`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
-  `media.configure` takes only Media Folders inside a read root, and `session.templates` lists
-  only a folder inside one.
+  `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
+  root. `session.templates` lists only a folder inside a read root.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
   `file.export_session_text`, `file.export_selected_tracks_as_session`, `file.export_sibelius`,
   `file.send_to_sibelius`, `file.print_score`, `file.export_clip_groups`, `track.save_preset`
-  and the record folder `setup.disk_allocation` sets, together with what a session save writes beside the session file
+  the record folder `setup.disk_allocation` sets and the Media Folder `file.import_audio` copies to, together with what a session save writes beside the session file
   (`Audio Files/`, `Backups/`) and its temporary file. A score command given no `path` writes to
   the temp folder, which is outside the write roots unless you made it one, so it is refused.
 - Each flag may be given more than once (#874): a path inside any of the read roots may be read,
@@ -199,7 +199,7 @@ files it was given rather than guarding against other software on the computer.
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
 | `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
 | `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded (empty when all are found). `save_session` won't save over another existing file unless `replace` is true. |
-| `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; and `link` (play the files from where they are instead of copying them). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
+| `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; `link` (play the files from where they are instead of copying them); and `media_folder` (copy them into that Media Folder instead of the session). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. |
 | `parity` | Feature-parity report. |
 | `agent_folders` | The folders this session may open and save files in (`read_folder`, `write_folder`), or that it isn't confined. |
