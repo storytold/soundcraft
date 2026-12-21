@@ -100,6 +100,14 @@ impl MidiEditorState {
         self.erasing = None;
     }
 
+    /// Move the selection to where a command put its notes: `new_of[old index]`, `None` for a
+    /// note it deleted, which leaves the selection.
+    fn renumber(&mut self, new_of: &[Option<usize>]) {
+        self.selected = self.selected.iter().filter_map(|&i| new_of.get(i).copied().flatten()).collect();
+        self.selected.sort_unstable();
+        self.selected.dedup();
+    }
+
     pub(crate) fn has_note_interaction(&self) -> bool {
         self.clip.is_some() && (!self.selected.is_empty() || self.drag.is_some() || self.band.is_some() || self.erasing.is_some())
     }
@@ -176,14 +184,18 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
     }
     let history = reply["undone"] == true || reply["redone"] == true;
     let now = clip_notes(app.engine.session(), id);
-    if !history && before == now {
+    // Notes can trade places and still sort back to the same values (two notes alike but for
+    // velocity, swapping velocities): the map says so even when the values do not.
+    let map = before.zip(now).filter(|_| !history).and_then(|(old, new)| note_map_for(reply, id, old.len(), new.len()));
+    let reordered = map.as_ref().is_some_and(|m| m.iter().enumerate().any(|(i, to)| *to != Some(i)));
+    if !history && before == now && !reordered {
         return;
     }
     let Some((old, new)) = before.zip(now).filter(|_| target_clip(app) == Some(id)) else {
         app.midi.clear_note_interaction();
         return;
     };
-    if old == new {
+    if old == new && !reordered {
         return;
     }
     // A gesture started on the old note layout.
@@ -196,8 +208,9 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
     }
     if !history {
         // An Erase drag notices a changed clip itself and says that nothing was erased.
-        if !follow_note_map(app, id, reply, old.len(), new.len()) {
-            app.midi.selected.clear();
+        match map {
+            Some(new_of) => app.midi.renumber(&new_of),
+            None => app.midi.selected.clear(),
         }
         return;
     }
@@ -223,15 +236,22 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
 /// map for the clip, or one that does not fit the clip's notes before (`old_len`) and after
 /// (`new_len`).
 fn follow_note_map(app: &mut SoundApp, id: ClipId, reply: &Value, old_len: usize, new_len: usize) -> bool {
-    let map = reply["note_map"].as_array().and_then(|maps| maps.iter().find(|m| m["clip"].as_u64() == Some(id.0)));
-    let Some(new_of) = map.and_then(|m| serde_json::from_value::<Vec<Option<usize>>>(m["new_of"].clone()).ok()) else { return false };
-    if new_of.len() != old_len || new_of.iter().flatten().any(|&i| i >= new_len) {
-        return false;
-    }
-    app.midi.selected = app.midi.selected.iter().filter_map(|&i| new_of.get(i).copied().flatten()).collect();
-    app.midi.selected.sort_unstable();
-    app.midi.selected.dedup();
+    let Some(new_of) = note_map_for(reply, id, old_len, new_len) else { return false };
+    app.midi.renumber(&new_of);
     true
+}
+
+/// The command's `note_map` for clip `id`, if it has exactly one that fits the clip's notes
+/// before (`old_len`) and after (`new_len`). Two maps for one clip would each be only a step of
+/// the change, so neither is taken.
+fn note_map_for(reply: &Value, id: ClipId, old_len: usize, new_len: usize) -> Option<Vec<Option<usize>>> {
+    let mut maps = reply["note_map"].as_array()?.iter().filter(|m| m["clip"].as_u64() == Some(id.0));
+    let map = maps.next()?;
+    if maps.next().is_some() {
+        return None;
+    }
+    let new_of: Vec<Option<usize>> = serde_json::from_value(map["new_of"].clone()).ok()?;
+    (new_of.len() == old_len && new_of.iter().flatten().all(|&i| i < new_len)).then_some(new_of)
 }
 
 fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
@@ -763,13 +783,15 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
             return (bar.min.x, bottom);
         }
         p["clips"] = json!([cid.0]);
-        let before = clip_notes(app.engine.session(), cid).map_or(0, <[Note]>::len);
+        let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
         match app.run_note_edit(id, p) {
             Ok(reply) => {
                 // The engine re-sorts the notes: follow them to where it put them, so the selection
-                // never names other notes.
-                let now = clip_notes(app.engine.session(), cid).map_or(0, <[Note]>::len);
-                if !follow_note_map(app, cid, &reply, before, now) {
+                // never names other notes. Without a map, only notes left as they were keep it.
+                let now = clip_notes(app.engine.session(), cid);
+                let (old_len, new_len) = (before.as_ref().map_or(0, Vec::len), now.map_or(0, <[Note]>::len));
+                let unchanged = before.as_deref() == now;
+                if !follow_note_map(app, cid, &reply, old_len, new_len) && !unchanged {
                     app.midi.selected.clear();
                 }
                 announce(app, crate::localized_format!("Done: {action}", action = label));

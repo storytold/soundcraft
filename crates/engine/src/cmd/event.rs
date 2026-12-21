@@ -226,7 +226,10 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let mut ids = clip_ids_param(e, p);
+    // Each clip once: a clip the selection names twice would otherwise get the operation twice.
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     let s = e.session_mut();
     let mut n = 0;
     let mut maps = Vec::new();

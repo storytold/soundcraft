@@ -585,6 +585,22 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
     let ns = notes(h.state(), clip);
     assert_ne!(ns[quiet].velocity, 125, "the engine re-sorted the two notes");
     assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the edited note");
+
+    // The two swap velocities: the notes sort back to the same values, but each is now where
+    // the other was.
+    let lower = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 100).unwrap();
+    h.state_mut().midi.selected = vec![lower];
+    h.state_mut().run("midi.notes_velocity", json!({"clip": clip.0, "indices": [lower, lower + 1], "values": [125, 100]})).unwrap();
+    let ns = notes(h.state(), clip);
+    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the note it named");
+
+    // A clip the selection names twice is transposed once, and the selection follows that once.
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 62, 300);
+    h.state_mut().run("edit.select", json!({"clips": [clip.0, clip.0]})).unwrap();
+    h.state_mut().run("event.transpose", json!({"semitones": 2})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (68, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(64, 300)]);
 }
 
 /// A command that changes the notes without saying where they went leaves no note identifiable:
