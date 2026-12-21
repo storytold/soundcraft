@@ -512,8 +512,37 @@ fn preferences_menu_enabled(app: &SoundApp) -> bool {
     !app.ui.show_preferences && !app.is_playing() && !app.engine.transport.recording
 }
 
+const TRANSPORT_VIEWS: [(&str, soundcraft_engine::cmd::TransportSection); 4] = {
+    use soundcraft_engine::cmd::TransportSection;
+    [
+        ("View > Transport > Counters", TransportSection::Counters),
+        ("View > Transport > MIDI Controls", TransportSection::MidiControls),
+        ("View > Transport > Output Meters", TransportSection::OutputMeters),
+        ("View > Transport > Expanded", TransportSection::Expanded),
+    ]
+};
+
+/// Only the View actions that have a corresponding section in the Transport window.
+pub(crate) fn transport_view_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
+    for (path, _) in TRANSPORT_VIEWS {
+        let label = path.rsplit(" > ").next().unwrap_or(path);
+        let command = command_for_path(path, &[]);
+        let (enabled, mut checked) = item_state(app, path, command.as_deref());
+        let choice = egui::Checkbox::new(&mut checked, crate::localization::text(label));
+        if ui.add_enabled(enabled, choice).changed()
+            && let Some(command) = command
+        {
+            invoke_menu(app, &command, path);
+            ui.close();
+        }
+    }
+}
+
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     let e = &app.engine.session().edit;
+    if let Some((_, section)) = TRANSPORT_VIEWS.iter().find(|(item, _)| *item == path) {
+        return section.visible(e);
+    }
     match id {
         Some("window.plugins") => app.ui.show_plugins,
         Some("window.plugin_browser") => app.ui.show_plugin_browser,

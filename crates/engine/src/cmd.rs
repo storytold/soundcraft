@@ -86,6 +86,9 @@ pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 pub use track::{duplicate_group_name, group_show_only_available, group_show_only_changes};
 
+/// Section visibility shared by the Transport window and its menus.
+pub use view_more::TransportSection;
+
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
 pub type Enabled = fn(&Engine) -> std::result::Result<(), String>;

@@ -111,3 +111,6 @@ mod window_configurations;
 mod window_shortcuts;
 mod zoom_centre;
 mod zoom_toggle;
+
+// Transport window menu and MIDI control interactions.
+mod transport_view_menu;
