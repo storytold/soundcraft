@@ -62,10 +62,15 @@ fn accent(strength: &[f32]) -> Option<(usize, usize)> {
         for (i, &v) in avg.iter().enumerate() {
             let next = avg.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(0., f32::max);
             let score = (v - next) / (v + 1e-8);
-            let repeated = strength[i..].iter().step_by(m).filter(|x| **x > next * 1.1).count();
-            if repeated >= 2 && (score - best).abs() < 0.0001 && result.is_some() {
+            // Accents twelve beats apart support both meters. Require a pair
+            // separated by one actual bar before comparing the phase averages.
+            let strong = next * 1.1;
+            if !strength[i..].windows(m + 1).step_by(m).any(|pair| pair[0] > strong && pair[m] > strong) {
+                continue;
+            }
+            if (score - best).abs() < 0.0001 && result.is_some() {
                 result = None;
-            } else if repeated >= 2 && score > best {
+            } else if score > best {
                 best = score;
                 result = Some((i, m));
             }
@@ -172,6 +177,19 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_accents_need_evidence_for_the_bar_length() {
+        let mut pulse = [0.4; 24];
+        pulse[0] = 1.;
+        pulse[12] = 1.;
+        assert_eq!(accent(&pulse), None);
+        for meter in [3, 4] {
+            let mut regular = pulse;
+            regular.iter_mut().step_by(meter).for_each(|beat| *beat = 1.);
+            assert_eq!(accent(&regular), Some((0, meter)));
+        }
+    }
+
     #[test]
     fn short_pickup_does_not_hide_the_main_pulse() {
         let mut x = vec![0.; 1650 * 240 + 1];

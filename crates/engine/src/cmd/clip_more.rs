@@ -274,7 +274,7 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(c.start, s.sample_rate));
         let src_bpm = given.unwrap_or_else(|| s.edit.value(&bpm_key, now));
         super::clip::detach_baked_warp(s, cid);
-        super::clip::normalize_legacy(s, cid, c.length)?;
+        let len0 = super::clip::playback_baseline(s, &c)?;
         // Preserve explicit source units before writing the rendered playback baseline.
         if s.edit.values.contains_key(&format!("elastic.{}.render", cid.0))
             && let Some(map) = super::clip::WarpMap::read(s, cid, c.length)?
@@ -283,7 +283,6 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
                 s.edit.values.insert(format!("elastic.{}.{k}", cid.0), v as f64);
             }
         }
-        let len0 = super::clip::baseline(s, &c)?;
         s.edit.values.insert(bpm_key, src_bpm);
         s.edit.values.insert(len_key, len0);
         let ratio = (src_bpm / now).clamp(0.05, 20.0);

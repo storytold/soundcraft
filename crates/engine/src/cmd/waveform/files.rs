@@ -100,6 +100,12 @@ pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
     interval_context(s, p, 0).map(|v| v.0)
 }
 pub(super) fn interval_context(s: &Session, p: &Value, context: usize) -> Result<(AudioBuffer, usize, usize)> {
+    read_interval(s, p, context, None)
+}
+pub(super) fn interval_cancellable(s: &Session, p: &Value, check: &dyn Fn() -> Result<()>) -> Result<AudioBuffer> {
+    read_interval(s, p, 0, Some(check)).map(|v| v.0)
+}
+fn read_interval(s: &Session, p: &Value, context: usize, check: Option<&dyn Fn() -> Result<()>>) -> Result<(AudioBuffer, usize, usize)> {
     let id = clip_id(p, EDIT)?;
     let (_, c) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let soundcraft_model::ClipContent::Audio { source, offset } = c.content else {
@@ -124,17 +130,39 @@ pub(super) fn interval_context(s: &Session, p: &Value, context: usize) -> Result
         .and_then(|v| v.checked_add(base + a))
         .filter(|v| v.saturating_add(b - a) <= soundcraft_mix::source_frames(audio))
         .ok_or_else(|| bad(EDIT, "Invalid offset"))?;
-    if let Some(st) = soundcraft_mix::streamed(audio) {
-        super::authorize_stream(&st)?;
+    let stream = soundcraft_mix::streamed(audio);
+    if let Some(st) = &stream {
+        super::authorize_stream(st)?;
     }
-    let count = soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels());
+    let count = stream.as_ref().map_or_else(|| audio.buffer.channels.len(), |st| st.channels());
     if !(1..=2).contains(&count) {
         return Err(bad(EDIT, "Expected mono or stereo"));
     }
     let left = context.min(base + a);
     let right = context.min(c.length as usize - base - b).min(soundcraft_mix::source_frames(audio) - at - (b - a));
-    let channels = soundcraft_mix::source_span(audio, at - left, b - a + left + right).map_err(|m| bad(EDIT, m))?;
-    if channels.len() != count || channels.iter().any(|c| c.len() != b - a + left + right || c.iter().any(|x| !x.is_finite())) {
+    let len = b - a + left + right;
+    let channels = if let Some(check) = check.filter(|_| stream.is_some()) {
+        // A selection may span an entire page. Check for cancellation between disk reads.
+        let mut out: Vec<_> = (0..count).map(|_| Vec::with_capacity(len)).collect();
+        for offset in (0..len).step_by(soundcraft_mix::STREAM_BLOCK) {
+            check()?;
+            let n = soundcraft_mix::STREAM_BLOCK.min(len - offset);
+            let block = soundcraft_mix::source_span(audio, at - left + offset, n).map_err(|m| bad(EDIT, m))?;
+            if block.len() != count || block.iter().any(|c| c.len() != n) {
+                return Err(bad(EDIT, "Invalid source audio"));
+            }
+            for (dst, src) in out.iter_mut().zip(block) {
+                dst.extend(src);
+            }
+        }
+        out
+    } else {
+        soundcraft_mix::source_span(audio, at - left, len).map_err(|m| bad(EDIT, m))?
+    };
+    if let Some(check) = check {
+        check()?;
+    }
+    if channels.len() != count || channels.iter().any(|c| c.len() != len || c.iter().any(|x| !x.is_finite())) {
         return Err(bad(EDIT, "Invalid source audio"));
     }
     Ok((AudioBuffer { sample_rate: s.sample_rate.hz(), channels }, left, b - a))
