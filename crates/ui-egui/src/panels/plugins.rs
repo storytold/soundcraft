@@ -1,5 +1,12 @@
-use super::{Color32, Sense, SoundApp, Stroke, Tokens, Ui, json, mono, pos2, vec2};
+use super::{SoundApp, Tokens, Ui, json, mono};
+use soundcraft_model::TrackId;
 use std::io::Write as _;
+
+#[derive(Clone, Default)]
+struct Scrub {
+    values: Vec<f32>,
+    siblings: Vec<TrackId>,
+}
 
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
 /// can be large and which the window never reads, so drawing doesn't copy it every frame.
@@ -54,7 +61,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let mut window = egui::Window::new(format!("{place} · {} · {role_name}", info.name))
             .id(window_id(at))
             .open(&mut open)
-            .default_width(340.0)
+            .default_width(if info.view().is_some() { 560.0 } else { 340.0 })
             .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0));
         // The reusable window now showing another plugin stays where it stood.
         if let Some((new, old)) = app.ui.plugin_window_focus.replaced
@@ -140,8 +147,34 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::sampler_window::sample_strip(app, ui, tid, &ins);
                 ui.add_space(4.0);
             }
-            if info.id == "eq_7band" || info.id == "eq_1band" {
-                eq_curve(ui, info.id, &ins);
+            if !instrument
+                && !soundcraft_mix::is_third_party(&ins.plugin)
+                && let Some(soundcraft_dsp::PluginView::Eq(view)) = info.view()
+            {
+                // The response with a node per band; the parameter list stays below it.
+                super::plugin_view::eq_view(app, ui, tid, slot, info, view, &ins);
+                ui.add_space(4.0);
+            }
+            // The window's last refused entry, above the list so it shows wherever the list is
+            // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
+            // while it stays open on this plugin: one left from a closed window, or from the plugin
+            // that was in the slot before, is dropped.
+            let refusal_id = egui::Id::unique(("plugin_refused", tid.0, slot));
+            let pass = ui.ctx().cumulative_pass_nr();
+            let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
+                Some((seen, plugin, said)) if seen + 1 >= pass && plugin == ins.plugin => {
+                    d.insert_temp(refusal_id, (pass, plugin, said.clone()));
+                    Some(said)
+                }
+                Some(_) => {
+                    d.remove::<Refusal>(refusal_id);
+                    None
+                }
+                None => None,
+            });
+            if let Some(said) = refusal {
+                // In the theme's text colour, which reads in every theme; the words say it is a refusal.
+                ui.label(egui::RichText::new(said).color(Tokens::current().text).strong());
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
@@ -189,30 +222,129 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // The grid cell's painted label is not an accesskit name; tie the
                         // combo box or slider to it so screen readers and label queries find it.
                         let resp = resp.labelled_by(label.id);
-                        if (x - v).abs() > f32::EPSILON && instrument {
-                            let _ = app.engine.execute_merged(
-                                "mix.instrument_param",
-                                &json!({"track": tid.0, "param": p.id, "value": x}),
-                                &format!("instrument_param:{}:{}", tid.0, p.id),
-                            );
-                        } else if (x - v).abs() > f32::EPSILON {
-                            let _ = app.engine.execute_merged(
-                                "mix.insert_param",
-                                &json!({"track": tid.0, "slot": slot, "param": p.id, "value": x}),
-                                &format!("param:{}:{slot}:{}", tid.0, p.id),
-                            );
-                            if let Some(pl) = &app.player {
-                                // Keep the plugin's own editor in step.
-                                pl.editor_set_param(tid, slot, p.id, x);
+                        // A built-in continuous parameter's value takes typed text. A third-party
+                        // plugin's keeps the plugin's own readout, and so does a whole-number one
+                        // (the sampler's notes, read by name, and velocities), which takes no fraction.
+                        let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
+                        let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
+                        // A typed value is an undo step of its own, apart from a drag before or after it;
+                        // a drag stays one step, as its frames merge.
+                        let mut fence = false;
+                        let mut cancelled = None;
+                        let mut committed = false;
+                        let mut scrubbing = false;
+                        // The values this field's drag has written, so a cancel that stops partway can tell the
+                        // drag's own first half from an edit made by something else.
+                        let wrote_id = egui::Id::unique(("plugin_drag_wrote", tid.0, slot, p.id));
+                        // The drag's merge key, built only when it is needed.
+                        let merge =
+                            || if instrument { format!("instrument_param:{}:{}", tid.0, p.id) } else { format!("param:{}:{slot}:{}", tid.0, p.id) };
+                        if typed {
+                            let (entry, edges) = value_field(ui, label_text, p, x);
+                            // Each of the field's gestures is a gesture of its own: one that begins does not join
+                            // an earlier drag still merging (the app ends a merge only once no widget holds
+                            // the keyboard and the pointer is up), and so Escape can only take back the drag
+                            // it ends. A drag cancelled in the same pass as a new one begins is still taken back
+                            // below, so its merge is left to the cancel.
+                            if edges.began && !matches!(entry, Entry::Cancelled(_)) {
+                                ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
+                                if app.engine.merge_key() == Some(merge().as_str()) {
+                                    app.engine.end_merge();
+                                }
+                            }
+                            committed = edges.committed;
+                            match entry {
+                                Entry::Value(entered) => {
+                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
+                                    // Any different value typed applies, however close: a typed value is exact.
+                                    if entered != v {
+                                        x = entered;
+                                        fence = true;
+                                        app.engine.end_merge();
+                                    }
+                                }
+                                // A scrub of the field's body is a drag: its frames merge into one undo step.
+                                Entry::Scrubbed(scrubbed) => {
+                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
+                                    x = scrubbed;
+                                    scrubbing = true;
+                                }
+                                Entry::Cancelled(before) => {
+                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
+                                    cancelled = Some(before);
+                                }
+                                Entry::Refused(said) => {
+                                    ui.data_mut(|d| d.insert_temp::<Refusal>(refusal_id, (pass, ins.plugin.clone(), said)));
+                                }
+                                Entry::None => {}
+                            }
+                        }
+                        // A cancelled drag takes back its step, so the history is as it was before it. When
+                        // it has no step to take back (it ended this pass), the value from before it is
+                        // applied instead. A step taken back holds the value from where that step began:
+                        // a change elsewhere during the drag (a command, the end of an automation pass)
+                        // begins a new step. If the value left is one the drag wrote itself, the rest of the
+                        // way back is a step of its own; one it never wrote is another edit's, which stays (the
+                        // field lets go of a drag whose value changes under it, so this is a guard).
+                        if let Some(before) = cancelled {
+                            let wrote = ui.data_mut(|d| d.remove_temp::<Scrub>(wrote_id)).unwrap_or_default();
+                            if app.engine.cancel_merge(&merge()) {
+                                let now = app
+                                    .engine
+                                    .session()
+                                    .track(tid)
+                                    .and_then(|t| if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() })
+                                    .map_or(p.default, |i| i.params.get(p.id).copied().unwrap_or(p.default));
+                                let ours = wrote.values.iter().any(|w| (w - now).abs() <= f32::EPSILON);
+                                if (now - before).abs() > f32::EPSILON && ours {
+                                    x = before;
+                                    fence = true;
+                                } else if !instrument {
+                                    app.correct_editor(tid, slot, p.id, now);
+                                    app.restore_linked_editors(wrote.siblings, slot, p);
+                                }
+                            } else {
+                                x = before;
+                            }
+                        }
+                        // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
+                        let moved = fence || (x - v).abs() > f32::EPSILON;
+                        if moved {
+                            let applied = if instrument {
+                                app.engine
+                                    .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
+                                    .ok()
+                                    .map(|_| (x, Vec::new()))
+                            } else {
+                                app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
+                            };
+                            if scrubbing && let Some((value, siblings)) = applied {
+                                ui.data_mut(|d| {
+                                    let wrote = d.get_temp_mut_or_default::<Scrub>(wrote_id);
+                                    wrote.values.push(value);
+                                    wrote.siblings = siblings;
+                                });
                             }
                         }
                         let _ = resp;
-                        let shown = if instrument {
-                            crate::sampler_window::format_param(&ins.plugin, p, x)
-                        } else {
-                            app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
-                        };
-                        ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                        if fence {
+                            app.engine.end_merge();
+                        }
+                        // A drag that was let go is done: its step is no longer one a cancel can take back.
+                        if committed {
+                            ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
+                            if app.engine.merge_key() == Some(merge().as_str()) {
+                                app.engine.end_merge();
+                            }
+                        }
+                        if !typed {
+                            let shown = if instrument {
+                                crate::sampler_window::format_param(&ins.plugin, p, x)
+                            } else {
+                                app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
+                            };
+                            ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                        }
                         ui.end_row();
                     }
                 });
@@ -255,32 +387,137 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.plugin_window_focus.holder = holder.filter(|at| app.ui.plugin_windows.contains(at));
 }
 
-fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
-    let t = Tokens::current();
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 110.0), Sense::hover());
-    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(14, 18, 22));
-    let n = 160;
-    let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
-    let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let resp = if id == "eq_7band" {
-        soundcraft_dsp::eq7_response(&params, &freqs, 48_000.0)
-    } else {
-        soundcraft_dsp::eq1_response(&params, &freqs, 48_000.0)
-    };
-    for db in [-12.0f32, 0.0, 12.0] {
-        let y = r.center().y - db / 18.0 * r.height() * 0.5;
-        ui.painter().line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], Stroke::new(1.0, Color32::from_rgb(40, 50, 60)));
+/// Whether a control in an open plugin window has the keyboard, it is not one that takes typing and no popup is open.
+/// The transport keys still reach the shortcuts then, as with the session view focused (#2007).
+pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) -> bool {
+    // A text field types the space; an open menu or choice list keeps its keys.
+    if ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+        return false;
     }
-    let pts: Vec<egui::Pos2> = resp
-        .iter()
-        .enumerate()
-        .map(|(i, db)| pos2(r.min.x + r.width() * i as f32 / (n - 1) as f32, r.center().y - db.clamp(-18.0, 18.0) / 18.0 * r.height() * 0.5))
-        .collect();
-    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, t.counter_text)));
+    let Some(layer) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {
+        return false;
+    };
+    app.ui.plugin_windows.iter().any(|&at| layer.id == crate::plugin_windows::window_id(at))
+}
+
+/// A plugin window's last refused entry: the pass it was last shown in, the plugin it was refused
+/// by, and the words.
+type Refusal = (u64, String, String);
+
+/// What a [`value_field`] did this pass.
+enum Entry {
+    /// Nothing was entered.
+    None,
+    /// A value was entered (typed, or stepped by an arrow or the wheel), held to the parameter's range.
+    Value(f32),
+    /// A frame of a drag on the field's body, which merges with the drag's other frames.
+    Scrubbed(f32),
+    /// A drag on the field's body was cancelled: the value from before it.
+    Cancelled(f32),
+    /// The entry was refused (blank, or text that is no value); the text says so.
+    Refused(String),
+}
+
+/// Where a [`value_field`]'s gesture is this pass.
+#[derive(Clone, Copy)]
+struct Edges {
+    /// A gesture (a drag, or a typing run) began.
+    began: bool,
+    /// A gesture ended with its value kept.
+    committed: bool,
+}
+
+/// A parameter's value as a field that takes typed text, with or without its unit ("-6 dB", "2.5k"):
+/// Enter applies it and Escape leaves the value as it was. Text that is no value, blank text
+/// included, is refused and said so through the live region.
+fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -> (Entry, Edges) {
+    use craft_ui::contract::{Bind, Show as _};
+    use soundcraft_dsp::Unit;
+    let (unit, most, least) = match p.unit {
+        Unit::Db => (Some("dB"), 1, 1),
+        Unit::Hz => (Some("Hz"), 1, 0),
+        Unit::Ms => (Some("ms"), 1, 1),
+        Unit::Percent => (Some("%"), 0, 0),
+        Unit::Ratio => (Some(":1"), 1, 1),
+        Unit::Semitones => (Some("st"), 0, 0),
+        Unit::Cents => (Some("ct"), 0, 0),
+        Unit::Seconds => (Some("s"), 2, 2),
+        _ => (None, 2, 2),
+    };
+    let reader = craft_ui::runtime::env::Env::of(ui).units().reader(None);
+    // The field writes the region's decimal mark ("-6,5 dB"), so it reads that mark back too.
+    let decimal = reader.decimal_separator();
+    let parse = p.clone();
+    let codec =
+        craft_behavior::NumberCodec::new(reader, most).at_least(least).parse_with(move |text| parse.parse_with_decimal(text, decimal).map(f64::from));
+    // An arrow press moves the value by a round step near a hundredth of the range, and never by
+    // less than the last place the field shows, so every press shows.
+    let step = 10f64.powf((f64::from(p.max - p.min) / 100.0).log10().floor()).max(10f64.powi(-(most as i32)));
+    let mut field = craft_ui::text::NumberField::named(name.to_string(), Bind::given(f64::from(x)))
+        .codec(codec)
+        .range(f64::from(p.min)..=f64::from(p.max))
+        .step(step)
+        .commit_typed(true)
+        .submits()
+        .cancel_rejected_submit()
+        .select_on_focus();
+    if let Some(unit) = unit {
+        field = field.unit(unit);
+    }
+    let out = field.show(ui);
+    let edges =
+        Edges { began: out.edit.events.began(), committed: matches!(out.edit.events.ended(), Some(craft_behavior::EditEvent::Commit { .. })) };
+    if out.edit.escaped {
+        // Escape over typed text leaves the value as it was. Escape during a scrub cancels it: the value
+        // from before it comes back, and the scrub leaves no undo step.
+        let entry = match out.edit.events.ended() {
+            Some(craft_behavior::EditEvent::Cancel { before: Some(craft_behavior::Mixed::Same(before)), .. }) => {
+                Entry::Cancelled(p.clamp(*before as f32))
+            }
+            _ => Entry::None,
+        };
+        return (entry, edges);
+    }
+    // The value is a plain number, which blank text is not, so the field refuses blank text too.
+    if out.edit.rejected {
+        return (refused(ui, name), edges);
+    }
+    let events = &out.edit.events;
+    let Some(v) = events.landed() else { return (Entry::None, edges) };
+    let v = p.clamp(*v as f32);
+    // A typed value or a step arrives as one `Set`, or as a gesture that begins and ends in one pass. A scrub runs
+    // over several passes: its updates, and the commit or cancel that ends it, are frames of one drag.
+    let updated = events.iter().any(|e| matches!(e, craft_behavior::EditEvent::Update { .. }));
+    let entered = match events.ended() {
+        Some(craft_behavior::EditEvent::Set { .. }) => true,
+        Some(_) => events.began() && !updated,
+        None => false,
+    };
+    (if entered { Entry::Value(v) } else { Entry::Scrubbed(v) }, edges)
+}
+
+/// Says that the entry in `name`'s field was refused, through the live region.
+fn refused(ui: &Ui, name: &str) -> Entry {
+    let said = format!("{name}: {}", crate::localization::text("Not a value for this parameter"));
+    craft_ui::runtime::access::announce(ui.ctx(), said.clone(), craft_ui::runtime::access::Politeness::Polite);
+    Entry::Refused(said)
 }
 
 /// Folder for a plugin's user presets.
-fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
+/// The settings of a built-in plugin's preset that recall applies: the ones the plugin still has, with a number for a
+/// value. Old presets can carry others; the rest still apply without them.
+pub(crate) fn recallable(
+    info: &soundcraft_dsp::PluginInfo,
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    params
+        .iter()
+        .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
+        .map(|(k, val)| (k.clone(), val.clone()))
+        .collect()
+}
+
+pub(crate) fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
     app.preset_dir.as_ref().map(|d| d.join(crate::preset_folder_name(plugin)))
 }
 
@@ -288,13 +525,53 @@ fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
 /// plugin's folder must be a real directory and the preset file a real file (or absent). The body is
 /// staged in the same folder and renamed over the name, which replaces a link there instead of
 /// writing through it.
-fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
+/// Checks a preset folder before presets in it are listed, read, written, renamed or deleted: a real folder (not a
+/// link to somewhere else) that the automation roots in force let this caller read, or with `write` change.
+pub(crate) fn preset_folder_ok(dir: &std::path::Path, write: bool) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::other("the preset folder is not a directory"));
+    }
+    let allowed = if write { soundcraft_engine::file_access::check_write(dir) } else { soundcraft_engine::file_access::check_read(dir) };
+    allowed.map_err(std::io::Error::other)
+}
+
+/// An existing preset's file, checked as [`preset_folder_ok`] does and to be a regular file, not a link.
+/// The presets in a plugin's folder: its regular `.json` files (not a folder or link of that name, which no pick
+/// could load), by name, unsorted. None from a folder [`preset_folder_ok`] refuses.
+pub(crate) fn preset_names(dir: &std::path::Path) -> Vec<String> {
+    if preset_folder_ok(dir, false).is_err() {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
+pub(crate) fn preset_file(dir: &std::path::Path, name: &str, write: bool) -> std::io::Result<std::path::PathBuf> {
+    preset_folder_ok(dir, write)?;
+    let file = dir.join(format!("{name}.json"));
+    if !std::fs::symlink_metadata(&file)?.file_type().is_file() {
+        return Err(std::io::Error::other("the preset is not a regular file"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Err(std::io::Error::other("the preset folder is not a directory")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            soundcraft_engine::file_access::check_write(dir).map_err(std::io::Error::other)?;
+            std::fs::create_dir_all(dir)?;
+        }
         Err(error) => return Err(error),
     }
+    preset_folder_ok(dir, true)?;
     let target = dir.join(format!("{name}.json"));
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(std::io::Error::other("the preset is not a regular file"));
@@ -307,7 +584,46 @@ fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> s
         return Err(error);
     }
     drop(file);
-    std::fs::rename(&staged, &target)
+    // A failed move leaves no staged copy behind, so the next save can stage again.
+    std::fs::rename(&staged, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })
+}
+
+/// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
+/// name (which fails when it exists), then unlinked from the old. Where the file system has no links, it is copied
+/// to a file made new under that name (which fails the same way), then the old one is removed.
+pub(crate) fn rename_preset(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
+            let _ = std::fs::remove_file(to);
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => copy_to_new(from, to, || {}),
+    }
+}
+
+/// Moves a file's bytes to `to`, which is made new (refused if anything is there, however it got there), then
+/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`. When `from` changed after
+/// the copy (another window saved it), it isn't removed: both files are kept and the error says so.
+/// `before_remove` runs between the copy and the check (a test changes `from` there).
+fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl FnOnce()) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = std::fs::read(from)?;
+    let mut out = std::fs::File::create_new(to)?;
+    if let Err(error) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(to);
+        return Err(error);
+    }
+    drop(out);
+    before_remove();
+    if std::fs::read(from)? != bytes {
+        return Err(std::io::Error::other("the preset was saved again while it was being renamed; both copies are kept"));
+    }
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
@@ -328,24 +644,17 @@ fn preset_menu(
         ui.label(crate::localization::text("User presets need the desktop app."));
         return;
     };
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().filter_map(|e| e.path().file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string)).collect())
-        .unwrap_or_default();
+    // Listed only from a real folder the automation roots in force allow.
+    let mut names = preset_names(&dir);
     names.sort();
     for n in &names {
         if ui.button(n).clicked() {
-            if let Ok(text) = std::fs::read_to_string(dir.join(format!("{n}.json")))
+            if let Ok(file) = preset_file(&dir, n, false)
+                && let Ok(text) = std::fs::read_to_string(file)
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
             {
                 // Old presets may carry parameters the plugin no longer exposes; drop them so recall succeeds.
-                let params: serde_json::Map<String, serde_json::Value> = v
-                    .get("params")
-                    .and_then(serde_json::Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
-                    .map(|(k, val)| (k.clone(), val.clone()))
-                    .collect();
+                let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
             }
             ui.close();
@@ -370,8 +679,45 @@ fn preset_menu(
             };
             if ok {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
+                // The open pickers (Browser, Slot panel) list the new preset too.
+                app.plugin_browser.stale = true;
             }
         }
     });
     ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+}
+
+#[cfg(test)]
+mod tests {
+    /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
+    #[test]
+    fn a_preset_copied_to_its_new_name_never_replaces_one_there() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("A.json"), dir.join("B.json"), dir.join("C.json"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert!(super::copy_to_new(&a, &b, || {}).is_err(), "B is there");
+        assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()), "both as they were");
+        super::copy_to_new(&a, &c, || {}).unwrap();
+        assert!(!a.exists(), "moved away");
+        assert_eq!(std::fs::read(&c).unwrap(), b"a".to_vec(), "with its bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset saved again between the copy and the removal isn't removed: the newer save and the copy both stay.
+    #[test]
+    fn a_preset_saved_during_the_copy_is_kept() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("A.json"), dir.join("B.json"));
+        std::fs::write(&a, b"old").unwrap();
+        let err = super::copy_to_new(&a, &b, || std::fs::write(&a, b"newer save").unwrap()).unwrap_err();
+        assert!(err.to_string().contains("both copies are kept"), "{err}");
+        assert_eq!(std::fs::read(&a).unwrap(), b"newer save".to_vec(), "the newer save stays");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old".to_vec(), "beside the copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

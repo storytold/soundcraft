@@ -145,7 +145,8 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     let menu_clip = ui.ctx().data(|d| d.get_temp::<Option<ClipId>>(menu_clip_id)).flatten().filter(|c| track.clips().iter().any(|x| x.id == *c));
     resp.context_menu(|ui| clip_context_menu(app, ui, menu_clip));
     // Audio files dropped from the Clip List.
-    if let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
+    if egui::DragAndDrop::has_payload_of_type::<crate::DragSource>(ui.ctx())
+        && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
         && let Some(p) = ui.ctx().pointer_latest_pos()
     {
         let s = app.engine.session();
@@ -311,7 +312,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         ui.ctx().request_repaint();
     } else if resp.drag_started() {
         app.gesture = match eff {
-            Tool::Selector | Tool::Smart => Some(Gesture::Select { track: track.id, anchor: snap(s, at_origin), tracks: vec![track.id] }),
+            Tool::Selector | Tool::Smart => {
+                // A Shift-press may have moved the selection earlier in this pass, so read it now, not from `s`.
+                let live = app.engine.session_arc();
+                Some(select_gesture(&live, track.id, snap(&live, at_origin), mods.shift))
+            }
             Tool::Grabber => hit.as_ref().map(|c| Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))),
             Tool::Trim => hit.as_ref().map(|c| match near_edge(inp, c) {
                 Some(false) => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
@@ -393,7 +398,9 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                 }
             }
             Tool::Zoom => {
-                let _ = app.run(if mods.alt { "view.zoom_out" } else { "view.zoom_in" }, json!({}));
+                // The clicked spot stays under the pointer, as with wheel and pinch zoom.
+                let x = p.x.clamp(c.inp.tl.min.x, c.inp.tl.max.x) - c.inp.tl.min.x;
+                let _ = app.run("view.zoom_by", json!({"factor": if mods.alt { 0.5 } else { 2.0 }, "x": x}));
             }
             Tool::Pencil => {
                 if let Some(param) = auto_view {
@@ -439,7 +446,12 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// Handle one track lane: clip context menus, drag-and-drop sources, sampler drops, and the active tool's selection,
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
+    // Keep the lane registered for context menus and drops during navigation.
     let resp = lane_menu_and_drops(app, ui, track, lane, tl);
+    // A middle-button pan must never start or finish an edit gesture.
+    if app.edit_layout.middle_pan_frame {
+        return;
+    }
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let mods = ui.input(|i| i.modifiers);
@@ -520,6 +532,21 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     }
 }
 
+/// The selection drag a press starts. With Shift the press has already extended the selection to `at`, so the drag
+/// keeps extending it: it anchors at the selection's far end and keeps the tracks already selected. A press inside the
+/// selection (adding another track) is no end to anchor at, so the drag keeps the whole range and only grows it.
+fn select_gesture(s: &Session, track: TrackId, at: Samples, extend: bool) -> Gesture {
+    let (sel, kept) = (s.edit.selection, s.edit.selected_tracks.clone());
+    if extend && !kept.is_empty() {
+        if sel.start < at && at < sel.end {
+            return Gesture::Select { track, anchor: at, tracks: vec![track], kept, hold: Some(sel) };
+        }
+        let anchor = if (at - sel.start).abs() >= (sel.end - at).abs() { sel.start } else { sel.end };
+        return Gesture::Select { track, anchor, tracks: vec![track], kept, hold: None };
+    }
+    Gesture::Select { track, anchor: at, tracks: vec![track], kept: Vec::new(), hold: None }
+}
+
 fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {
     let at = snap(s, at);
     let sel = s.edit.selection;
@@ -570,6 +597,13 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         }
         return;
     };
+    if crate::dialogs::audio_clip(app.engine.session(), c).is_some()
+        && ui.button(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
+    {
+        app.dialogs.open_clip_gain(app.engine.session(), c);
+        ui.close();
+        return;
+    }
     // A clip of the edit selection acts on the whole selection (the commands default to it); any other clip acts alone.
     let in_selection = clip_in_selection(app.engine.session(), c);
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
