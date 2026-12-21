@@ -1,5 +1,5 @@
 //! File exports overlay existing live-state captures on a detached document.
-//! This isolates document writes; it does not establish capture freshness or identity.
+//! Only captures for the current live slot generation are carried into an export.
 use crate::SoundApp;
 use serde_json::json;
 use soundcraft_engine::{Engine, io::BOUNCE_STEMS_ID};
@@ -10,17 +10,29 @@ pub(crate) fn is_detached(id: &str) -> bool {
 }
 
 impl SoundApp {
-    pub(super) fn live_plugin_states(&self) -> soundcraft_playback::PluginStates {
+    pub(crate) fn export_engine(&self) -> Engine {
         #[cfg(test)]
         if let Some(states) = &self.captured_states_for_test {
-            return states.clone();
+            let states = current_states(&self.engine, states.clone(), |track, slot| {
+                self.captured_generation_for_test.filter(|&(t, s, _)| t == track && s == slot).map(|(_, _, generation)| generation)
+            });
+            return detached_engine(&self.engine, states);
         }
-        self.player.as_ref().map(|player| player.capture_states()).unwrap_or_default()
+        let states = self.player.as_ref().map_or_else(Vec::new, |player| {
+            current_states(&self.engine, player.capture_states(), |track, slot| player.state_generation(track, slot))
+        });
+        detached_engine(&self.engine, states)
     }
+}
 
-    pub(crate) fn export_engine(&self) -> Engine {
-        detached_engine(&self.engine, self.live_plugin_states())
-    }
+// Compare against the open engine: the detached copy starts with fresh generations.
+fn current_states(
+    engine: &Engine,
+    mut states: soundcraft_playback::PluginStates,
+    generation: impl Fn(TrackId, usize) -> Option<u64>,
+) -> soundcraft_playback::PluginStates {
+    states.retain(|&(track, slot, _)| generation(track, slot).is_none_or(|g| g == engine.state_generation(track, slot)));
+    states
 }
 
 fn detached_engine(original: &Engine, states: Vec<(TrackId, usize, Vec<u8>)>) -> Engine {

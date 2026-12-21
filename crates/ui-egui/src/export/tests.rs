@@ -298,3 +298,46 @@ fn save_copy_leaves_the_open_session_file_unchanged_even_with_replace() {
     assert_eq!(app.engine.revision, revision);
     assert!(!app.engine.is_dirty());
 }
+
+#[test]
+fn save_copy_keeps_replacement_state_if_player_capture_is_stale() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let old_generation = app.engine.state_generation(track, 0);
+    app.engine.execute("mix.insert_state", &json!({"track":track.0,"slot":0,"state":soundcraft_model::b64::encode(b"replacement state")})).unwrap();
+    assert_ne!(old_generation, app.engine.state_generation(track, 0));
+    app.captured_states_for_test = Some(capture(track));
+    app.captured_generation_for_test = Some((track, 0, old_generation));
+
+    let before = Before::new(&app);
+    let path = dir.path("Replacement.scraft");
+    app.run("session.save_copy", json!({"path":path})).unwrap();
+    let mut reopened = Engine::default();
+    soundcraft_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
+    let tr = reopened.session().track(track).unwrap();
+    assert_eq!(tr.mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"replacement state");
+    assert_eq!(tr.instrument.as_ref().unwrap().state_bytes().unwrap(), b"live instrument");
+    before.check(&app);
+}
+
+#[test]
+fn save_copy_refuses_the_open_destination_even_when_its_file_is_missing() {
+    let dir = Folder::new();
+    let (mut app, _) = fixture();
+    let active = dir.path("Moved.scraft");
+    app.run("session.save_as", json!({"path":active})).unwrap();
+    let active_file = soundcraft_engine::io::session_file(active.to_str().unwrap());
+    let moved = dir.path("Kept.scraft");
+    std::fs::rename(&active_file, &moved).unwrap();
+
+    let sub = dir.path("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let alias = sub.join("../Moved.scraft");
+    let error = app.run("session.save_copy", json!({"path":alias})).unwrap_err();
+    assert!(error.contains("other than the open session"), "{error}");
+    assert!(!active_file.exists());
+    assert!(moved.is_file());
+    let copy = dir.path("Different.scraft");
+    app.run("session.save_copy", json!({"path":copy})).unwrap();
+    assert!(soundcraft_engine::io::session_file(copy.to_str().unwrap()).exists());
+}
