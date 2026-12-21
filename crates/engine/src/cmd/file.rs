@@ -372,7 +372,9 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
 fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
     let rate = e.session().sample_rate.hz();
     match to {
-        ImportTo::Session => crate::io::decode_import(path, rate),
+        // A file too long to hold in memory is converted into the saved session's folder; a
+        // session never saved has none here, so such a file is refused as before.
+        ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
         ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
         #[cfg(any(unix, windows))]
@@ -412,6 +414,8 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     #[cfg(any(unix, windows))]
     let mut copies = Vec::new();
     let mut out = Vec::new();
+    // Files converted on the way are kept only once every file is placed.
+    let mut converted: Vec<crate::io::Placed> = Vec::new();
     for path in &paths {
         let file = std::path::Path::new(path);
         let name = file.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
@@ -433,11 +437,14 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
             copies.extend(d.take_copy());
             d
         };
-        out.push(crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?);
+        let (r, placed) = crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?;
+        out.push(r);
+        converted.push(placed);
     }
     // All of them or none, and only once every clip has its place: an error undoes the clips.
     #[cfg(any(unix, windows))]
     craft_media_catalog::PendingWave::publish_batch(copies).map_err(|err| crate::EngineError::Io(err.to_string()))?;
+    converted.into_iter().for_each(crate::io::Placed::keep);
     Ok(json!({"imported": out}))
 }
 

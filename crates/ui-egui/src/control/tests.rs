@@ -7,6 +7,43 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
+#[test]
+fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
+    let scope = AgentScope { roots: AutomationRoots::none(), folders: json!({}) };
+    let requests = [
+        ("ui.set", json!({"show_about": true})),
+        ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("ui.menu.invoke", json!({"id": "ui.set"})),
+    ];
+    for (method, params) in requests {
+        let error = agent_refuses(method, &params, &scope).expect_err(method);
+        assert!(error.contains("only the person"), "{method}: {error}");
+    }
+    assert!(agent_refuses("engine.execute", &json!({"command": "mix.volume"}), &scope).is_ok(), "unrelated agent commands remain available");
+}
+
+#[test]
+fn direct_agent_ui_set_is_refused_before_mutation() {
+    let mut app = app();
+    let show_about_before = app.ui.show_about;
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let req = ControlRequest::for_agent("ui.set".into(), json!({"show_about": true}), reply, scope);
+    let result = handle(&mut app, &ctx, &req).expect("direct method replies immediately");
+    assert_eq!(result["ok"], false);
+    assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
+}
+
+#[test]
+fn local_ui_state_command_remains_available() {
+    let mut app = app();
+    let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
+    assert!(result.is_some_and(|result| result.is_ok()));
+    assert!(app.ui.show_about);
+}
+
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
 fn raw_input(width: f32, height: f32, max_texture_side: usize) -> RawInput {
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
@@ -956,6 +993,74 @@ fn shared_base64_retains_control_wire_bytes() {
         assert!(!encoded.contains(['\r', '\n']));
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
+}
+
+/// `ui.menu.invoke` refuses a command whose feature isn't implemented, as Search and the menus
+/// leave it out, and changes nothing.
+#[test]
+fn menu_invoke_refuses_the_object_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let flags = |app: &SoundApp| {
+        let s = app.engine.session();
+        s.tracks.iter().map(|t| s.edit.flag(&format!("object.{}", t.id.0))).collect::<Vec<_>>()
+    };
+    let before = flags(&app);
+    let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "track.object"}));
+    let v = handle(&mut app, &ctx, &req).expect("answered at once");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    assert_eq!(flags(&app), before, "no track's object flag changed");
+}
+
+/// The disabled Object view leaf is refused even when the caller names the command it sits under,
+/// while that command's other leaves still run.
+#[test]
+fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "view.mix_section", "path": format!("View > Mix Window Views > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let v = invoke(&mut app, "Object");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    let v = invoke(&mut app, "Comments");
+    assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
+}
+
+/// A request on the person's own channel may write anywhere on this computer, but a path on
+/// another computer is refused from its text before anything opens it: an export command's and a
+/// screenshot's alike. `127.0.0.1` is this computer, so the test reaches no other host.
+/// Whether `error` is the roots' refusal of a network path from its text, rather than an error from looking the
+/// share up (which would have contacted that computer).
+#[cfg(windows)]
+fn refused_as_a_network_path(error: &str) -> bool {
+    error.starts_with("automation path rejected: UNC paths are refused")
+}
+
+#[cfg(windows)]
+#[test]
+fn the_control_channel_refuses_paths_on_another_computer() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let remote = r"\\127.0.0.1\no-such-share";
+    let params = json!({"command": "file.export_session_text", "params": {"path": format!(r"{remote}\info.txt")}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    run_request(&mut a, &ctx, &req);
+    let v = reply.try_recv().expect("the export replies at once");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
+
+    let reply = request(&mut a, Some(&PathBuf::from(format!(r"{remote}\shot.png"))));
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let callback = take_callback(&out).expect("the screenshot is admitted");
+    callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::BLUE)));
+    let _ = ctx.run_logic(&raw_input(800.0, 600.0, 8192), |ctx| a.logic(ctx));
+    let v = reply.try_recv().expect("one screenshot reply");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
 }
 
 /// A scripted Cmd/Ctrl+C or X in a text field acts on the field, but what it copies never reaches the OS clipboard

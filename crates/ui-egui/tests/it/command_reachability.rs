@@ -4,7 +4,7 @@
 //! never get a MIDI clip).
 
 use soundcraft_engine::{catalog, cmd::command_specs};
-use soundcraft_ui_egui::menus::{self, MenuNode};
+use soundcraft_ui_egui::menus::{self, MenuNode, NOT_IMPLEMENTED};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -74,6 +74,12 @@ fn every_command_has_a_ui_path() {
     for c in command_specs() {
         // Queries and view-only commands are for agents / the UI's own reads.
         if !c.journal || c.view {
+            continue;
+        }
+        // The UI source names these ids in its own `NOT_IMPLEMENTED` list, so only the menus and
+        // shortcuts are checked here; Search is checked in `palette`.
+        if NOT_IMPLEMENTED.iter().any(|(id, _)| *id == c.id) {
+            assert!(!in_menus.contains(c.id) && c.shortcut.is_none(), "{} isn't implemented, but the GUI offers it", c.id);
             continue;
         }
         let reached = in_menus.contains(c.id) || c.shortcut.is_some() || src.contains(&format!("\"{}\"", c.id));
@@ -157,4 +163,15 @@ fn monitor_input_on_record_enabled_tracks_follows_low_latency_monitoring_and_sho
     assert!(!checked, "off by default");
     app.engine.execute(id, &serde_json::json!({})).unwrap();
     assert!(menus::item_state(&app, path, Some(id)).1, "the check mark follows the option");
+}
+
+#[test]
+fn clip_mute_actions_are_distinct_in_the_edit_menu() {
+    let extra = menus::ui_aliases();
+    let tree = menus::tree();
+    let edit = tree.iter().find(|n| n.label == "Edit").unwrap();
+    for (label, id) in [("Mute", "edit.mute_clips"), ("Invert Clip Mute", "edit.invert_clip_mute")] {
+        let leaf = edit.children.iter().find(|n| n.label == label).unwrap();
+        assert_eq!(menus::command_for_path(&leaf.path, &extra).as_deref(), Some(id));
+    }
 }
