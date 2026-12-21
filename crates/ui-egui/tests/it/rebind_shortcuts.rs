@@ -139,11 +139,23 @@ fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
     h.run_steps(3);
 }
 
+/// Choose a command's row and press `key` there.
+fn press_on_row(h: &mut Harness<'_, SoundApp>, id: &str, key: Key) {
+    let row = keys_button(h, id);
+    h.get_by_label(&row).focus();
+    h.run_steps(3);
+    press(h, Modifiers::NONE, key);
+}
+
+/// Choose a command's row and press Space there: the window waits for its new keys.
+fn edit(h: &mut Harness<'_, SoundApp>, id: &str) {
+    press_on_row(h, id, Key::Space);
+}
+
 #[test]
 fn the_window_gives_a_command_the_keys_pressed_after_choosing_it() {
     let mut h = window("Keyboard Shortcuts");
-    let button = keys_button(&h, "window.shortcuts");
-    click(&mut h, &button);
+    edit(&mut h, "window.shortcuts");
     assert_eq!(h.state().ui.shortcut_edit.listening, Some("window.shortcuts"));
     press(&mut h, CMD_ALT, Key::K);
     assert_eq!(h.state().ui.shortcut_edit.listening, None, "one press is the shortcut");
@@ -152,16 +164,17 @@ fn the_window_gives_a_command_the_keys_pressed_after_choosing_it() {
     assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_some(), "the row shows the new keys");
     assert!(h.state().ui.announcement.contains("Cmd+Alt+K") || h.state().ui.announcement.contains("Ctrl+Alt+K"), "and a screen reader hears them");
 
-    // The keys now run the command: they close the window they were set in.
-    press(&mut h, CMD_ALT, Key::K);
+    // OK closes the window, and the keys now run the command: they open it again.
+    click(&mut h, "OK");
     assert!(!h.state().ui.show_shortcuts);
+    press(&mut h, CMD_ALT, Key::K);
+    assert!(h.state().ui.show_shortcuts);
 }
 
 #[test]
 fn keys_pressed_while_the_window_waits_run_nothing() {
     let mut h = window("Keyboard Shortcuts");
-    let button = keys_button(&h, "window.shortcuts");
-    click(&mut h, &button);
+    edit(&mut h, "window.shortcuts");
     press(&mut h, Modifiers::NONE, Key::Space);
     assert!(!h.state().is_playing(), "Space was taken as the keys offered, not as play");
     let asked = h.state().ui.shortcut_edit.conflict.clone().expect("Space is a command's shortcut already");
@@ -171,8 +184,7 @@ fn keys_pressed_while_the_window_waits_run_nothing() {
 #[test]
 fn escape_leaves_the_shortcut_as_it_was() {
     let mut h = window("Keyboard Shortcuts");
-    let button = keys_button(&h, "window.shortcuts");
-    click(&mut h, &button);
+    edit(&mut h, "window.shortcuts");
     press(&mut h, Modifiers::NONE, Key::Escape);
     assert_eq!(h.state().ui.shortcut_edit.listening, None);
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
@@ -183,18 +195,20 @@ fn escape_leaves_the_shortcut_as_it_was() {
 fn keys_another_command_has_are_taken_only_when_the_person_says_so() {
     let save = keymap::default_of("session.save").unwrap();
     let (mods, key) = soundcraft_ui_egui::shortcuts::parse(save).unwrap();
-    for (answer, taken) in [("Keep", false), ("Replace", true)] {
+    let asking = keymap::label_of("window.shortcuts");
+    for (answer, taken) in [(format!("Reset: leave the keys of {asking} as they were"), false), (format!("Resolve: give the keys to {asking}"), true)]
+    {
         let mut h = window("Keyboard Shortcuts");
-        let button = keys_button(&h, "window.shortcuts");
-        click(&mut h, &button);
+        edit(&mut h, "window.shortcuts");
         press(&mut h, mods, key);
         assert!(h.state().dialogs.open.is_none(), "Save did not run");
         let asked = h.state().ui.shortcut_edit.conflict.clone().expect("the window asks first");
         assert_eq!((asked.command, asked.holder), ("window.shortcuts", "session.save"));
         assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "nothing changed yet");
         assert!(h.state().ui.announcement.contains(&keymap::label_of("session.save")), "the command that has the keys is named");
+        assert!(h.query_by_label(&keymap::label_of("session.save")).is_some(), "and it is in the row's Conflict column");
 
-        click(&mut h, answer);
+        click(&mut h, &answer);
         assert_eq!(h.state().ui.shortcut_edit.conflict, None);
         assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts").is_some(), taken, "{answer}");
         assert_eq!(h.state().ui.shortcuts.shortcut_of("session.save").is_none(), taken, "{answer}");
@@ -202,10 +216,10 @@ fn keys_another_command_has_are_taken_only_when_the_person_says_so() {
 }
 
 #[test]
-fn clear_and_reset_in_the_window() {
+fn delete_clears_the_chosen_rows_shortcut_and_reset_gives_the_default_back() {
     let mut h = window(&keymap::label_of("session.save"));
     let save = keymap::label_of("session.save");
-    click(&mut h, &format!("Clear the shortcut of {save}"));
+    press_on_row(&mut h, "session.save", Key::Delete);
     assert_eq!(h.state().ui.shortcuts.shortcut_of("session.save"), None);
     assert!(h.query_by_label(&keys_button(&h, "session.save")).is_some(), "the row shows no shortcut");
     click(&mut h, &format!("Reset the shortcut of {save}"));
@@ -216,6 +230,33 @@ fn clear_and_reset_in_the_window() {
     h.run_steps(3);
     click(&mut h, "Reset All");
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
+}
+
+#[test]
+fn space_on_the_chosen_row_waits_for_its_keys_and_plays_nothing() {
+    let mut h = window("Keyboard Shortcuts");
+    press_on_row(&mut h, "window.shortcuts", Key::Space);
+    assert_eq!(h.state().ui.shortcut_edit.listening, Some("window.shortcuts"));
+    assert!(!h.state().is_playing());
+}
+
+#[test]
+fn cancel_leaves_the_shortcuts_as_they_were_when_the_window_opened_and_ok_keeps_the_changes() {
+    for (button, kept) in [("Cancel", false), ("OK", true)] {
+        let mut app = demo();
+        app.run("ui.shortcut", json!({"command": "session.save", "shortcut": "F9"})).unwrap();
+        let opened_with = app.ui.shortcuts.clone();
+        app.ui.show_shortcuts = true;
+        app.ui.shortcut_edit.search = "Keyboard Shortcuts".to_owned();
+        let mut h = harness(app);
+        edit(&mut h, "window.shortcuts");
+        press(&mut h, CMD_ALT, Key::K);
+        assert_ne!(h.state().ui.shortcuts, opened_with);
+        click(&mut h, button);
+        assert!(!h.state().ui.show_shortcuts, "{button} closes the window");
+        assert_eq!(h.state().ui.shortcuts != opened_with, kept, "{button}");
+        assert_eq!(h.state().ui.shortcuts.shortcut_of("session.save").as_deref(), Some("F9"), "what was changed before is kept either way");
+    }
 }
 
 #[test]
@@ -233,38 +274,72 @@ fn the_search_finds_a_command_by_name_or_by_keys_and_lists_those_without_a_short
 }
 
 #[test]
-fn the_list_is_under_menu_headings_and_can_be_narrowed_to_one_menu_or_to_what_was_changed() {
+fn the_list_can_be_narrowed_to_one_tag_to_what_was_changed_and_to_the_modifier_keys() {
+    let mut app = demo();
+    app.ui.show_shortcuts = true;
+    app.ui.shortcut_edit.search = "Keyboard Shortcuts".to_owned();
+    let mut h = harness(app);
+    let shortcuts = keys_button(&h, "window.shortcuts");
+    assert!(h.query_by_label(&shortcuts).is_some());
+
+    // One tag: a command of another menu is not listed. A tag in a row chooses it, and lets go of it.
+    h.state_mut().ui.shortcut_edit.tag = "File menu".to_owned();
+    h.run_steps(3);
+    assert!(h.query_by_label(&shortcuts).is_none());
+    h.state_mut().ui.shortcut_edit.tag.clear();
+    h.run_steps(3);
+    h.query_all_by_label("Setup menu").next().expect("the row's tag").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.shortcut_edit.tag, "Setup menu");
+    assert!(h.query_by_label(&shortcuts).is_some());
+
+    // Custom: nothing until a shortcut is changed, then that command.
+    click(&mut h, "Custom");
+    assert!(h.state().ui.shortcut_edit.changed_only);
+    assert!(h.query_by_label("No command matches the search.").is_some());
+    click(&mut h, "Custom");
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, CMD_ALT, Key::K);
+    click(&mut h, "Custom");
+    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_some());
+
+    // A modifier key: only the shortcuts that use it.
+    click(&mut h, "Alt");
+    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_some(), "Cmd+Alt+K has Alt");
+    click(&mut h, "Shift");
+    assert!(h.query_by_label("No command matches the search.").is_some(), "and no Shift");
+
+    // The cross clears the search and every filter.
+    click(&mut h, "Clear the search and the filters");
+    let edit = &h.state().ui.shortcut_edit;
+    assert!(edit.search.is_empty() && edit.tag.is_empty() && !edit.changed_only && edit.mods == [false; 4]);
+}
+
+#[test]
+fn search_by_key_lists_the_shortcuts_with_the_key_pressed_and_escape_ends_it() {
     let mut app = demo();
     app.ui.show_shortcuts = true;
     let mut h = harness(app);
-    assert_eq!(h.query_all_by_label("File").count(), 2, "the menu bar's File and the heading of its commands");
+    click(&mut h, "Search by Key");
+    let (mods, key) = soundcraft_ui_egui::shortcuts::parse(keymap::default_of("session.save").unwrap()).unwrap();
+    press(&mut h, mods, key);
+    assert!(h.state().dialogs.open.is_none(), "the press ran nothing");
+    assert!(h.state().ui.shortcut_edit.mods[3], "the modifier key held is a filter now");
     assert!(h.query_by_label(&keys_button(&h, "session.save")).is_some());
+    assert!(h.query_by_label(&keys_button(&h, "session.new")).is_none(), "another key's command is not listed");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().ui.shortcut_edit.by_key);
+    assert!(h.state().ui.show_shortcuts);
+}
 
-    // One menu: a command of another menu is not listed.
-    h.state_mut().ui.shortcut_edit.search = "Keyboard Shortcuts".to_owned();
-    h.state_mut().ui.shortcut_edit.area = "Setup".to_owned();
-    h.run_steps(3);
-    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_some());
-    h.state_mut().ui.shortcut_edit.area = "File".to_owned();
-    h.run_steps(3);
-    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_none());
-    h.state_mut().ui.shortcut_edit.search.clear();
-
-    // Changed only: nothing until a shortcut is changed, then that command.
-    h.state_mut().ui.shortcut_edit.area.clear();
-    h.state_mut().ui.shortcut_edit.changed_only = true;
-    h.run_steps(3);
-    assert!(h.query_by_label("No command matches the search.").is_some());
-    let button = "Changed";
-    click(&mut h, button);
-    let keys = keys_button(&h, "window.shortcuts");
-    h.state_mut().ui.shortcut_edit.search = "Keyboard Shortcuts".to_owned();
-    h.run_steps(3);
-    click(&mut h, &keys);
-    press(&mut h, CMD_ALT, Key::K);
-    h.state_mut().ui.shortcut_edit.search.clear();
-    click(&mut h, button);
-    assert!(h.state().ui.shortcut_edit.changed_only);
-    assert!(h.query_by_label(&keys_button(&h, "window.shortcuts")).is_some());
-    assert!(h.query_by_label(&keys_button(&h, "session.save")).is_none());
+#[test]
+fn a_column_title_sorts_the_list_by_it_and_the_other_way_round_the_second_time() {
+    let mut app = demo();
+    app.ui.show_shortcuts = true;
+    let mut h = harness(app);
+    assert_eq!(h.state().ui.shortcut_edit.sort, keymap::Sort::default(), "by menu to begin with");
+    click(&mut h, "Sort by Command");
+    assert_eq!(h.state().ui.shortcut_edit.sort, keymap::Sort { column: keymap::Column::Command, descending: false });
+    click(&mut h, "Sort by Command");
+    assert!(h.state().ui.shortcut_edit.sort.descending);
 }

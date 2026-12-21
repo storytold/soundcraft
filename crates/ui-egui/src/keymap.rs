@@ -203,21 +203,53 @@ pub fn pressed_chord(mods: Modifiers, key: Key, mac: bool) -> String {
     chord_text(Modifiers { mac_cmd: false, ..mods }, key)
 }
 
+/// The modifier keys of a chord, as the registry writes them, in the order the window's modifier
+/// filters are kept in.
+pub const MODS: [&str; 4] = ["Shift", "Ctrl", "Alt", "Cmd"];
+
+/// A column the Keyboard Shortcuts window's list can be sorted by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Column {
+    /// The menus, in the menu bar's order: the commands of one menu are together.
+    #[default]
+    Tags,
+    Command,
+    Keys,
+}
+
+/// How the list is sorted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sort {
+    pub column: Column,
+    pub descending: bool,
+}
+
 /// What the Keyboard Shortcuts window is in the middle of. Not saved.
 #[derive(Debug, Clone, Default)]
 pub struct Editing {
-    /// What the search field holds: part of a command's name, its menu or its keys.
+    /// What the search field holds: part of a command's name, its tags or its keys.
     pub search: String,
+    /// Search by Key: the next key press is the key to list the shortcuts of.
+    pub by_key: bool,
+    /// The key Search by Key was given, as the registry names it.
+    pub key: Option<String>,
+    /// The modifier keys a listed shortcut must have, in the order of [`MODS`].
+    pub mods: [bool; 4],
     /// The command whose next key press becomes its shortcut.
     pub listening: Option<&'static str>,
     /// Keys pressed for a command while another command has them, until the person decides.
     pub conflict: Option<Conflict>,
     /// The question about a conflict was just put: its first answer takes the keyboard.
     pub conflict_asked: bool,
+    /// Only the commands in a conflict are listed.
+    pub conflicts_only: bool,
     /// Only the commands whose shortcut was changed are listed.
     pub changed_only: bool,
-    /// The menu whose commands are listed, as it is shown; empty for every menu.
-    pub area: String,
+    /// The tag whose commands are listed, as it is shown; empty for every tag.
+    pub tag: String,
+    pub sort: Sort,
+    /// The changes as they were when the window opened, which Cancel goes back to.
+    pub before: Option<Rebinds>,
 }
 
 /// Keys offered to `command` that `holder` runs now.
@@ -277,6 +309,40 @@ pub fn restore(app: &mut crate::SoundApp, id: Option<&'static str>, mac: bool) {
     say(app, words);
 }
 
+/// This pass's first key press, with every key and text event taken out of the input so that none
+/// reaches a shortcut or a control.
+fn take_press(ctx: &egui::Context) -> Option<(Key, Option<Key>, Modifiers)> {
+    ctx.input_mut(|i| {
+        let press = i.events.iter().find_map(|e| match e {
+            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => Some((*key, *physical_key, *modifiers)),
+            _ => None,
+        });
+        i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+        press
+    })
+}
+
+/// While Search by Key is on in the Keyboard Shortcuts window, take this pass's key presses: a
+/// press is the key, with the modifier keys held, whose shortcuts are listed. Escape alone turns
+/// Search by Key off. Returns whether the presses were taken.
+pub fn search_key(app: &mut crate::SoundApp, ctx: &egui::Context) -> bool {
+    if !app.ui.show_shortcuts || !app.ui.shortcut_edit.by_key {
+        return false;
+    }
+    let Some((key, physical, mods)) = take_press(ctx) else { return true };
+    let edit = &mut app.ui.shortcut_edit;
+    if key == Key::Escape && !mods.any() {
+        edit.by_key = false;
+        edit.key = None;
+        return true;
+    }
+    let key = crate::shortcuts::shifted_symbol_base(key, physical, mods).unwrap_or(key);
+    let chord = pressed_chord(mods, key, ctx.os().is_mac());
+    edit.mods = MODS.map(|m| chord.split('+').any(|part| part == m));
+    edit.key = Some(key_text(key).to_owned());
+    true
+}
+
 /// While the Keyboard Shortcuts window waits for a command's new keys, take this pass's key
 /// presses: the first becomes the shortcut (Escape alone cancels), and none of them reaches a
 /// shortcut or a control. Keys another command has are held as a [`Conflict`] until the person
@@ -284,14 +350,7 @@ pub fn restore(app: &mut crate::SoundApp, id: Option<&'static str>, mac: bool) {
 pub fn listen(app: &mut crate::SoundApp, ctx: &egui::Context) -> bool {
     let Some(id) = app.ui.shortcut_edit.listening else { return false };
     let mac = ctx.os().is_mac();
-    let press = ctx.input_mut(|i| {
-        let press = i.events.iter().find_map(|e| match e {
-            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => Some((*key, *physical_key, *modifiers)),
-            _ => None,
-        });
-        i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
-        press
-    });
+    let press = take_press(ctx);
     let Some((key, physical, mods)) = press else { return true };
     app.ui.shortcut_edit.listening = None;
     if key == Key::Escape && !mods.any() {

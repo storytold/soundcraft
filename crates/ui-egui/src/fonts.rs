@@ -70,6 +70,12 @@ const HAN: &[(&str, u32)] = &[
     ("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
+/// Key symbols: the Shift, Control and Option signs a Mac writes its shortcuts with, which the
+/// faces above do not all have.
+#[cfg(not(target_arch = "wasm32"))]
+const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/Apple Symbols.ttf", 0)];
+/// The name of the family a shortcut's modifier keys are written in.
+pub const SIGNS: &str = "signs";
 /// Font files larger than this are skipped: egui keeps the whole file in memory.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FONT_BYTES: u64 = 64 << 20;
@@ -213,6 +219,15 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         fonts.families.insert(FontFamily::Name("bold".into()), base);
         add_fallback(&mut fonts, "web-han", bundled_han());
     }
+    // The family the keys of a shortcut are written in: the proportional one, with the Mac's key
+    // signs first where that face is present.
+    let mut signs = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(symbols) = load(SYMBOLS, "", None, system_fonts && cfg!(target_os = "macos")) {
+        fonts.font_data.insert("system-symbols".into(), Arc::new(symbols));
+        signs.insert(0, "system-symbols".into());
+    }
+    fonts.families.insert(FontFamily::Name(SIGNS.into()), signs);
     fonts
 }
 

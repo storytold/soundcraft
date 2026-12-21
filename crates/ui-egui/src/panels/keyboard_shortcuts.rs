@@ -1,339 +1,602 @@
-//! Setup › Keyboard Shortcuts: every command that is in a menu or has a shortcut, with the keys
-//! it has now. A command's keys button waits for the next key press and makes it the shortcut
-//! (#2080); Clear leaves the command without one and Reset gives the default back. Keys another
-//! command has are not taken until the person says so.
+//! Setup › Keyboard Shortcuts: every command that is in a menu or has a shortcut, one to a row,
+//! with its tags, its keys and what those keys are in conflict with (#2080). A double-click on a
+//! row, or Space on the chosen row, waits for the next key press and makes it the shortcut; Delete
+//! leaves the command without one and Reset gives the default back. Keys another command has are
+//! not taken until the person says so. Cancel leaves the shortcuts as they were when the window
+//! opened.
 
+use crate::keymap::{self, Column, Editing};
 use crate::localization::text;
-use crate::theme::mono;
-use crate::{SoundApp, keymap};
-use egui::{Align, Button, Label, Layout, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
+use crate::{SoundApp, shortcuts};
+use egui::{Align, Align2, Button, Color32, Key, Label, Layout, PointerButton, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
-/// The height of every line of the list: a menu's heading or a command.
-const LINE: f32 = 24.0;
-const MENU_WIDTH: f32 = 150.0;
-const KEYS_WIDTH: f32 = 170.0;
-const ACTIONS_WIDTH: f32 = 120.0;
-/// The heading of the commands that are in no menu.
-const NO_MENU: &str = "Other";
+/// The height of every row of the list.
+const LINE: f32 = 22.0;
+const TAGS_WIDTH: f32 = 200.0;
+const KEYS_WIDTH: f32 = 180.0;
+const CONFLICT_WIDTH: f32 = 260.0;
+const RESET_WIDTH: f32 = 58.0;
+/// The part of the keys column the modifier keys are in, set against its right edge.
+const MODS_WIDTH: f32 = 62.0;
+/// The modifier keys as a Mac writes them, in the order they are shown in.
+const MAC_SIGNS: [(&str, &str); 4] = [("Shift", "⇧"), ("Cmd", "⌘"), ("Alt", "⌥"), ("Ctrl", "⌃")];
+/// The modifier filters: the place of the key in [`keymap::MODS`], and its name on the button.
+/// With the Mac's sign for it, where the signs can be drawn.
+const MAC_FILTERS: [(usize, &str, &str); 4] = [(0, "Shift", "⇧"), (1, "Control", "⌃"), (2, "Option", "⌥"), (3, "Command", "⌘")];
+const PC_FILTERS: [(usize, &str, &str); 3] = [(0, "Shift", ""), (3, "Ctrl", ""), (2, "Alt", "")];
 
 /// One command in the list.
 struct Row {
     id: &'static str,
     label: String,
-    /// The menu of the menu bar the command is in, which is the heading it is listed under.
-    area: String,
-    /// The submenus on the way to it, if any.
-    submenu: String,
-    /// The shortcut in force, as it is shown.
+    /// The menu the command is in and the submenus on the way to it.
+    tags: Vec<String>,
+    /// The place of its menu in the menu bar, which the list is sorted by to begin with.
+    menu: usize,
+    /// The shortcut in force as the registry writes it, and as it is read out.
+    chord: Option<String>,
     keys: Option<String>,
     changed: bool,
-    /// For a command whose default keys were given to another: those keys and that command.
-    lost: Option<(String, String)>,
+    clash: Option<Clash>,
 }
 
-/// One line of the list.
-enum Line {
-    Heading(String),
-    Command { row: Row, striped: bool },
+/// What a command's keys are in conflict with.
+enum Clash {
+    /// The keys pressed for this command are those of the named command: the person decides.
+    Asked(String),
+    /// The keys pressed for the named command are this command's.
+    Held(String),
+    /// This command's default keys were given to the named command.
+    Lost(String),
 }
 
 enum Action {
     Listen(&'static str),
     Clear(&'static str),
     Reset(&'static str),
+    /// The keys in question go to the command they were pressed for.
+    Resolve,
+    /// The keys in question stay where they are.
+    Keep,
+    Tag(String),
+    Sort(Column),
+}
+
+enum Close {
+    Ok,
+    Cancel,
+}
+
+/// What every row is drawn from.
+struct View<'a> {
+    listening: Option<&'static str>,
+    tag: &'a str,
+    /// Whether the Mac's signs for the modifier keys can be drawn.
+    signs: bool,
+    /// The conflict was just put: its first answer takes the keyboard.
+    asked: bool,
 }
 
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_shortcuts;
     if !open {
-        app.ui.shortcut_edit.listening = None;
-        app.ui.shortcut_edit.conflict = None;
+        app.ui.shortcut_edit = Editing { search: std::mem::take(&mut app.ui.shortcut_edit.search), ..Editing::default() };
         return;
     }
+    if app.ui.shortcut_edit.before.is_none() {
+        app.ui.shortcut_edit.before = Some(app.ui.shortcuts.clone());
+    }
     let mac = ctx.os().is_mac();
-    super::windows::win(ctx, &mut open, "Keyboard Shortcuts", vec2(780.0, 560.0), |ui| body(app, ui, mac));
-    app.ui.show_shortcuts = open;
+    let mut close = None;
+    super::windows::win(ctx, &mut open, "Keyboard Shortcuts", vec2(1080.0, 620.0), |ui| close = body(app, ui, mac));
+    if matches!(close, Some(Close::Cancel))
+        && let Some(before) = app.ui.shortcut_edit.before.take()
+    {
+        app.ui.shortcuts = before;
+        keymap::sync(&app.ui.shortcuts);
+    }
+    app.ui.show_shortcuts = open && close.is_none();
 }
 
-fn body(app: &mut SoundApp, ui: &mut Ui, mac: bool) {
+fn body(app: &mut SoundApp, ui: &mut Ui, mac: bool) -> Option<Close> {
+    let signs = mac && ui.fonts_mut(|f| f.has_glyphs(&sign_font(ui), "⇧⌘⌥⌃"));
     let all = all(app, mac);
-    filters(&mut app.ui.shortcut_edit, ui, &areas(&all));
-    conflict(app, ui, mac);
+    filters(&mut app.ui.shortcut_edit, ui, &tags(&all), mac, signs);
     ui.add_space(2.0);
-    let lines = lines(all.into_iter().filter(|r| listed(&app.ui.shortcut_edit, r)).collect());
-    let action = if lines.is_empty() {
-        ui.label(text("No command matches the search."));
-        None
-    } else {
-        header(ui);
-        list(ui, &lines, app.ui.shortcut_edit.listening)
-    };
-    footer(app, ui, mac);
+    let mut rows: Vec<Row> = all.into_iter().filter(|r| listed(&app.ui.shortcut_edit, r)).collect();
+    sort(&mut rows, app.ui.shortcut_edit.sort);
+    let mut action = header(ui, app.ui.shortcut_edit.sort);
+    let edit = &mut app.ui.shortcut_edit;
+    let view = View { listening: edit.listening, tag: &edit.tag, signs, asked: std::mem::take(&mut edit.conflict_asked) };
+    action = list(ui, &rows, &view).or(action);
+    let close = footer(app, ui, mac);
+    if let Some(action) = action {
+        apply(app, action, mac);
+    }
+    close
+}
+
+fn apply(app: &mut SoundApp, action: Action, mac: bool) {
+    let edit = &mut app.ui.shortcut_edit;
     match action {
-        Some(Action::Listen(id)) => {
-            app.ui.shortcut_edit.conflict = None;
-            app.ui.shortcut_edit.listening = Some(id);
+        Action::Listen(id) => {
+            edit.conflict = None;
+            edit.listening = Some(id);
         }
-        Some(Action::Clear(id)) => keymap::give(app, id, None, mac),
-        Some(Action::Reset(id)) => keymap::restore(app, Some(id), mac),
-        None => {}
+        Action::Clear(id) => keymap::give(app, id, None, mac),
+        Action::Reset(id) => keymap::restore(app, Some(id), mac),
+        Action::Resolve => {
+            if let Some(c) = edit.conflict.clone() {
+                keymap::give(app, c.command, Some(&c.chord), mac);
+            }
+        }
+        Action::Keep => edit.conflict = None,
+        Action::Tag(tag) => edit.tag = if edit.tag == tag { String::new() } else { tag },
+        Action::Sort(column) => {
+            edit.sort.descending = edit.sort.column == column && !edit.sort.descending;
+            edit.sort.column = column;
+        }
     }
 }
 
-/// What narrows the list: the search, the changed shortcuts only, and one menu.
-fn filters(edit: &mut keymap::Editing, ui: &mut Ui, areas: &[String]) {
-    ui.horizontal(|ui| {
-        let label = ui.label(text("Search"));
-        ui.add(egui::TextEdit::singleline(&mut edit.search).desired_width(220.0).hint_text(text("Name, menu or keys"))).labelled_by(label.id);
-        ui.add_space(12.0);
-        let label = ui.label(text("Menu"));
-        let shown = if edit.area.is_empty() { text("All").to_owned() } else { edit.area.clone() };
-        let menu = egui::ComboBox::from_id_salt("shortcut_area").selected_text(shown).show_ui(ui, |ui| {
-            ui.selectable_value(&mut edit.area, String::new(), text("All"));
-            for area in areas {
-                ui.selectable_value(&mut edit.area, area.clone(), area);
+/// What narrows the list: the search by name or by key, the modifier keys, the conflicts, the
+/// changed shortcuts and one tag.
+fn filters(edit: &mut Editing, ui: &mut Ui, tags: &[String], mac: bool, signs: bool) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            search(edit, ui);
+            ui.add_space(10.0);
+            ui.label(text("Filters:"));
+            let names: &[(usize, &str, &str)] = if mac { &MAC_FILTERS } else { &PC_FILTERS };
+            for (at, name, sign) in names {
+                if let Some(on) = edit.mods.get_mut(*at) {
+                    toggle(ui, on, name, if signs { sign } else { "" }).on_hover_text(text("List only the shortcuts that use this key"));
+                }
+            }
+            ui.add_space(10.0);
+            toggle(ui, &mut edit.conflicts_only, "Conflicts", "").on_hover_text(text("List only the commands whose keys are in conflict"));
+            toggle(ui, &mut edit.changed_only, "Custom", "").on_hover_text(text("List only the commands whose shortcut was changed"));
+            ui.add_space(10.0);
+            tag_filter(edit, ui, tags);
+            let clear = ui.button("×").on_hover_text(text("Clear the search and the filters"));
+            clear.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text("Clear the search and the filters")));
+            if clear.clicked() {
+                *edit = Editing {
+                    listening: edit.listening,
+                    conflict: edit.conflict.take(),
+                    sort: edit.sort,
+                    before: edit.before.take(),
+                    ..Editing::default()
+                };
             }
         });
-        menu.response.labelled_by(label.id);
-        ui.add_space(12.0);
-        ui.toggle_value(&mut edit.changed_only, text("Changed")).on_hover_text(text("List only the commands whose shortcut was changed"));
     });
 }
 
-/// The keys pressed for a command that another command has: take them, or leave them.
-fn conflict(app: &mut SoundApp, ui: &mut Ui, mac: bool) {
-    let Some(c) = app.ui.shortcut_edit.conflict.clone() else { return };
-    let keys = crate::shortcuts::display_shortcut(&c.chord, mac);
-    let (command, holder) = (keymap::label_of(c.command), keymap::label_of(c.holder));
-    ui.horizontal_wrapped(|ui| {
-        ui.label(crate::localized_format!(
-            "{keys} is the shortcut of {holder}. Give it to {command} instead?",
-            keys = keys,
-            holder = holder,
-            command = command
-        ));
-        let replace = ui.button(text("Replace"));
-        // A person who gave the keys from the keyboard answers from it too.
-        if std::mem::take(&mut app.ui.shortcut_edit.conflict_asked) {
-            replace.request_focus();
-        }
-        if replace.clicked() {
-            keymap::give(app, c.command, Some(&c.chord), mac);
-        } else if ui.button(text("Keep")).clicked() {
-            app.ui.shortcut_edit.conflict = None;
+/// The font a shortcut's modifier keys are written in: larger than the text beside it, as the
+/// signs are drawn small in their face.
+fn sign_font(ui: &Ui) -> egui::FontId {
+    egui::FontId::new(egui::TextStyle::Body.resolve(ui.style()).size * 1.35, egui::FontFamily::Name(crate::fonts::SIGNS.into()))
+}
+
+/// A button that stays down while what it names is on, with a key's sign after the name.
+fn toggle(ui: &mut Ui, on: &mut bool, name: &str, sign: &str) -> egui::Response {
+    let mut label = egui::text::LayoutJob::default();
+    let body = egui::TextStyle::Button.resolve(ui.style());
+    label.append(text(name), 0.0, egui::TextFormat { font_id: body, color: Color32::PLACEHOLDER, valign: Align::Center, ..Default::default() });
+    if !sign.is_empty() {
+        label.append(
+            sign,
+            4.0,
+            egui::TextFormat { font_id: sign_font(ui), color: Color32::PLACEHOLDER, valign: Align::Center, ..Default::default() },
+        );
+    }
+    let button = ui.add(Button::new(label).selected(*on));
+    button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, *on, text(name)));
+    if button.clicked() {
+        *on = !*on;
+    }
+    button
+}
+
+/// Search by Key, and the search field: the key that was pressed while Search by Key is on.
+fn search(edit: &mut Editing, ui: &mut Ui) {
+    let by_key = toggle(ui, &mut edit.by_key, "Search by Key", "")
+        .on_hover_text(text("Press a key to list the shortcuts that use it. Esc ends the search by key."));
+    if by_key.clicked() {
+        edit.key = None;
+    }
+    let label = ui.label("🔍");
+    label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text("Search")));
+    if edit.by_key {
+        let mut key = edit.key.as_deref().map(|k| shortcuts::display_shortcut(k, false)).unwrap_or_default();
+        ui.add_enabled(false, egui::TextEdit::singleline(&mut key).desired_width(140.0).hint_text(text("Press a key"))).labelled_by(label.id);
+    } else {
+        ui.add(egui::TextEdit::singleline(&mut edit.search).desired_width(140.0).hint_text(text("Command, tag or keys"))).labelled_by(label.id);
+    }
+}
+
+fn tag_filter(edit: &mut Editing, ui: &mut Ui, tags: &[String]) {
+    let label = ui.label(text("Tags:"));
+    let shown = if edit.tag.is_empty() { text("<All>").to_owned() } else { edit.tag.clone() };
+    let menu = egui::ComboBox::from_id_salt("shortcut_tag").selected_text(shown).width(130.0).show_ui(ui, |ui| {
+        ui.selectable_value(&mut edit.tag, String::new(), text("<All>"));
+        for tag in tags {
+            ui.selectable_value(&mut edit.tag, tag.clone(), tag);
         }
     });
+    menu.response.labelled_by(label.id);
 }
 
 /// Every command that is in a menu or has a shortcut, in the registry's order.
 fn all(app: &SoundApp, mac: bool) -> Vec<Row> {
+    let mut menus: Vec<String> = Vec::new();
     keymap::commands()
         .filter(|(_, _, menu, default)| !menu.is_empty() || default.is_some())
         .map(|(id, label, menu, _)| {
-            let mut path = menu.split(" > ").filter(|m| !m.is_empty()).map(text);
+            let mut path = menu.split(" > ").filter(|m| !m.is_empty());
+            let top = path.next().unwrap_or_default();
+            let place = menus.iter().position(|m| m == top).unwrap_or_else(|| {
+                menus.push(top.to_owned());
+                menus.len() - 1
+            });
+            let mut tags = Vec::new();
+            if !top.is_empty() {
+                tags.push(crate::localized_format!("{menu} menu", menu = text(top)));
+            }
+            tags.extend(path.map(|m| text(m).to_owned()));
+            // A shortcut with a key this system has no like of is not one here.
+            let chord = app.ui.shortcuts.shortcut_of(id).filter(|s| !shortcuts::shortcut_label(s, mac).is_empty());
             Row {
                 id,
                 label: text(label).to_owned(),
-                area: path.next().unwrap_or_else(|| text(NO_MENU)).to_owned(),
-                submenu: path.collect::<Vec<_>>().join(" › "),
-                keys: app.ui.shortcuts.shortcut_of(id).map(|s| crate::shortcuts::display_shortcut(&s, mac)),
+                tags,
+                menu: if top.is_empty() { usize::MAX } else { place },
+                keys: chord.as_deref().map(|s| shortcuts::display_shortcut(s, mac)),
+                chord,
                 changed: app.ui.shortcuts.is_changed(id),
-                lost: lost(app, id, mac),
+                clash: clash(app, id),
             }
         })
         .collect()
 }
 
-/// The menus the commands are in, each once, in the order they are first met.
-fn areas(rows: &[Row]) -> Vec<String> {
-    let mut areas: Vec<String> = Vec::new();
-    for r in rows {
-        if !areas.contains(&r.area) {
-            areas.push(r.area.clone());
+/// The tags the commands have, each once, in the order they are first met.
+fn tags(rows: &[Row]) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in rows.iter().flat_map(|r| &r.tags) {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
         }
     }
-    areas
+    tags
+}
+
+fn clash(app: &SoundApp, id: &str) -> Option<Clash> {
+    if let Some(c) = &app.ui.shortcut_edit.conflict {
+        if c.command == id {
+            return Some(Clash::Asked(keymap::label_of(c.holder)));
+        }
+        if c.holder == id {
+            return Some(Clash::Held(keymap::label_of(c.command)));
+        }
+    }
+    let shortcuts = &app.ui.shortcuts;
+    let default = keymap::default_of(id).filter(|_| !shortcuts.is_changed(id) && shortcuts.shortcut_of(id).is_none())?;
+    shortcuts.holder_of(default, id).map(|taker| Clash::Lost(keymap::label_of(taker)))
 }
 
 /// Whether the filters leave a command in the list.
-fn listed(edit: &keymap::Editing, r: &Row) -> bool {
+fn listed(edit: &Editing, r: &Row) -> bool {
     let wanted = edit.search.trim().to_lowercase();
-    let found = wanted.is_empty()
-        || [Some(&r.label), Some(&r.area), Some(&r.submenu), r.keys.as_ref()].into_iter().flatten().any(|s| s.to_lowercase().contains(&wanted));
-    found && (!edit.changed_only || r.changed) && (edit.area.is_empty() || edit.area == r.area)
+    let found = wanted.is_empty() || std::iter::once(&r.label).chain(&r.tags).chain(&r.keys).any(|s| s.to_lowercase().contains(&wanted));
+    found
+        && keys_listed(edit, r)
+        && (!edit.changed_only || r.changed)
+        && (!edit.conflicts_only || r.clash.is_some())
+        && (edit.tag.is_empty() || r.tags.contains(&edit.tag))
 }
 
-/// The list: each menu's heading, then its commands.
-fn lines(rows: Vec<Row>) -> Vec<Line> {
-    let mut lines = Vec::new();
-    for area in areas(&rows) {
-        lines.push(Line::Heading(area));
-    }
-    let mut groups: Vec<Vec<Row>> = lines.iter().map(|_| Vec::new()).collect();
-    for r in rows {
-        let at = lines.iter().position(|l| matches!(l, Line::Heading(a) if *a == r.area));
-        if let Some(group) = at.and_then(|at| groups.get_mut(at)) {
-            group.push(r);
-        }
-    }
-    let headings = std::mem::take(&mut lines);
-    for (heading, group) in headings.into_iter().zip(groups) {
-        lines.push(heading);
-        lines.extend(group.into_iter().enumerate().map(|(n, row)| Line::Command { row, striped: n % 2 == 1 }));
-    }
-    lines
+/// Whether a command's keys have the modifier keys asked for, and the key searched for.
+fn keys_listed(edit: &Editing, r: &Row) -> bool {
+    let parts: Vec<&str> = r.chord.as_deref().map(|c| c.split('+').collect()).unwrap_or_default();
+    let mods = keymap::MODS.iter().zip(edit.mods).filter(|(_, on)| *on).all(|(m, _)| parts.contains(m));
+    let key = edit.key.as_deref().filter(|_| edit.by_key);
+    mods && key.is_none_or(|k| parts.last() == Some(&k))
 }
 
-/// The default keys of `id` and the command they were given to, when `id` has none for that.
-fn lost(app: &SoundApp, id: &str, mac: bool) -> Option<(String, String)> {
-    let shortcuts = &app.ui.shortcuts;
-    let default = keymap::default_of(id).filter(|_| !shortcuts.is_changed(id) && shortcuts.shortcut_of(id).is_none())?;
-    let taker = shortcuts.holder_of(default, id)?;
-    Some((crate::shortcuts::display_shortcut(default, mac), keymap::label_of(taker)))
+fn sort(rows: &mut [Row], by: keymap::Sort) {
+    match by.column {
+        // The registry's order within a menu, which is the menu's own.
+        Column::Tags => rows.sort_by_key(|r| r.menu),
+        Column::Command => rows.sort_by_cached_key(|r| r.label.to_lowercase()),
+        Column::Keys => rows.sort_by_cached_key(|r| (r.keys.is_none(), r.keys.clone().unwrap_or_default().to_lowercase())),
+    }
+    if by.descending {
+        rows.reverse();
+    }
 }
 
-/// A full-width line of the list, and where its four columns are: the command, its submenu, its
-/// keys and what can be done to them.
-fn line(ui: &mut Ui) -> (Rect, [Rect; 4]) {
+/// A full-width row of the list, and where its five columns are: the tags, the command, its keys,
+/// what they are in conflict with, and Reset.
+fn line(ui: &mut Ui) -> (Rect, [Rect; 5]) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE), Sense::hover());
-    let inner = rect.shrink2(vec2(8.0, 0.0));
-    let name = (inner.width() - MENU_WIDTH - KEYS_WIDTH - ACTIONS_WIDTH).max(120.0);
-    let mut left = inner.left();
-    let columns = [name, MENU_WIDTH, KEYS_WIDTH, ACTIONS_WIDTH].map(|width| {
-        let column = Rect::from_min_size(pos2(left, inner.top()), vec2(width - 8.0, inner.height()));
+    let name = (rect.width() - TAGS_WIDTH - KEYS_WIDTH - CONFLICT_WIDTH - RESET_WIDTH).max(140.0);
+    let mut left = rect.left();
+    let columns = [TAGS_WIDTH, name, KEYS_WIDTH, CONFLICT_WIDTH, RESET_WIDTH].map(|width| {
+        let column = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
         left += width;
         column
     });
     (rect, columns)
 }
 
-/// A part of a line with its own layout, which takes no room of its own.
+/// A part of a row with its own layout, which takes no room of its own and draws nothing outside
+/// it.
 fn part(ui: &mut Ui, rect: Rect, layout: Layout) -> Ui {
-    ui.new_child(UiBuilder::new().max_rect(rect).layout(layout))
+    let rect = rect.shrink2(vec2(6.0, 0.0));
+    let mut part = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
+    part.set_clip_rect(rect.intersect(ui.clip_rect()));
+    part
 }
 
 /// Text in a column, cut short where the column ends.
 fn cell(ui: &mut Ui, rect: Rect, text: RichText) {
-    part(ui, rect, Layout::left_to_right(Align::Center)).add(Label::new(text).truncate());
+    part(ui, rect, Layout::left_to_right(Align::Center)).add(Label::new(text).truncate().selectable(false));
 }
 
-/// The names of the columns, above the list.
-fn header(ui: &mut Ui) {
-    let (rect, [name, menu, keys, _]) = line(ui);
-    ui.painter().rect_filled(rect, 2.0, ui.visuals().text_color().gamma_multiply(0.08));
-    for (column, title) in [(name, "Command"), (menu, "Submenu"), (keys, "Shortcut")] {
-        cell(ui, column, RichText::new(text(title)).small().strong());
+/// The lines between the columns.
+fn rules(ui: &Ui, columns: &[Rect; 5]) {
+    let stroke = Stroke::new(1.0, ui.visuals().text_color().gamma_multiply(0.08));
+    for column in columns.iter().skip(1) {
+        ui.painter().vline(column.left(), column.y_range(), stroke);
     }
 }
 
-fn list(ui: &mut Ui, lines: &[Line], listening: Option<&'static str>) -> Option<Action> {
+/// The names of the columns, above the list. One that is chosen sorts the list by it, and the
+/// other way round when chosen again.
+fn header(ui: &mut Ui, sorted: keymap::Sort) -> Option<Action> {
+    let (rect, columns) = line(ui);
+    ui.painter().rect_filled(rect, 2.0, ui.visuals().text_color().gamma_multiply(0.10));
+    rules(ui, &columns);
+    let [tags, name, keys, conflict, _] = columns;
+    let mut action = None;
+    for (column, title, sorts) in [(tags, "Tags", Column::Tags), (name, "Command", Column::Command), (keys, "Key Combination", Column::Keys)] {
+        if title_cell(ui, column, title, (sorted.column == sorts).then_some(sorted.descending)) {
+            action = Some(Action::Sort(sorts));
+        }
+    }
+    ui.painter().text(conflict.center(), Align2::CENTER_CENTER, text("Conflict"), crate::theme::bold(11.0), ui.visuals().text_color());
+    action
+}
+
+/// The title of a column the list can be sorted by, with a mark when it is. True when chosen.
+fn title_cell(ui: &mut Ui, rect: Rect, title: &str, sorted: Option<bool>) -> bool {
+    let cell = ui.interact(rect, ui.scope_id().with(("shortcut_column", title)), Sense::click());
+    let name = crate::localized_format!("Sort by {column}", column = text(title));
+    cell.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    if cell.hovered() || cell.has_focus() {
+        ui.painter().rect_filled(rect, 0.0, ui.visuals().text_color().gamma_multiply(0.08));
+    }
+    let color = ui.visuals().text_color();
+    let drawn = ui.painter().text(rect.center(), Align2::CENTER_CENTER, text(title), crate::theme::bold(11.0), color);
+    if let Some(descending) = sorted {
+        let c = pos2(drawn.right() + 9.0, rect.center().y);
+        let tip = if descending { -3.0 } else { 3.0 };
+        let mark = vec![pos2(c.x - 4.0, c.y - tip), pos2(c.x + 4.0, c.y - tip), pos2(c.x, c.y + tip)];
+        ui.painter().add(egui::Shape::convex_polygon(mark, color, Stroke::NONE));
+    }
+    cell.clicked()
+}
+
+fn list(ui: &mut Ui, rows: &[Row], view: &View<'_>) -> Option<Action> {
     let mut action = None;
     // The foot of the window stays in view under the list.
     let foot = ui.spacing().interact_size.y + 3.0 * ui.spacing().item_spacing.y + 8.0;
     let height = (ui.available_height() - foot).max(3.0 * LINE);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().auto_shrink(false).max_height(height).show_rows(ui, LINE, lines.len(), |ui, range| {
-            for l in &lines[range] {
-                match l {
-                    Line::Heading(area) => heading(ui, area),
-                    Line::Command { row: r, striped } => action = row(ui, r, *striped, listening == Some(r.id)).or(action.take()),
-                }
+        egui::ScrollArea::vertical().auto_shrink(false).max_height(height).show_rows(ui, LINE, rows.len().max(1), |ui, range| {
+            if rows.is_empty() {
+                ui.label(text("No command matches the search."));
+            }
+            for (n, r) in rows.iter().enumerate().skip(range.start).take(range.len()) {
+                action = row(ui, r, n % 2 == 1, view).or(action.take());
             }
         });
     });
     action
 }
 
-/// The menu the commands under it are in.
-fn heading(ui: &mut Ui, area: &str) {
-    let (rect, [name, ..]) = line(ui);
-    let color = ui.visuals().weak_text_color();
-    ui.painter().hline(rect.x_range(), rect.bottom() - 2.0, egui::Stroke::new(1.0, color.gamma_multiply(0.4)));
-    cell(ui, name, RichText::new(area).strong());
-}
-
-fn footer(app: &mut SoundApp, ui: &mut Ui, mac: bool) {
+/// Reset All, Cancel and OK, and how a shortcut is changed.
+fn footer(app: &mut SoundApp, ui: &mut Ui, mac: bool) -> Option<Close> {
     ui.separator();
+    let mut close = None;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(text("Choose a command's keys or double-click it, then press the new keys. Esc cancels.")).small().weak());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button(text("OK")).on_hover_text(text("Keep the changes and close the window")).clicked() {
+                close = Some(Close::Ok);
+            }
+            if ui.button(text("Cancel")).on_hover_text(text("Leave the shortcuts as they were when the window opened")).clicked() {
+                close = Some(Close::Cancel);
+            }
             let any_changed = !app.ui.shortcuts.0.is_empty();
             if ui.add_enabled(any_changed, Button::new(text("Reset All"))).clicked() {
                 keymap::restore(app, None, mac);
             }
+            let hint = if app.ui.shortcut_edit.listening.is_some() {
+                "Press the new keys. Esc leaves the shortcut as it is."
+            } else {
+                "Double-click a row to edit."
+            };
+            ui.with_layout(Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                ui.add(Label::new(RichText::new(text(hint)).strong()).selectable(false));
+            });
         });
     });
+    close
 }
 
-fn row(ui: &mut Ui, r: &Row, striped: bool, listening: bool) -> Option<Action> {
+fn row(ui: &mut Ui, r: &Row, striped: bool, view: &View<'_>) -> Option<Action> {
     ui.push_id(r.id, |ui| {
-        let (rect, [name, menu, keys, actions]) = line(ui);
-        let whole = ui.interact(rect, ui.scope_id().with("line"), Sense::CLICK);
-        let fill = if listening {
-            Some(ui.visuals().selection.bg_fill.gamma_multiply(0.35))
-        } else if ui.rect_contains_pointer(rect) {
-            Some(ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.6))
-        } else {
-            striped.then(|| ui.visuals().text_color().gamma_multiply(0.035))
-        };
-        if let Some(fill) = fill {
-            ui.painter().rect_filled(rect, 2.0, fill);
-        }
+        let listening = view.listening == Some(r.id);
+        let (rect, columns) = line(ui);
+        let [tags, name, keys, conflict, reset] = columns;
+        let whole = ui.interact(rect, ui.scope_id().with("line"), Sense::click());
+        // A screen reader hears the command and the keys it has; choosing the row changes them.
+        let shown = r.keys.clone().unwrap_or_else(|| text("None").to_owned());
+        let heard = crate::localized_format!("{command}, shortcut: {keys}", command = r.label, keys = shown);
+        whole.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, listening, &heard));
+        ui.painter().rect_filled(rect, 0.0, fill(ui, &whole, striped, listening));
+        rules(ui, &columns);
+        let mut action = chosen(ui, &whole, r, listening);
+        action = tag_chips(ui, tags, r, view.tag).or(action);
         cell(ui, name, RichText::new(&r.label));
-        cell(ui, menu, RichText::new(&r.submenu).small().weak());
-        let chosen = keys_button(ui, keys, r, listening) || whole.double_clicked();
-        if chosen { Some(Action::Listen(r.id)) } else { row_actions(ui, actions, r) }
+        keys_cell(ui, keys, r, listening, view.signs);
+        action = clash_cell(ui, conflict, r, view.asked).or(action);
+        if r.changed {
+            let button = part(ui, reset, Layout::left_to_right(Align::Center)).add(Button::new(RichText::new(text("Reset")).small()));
+            let heard = crate::localized_format!("Reset the shortcut of {command}", command = r.label);
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &heard));
+            if button.clicked() {
+                action = Some(Action::Reset(r.id));
+            }
+        }
+        action
     })
     .inner
 }
 
-/// The button that shows a command's keys and waits for new ones. True when it was chosen.
-fn keys_button(ui: &mut Ui, rect: Rect, r: &Row, listening: bool) -> bool {
-    let shown = if listening { text("Press the keys…").to_owned() } else { r.keys.clone().unwrap_or_else(|| text("None").to_owned()) };
-    let mut label = RichText::new(&shown).font(mono(11.0));
-    if r.keys.is_none() && !listening {
-        label = label.weak();
-    }
-    let mut ui = part(ui, rect, Layout::left_to_right(Align::Center));
-    let keys = ui.add_sized([rect.width(), LINE - 4.0], Button::new(label).selected(listening));
-    // A screen reader hears which command the keys belong to, not the keys alone.
-    let name = crate::localized_format!("{command}, shortcut: {keys}", command = r.label, keys = shown);
-    keys.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, listening, &name));
-    let keys = match &r.lost {
-        Some((default, taker)) => keys.on_hover_text(crate::localized_format!(
-            "Its keys, {keys}, were given to {command}. Reset that command to give them back.",
-            keys = default,
-            command = taker
-        )),
-        None => keys,
-    };
+/// A row's ground: the row that waits for keys, the chosen row, the one under the pointer, and
+/// every other row a little lighter.
+fn fill(ui: &Ui, whole: &egui::Response, striped: bool, listening: bool) -> Color32 {
+    let chosen = ui.visuals().selection.bg_fill;
     if listening {
-        // Tab and the arrows are keys to give, not a way out of the button.
-        let all = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
-        ui.memory_mut(|m| m.set_focus_lock_filter(keys.id, all));
+        chosen.gamma_multiply(0.75)
+    } else if whole.has_focus() {
+        chosen.gamma_multiply(0.4)
+    } else if whole.hovered() {
+        ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.6)
+    } else if striped {
+        ui.visuals().text_color().gamma_multiply(0.035)
+    } else {
+        Color32::TRANSPARENT
     }
-    keys.clicked()
 }
 
-/// Clear, for a command that has keys, and Reset, for one whose keys were changed.
-fn row_actions(ui: &mut Ui, rect: Rect, r: &Row) -> Option<Action> {
-    let mut ui = part(ui, rect, Layout::left_to_right(Align::Center));
-    let mut action = None;
-    if r.keys.is_some() {
-        let clear = ui.add(Button::new(RichText::new(text("Clear")).small()));
-        let name = crate::localized_format!("Clear the shortcut of {command}", command = r.label);
-        clear.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-        if clear.clicked() {
+/// What was done to a row itself: a click chooses it, a double-click or Space waits for its new
+/// keys, Delete clears them, and its menu has all of that for the pointer.
+fn chosen(ui: &Ui, whole: &egui::Response, r: &Row, listening: bool) -> Option<Action> {
+    if listening {
+        // Tab and the arrows are keys to give, not a way out of the row.
+        let all = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+        ui.memory_mut(|m| m.set_focus_lock_filter(whole.id, all));
+        whole.request_focus();
+        return None;
+    }
+    let by_pointer = whole.clicked_by(PointerButton::Primary);
+    if by_pointer {
+        whole.request_focus();
+    }
+    let mut action = (whole.double_clicked() || (whole.clicked() && !by_pointer)).then_some(Action::Listen(r.id));
+    let delete = whole.has_focus() && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
+    if delete && r.chord.is_some() {
+        action = Some(Action::Clear(r.id));
+    }
+    whole.context_menu(|ui| {
+        if ui.button(text("Edit Shortcut")).clicked() {
+            action = Some(Action::Listen(r.id));
+        }
+        if ui.add_enabled(r.chord.is_some(), Button::new(text("Clear Shortcut"))).clicked() {
             action = Some(Action::Clear(r.id));
         }
-    }
-    if r.changed {
-        let reset = ui.add(Button::new(RichText::new(text("Reset")).small()));
-        let name = crate::localized_format!("Reset the shortcut of {command}", command = r.label);
-        reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-        if reset.clicked() {
+        if ui.add_enabled(r.changed, Button::new(text("Reset to Default"))).clicked() {
             action = Some(Action::Reset(r.id));
+        }
+    });
+    action
+}
+
+/// A command's tags. One that is chosen lists only the commands that have it, and every command
+/// again when chosen a second time.
+fn tag_chips(ui: &mut Ui, rect: Rect, r: &Row, filter: &str) -> Option<Action> {
+    let mut ui = part(ui, rect, Layout::left_to_right(Align::Center));
+    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.spacing_mut().button_padding = vec2(5.0, 0.0);
+    let ground = ui.visuals().selection.bg_fill;
+    let ink = crate::theme::Tokens::current().text_on(ground);
+    let mut action = None;
+    for tag in &r.tags {
+        let on = tag == filter;
+        let fill = if on { ground } else { ground.gamma_multiply(0.7) };
+        let stroke = if on { Stroke::new(1.0, ink) } else { Stroke::NONE };
+        let chip = ui.add(Button::new(RichText::new(tag).small().color(ink)).fill(fill).stroke(stroke).corner_radius(3.0).sense(Sense::CLICK));
+        if chip.on_hover_text(text("List only the commands with this tag")).clicked() {
+            action = Some(Action::Tag(tag.clone()));
+        }
+    }
+    action
+}
+
+/// A command's keys: the modifier keys against the right of their part of the column and the key
+/// after them, so the keys of every row are under one another.
+fn keys_cell(ui: &mut Ui, rect: Rect, r: &Row, listening: bool, signs: bool) {
+    if listening {
+        cell(ui, rect, RichText::new(text("Press the keys…")).strong());
+        return;
+    }
+    let (Some(chord), Some(keys)) = (&r.chord, &r.keys) else {
+        cell(ui, rect, RichText::new(text("<none>")).weak());
+        return;
+    };
+    let (mods, key) = if signs { signed(chord) } else { (String::new(), keys.clone()) };
+    let (left, right) = rect.split_left_right_at_x(rect.left() + MODS_WIDTH);
+    let font = sign_font(ui);
+    part(ui, left, Layout::right_to_left(Align::Center)).add(Label::new(RichText::new(mods).font(font)).selectable(false));
+    cell(ui, right, RichText::new(key));
+}
+
+/// A chord with the Mac's signs for its modifier keys, and its key by name.
+fn signed(chord: &str) -> (String, String) {
+    let mut parts: Vec<&str> = chord.split('+').collect();
+    let key = parts.pop().unwrap_or_default();
+    let mods = MAC_SIGNS.iter().filter(|(name, _)| parts.contains(name)).map(|(_, sign)| *sign).collect();
+    (mods, shortcuts::display_shortcut(key, true))
+}
+
+/// What a command's keys are in conflict with. For keys just pressed that another command has:
+/// Resolve gives them to this command, Reset leaves them where they are.
+fn clash_cell(ui: &mut Ui, rect: Rect, r: &Row, asked: bool) -> Option<Action> {
+    let clash = r.clash.as_ref()?;
+    let mut ui = part(ui, rect, Layout::left_to_right(Align::Center));
+    let red = ui.visuals().error_fg_color;
+    let mut action = None;
+    match clash {
+        Clash::Asked(holder) => {
+            for (title, heard, does) in [
+                ("Resolve", "Resolve: give the keys to {command}", Action::Resolve),
+                ("Reset", "Reset: leave the keys of {command} as they were", Action::Keep),
+            ] {
+                let button = ui.add(Button::new(RichText::new(text(title)).small()));
+                let heard = text(heard).replace("{command}", &r.label);
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &heard));
+                // A person who gave the keys from the keyboard answers from it too.
+                if asked && matches!(does, Action::Resolve) {
+                    button.request_focus();
+                }
+                if button.clicked() {
+                    action = Some(does);
+                }
+            }
+            ui.add(Label::new(RichText::new(holder).color(red)).truncate().selectable(false));
+        }
+        Clash::Held(asker) => {
+            ui.add(Label::new(RichText::new(asker).color(red)).truncate().selectable(false));
+        }
+        Clash::Lost(taker) => {
+            let words = crate::localized_format!("Keys given to {command}", command = taker);
+            ui.add(Label::new(RichText::new(words).weak()).truncate().selectable(false))
+                .on_hover_text(text("Reset that command to give this one its keys back."));
         }
     }
     action

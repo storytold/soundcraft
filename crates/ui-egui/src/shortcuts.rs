@@ -191,7 +191,7 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     crate::keymap::sync(&app.ui.shortcuts);
     // The Keyboard Shortcuts window is waiting for a command's new keys: they run nothing.
-    if crate::keymap::listen(app, ctx) {
+    if crate::keymap::listen(app, ctx) || crate::keymap::search_key(app, ctx) {
         return;
     }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
