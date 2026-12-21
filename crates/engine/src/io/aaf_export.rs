@@ -261,19 +261,48 @@ fn write_all(
         // A lossy name would put the audio in another folder than the one the AAF's locators name.
         let dir = target.parent().unwrap_or_else(|| Path::new("")).join(&folder);
         let dir = dir.to_str().ok_or_else(|| bad(format!("the audio folder's path is not valid Unicode: {}", dir.display())))?.to_owned();
-        let (created, occupied) = make_export_dir(&dir)?;
+        #[cfg(unix)]
+        let mode = destination.access.dir_mode();
+        #[cfg(not(unix))]
+        let mode = 0o777;
+        let (created, occupied) = make_export_dir(&dir, mode)?;
         if created {
             written.new_dir = Some(dir.clone());
+            // A folder that was already there is someone's: its permissions are left as they are.
+            #[cfg(unix)]
+            destination.access.apply_to_dir(Path::new(&dir)).map_err(|e| bad(format!("{dir}: {e}")))?;
+        }
+        #[cfg(unix)]
+        if !created && destination.access.dir_admits_fewer(Path::new(&dir)) {
+            export.notes.push(format!("“{folder}” keeps its own permissions, which let fewer people in than the AAF does"));
         }
         if occupied {
             // Never deleted: the files may be what an earlier AAF, or something else, still uses.
             export.notes.push(format!("“{folder}” already held files; they were kept, and this export's audio was written beside them"));
         }
+        #[cfg(unix)]
+        let acl = {
+            let folder = target.parent().unwrap_or_else(|| Path::new(""));
+            destination.access.expected_acl(folder).map_err(|e| bad(format!("{}: {e}", folder.display())))?
+        };
         let mut names = ClipNames::default();
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
             let bytes = wav(session, media, bits, &mut clipped)?;
-            let (mut file, created) = create_clip_file(&dir, &sidecar_stem(&source.name), &mut names)?;
+            // Created private, then given the AAF's access before any audio is in it: no one the
+            // AAF keeps out can open it in between.
+            let (mut file, created) = create_clip_file(&dir, &sidecar_stem(&source.name), &mut names, true)?;
             written.files.push(created.clone());
+            #[cfg(unix)]
+            {
+                let access = |e: std::io::Error| bad(format!("{}: {e}", created.display()));
+                destination.access.apply_to_file(&file).map_err(access)?;
+                if super::aaf_output::acl_of(&file, &created).map_err(access)? != acl {
+                    return Err(bad(format!(
+                        "{}: the audio folder's access control list would give this file other access than its AAF; choose another export folder",
+                        created.display()
+                    )));
+                }
+            }
             std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()).map_err(|e| bad(format!("{}: {e}", created.display())))?;
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
             // Relative to the AAF, so the two can be moved together.

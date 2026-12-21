@@ -679,3 +679,62 @@ fn stereo_source_uses_first_channel_on_mono_and_wraps_on_surround() {
         }
     }
 }
+
+/// The AAF and every file of the export (the linked audio and the audio folder it made), with
+/// each one's permission bits.
+#[cfg(unix)]
+fn bundle_modes(aaf: &std::path::Path, doc: &Document) -> (u32, Vec<(PathBuf, u32)>) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let base = aaf.parent().unwrap();
+    let files: Vec<PathBuf> = doc.sources.iter().map(|s| base.join(s.path.as_ref().unwrap())).collect();
+    assert!(!files.is_empty());
+    (mode(aaf), files.into_iter().map(|f| (f.clone(), mode(&f))).collect())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_linked_export_is_as_private_as_its_aaf() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Stereo, &[(0, 1_000, 10)]);
+    let path = dir.path().join("private.aaf");
+    let (_, doc) = export(&mut e, &path, json!({"audio": "files"}));
+    let (aaf, files) = bundle_modes(&path, &doc);
+    assert_eq!(aaf & 0o077, 0, "a new AAF is readable by its owner only");
+    for (file, mode) in &files {
+        assert_eq!(*mode, aaf, "{} has other access than its AAF", file.display());
+    }
+    // The folder the export made lets in no one the AAF keeps out.
+    let folder = files[0].0.parent().unwrap();
+    assert_eq!(std::fs::metadata(folder).unwrap().permissions().mode() & 0o077, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_shared_export_shares_its_new_audio_too() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Stereo, &[(0, 1_000, 10)]);
+    let path = dir.path().join("shared.aaf");
+    let (_, first) = export(&mut e, &path, json!({"audio": "files"}));
+    // Shared on purpose: the AAF, its audio and their folder readable by everyone.
+    let shared = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&path, shared.clone()).unwrap();
+    let (_, old_files) = bundle_modes(&path, &first);
+    for (file, _) in &old_files {
+        std::fs::set_permissions(file, shared.clone()).unwrap();
+    }
+    // A private audio folder is the user's to open up: it is kept, and the export says it keeps people out.
+    let (reply, _) = export(&mut e, &path, json!({"audio": "files", "replace": true}));
+    assert!(reply["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("fewer people")), "{reply}");
+    std::fs::set_permissions(old_files[0].0.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (reply, doc) = export(&mut e, &path, json!({"audio": "files", "replace": true}));
+    assert!(!reply["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("fewer people")), "{reply}");
+    let (aaf, files) = bundle_modes(&path, &doc);
+    assert_eq!(aaf, 0o644, "the replacement keeps the shared AAF's access");
+    for (file, mode) in &files {
+        assert!(!old_files.iter().any(|(old, _)| old == file), "the replacement writes new audio files");
+        assert_eq!(*mode, aaf, "{} has other access than its AAF", file.display());
+    }
+}
