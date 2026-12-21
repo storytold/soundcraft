@@ -55,6 +55,9 @@ impl Editor {
         let r = ui.label(text("New master WAV path"));
         let enabled = !lab.running();
         ui.add_enabled(enabled, egui::TextEdit::singleline(&mut lab.master_path)).labelled_by(r.id);
+        if !lab.master_path.is_empty() {
+            crate::control::local_pixels(ui.ctx());
+        }
         let export = if self.tools.channel == "both" { "Export and verify WAV" } else { "Export and verify WAV (all channels)" };
         if ui.add_enabled(enabled, egui::Button::new(text(export))).clicked() {
             if !std::path::Path::new(&lab.master_path).extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
@@ -67,4 +70,33 @@ impl Editor {
         }
         self.process_buttons(ui, app, "master");
     }
+}
+
+#[test]
+fn master_path_is_local_before_export_even_without_a_delivery_report() {
+    use crate::control::{AgentScope, ControlRequest, issue_screenshots, run_request};
+    use soundcraft_engine::file_access::AutomationRoots;
+    use std::sync::{Arc, mpsc};
+
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let id = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
+    let mut editor = Editor::new(&app, id).unwrap();
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.enable_accesskit();
+    let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 800.))), ..Default::default() };
+    ctx.run_ui(input(), |ui| editor.master(ui, &mut app)).textures_delta.clear();
+    let (tx, rx) = mpsc::channel();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let req = ControlRequest::for_agent("ui.screenshot".into(), json!({}), tx, scope);
+    run_request(&mut app, &ctx, &req);
+    let path = "private/session/master.wav";
+    editor.studio.lab.master_path = path.into();
+    let mut out = ctx.run_ui(input(), |ui| {
+        editor.master(ui, &mut app);
+        issue_screenshots(&mut app, ui.ctx());
+    });
+    out.textures_delta.clear();
+    assert!(out.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes).any(|(_, node)| node.value() == Some(path)));
+    assert!(rx.try_recv().unwrap()["error"].to_string().contains("local details"));
 }
