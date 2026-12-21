@@ -270,17 +270,7 @@ impl Registry {
     /// cannot be listed now.
     fn listed(&self, scanner: &mut Option<MidiOutput>, labels: &BTreeSet<String>) -> Option<BTreeSet<String>> {
         let saved = self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        // midir panics on a few failures of the MIDI system; a new scanner is made next time.
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if scanner.is_none() {
-                *scanner = MidiOutput::new(crate::midi::OUTPUT_CLIENT).ok();
-            }
-            scanner.as_ref().map(|midi| enumerate(midi, &saved).1)
-        }))
-        .unwrap_or_else(|_| {
-            *scanner = None;
-            None
-        })?;
+        let found = list_with(scanner, &saved)?;
         let opened = self.open_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let mut ids = self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (bound, learned) = check_listed(&mut ids, &found, &opened, labels);
@@ -289,6 +279,31 @@ impl Registry {
         }
         Some(bound)
     }
+}
+
+impl Registry {
+    /// Whether a listed port is bound to `label` now, through the kept `scanner`. `None` when the
+    /// ports cannot be listed now.
+    fn bound_now(&self, scanner: &mut Option<MidiOutput>, label: &str) -> Option<bool> {
+        let saved = self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let found = list_with(scanner, &saved)?;
+        Some(assign(&saved, found).contains_key(label))
+    }
+}
+
+/// The listed ports, through `scanner`, made when first needed. midir panics on a few failures of
+/// the MIDI system; a new scanner is made next time.
+fn list_with(scanner: &mut Option<MidiOutput>, saved: &Bindings) -> Option<PortNames> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if scanner.is_none() {
+            *scanner = MidiOutput::new(crate::midi::OUTPUT_CLIENT).ok();
+        }
+        scanner.as_ref().map(|midi| enumerate(midi, saved).1)
+    }))
+    .unwrap_or_else(|_| {
+        *scanner = None;
+        None
+    })
 }
 
 /// How the output worker opens its ports and finds out which of them are still there.
@@ -335,6 +350,11 @@ impl<C: Send + 'static> Opener<C> {
     pub(super) fn new(open: impl Fn(&str) -> Opened<C> + Send + Sync + 'static) -> Self {
         let (done, answers) = std::sync::mpsc::channel();
         Self { open: std::sync::Arc::new(open), done, answers, asked: BTreeSet::new(), ready: Vec::new() }
+    }
+
+    /// Whether `label` is being opened, or its outcome is waiting to be taken.
+    pub(super) fn busy(&self, label: &str) -> bool {
+        self.asked.contains(label) || self.ready.iter().any(|(answered, _, _)| answered == label)
     }
 
     /// The outcome of opening `label`, or `None` while it is being opened.
@@ -388,6 +408,12 @@ impl Native {
 
 impl Connect<MidiOutputConnection> for Native {
     fn open(&mut self, label: &str) -> Option<Result<(MidiOutputConnection, Option<String>), String>> {
+        // A port that is not listed is not opened: opening makes a MIDI client, and doing that
+        // once a second while a device is unplugged loads the MIDI system the open ports send
+        // through. The kept scanner tells.
+        if !self.opener.busy(label) && self.registry.bound_now(&mut self.scanner, label) == Some(false) {
+            return Some(Err(format!("MIDI output {label} unavailable")));
+        }
         self.opener.poll(label)
     }
 
