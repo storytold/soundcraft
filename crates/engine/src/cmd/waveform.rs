@@ -318,17 +318,19 @@ fn check_page_fades(session: &Session, id: ClipId, page: usize) -> Result<()> {
 }
 pub(super) fn authorize_stream(stream: &soundcraft_mix::StreamedAudio) -> Result<()> {
     if crate::file_access::current().is_some() {
-        crate::file_access::check_read(stream.path()).map_err(crate::EngineError::Io)?;
         #[cfg(any(unix, windows))]
         {
-            let path = crate::io::checked_stream_path(stream.path())?;
-            crate::file_access::check_read_canonical(&path).map_err(crate::EngineError::Io)?;
-            if !stream.backing_file().is_some_and(|file| matches!(crate::io::verify_export(file, &path), Ok(true))) {
+            let (origin, handle) = stream.read_identity().ok_or_else(|| bad(EDIT, "Reopen the recording before using it in automation"))?;
+            let path = crate::io::checked_stream_path(origin)?;
+            if !matches!(crate::io::verify_export(handle, &path), Ok(true)) {
                 return Err(bad(EDIT, "Reopen the recording before using it in automation"));
             }
         }
         #[cfg(not(any(unix, windows)))]
-        return Err(bad(EDIT, "Open this recording locally"));
+        {
+            let _ = stream;
+            return Err(bad(EDIT, "Open this recording locally"));
+        }
     }
     Ok(())
 }
@@ -379,13 +381,6 @@ fn disturbs_fade(s: &Session, id: ClipId, from: i64, end: Option<i64>, right: bo
     }
     touches_fade(s, id, true, false)
         && s.track(tid).is_some_and(|t| t.clips().iter().any(|o| o.id != id && o.start <= c.start && o.end() > c.start.saturating_add(from)))
-}
-fn preserve_warp_original(s: &mut Session, id: ClipId) {
-    let source = s.edit.values.get(&format!("elastic.{}.src", id.0)).copied();
-    super::clip::clear_warp(s, id);
-    if let Some(src) = source {
-        super::clip::preserve_original(s, soundcraft_model::SourceId(src as u64));
-    }
 }
 fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     let clipboard = e.wave_copy.clone();
@@ -695,10 +690,18 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     }
     c.length = len;
     c.content = ClipContent::Audio { source, offset: 0 };
-    preserve_warp_original(s, id);
+    let input = s
+        .edit
+        .values
+        .get(&format!("elastic.{}.src", id.0))
+        .copied()
+        .filter(|n| n.is_finite() && n.fract() == 0. && *n >= 0. && *n <= (1_u64 << 53) as f64)
+        .map(|n| soundcraft_model::SourceId(n as u64));
+    super::clip::clear_warp(s, id);
     s.edit.values.remove(&format!("clip.len0.{}", id.0));
     s.edit.values.insert(format!("wave_private.{}", source.0), 1.);
     retire_private(e, old);
+    retire_private(e, input);
     Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
 }
 
@@ -785,9 +788,9 @@ fn process_area(
 }
 
 // A baked render replaces the source under an existing clip ID. Detach
-// its obsolete mapping in the same undo step. Keep the prior original in
-// the source list, even when it came from an earlier waveform edit.
-pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
+// its obsolete mapping in the same undo step. Explicit Clip Gain Render
+// keeps its original in the Clip List even after all siblings are gone.
+pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session, command: &str) {
     let s = e.session();
     if !before.edit.values.keys().any(|k| k.starts_with("elastic.") && k.ends_with(".src")) {
         return;
@@ -805,20 +808,35 @@ pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
             displaced.insert(prior);
         }
         let key = format!("elastic.{}.src", id.0);
+        // A staged edit may have removed the mapping before this hook.
+        // Only collect the exact input released by that transition.
+        if !s.edit.values.contains_key(&key)
+            && let Some(&src) = before.edit.values.get(&key)
+            && src.is_finite()
+            && src.fract() == 0.
+            && src >= 0.
+            && src <= (1_u64 << 53) as f64
+        {
+            displaced.insert(soundcraft_model::SourceId(src as u64));
+        }
         if let (Some(a), Some(b), Some(src)) = (old.get(&id), c.source(), s.edit.values.get(&key))
             && before.edit.values.get(&key) == Some(src)
             && *a != b
             && s.edit.values.get(&format!("elastic.{}.render", id.0)) != Some(&(b.0 as f64))
         {
-            stale.push((id, *src as u64));
+            let source = (src.is_finite() && src.fract() == 0. && *src >= 0. && *src <= (1_u64 << 53) as f64).then_some(*src as u64);
+            stale.push((id, source));
         }
     }
     for (id, source) in stale {
         let s = e.session_mut();
         super::clip::clear_warp(s, id);
-        // A bake is irreversible once the session is reopened. Promote its
-        // original to ordinary Clip List media, independent of the undo stack.
-        super::clip::preserve_original(s, soundcraft_model::SourceId(source));
+        let Some(source) = source else { continue };
+        if command == "clip.gain_render" {
+            s.edit.values.remove(&format!("wave_private.{source}"));
+        } else {
+            displaced.insert(soundcraft_model::SourceId(source));
+        }
     }
     for source in displaced {
         retire_private(e, Some(source));
@@ -857,6 +875,7 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
 }
 
 // A numeric source ID and the shape alone can also match a different project.
+#[cfg(test)]
 pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::SourceAudio) -> bool {
     for audio in [a, b] {
         if let Some(stream) = soundcraft_mix::streamed(audio)
@@ -935,6 +954,13 @@ fn copy_digest_is_independent_of_decoder_packet_sizes() {
 }
 
 fn audio_digest(a: &soundcraft_model::SourceAudio, other: Option<&soundcraft_model::SourceAudio>) -> Option<blake3::Hash> {
+    digest_until(a, other, &|| false)
+}
+fn digest_until(
+    a: &soundcraft_model::SourceAudio,
+    other: Option<&soundcraft_model::SourceAudio>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<blake3::Hash> {
     let dims = dimensions(a);
     if other.is_some_and(|b| dimensions(b) != dims) {
         return None;
@@ -947,9 +973,18 @@ fn audio_digest(a: &soundcraft_model::SourceAudio, other: Option<&soundcraft_mod
     if other.is_none()
         && let Some(st) = soundcraft_mix::streamed(a)
     {
-        st.for_each_block(&mut |block| digest.update(block).ok_or_else(|| "Invalid recording block".to_owned())).ok()?;
+        st.for_each_block(&mut |block| {
+            if cancelled() {
+                return Err("Paste cancelled".into());
+            }
+            digest.update(block).ok_or_else(|| "Invalid recording block".to_owned())
+        })
+        .ok()?;
     } else {
         for at in (0..n).step_by(65536) {
+            if cancelled() {
+                return None;
+            }
             let len = (n - at).min(65536);
             let block = soundcraft_mix::source_span(a, at, len).ok()?;
             if let Some(b) = other
@@ -979,6 +1014,13 @@ pub(crate) fn verified_copy(
     original: &soundcraft_model::SourceAudio,
     a: &std::sync::Arc<soundcraft_model::SourceAudio>,
 ) -> Option<crate::VerifiedStream> {
+    verify_until(original, a, &|| false)
+}
+fn verify_until(
+    original: &soundcraft_model::SourceAudio,
+    a: &std::sync::Arc<soundcraft_model::SourceAudio>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<crate::VerifiedStream> {
     if let Some(st) = soundcraft_mix::streamed(original) {
         // Personal Save As can compare a handle it already owns after a rename.
         // Scoped automation must still prove the path and the backing identity.
@@ -991,7 +1033,7 @@ pub(crate) fn verified_copy(
     if let Some(st) = soundcraft_mix::streamed(a) {
         authorize_stream(&st).ok()?;
     }
-    let digest = audio_digest(original, Some(a))?;
+    let digest = digest_until(original, Some(a), cancelled)?;
     Some(crate::VerifiedStream { audio: std::sync::Arc::downgrade(a), digest, snapshot: Default::default() })
 }
 #[cfg(not(any(unix, windows)))]
@@ -1004,7 +1046,13 @@ fn stream_stamp(audio: &soundcraft_model::SourceAudio) -> Option<(u64, std::time
     let meta = st.backing_file()?.metadata().ok()?;
     Some((meta.len(), meta.modified().ok()?))
 }
-fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
+fn resolve_audio(
+    s: &Session,
+    id: soundcraft_model::SourceId,
+    media: &mut crate::ClipboardAudio,
+    detached: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
     if media.5.is_none() && !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
         if let Some(stream) = soundcraft_mix::streamed(&media.1) {
@@ -1034,7 +1082,7 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
             {
                 return false;
             }
-            dimensions(a) == dimensions(&media.1) && audio_digest(a, None) == Some(known.digest)
+            dimensions(a) == dimensions(&media.1) && digest_until(a, None, cancelled) == Some(known.digest)
         };
         let preferred = ids().filter_map(|k| s.pool.get(k)).filter(|a| std::ptr::eq(known.audio.as_ptr(), std::sync::Arc::as_ptr(a)));
         let candidates = preferred.chain(ids().filter_map(|k| s.pool.get(k)));
@@ -1058,7 +1106,7 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
         let (audio, proof) = ids()
             .filter(|key| tried.insert(*key))
             .filter_map(|key| s.pool.get(key))
-            .find_map(|a| verified_copy(&media.1, a).map(|proof| (a, proof)))
+            .find_map(|a| verify_until(&media.1, a, cancelled).map(|proof| (a, proof)))
             .ok_or_else(mismatch)?;
         media.5 = Some(proof);
         media.1 = audio.clone();
@@ -1076,7 +1124,13 @@ pub(crate) struct CheckedRecording {
 }
 #[cfg(any(unix, windows))]
 impl CheckedRecording {
-    fn prepare(s: &Session, id: soundcraft_model::SourceId, mut media: crate::ClipboardAudio, detached: bool) -> Result<Self> {
+    fn prepare(
+        s: &Session,
+        id: soundcraft_model::SourceId,
+        mut media: crate::ClipboardAudio,
+        detached: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
         use std::sync::Arc;
         // A stamp can veto a change, never authorize one. Capture it before
         // reading, including aliases that resolve_audio may subsequently select.
@@ -1086,7 +1140,7 @@ impl CheckedRecording {
             .chain(std::iter::once(&media.1))
             .map(|a| (Arc::as_ptr(a), stream_stamp(a)))
             .collect::<Vec<_>>();
-        resolve_audio(s, id, &mut media, detached)?;
+        resolve_audio(s, id, &mut media, detached, cancelled)?;
         let stamp = stamps.iter().find(|(ptr, _)| *ptr == Arc::as_ptr(&media.1)).and_then(|(_, value)| *value);
         let mut snapshot = None;
         if let Some(proof) = &mut media.5
@@ -1094,7 +1148,7 @@ impl CheckedRecording {
         {
             let audio = match proof.snapshot.upgrade() {
                 Some(audio) => audio,
-                None => crate::io::paste_snapshot(&stream, media.1.buffer.sample_rate, proof.digest)?,
+                None => crate::io::paste_snapshot(&stream, media.1.buffer.sample_rate, proof.digest, cancelled)?,
             };
             proof.snapshot = Arc::downgrade(&audio);
             snapshot = Some(audio);
@@ -1103,6 +1157,32 @@ impl CheckedRecording {
     }
 }
 pub(crate) type PasteChecks = std::collections::BTreeMap<soundcraft_model::SourceId, Result<CheckedRecording>>;
+
+/// Dropping the receiving window cancels reads, encoding and indexing.
+#[cfg(any(windows, unix))]
+pub struct PendingPasteReceiver {
+    receiver: std::sync::mpsc::Receiver<PendingPaste>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+#[cfg(any(windows, unix))]
+impl PendingPasteReceiver {
+    pub fn channel() -> (std::sync::mpsc::Sender<PendingPaste>, Self) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (sender, Self { receiver, cancelled: Default::default() })
+    }
+    pub fn recv(&self) -> std::result::Result<PendingPaste, std::sync::mpsc::RecvError> {
+        self.receiver.recv()
+    }
+    pub fn try_recv(&self) -> std::result::Result<PendingPaste, std::sync::mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+#[cfg(any(windows, unix))]
+impl Drop for PendingPasteReceiver {
+    fn drop(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 /// A local paste may need to compare two long recordings. Resolve the
 /// handles off the UI thread, then hand the result to one command only.
 #[cfg(any(windows, unix))]
@@ -1117,7 +1197,7 @@ pub struct PendingPaste {
 }
 #[cfg(any(windows, unix))]
 impl PendingPaste {
-    pub fn start(e: &Engine, command: &str, params: &Value) -> std::result::Result<Option<std::sync::mpsc::Receiver<Self>>, String> {
+    pub fn start(e: &Engine, command: &str, params: &Value) -> std::result::Result<Option<PendingPasteReceiver>, String> {
         if !matches!(command, "edit.paste" | "edit.paste_merge_midi" | "edit.paste_repeat_to_fill") || crate::file_access::current().is_some() {
             return Ok(None);
         }
@@ -1151,11 +1231,16 @@ impl PendingPaste {
             params: params.clone(),
             checked: PasteChecks::new(),
         };
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = PendingPasteReceiver::channel();
+        let stop = rx.cancelled.clone();
         std::thread::Builder::new()
             .spawn(move || {
+                let cancelled = || stop.load(std::sync::atomic::Ordering::Relaxed);
                 for (id, copy) in cb.retained_audio {
-                    let proof = CheckedRecording::prepare(&job.source, id, copy, job.clipboard.audio_detached);
+                    if cancelled() {
+                        return;
+                    }
+                    let proof = CheckedRecording::prepare(&job.source, id, copy, job.clipboard.audio_detached, &cancelled);
                     job.checked.insert(id, proof);
                 }
                 let _ = tx.send(job);
@@ -1212,7 +1297,7 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
                     media.1 = snapshot;
                 }
             } else {
-                resolve_audio(e.session(), source, media, cb.audio_detached)?;
+                resolve_audio(e.session(), source, media, cb.audio_detached, &|| false)?;
             }
         } else if cb.audio_detached
             || crate::file_access::current()
@@ -1269,38 +1354,97 @@ pub(crate) fn collect_private(e: &mut Engine) {
     }
 }
 
+// A reopened recording can have a new decoder for the same open file.
+// Keep edit completion free of full stream decodes. Paste still verifies
+// the samples on its worker before using any detached recording.
+pub(crate) fn same_recording(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::SourceAudio) -> bool {
+    if dimensions(a) != dimensions(b) {
+        return false;
+    }
+    match (soundcraft_mix::streamed(a), soundcraft_mix::streamed(b)) {
+        (None, None) => a.buffer.channels == b.buffer.channels,
+        #[cfg(any(unix, windows))]
+        (Some(a), Some(b)) => crate::io::same_backing_file(&a, &b),
+        _ => false,
+    }
+}
+
+fn unplaced_private(s: &Session, id: soundcraft_model::SourceId) -> bool {
+    s.edit.values.contains_key(&format!("wave_private.{}", id.0))
+        && s.clips_using(id).next().is_none()
+        && !s.room_tone.is_some_and(|r| r.source == id)
+        && !s.edit.values.iter().any(|(k, v)| {
+            *v == id.0 as f64
+                && k.starts_with("elastic.")
+                && k.ends_with(".src")
+                && k.strip_prefix("elastic.")
+                    .and_then(|k| k.strip_suffix(".src"))
+                    .and_then(|key| key.parse().ok())
+                    .is_none_or(|key| s.all_clips().any(|clip| clip.id == ClipId(key)))
+        })
+}
+
+fn clipboard_owns(e: &Engine, id: soundcraft_model::SourceId) -> bool {
+    let cb = &e.clipboard;
+    if !cb.audio_detached && !cb.retained_audio.contains_key(&id) && cb.tracks.iter().flatten().any(|c| c.source() == Some(id)) {
+        return true;
+    }
+    (cb.audio_detached || cb.cut_from.is_some())
+        && cb.retained_audio.iter().any(|(key, media)| {
+            let used = *key == id || media.2.iter().any(|(n, _)| *n == id);
+            used && e.session().pool.get(id).is_some_and(|a| media.knows(a) || (cb.audio_detached && same_recording(&media.1, a)))
+        })
+}
+
+fn forget_private(s: &mut Session, id: soundcraft_model::SourceId) {
+    s.edit.values.remove(&format!("wave_private.{}", id.0));
+    s.edit.selected_sources.retain(|f| *f != id);
+    s.sources.retain(|f| f.id != id);
+    s.pool.remove(id);
+}
+
 fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
+    if let Some(id) = old
+        && unplaced_private(e.session(), id)
+        && !clipboard_owns(e, id)
+    {
+        forget_private(e.session_mut(), id);
+    }
+}
+
+pub(super) fn remember_cut_media(e: &mut Engine) {
     let s = e.session();
-    if let Some(old) = old {
-        let marker = format!("wave_private.{}", old.0);
-        if s.edit.values.contains_key(&marker)
-            && s.clips_using(old).next().is_none()
-            && !s.room_tone.is_some_and(|r| r.source == old)
-            && !s.edit.values.iter().any(|(k, v)| {
-                *v == old.0 as f64
-                    && k.starts_with("elastic.")
-                    && k.ends_with(".src")
-                    && k.strip_prefix("elastic.")
-                        .and_then(|k| k.strip_suffix(".src"))
-                        .and_then(|id| id.parse().ok())
-                        .is_none_or(|id| s.all_clips().any(|clip| clip.id == ClipId(id)))
-            })
-            // The clipboard owns its snapshot. A matching numeric ID in a
-            // different project must never keep unused private media alive.
-            && !e.clipboard.retained_audio.iter().any(|(key,media)|{
-              let used=*key==old || media.2.iter().any(|(n,_)|*n==old);
-              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a) || (e.clipboard.audio_detached && matching_audio(&media.1,a)))
-            })
-            && (e.clipboard.audio_detached || e.clipboard.retained_audio.contains_key(&old)
-                || !e.clipboard.tracks.iter().flatten().any(|c|c.source()==Some(old)))
-        {
-            let s = e.session_mut();
-            s.edit.values.remove(&marker);
-            s.edit.selected_sources.retain(|f| *f != old);
-            s.sources.retain(|f| f.id != old);
-            s.pool.remove(old);
+    let pending = e
+        .clipboard
+        .retained_audio
+        .iter()
+        .filter_map(|(&id, media)| {
+            let a = s.pool.get(id)?;
+            (media.knows(a) && s.source(id)?.unsaved && unplaced_private(s, id)).then(|| (id, std::sync::Arc::downgrade(a)))
+        })
+        .collect::<Vec<_>>();
+    e.cut_media.retain(|(_, a)| a.strong_count() > 0);
+    for (id, a) in pending {
+        if !e.cut_media.iter().any(|(key, old)| id == *key && a.ptr_eq(old)) {
+            e.cut_media.push((id, a));
         }
     }
+}
+
+/// A plain Copy cannot dirty the document. Omit only unsaved private
+/// media released by a previous Cut, and only from the copy being written.
+pub(crate) fn session_for_save(e: &Engine) -> std::sync::Arc<Session> {
+    let mut saved = e.session_arc();
+    for (id, weak) in &e.cut_media {
+        if saved.source(*id).is_some_and(|s| s.unsaved)
+            && saved.pool.get(*id).is_some_and(|a| std::ptr::eq(weak.as_ptr(), std::sync::Arc::as_ptr(a)))
+            && unplaced_private(&saved, *id)
+            && !clipboard_owns(e, *id)
+        {
+            forget_private(std::sync::Arc::make_mut(&mut saved), *id);
+        }
+    }
+    saved
 }
 #[cfg(test)]
 mod tests {
@@ -1356,6 +1500,77 @@ mod tests {
         e.session_mut().find_clip_mut(id).unwrap().gain_env.push((0, 0.));
         assert!(e.execute(EDIT, &json!({"clip":id.0,"operation":"cut","start":1,"end":3})).is_err());
         assert!(std::sync::Arc::ptr_eq(&before, e.wave_copy.as_ref().unwrap()));
+    }
+    #[test]
+    fn replacing_an_unsaved_cut_omits_only_the_released_take_on_save() {
+        let (mut e, id, _) = fixture();
+        let track = e.session().find_clip(id).unwrap().0;
+        e.execute(EDIT, &json!({"clip":id.0,"operation":"reverse","start":1,"end":3})).unwrap();
+        let src = e.session().find_clip(id).unwrap().1.source().unwrap();
+        e.execute("edit.cut", &json!({"tracks":[track.0],"start":100,"end":104})).unwrap();
+        assert!(session_for_save(&e).source(src).is_some());
+        let before = e.session_arc();
+        e.execute("edit.copy", &json!({"tracks":[track.0],"start":200,"end":204})).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Copy.scraft");
+        crate::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+        let mut reopened = Engine::default();
+        crate::io::open_session(&mut reopened, &path).unwrap();
+        assert!(reopened.session().source(src).is_none());
+        assert!(e.undo());
+        assert_eq!(samples(e.session(), id).unwrap()[0], vec![0.1, 0.3, 0.2, 0.4]);
+    }
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn dropping_the_paste_receiver_interrupts_comparison() {
+        let (e, id, _) = fixture();
+        let src = e.session().find_clip(id).unwrap().1.source().unwrap();
+        let audio = e.session().pool.get(src).unwrap();
+        let (_tx, rx) = PendingPasteReceiver::channel();
+        let stop = rx.cancelled.clone();
+        let cancelled = || stop.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(digest_until(audio, Some(audio), &cancelled).is_some());
+        drop(rx);
+        assert!(digest_until(audio, Some(audio), &cancelled).is_none());
+    }
+    #[test]
+    fn gain_render_keeps_its_original_even_after_a_sibling_is_deleted() {
+        let (mut e, id, _) = fixture();
+        let track = e.session().find_clip(id).unwrap().0;
+        e.execute("track.elastic", &json!({"track":track.0,"algorithm":"polyphonic"})).unwrap();
+        e.execute(EDIT, &json!({"clip":id.0,"operation":"reverse","start":1,"end":3})).unwrap();
+        let src = e.session().find_clip(id).unwrap().1.source().unwrap();
+        let p = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &p).unwrap();
+        let stale = format!("elastic.{}.src", e.session().next_id + 100);
+        assert_ne!(e.session().find_clip(id).unwrap().1.source(), Some(src));
+        e.session_mut().edit.values.insert(stale, src.0 as f64);
+        e.execute("clip.gain_render", &p).unwrap();
+        assert!(!e.session().edit.values.contains_key(&format!("wave_private.{}", src.0)));
+        collect_private(&mut e);
+        assert!(e.session().source(src).is_some());
+        assert!(e.session().pool.get(src).is_some());
+    }
+    #[test]
+    fn sample_edit_retires_an_unshared_warp_input_and_undo_restores_it() {
+        let (mut e, id, _) = fixture();
+        let track = e.session().find_clip(id).unwrap().0;
+        e.execute("track.elastic", &json!({"track":track.0,"algorithm":"polyphonic"})).unwrap();
+        let reverse = json!({"clip":id.0,"operation":"reverse","start":1,"end":3});
+        e.execute(EDIT, &reverse).unwrap();
+        let input = e.session().find_clip(id).unwrap().1.source().unwrap();
+        e.execute("clip.elastic_properties", &json!({"clips":[id.0],"ratio":2.})).unwrap();
+        let render = e.session().find_clip(id).unwrap().1.source().unwrap();
+        assert_ne!(input, render);
+        e.execute(EDIT, &reverse).unwrap();
+        for src in [input, render] {
+            assert!(e.session().source(src).is_none());
+            assert!(e.session().pool.get(src).is_none());
+        }
+        assert!(e.undo());
+        e.execute("clip.remove_warp", &json!({"clips":[id.0]})).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.source(), Some(input));
     }
     #[test]
     fn copying_after_cut_preserves_saved_unplaced_audio() {
