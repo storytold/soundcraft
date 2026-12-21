@@ -713,8 +713,7 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
         return;
     };
-    let parent = s.track(anchor).and_then(|t| t.folder);
-    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    let mut parent = s.track(anchor).and_then(|t| t.folder);
     let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
     s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
     let anchor_at = s.track_index(anchor).unwrap_or(s.tracks.len());
@@ -728,6 +727,15 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     {
         at = at.min(master);
     }
+    // Moved up past the anchor's own folder row, they join the nearest enclosing folder still above them, if any.
+    if at <= anchor_at {
+        // The depth cap guards against a cyclic folder chain in a hostile session file.
+        for _ in 0..64 {
+            let Some(folder) = parent.filter(|&f| s.track_index(f).is_none_or(|i| i >= at)) else { break };
+            parent = s.track(folder).and_then(|t| t.folder);
+        }
+    }
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
     for (offset, mut track) in moved.into_iter().enumerate() {
         track.folder = parent;
         if let Some(bus) = &bus

@@ -221,3 +221,26 @@ fn a_selected_later_master_keeps_new_tracks_above_every_master() {
     e.execute("track.new", &json!({"name": "New"})).unwrap();
     assert_eq!(names(&e), ["A", "New", "M1", "M2"]);
 }
+
+/// A selected master fader inside a folder takes new tracks above the masters: outside the folder when that is
+/// above the folder's row, inside it otherwise.
+#[test]
+fn a_selected_master_inside_a_folder_never_leaves_new_tracks_above_their_folder() {
+    for (masters, order, inside) in [(&["M1", "M2"][..], &["A", "New", "M1", "F", "M2"][..], false), (&["M2"], &["A", "F", "New", "M2"], true)] {
+        let mut e = Engine::default();
+        add(&mut e, "A");
+        for name in masters {
+            e.execute("track.new", &json!({"kind": "master", "name": name})).unwrap();
+        }
+        let master = e.session().track_by_name("M2").unwrap().id;
+        e.execute("track.move_to_new_folder", &json!({"tracks": [master.0], "name": "F"})).unwrap();
+        let folder = e.session().track_by_name("F").unwrap().id;
+        let bus = e.session().track(folder).unwrap().mixer.input.clone();
+        e.session_mut().edit.selected_tracks = vec![master];
+        e.execute("track.new", &json!({"name": "New"})).unwrap();
+        assert_eq!(names(&e), order);
+        let new = e.session().track_by_name("New").unwrap();
+        let expected = if inside { (Some(folder), bus) } else { (None, soundcraft_model::Route::Main) };
+        assert_eq!((new.folder, new.mixer.output.clone()), expected, "{order:?}");
+    }
+}
