@@ -56,11 +56,14 @@ impl SoundApp {
     fn execute_from_project(&mut self, id: &str, params: &Value) -> Result<Value, soundcraft_engine::EngineError> {
         if self.wave_origin.is_some() && matches!(id, "transport.rewind" | "transport.fast_forward") {
             self.stop_play();
-            if self.wave_was_running {
-                self.engine.transport.playing = true;
-                let result = self.engine.execute(id, params);
-                self.engine.transport.playing = false;
-                return result;
+            if self.wave_was_running && params.get("from").is_none() {
+                // Start at the parked playhead, but make this a stopped step so
+                // another bar step can continue inside a retained selection.
+                let mut step = serde_json::json!({"from": self.engine.transport.position});
+                if let Some(seconds) = params.get("seconds") {
+                    step["seconds"] = seconds.clone();
+                }
+                return self.engine.execute(id, &step);
             }
         }
         self.engine.execute(id, params)

@@ -12,6 +12,7 @@ impl SoundApp {
         self.midi = midi_editor::MidiEditorState::default();
         self.wave_editor = None;
         self.wave_origin = None;
+        self.play_loop = None;
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
@@ -23,6 +24,9 @@ impl SoundApp {
         self.ops.clear_beat_analysis_range();
         #[cfg(any(unix, windows))]
         {
+            // The old worker owns a snapshot of the previous document. Drop
+            // its receiver now so the new document can start a paste immediately.
+            self.pending_paste = None;
             self.media.search_after_load();
             self.imports.cancel_links();
         }
