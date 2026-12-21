@@ -555,6 +555,8 @@ pub struct SoundApp {
     pub(crate) wave_editor: Option<wave_editor::Editor>,
     #[cfg(any(unix, windows))]
     pending_paste: Option<soundcraft_engine::cmd::waveform::PendingPasteReceiver>,
+    #[cfg(any(unix, windows))]
+    pending_warp: Option<app::WarpCheck>,
     rack_audition: bool,
     batch_deliveries: Vec<wave_editor::Delivery>,
     local_batch_status: String,
