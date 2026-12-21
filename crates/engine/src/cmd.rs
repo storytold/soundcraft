@@ -6,6 +6,8 @@ use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
+pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+
 mod aaf;
 mod au;
 mod audio_midi;
@@ -27,6 +29,7 @@ mod mix;
 mod more_util;
 mod options;
 mod plugin_state;
+mod plugins;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
@@ -34,14 +37,22 @@ mod setup_more;
 mod strip_silence;
 mod surround;
 mod tab;
-mod track;
+pub(crate) mod track;
 mod track_more;
+mod track_paths;
 mod transport;
 mod video;
 mod view;
 mod view_more;
 mod vst3;
 mod zoom_toggle;
+
+/// See [`Engine::plugin_slots_moved`].
+pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_moved(e, id, p)
+}
+
+pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
 mod panic_probe {
@@ -65,11 +76,16 @@ mod panic_probe {
 }
 
 pub use clip_more::is_looped;
+pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
+pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
+pub use midi::{MidiEditorTool, MidiEditorView};
+pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
+pub use track::{duplicate_group_name, group_show_only_available, group_show_only_changes};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -154,6 +170,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
+        v.extend(track_paths::specs());
         v.extend(clip_more::specs());
         v.extend(clip_list::specs());
         v.extend(auto_rename::specs());
@@ -164,6 +181,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(au::specs());
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
+        v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(video::specs());
@@ -178,6 +196,16 @@ pub fn command_specs() -> &'static [CommandSpec] {
 
 pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
+}
+
+/// Commands only the open desktop window runs, as it is their subject: this registry doesn't
+/// have them. The UI crate checks that it registers each one.
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+
+/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
+/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+pub fn needs_window(id: &str) -> bool {
+    WINDOW_ONLY.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------
@@ -236,6 +264,17 @@ pub fn i64_or(p: &Value, key: &str, d: i64) -> i64 {
 
 pub fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
+}
+
+/// A yes-or-no parameter read strictly: absent or `false` is false, `true` is true, and anything
+/// else (a string such as `"true"`, a number, null) is refused, so a command can check it before
+/// changing anything rather than reading a malformed value as false.
+pub fn flag_param(p: &Value, cmd: &str, key: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 pub fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {

@@ -55,7 +55,8 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings. Unlike the separate read and write roots, the
+folder. An agent can't change the agent settings or patch UI state with `ui.set`, since UI paths
+can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
@@ -98,7 +99,8 @@ soundcraft-cli mcp --demo             # headless, starting from the demo session
 ```
 
 `mcp --connect PORT` still works for one release and prints that it is deprecated: it talks to a
-`soundcraft --control` channel, which has no token and isn't confined. Use the open-window setup
+`soundcraft --control` channel, which signs in with that run's token but isn't confined: no agent folders, and no
+promise that files stay on this computer's disks ([the control protocol](control-protocol.md#what-the-token-does-and-what-it-doesnt)). Use the open-window setup
 above instead.
 
 ## Confining file access
@@ -114,10 +116,13 @@ The two flags (VectorCraft and the other Craft apps take the same ones, so one c
 works across the suite) keep the agent to the folders you give it:
 
 - Every file a command reads must lie inside a **read root**: `open_session`, `session.open`,
-  `import_audio` and `file.import_audio`, `file.import_midi`, `file.import_video`,
-  `file.import_clip_groups`, `file.import_session_data`, `track.load_preset` and
-  `mix.sampler_load`. The media a session file names is read too, so an opened session whose
-  audio paths lead outside the read roots loads without that audio and lists it under `missing`.
+  `new_session` and `session.new` with a saved template's path, `import_audio` and
+  `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
+  `file.import_session_data`, `track.load_preset` and `mix.sampler_load`. The media a session
+  file names is read too, so an opened session whose audio paths lead outside the read roots loads
+  without that audio and lists it under `missing`.
+  `media.configure` takes only Media Folders inside a read root, and `session.templates` lists
+  only a folder inside one.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
@@ -138,8 +143,13 @@ works across the suite) keep the agent to the folders you give it:
   its nearest existing folder's links are followed and the rest must be plain names, so `..` below a
   folder that doesn't exist is refused, as is a link that leads nowhere (writing through it would
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not
-  inside `/work`. On Windows case is ignored, UNC paths (`\\server\share\...`) are resolved like
-  drive-letter ones, and device names (`CON`, `NUL`, `COM1`...) are refused.
+  inside `/work`. Links are resolved first, so on Windows a differently cased spelling of a folder
+  that is the same folder lands inside its root, while on a case-sensitive directory two folders
+  that differ only in case stay apart. On Windows device names (`CON`, `NUL`, `COM1`...) are refused.
+  A network path (`\\server\share\...`, `\\?\UNC\...`, WebDAV's `\\host@SSL\share\...`), a device path (`\\.\...`) or a
+  verbatim path that isn't a disk (a volume by its `\\?\Volume{…}` name is local) is refused by its name before anything looks it up, since looking it up would
+  contact that host, unless a root is on the same server and share (or the same verbatim prefix). A link whose
+  target is one of those is refused from the link's text, before it is followed. On Windows a name that ends in a period or a space, in a path or as a link's target, is refused too, since Windows trims it where it looks a name up. The check and the open are two steps on a name, so a link put in place between them is not seen: this is a known residual risk of path-based confinement, and closing it means opening every folder by a handle and working relative to it. Until then, keep a host from being contacted at all: block outbound SMB (TCP 445) and WebDAV from the machine or account that runs the server, and set the Windows policy "Restrict NTLM: Outgoing NTLM traffic to remote servers" to deny, so no credentials leave even if a link is swapped in time.
 - A refused path is an ordinary tool error the agent can read and correct, for example
   `automation path rejected: outside the write root /work/project/out: /etc/x.wav` (with several,
   `outside the write roots /work/project/out, /tmp/scratch: ...`) or
@@ -161,8 +171,17 @@ that file, but the headless server never does, and the movie's path is checked w
 and when a session naming it is opened.
 
 What the roots do not cover: commands that take no path still read and change the open session,
-and `inspect_session` returns it. Plug-in discovery scans the system's plug-in folders and loads
-plug-in binaries, which are fixed locations and native code, not agent paths. Recording is only
+and `inspect_session` returns it. Plug-in discovery scans the standard plug-in folders and loads
+plug-in binaries, which are fixed locations and native code, not agent paths. The standard folders
+include every folder listed in the `CLAP_PATH` and `VST3_PATH` environment variables of the process
+that runs the server: those are scanned, and their plug-ins loaded, wherever they are, roots or
+not, so check what the server's environment sets them to before handing it to an agent. Folders
+added with `plugins.add_folder` are the desktop user's choice: an agent can't add one, because
+scanning it would load its plug-in files as native code that the roots don't bind (a standard
+folder can't be added either, being searched already). An agent's scan walks a saved folder, and
+loads each plug-in file in it, only where its read roots allow (links followed), so a link inside
+an allowed folder can't reach a binary outside them.
+Recording is only
 reachable in the desktop app. Anything that reads or writes a path goes through one place in the
 engine (`io::read_file`, `io::write_file` and the helpers beside them in `crates/engine/src/io.rs`);
 a test keeps the rest of the engine from touching the file system on its own.
@@ -179,8 +198,8 @@ files it was given rather than guarding against other software on the computer.
 | `execute` | Run one command with JSON params. |
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
 | `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
-| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `open_session` returns `missing`: the media files that could not be loaded (empty when all are found). `save_session` won't save over another existing file unless `replace` is true. |
-| `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. |
+| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded (empty when all are found). `save_session` won't save over another existing file unless `replace` is true. |
+| `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; and `link` (play the files from where they are instead of copying them). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. |
 | `parity` | Feature-parity report. |
 | `agent_folders` | The folders this session may open and save files in (`read_folder`, `write_folder`), or that it isn't confined. |

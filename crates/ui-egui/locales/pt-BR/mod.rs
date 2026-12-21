@@ -1,12 +1,24 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "AAF with embedded audio" => "AAF com áudio incorporado",
+        "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
+        "Cannot import: {}" => "Não é possível importar: {}",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} novas faixas • {sources} fontes de áudio",
+        "Multichannel" => "Multicanal",
+        "Unspecified" => "Não especificado",
+        "Copy full sources when saving" => "Copiar as fontes completas ao salvar",
+        "Clips retain all available audio before and after each edit." => "Os clipes mantêm todo o áudio disponível antes e depois de cada corte.",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "O ganho estático dos clipes e as durações das transições são importados. Consulte os avisos de importação sobre efeitos e aproximações."
+        }
         "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
         "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
         "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
         "{name} clip preview" => "{name}, prévia dos clipes",
+        "{} track name" => "{}, nome da faixa",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
@@ -32,7 +44,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "An open-source digital audio workstation from the ArtCraft team." => {
             "Uma estação de trabalho de áudio digital de código aberto da equipe ArtCraft."
         }
+        "Analyses the captured range on the selected tracks." => "Analisa o intervalo capturado nas faixas selecionadas.",
         "Analyses the edit selection on the selected tracks." => "Analisa a seleção de edição nas faixas selecionadas.",
+        "Analyze at most {minutes} minutes at a time." => "Analise no máximo {minutes} minutos por vez.",
         "Analyze" => "Analisar",
         "Appearance" => "Aparência",
         "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end)." => {
@@ -436,6 +450,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Calibration Mode" => "Modo de calibração",
         "Can't Redo" => "Não é possível refazer",
         "Can't Undo" => "Não é possível desfazer",
+        "Capture Selection" => "Capturar seleção",
+        "Captured analysis range from {start} to {end} samples." => "Intervalo de análise capturado de {start} a {end} amostras.",
         "Capture..." => "Capturar...",
         "Cascade" => "Em cascata",
         "Center Playhead" => "Centralizar cursor de reprodução",
@@ -622,6 +638,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Machine Track Arming" => "Armar faixa da máquina",
         "Machine Track Arming Profiles..." => "Perfis de armação de faixa da máquina...",
         "Main Counter" => "Contador principal",
+        "Make Active" => "Ativar",
         "Make Inactive" => "Desativar",
         "Marker Controls" => "Controles de marcadores",
         "Marker Displays" => "Exibições de marcadores",
@@ -1094,6 +1111,28 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Deselect All" => "Desmarcar tudo",
         "Duplicate Playlist" => "Duplicar playlist",
         "Edit Memory Location" => "Editar localização de memória",
+        "Marker" => "Marcador",
+        "Color" => "Cor",
+        "No color" => "Sem cor",
+        "Original color" => "Cor original",
+        "Ruler" => "Régua",
+        "Red" => "Vermelho",
+        "Orange" => "Laranja",
+        "Yellow" => "Amarelo",
+        "Green" => "Verde",
+        "Teal" => "Verde-azulado",
+        "Blue" => "Azul",
+        "Purple" => "Roxo",
+        "Pink" => "Rosa",
+        "Another memory location already has this number." => "Outra localização de memória já tem este número.",
+        "Enter a start and an end in samples, with the end after the start." => {
+            "Informe o início e o fim em amostras. O fim deve ser posterior ao início."
+        }
+        "The start cannot be negative." => "O início não pode ser negativo.",
+        "The end cannot be beyond {max} samples." => "O fim não pode passar de {max} amostras.",
+        "The start is not a position." => "O início não é uma posição.",
+        "The end is not a position." => "O fim não é uma posição.",
+        "The end is before the start." => "O fim está antes do início.",
         "Edit Mode" => "Modo de edição",
         "Edit Note" => "Editar nota",
         "Edit Tool" => "Ferramenta de edição",
