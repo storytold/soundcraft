@@ -28,10 +28,15 @@ impl SoundApp {
         self.ops.clear_beat_analysis_range();
         #[cfg(any(unix, windows))]
         {
-            // The old worker owns a snapshot of the previous document. Drop
-            // its receiver now so the new document can start a paste immediately.
-            if self.pending_paste.take().is_some() {
-                let message = crate::localization::text("Paste canceled because the session changed.");
+            // Cancel workers holding snapshots of the old session and release their slots.
+            for (pending, message) in [
+                (self.pending_paste.take().is_some(), "Paste canceled because the session changed."),
+                (self.pending_warp.take().is_some(), "Remove Warp canceled because the session changed."),
+            ] {
+                if !pending {
+                    continue;
+                }
+                let message = crate::localization::text(message);
                 self.ui.status = if self.ui.announcements != before { format!("{message} {}", self.ui.status) } else { message.to_owned() };
                 self.ui.announce_status();
             }
