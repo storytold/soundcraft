@@ -118,8 +118,9 @@ fn toolbar_keyboard_activation_changes_tools_without_transport_or_marker_actions
     h.run_steps(3);
     assert_eq!(h.state().engine.session().edit.tool, soundcraft_model::Tool::Trim);
     let markers = h.state().engine.session().markers.len();
+    let pencil = format!("Pencil ({})", soundcraft_ui_egui::shortcuts::display_shortcut("Cmd+6", cfg!(target_os = "macos")));
     for (label, tool, key) in
-        [("Pencil (F10)", soundcraft_model::Tool::Pencil, Key::Enter), ("Grabber (F8)", soundcraft_model::Tool::Grabber, Key::Space)]
+        [(pencil.as_str(), soundcraft_model::Tool::Pencil, Key::Enter), ("Grabber (F8)", soundcraft_model::Tool::Grabber, Key::Space)]
     {
         h.get_by_label(label).focus();
         h.run_steps(2);
