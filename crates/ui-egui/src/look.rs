@@ -526,24 +526,37 @@ mod tests {
         crate::framework::install_headless(&ctx);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app().with_control(rx);
+        // What each frame paints with once `logic` has run, as `ui` would read it: SoundCraft's tokens, egui's own
+        // visuals, and craft-ui's shared theme (the root `Env` the framework took from `shared_theme`).
         let frame = |app: &mut SoundApp| {
             app.before_input(&ctx, &egui::RawInput::default());
             let mut painted = None;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.logic(ui.ctx());
-                // What the app's own painting reads once `logic` has run, as `ui` would.
-                painted = Some((Tokens::current().panel_bg, ui.ctx().global_style().visuals.panel_fill));
+                let shared = craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel);
+                painted = Some((Tokens::current().panel_bg, ui.ctx().global_style().visuals.panel_fill, shared));
             });
             output.textures_delta.clear();
-            painted
+            painted.unwrap()
         };
-        frame(&mut app);
+        let (builtin, _, builtin_shared) = frame(&mut app);
+        let ours = Color32::from_rgb(0x12, 0x34, 0x56);
+        assert_ne!(builtin, ours);
+        assert_eq!(builtin_shared, to_rgba(builtin), "before the change, craft-ui and SoundCraft agree");
         let params = json!({"id": "ui.theme.color", "params": {"token": "surface.panel", "color": "#123456", "mode": "dark"}});
         let (request, reply) = crate::control::ControlRequest::new("engine.execute", params);
         tx.send(request).unwrap();
-        let ours = Color32::from_rgb(0x12, 0x34, 0x56);
-        assert_eq!(frame(&mut app), Some((ours, ours)), "the frame whose drain accepted the colour paints with it");
+        let (tokens, native, shared) = frame(&mut app);
+        assert_eq!((tokens, native), (ours, ours), "the frame whose drain accepted the colour paints with it");
+        // craft-ui installs its root `Env` when the pass begins, before `logic` drains the request, and craft-libs has
+        // no way to replace it within the pass: its widgets take the colour from the next frame's `before_input`.
+        assert!(
+            shared == to_rgba(builtin) || shared == to_rgba(ours),
+            "craft-ui shows the old colour or the new one in the draining frame, nothing else"
+        );
         assert_eq!(reply.try_recv().unwrap()["ok"], true);
+        let (tokens, native, shared) = frame(&mut app);
+        assert_eq!((tokens, native, shared), (ours, ours, to_rgba(ours)), "from the next frame all three agree");
     }
 
     #[test]
