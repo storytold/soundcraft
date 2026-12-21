@@ -634,6 +634,92 @@ fn menu_modifier(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, lab
     });
 }
 
+/// Read the click's own modifiers, even if the keys are up by the end of the
+/// input pass. A keyboard or accessibility activation remains ordinary Play.
+fn play_click_modifiers(resp: &egui::Response) -> egui::Modifiers {
+    let Some(clicked) = [egui::PointerButton::Primary, egui::PointerButton::Secondary].into_iter().find(|&button| resp.clicked_by(button)) else {
+        return egui::Modifiers::NONE;
+    };
+    resp.ctx.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton { pressed: false, pos, button, modifiers } if *button == clicked && resp.rect.contains(*pos) => {
+                    Some(*modifiers)
+                }
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
+/// The Edit toolbar and floating Transport share the same Play gestures and menu.
+pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
+    let t = Tokens::current();
+    let playing = app.is_playing();
+    let mut looped = app.engine.session().edit.loop_playback;
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
+    key(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
+    let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
+    if looped {
+        icons::draw(ui.painter(), r, "loop", ink);
+        icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
+    } else {
+        icons::draw(ui.painter(), r.shrink(5.0), "play", ink);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
+    let mac = ui.ctx().os().is_mac();
+    let resp = resp.on_hover_ui(|ui| {
+        ui.label(crate::localization::text("Play (Space)"));
+        ui.label(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
+        if mac {
+            ui.label(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
+        }
+        ui.label(crate::localization::text("Right-click or press Shift+F10 for playback options"));
+    });
+    // Half-Speed starts from the selection. Don't restart a running pass or
+    // race a transport request that the host hasn't applied yet.
+    let stopped = !playing && !app.engine.transport.recording && app.engine.transport_requests.is_empty();
+    if (resp.clicked() || resp.secondary_clicked()) && !crate::widgets::context_menu_by_key(&resp) {
+        let modifiers = play_click_modifiers(&resp);
+        // macOS can deliver a Control-click as a secondary click. It owns
+        // the gesture either way, so it must not also open the menu.
+        if mac && modifiers == egui::Modifiers::CTRL {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+            if stopped {
+                let _ = app.run("options.loop_playback", json!({}));
+            }
+            return;
+        }
+        if resp.clicked() {
+            if modifiers == egui::Modifiers::SHIFT {
+                if stopped {
+                    let _ = app.run("transport.half_speed", json!({}));
+                }
+            } else {
+                let _ = app.run("transport.play", json!({}));
+            }
+        }
+    }
+    crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
+        ui.add_enabled_ui(stopped, |ui| {
+            if ui.button(crate::localization::text("Half-Speed Playback")).clicked() {
+                let _ = app.run("transport.half_speed", json!({}));
+                ui.close();
+            }
+            if ui.checkbox(&mut looped, crate::localization::text("Loop Playback")).changed() {
+                let _ = app.run("options.loop_playback", json!({"value": looped}));
+                ui.close();
+            }
+        });
+    });
+}
+
 fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let playing = app.is_playing();
@@ -654,12 +740,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 if resp.on_hover_text(crate::localization::text("Stop (Space)")).clicked() {
                     let _ = app.run("transport.stop", json!({}));
                 }
-                let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                key(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
-                icons::draw(ui.painter(), r.shrink(5.0), "play", if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text });
-                if resp.on_hover_text(crate::localization::text("Play (Space)")).clicked() {
-                    let _ = app.run("transport.play", json!({}));
-                }
+                play_button(app, ui, vec2(38.0, 28.0));
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
