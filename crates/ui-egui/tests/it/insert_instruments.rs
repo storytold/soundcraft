@@ -79,3 +79,28 @@ fn tracks_without_an_instrument_keep_the_effects_menu() {
         assert!(h.query_by_label("Instruments").is_none(), "a {kind} track's insert menu lists no instruments");
     }
 }
+
+/// The search field (where focus starts) and the slot say the track modifiers reach more tracks
+/// for an effect only: on a track whose menu lists instruments they say an instrument stays on
+/// this track, and a track whose menu lists none says nothing about instruments.
+#[test]
+fn the_menu_tells_instrument_picks_from_effects() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    let descriptions = |h: &Harness<SoundApp>| {
+        let slot = h.get_by_label("Insert A for Keys").accesskit_node().description().unwrap_or_default().to_string();
+        let search = h.query_all_by_role(Role::TextInput).filter_map(|n| n.accesskit_node().description()).collect::<Vec<_>>();
+        (slot, search)
+    };
+    for kind in ["midi", "instrument", "audio"] {
+        let mut h = harness(kind);
+        open_insert_menu(&mut h);
+        let (slot, search) = descriptions(&h);
+        let search = search.into_iter().find(|d| d.contains("all tracks")).unwrap_or_default();
+        for d in [&slot, &search] {
+            assert!(d.contains("selected tracks") && d.contains("all tracks"), "{kind}: still says how to reach more tracks: {d:?}");
+            let instrument_kept = d.contains("instrument goes on this track only");
+            assert_eq!(instrument_kept, kind != "audio", "{kind}: says an instrument stays on this track only where it lists instruments: {d:?}");
+        }
+    }
+}

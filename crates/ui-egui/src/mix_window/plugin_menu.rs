@@ -15,9 +15,9 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
     let mut search = MenuSearch::show(ui, egui::Id::unique((search_key, id.0, slot)), crate::localization::text("Search plugins…"));
     // The picker says how to reach more tracks, as its slot does: focus starts in this field.
     let mac = ui.ctx().os().is_mac();
-    let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac)));
+    let hosts_instrument = hosts_instrument(app, id);
+    let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac, hosts_instrument)));
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
-    let hosts_instrument = app.engine.session().track(id).is_some_and(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi));
     if search.typing() {
         let kinds: &[bool] = if hosts_instrument { &[false, true] } else { &[false] };
         if let Some(plugin) = plugin_search(ui, &mut search, kinds, &marks) {
@@ -407,22 +407,47 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     ui.close();
 }
 
-/// How to insert on more tracks than the slot's own, as the slot and its picker describe it.
-pub(super) fn many_tracks_hint(mac: bool) -> String {
-    crate::localized_format!(
-        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
-        selected = SELECTED_TRACKS.label(mac),
-        all = ALL_TRACKS.label(mac)
-    )
+/// Whether track `id` plays an instrument (an instrument or MIDI track), so its insert menu lists instruments too.
+pub(super) fn hosts_instrument(app: &SoundApp, id: TrackId) -> bool {
+    app.engine.session().track(id).is_some_and(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// How to insert on more tracks than the slot's own, as the slot and its picker describe it. A
+/// menu that also lists instruments (`instruments`) says those go on its own track only: an
+/// instrument is the track's one instrument, and the modifiers don't widen it.
+pub(super) fn many_tracks_hint(mac: bool, instruments: bool) -> String {
+    let (selected, all) = (SELECTED_TRACKS.label(mac), ALL_TRACKS.label(mac));
+    if instruments {
+        crate::localized_format!(
+            "Hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument",
+            selected = selected,
+            all = all
+        )
+    } else {
+        crate::localized_format!(
+            "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+            selected = selected,
+            all = all
+        )
+    }
 }
 
 /// The same hint for a slot, which a click doesn't honour: only the quick menu it opens with a right-click does.
-pub(super) fn quick_menu_many_tracks_hint(mac: bool) -> String {
-    crate::localized_format!(
-        "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
-        selected = SELECTED_TRACKS.label(mac),
-        all = ALL_TRACKS.label(mac)
-    )
+pub(super) fn quick_menu_many_tracks_hint(mac: bool, instruments: bool) -> String {
+    let (selected, all) = (SELECTED_TRACKS.label(mac), ALL_TRACKS.label(mac));
+    if instruments {
+        crate::localized_format!(
+            "In the quick menu, hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument",
+            selected = selected,
+            all = all
+        )
+    } else {
+        crate::localized_format!(
+            "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+            selected = selected,
+            all = all
+        )
+    }
 }
 
 /// The tracks a plugin picked from an insert's menu goes on.

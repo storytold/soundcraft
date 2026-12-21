@@ -1,5 +1,5 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
-use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
+use super::plugin_menu::{hosts_instrument, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
@@ -242,9 +242,10 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // Built only when asked for: the description while an accessibility client listens, the tooltip
     // on hover. Every strip draws ten of these slots each pass.
     let mac = ui.ctx().os().is_mac();
-    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(quick_menu_many_tracks_hint(mac)));
+    let instruments = hosts_instrument(app, id);
+    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(quick_menu_many_tracks_hint(mac, instruments)));
     let menu_resp = resp.clone().on_hover_ui(|ui| {
-        let many = quick_menu_many_tracks_hint(mac);
+        let many = quick_menu_many_tracks_hint(mac, instruments);
         let tip = match &ins {
             None => crate::localized_format!("Click to choose a plugin. Right-click for the quick menu. {many}", many = many),
             Some(_) => slot_tip(name, mac, &many),
