@@ -86,6 +86,12 @@
 	Can't Redo	无法重做
 	Can't Undo	无法撤销
 	Capture...	捕获...
+Beat Analysis	Analyze at most {minutes} minutes at a time.	每次最多分析 {minutes} 分钟。
+Beat Analysis	Captured analysis range from {start} to {end} samples.	已捕获分析范围：从 {start} 到 {end} 个采样。
+Beat Analysis	Capture Selection	捕获选区
+Beat Analysis	Enter a start and an end in samples, with the end after the start.	请以采样为单位输入起点和终点，终点必须在起点之后。
+Beat Analysis	The start cannot be negative.	起点不能为负数。
+Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} 个采样。
 	Cascade	层叠
 	Center Playhead	播放头居中
 	Change Duration...	更改时长...
@@ -280,6 +286,7 @@
 	Machine Track Arming	机器轨道待录
 	Machine Track Arming Profiles...	机器轨道待录配置文件...
 	Main Counter	主计数器
+	Make Active	设为活动
 	Make Inactive	设为非活动
 	Marker Controls	标记控制
 	Marker Displays	标记显示
@@ -564,6 +571,7 @@
 	Add	添加
 	All audio clips have loaded media within source bounds.	所有音频片段已加载的媒体都在源文件范围内。
 	An open-source digital audio workstation from the ArtCraft team.	ArtCraft 团队打造的开源数字音频工作站。
+Beat Analysis	Analyses the captured range on the selected tracks.	分析所选轨道上捕获的范围。
 	Analyses the edit selection on the selected tracks.	分析所选轨道上的编辑选区。
 	Analyze	分析
 	Appearance	外观
@@ -1370,6 +1378,7 @@ automation	trim	微调
 	auto {}	自动 {}
 	{} pan {}	{} 声像 {}
 	{} volume	{} 音量
+	{} track name	{} 轨道名称
 	In 1-{}	输入 1-{}
 	In {}	输入 {}
 	{name} (not connected)	{name}（未连接）
@@ -1428,5 +1437,40 @@ automation	trim	微调
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
 	AI Agents	AI 代理
+	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	AAF with embedded audio	带内嵌音频的 AAF
+	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
+	Copy full sources when saving	保存时复制完整源文件
+	Clips retain all available audio before and after each edit.	每个片段都保留剪辑点前后的全部可用音频。
+	Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.	导入时保留片段的固定增益和转场时长。效果和近似处理的说明见导入警告。
+	Cannot import: {}	无法导入：{}
+	Multichannel	多声道
+	Unspecified	未指定
+	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
+	Collapsed folder. Clips play at these times. {times}	文件夹已折叠。片段在以下时间段播放。{times}
+	Collapsed folder. No clips in view.	文件夹已折叠。当前视图中没有片段。
+	Collapsed folder. No clips on the active playlists.	文件夹已折叠。当前播放列表中没有片段。
+	Expanded folder. Clips are shown on their tracks.	文件夹已展开。片段显示在各自的轨道上。
+	From {start} to {end}.	从 {start} 到 {end}。
+	{name} clip preview	{name} 片段预览
+	{} folder	{} 文件夹
+	{} folder: {}	{} 文件夹：{}
+	Another memory location already has this number.	另一个记忆位置已使用此编号。
+	Blue	蓝色
+	Color	颜色
+	Green	绿色
+	Marker	标记
+	No color	无颜色
+	Orange	橙色
+	Original color	原始颜色
+	Pink	粉色
+	Purple	紫色
+	Red	红色
+	Ruler	标尺
+	Teal	青色
+	The end is before the start.	终点在起点之前。
+	The end is not a position.	终点不是有效位置。
+	The start is not a position.	起点不是有效位置。
+	Yellow	黄色

@@ -42,15 +42,10 @@ fn two_effects() -> (String, &'static soundcraft_dsp::PluginInfo, &'static sound
     (format!("{:?}", first.category), first, other)
 }
 
-/// Opens `slot`'s menu (a click on an empty slot, a right-click on a filled one) and picks
+/// Opens `slot`'s quick menu (a right-click; a click on an empty slot opens the slot panel instead) and picks
 /// `plugin` from its category.
-fn pick(h: &mut Harness<SoundApp>, slot: &str, filled: bool, category: &str, plugin: &str) {
-    let node = h.get_by_label(slot);
-    if filled {
-        node.click_secondary();
-    } else {
-        node.click();
-    }
+fn pick(h: &mut Harness<SoundApp>, slot: &str, category: &str, plugin: &str) {
+    h.get_by_label(slot).click_secondary();
     h.run_steps(3);
     h.get_by_label(category).hover();
     h.run_steps(3);
@@ -67,19 +62,22 @@ fn inserted(h: &Harness<SoundApp>) -> Option<String> {
 fn picking_a_plugin_for_an_empty_insert_opens_it() {
     let (category, plugin, _) = two_effects();
     let mut h = harness(vox(), MainWindow::Mix);
-    pick(&mut h, "Insert A for Vox", false, &category, plugin.name);
+    pick(&mut h, "Insert A for Vox", &category, plugin.name);
     assert_eq!(inserted(&h).as_deref(), Some(plugin.id));
     let id = vox_id(&h);
     assert_eq!(h.state().ui.plugin_windows, vec![(id, 0)], "the new insert's window opened");
 }
 
-/// A plugin chosen by typing a search and pressing Enter also opens its window.
+/// A plugin chosen in the slot panel an empty slot opens (search, Down, Enter) also opens its window.
 #[test]
-fn picking_from_the_search_opens_it_too() {
+fn picking_from_the_slot_panel_opens_it_too() {
     let mut h = harness(vox(), MainWindow::Mix);
     h.get_by_label("Insert A for Vox").click();
     h.run_steps(3);
+    assert!(h.state().ui.show_plugin_slot, "a click on an empty slot opens the slot panel");
     h.event(egui::Event::Text("reverb".into()));
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
     h.run_steps(2);
     h.key_press(Key::Enter);
     h.run_steps(3);
@@ -97,7 +95,7 @@ fn replacing_a_filled_insert_opens_the_new_plugin() {
     engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": first.id})).unwrap();
     let mut h = harness(engine, MainWindow::Mix);
     assert!(h.state().ui.plugin_windows.is_empty(), "nothing opens before a pick");
-    pick(&mut h, "Insert A for Vox", true, &category, second.name);
+    pick(&mut h, "Insert A for Vox", &category, second.name);
     assert_eq!(inserted(&h).as_deref(), Some(second.id));
     assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
 }
@@ -107,8 +105,136 @@ fn replacing_a_filled_insert_opens_the_new_plugin() {
 fn the_edit_windows_inserts_column_opens_it_too() {
     let (category, plugin, _) = two_effects();
     let mut h = harness(vox(), MainWindow::Edit);
-    pick(&mut h, "Insert A for Vox", false, &category, plugin.name);
+    pick(&mut h, "Insert A for Vox", &category, plugin.name);
     assert_eq!(inserted(&h).as_deref(), Some(plugin.id));
     let id = vox_id(&h);
     assert_eq!(h.state().ui.plugin_windows, vec![(id, 0)]);
+}
+
+/// #1979: a filled insert with `first` in slot A, its first parameter moved off its default.
+fn filled_with_a_tweak(first: &soundcraft_dsp::PluginInfo) -> (soundcraft_engine::Engine, String, f32) {
+    let mut engine = vox();
+    let track = engine.session().tracks[0].id;
+    engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": first.id})).unwrap();
+    let p = first.params.first().expect("a built-in effect with a parameter");
+    let value = if p.default == p.max { p.min } else { p.max };
+    engine.execute("mix.insert_param", &json!({"track": track.0, "slot": 0, "param": p.id, "value": value})).unwrap();
+    (engine, p.id.to_string(), value)
+}
+
+/// #1979: clicking the dot of a filled insert opens the plugin list, not the plugin's window; the
+/// plugin picked there replaces the old one, starting from its own defaults, and one undo brings
+/// the old plugin back with its settings.
+#[test]
+fn the_dot_of_a_filled_insert_replaces_its_plugin_in_one_undo_step() {
+    let (category, first, second) = two_effects();
+    let (engine, param, tweaked) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let track = vox_id(&h);
+    h.get_by_label("Replace Insert A for Vox").click();
+    h.run_steps(3);
+    assert!(h.state().ui.plugin_windows.is_empty(), "the dot opens the list, not the plugin's window");
+    h.get_by_label(&category).hover();
+    h.run_steps(3);
+    h.get_by_label(second.name).click();
+    h.run_steps(3);
+    let ins = h.state().engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
+    assert_eq!(ins.plugin, second.id);
+    let kept: Vec<&String> = ins.params.keys().filter(|k| !second.params.iter().any(|p| p.id == k.as_str())).collect();
+    assert!(kept.is_empty(), "the old plugin's parameters are dropped, found {kept:?}");
+    assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)], "the new plugin opens, as any pick does");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let back = h.state().engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
+    assert_eq!(back.plugin, first.id, "one undo brings the old plugin back");
+    assert_eq!(back.params.get(&param).copied(), Some(tweaked), "with its own settings");
+}
+
+/// #1979: the dot is reachable by keyboard: focused, Enter opens the plugin list.
+#[test]
+fn enter_on_a_focused_dot_opens_the_plugin_list() {
+    let (category, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    assert!(h.query_by_label(&category).is_none(), "no list before");
+    h.get_by_label("Replace Insert A for Vox").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(h.query_by_label(&category).is_some(), "Enter opened the plugin list");
+    assert!(h.state().ui.plugin_windows.is_empty());
+}
+
+/// #1979 review: only a plain click is the dot's own. Right-click on it opens the slot's menu and
+/// Cmd/Ctrl-click bypasses, as anywhere else on the slot.
+#[test]
+fn right_and_command_clicks_on_the_dot_act_as_on_the_slot() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (_, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let at = h.get_by_label("Replace Insert A for Vox").rect().center();
+    let press = |h: &mut Harness<SoundApp>, button: PointerButton, modifiers: Modifiers| {
+        h.hover_at(at);
+        h.event(Event::ModifiersChanged(modifiers));
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button, pressed, modifiers });
+        }
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(3);
+    };
+    let bypassed = |h: &Harness<SoundApp>| h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().bypass;
+
+    press(&mut h, PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.query_by_label("no insert").is_some(), "right-click on the dot opens the slot's menu");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("no insert").is_none());
+
+    let command = Modifiers { ctrl: !cfg!(target_os = "macos"), mac_cmd: cfg!(target_os = "macos"), command: true, ..Modifiers::NONE };
+    press(&mut h, PointerButton::Primary, command);
+    assert!(bypassed(&h), "Cmd/Ctrl-click on the dot bypasses the plugin");
+    assert!(h.query_by_label("no insert").is_none(), "and opens no list");
+    assert!(h.state().ui.plugin_windows.is_empty(), "nor the plugin's window");
+}
+
+/// #1979 review: the dot is reached as a keyboard user reaches it, by Tab from its slot, and
+/// Space on it opens the plugin list.
+#[test]
+fn tab_from_the_slot_reaches_the_dot_and_space_opens_its_list() {
+    let (category, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    h.get_by_label("Insert A for Vox").focus();
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    assert!(h.get_by_label("Replace Insert A for Vox").is_focused(), "Tab moves from the slot to its dot");
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(h.query_by_label(&category).is_some(), "Space opened the plugin list");
+    assert!(h.state().ui.plugin_windows.is_empty(), "and not the plugin's window");
+}
+
+/// #1979 review: text typed in the dot's list stays there. Right-clicking the dot straight after
+/// opens the slot's menu with an empty search, so Bypass and "no insert" are shown.
+#[test]
+fn a_search_typed_in_the_dot_list_does_not_carry_into_the_slot_menu() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (_, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let at = h.get_by_label("Replace Insert A for Vox").rect().center();
+    h.get_by_label("Replace Insert A for Vox").click();
+    h.run_steps(3);
+    h.event(Event::Text(first.name[..3].to_lowercase()));
+    h.run_steps(2);
+    assert!(h.query_by_label("no insert").is_none(), "typing in the dot's list shows matches only");
+
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("Bypass").is_some(), "the slot's menu opens with an empty search");
+    assert!(h.query_by_label("no insert").is_some());
 }

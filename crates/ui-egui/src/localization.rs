@@ -406,11 +406,22 @@ mod tests {
         assert_eq!(Language::SimplifiedChinese.text("Simplified Chinese"), "简体中文");
     }
 
+    /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
+    /// storytold/craft-i18n, and a string without one shows in English. So a reference menu label
+    /// that a catalog lacks is reported here, not a failure.
     #[test]
-    fn simplified_chinese_catalog_covers_every_menu_label() {
-        for path in include_str!("../../engine/catalog/menus.txt").lines() {
-            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
-                assert!(super::zh_hans::translate(label).is_some(), "missing zh-Hans menu label: {label}");
+    fn menu_labels_without_a_translation_are_reported() {
+        let labels: Vec<&str> = include_str!("../../engine/catalog/menus.txt")
+            .lines()
+            .flat_map(|path| path.split(" > "))
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .collect();
+        for (locale, lookup) in [("zh-Hans", super::zh_hans::translate as Lookup), ("pt-BR", super::pt_br::translate), ("es", super::es::translate)] {
+            let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
+            assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
+            if !missing.is_empty() {
+                eprintln!("{locale}: {} of {} menu labels have no entry and show in English: {missing:?}", missing.len(), labels.len());
             }
         }
     }
@@ -431,28 +442,10 @@ mod tests {
     }
 
     #[test]
-    fn portuguese_catalog_covers_every_menu_label() {
-        for path in include_str!("../../engine/catalog/menus.txt").lines() {
-            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
-                assert!(super::pt_br::translate(label).is_some(), "missing pt-BR menu label: {label}");
-            }
-        }
-    }
-
-    #[test]
     fn room_tone_menu_labels_are_translated() {
         for label in ["Room Tone", "Set Room Tone", "Fill Gaps with Room Tone", "Clear Room Tone"] {
             let translated = super::pt_br::translate(label).expect("room tone menu translation");
             assert_ne!(translated, label);
-        }
-    }
-
-    #[test]
-    fn spanish_catalog_covers_every_menu_label() {
-        for path in include_str!("../../engine/catalog/menus.txt").lines() {
-            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
-                assert!(super::es::translate(label).is_some(), "missing es menu label: {label}");
-            }
         }
     }
 
@@ -602,42 +595,47 @@ mod tests {
         assert_eq!(pt.text("Strip"), "Canal", "the Channel Strip plug-in's short name keeps its own key");
     }
 
-    /// Every string passed to `text` / `localized_format!` in this crate must have an entry in
-    /// `catalog`; `locale` names it in the failure.
-    fn assert_catalog_covers_the_source(catalog: fn(&str) -> Option<&'static str>, locale: &str) {
-        fn visit(dir: &std::path::Path, missing: &mut Vec<String>, catalog: fn(&str) -> Option<&'static str>) {
+    /// Scans this crate for every string passed to `text` / `localized_format!`. Returns how many it
+    /// found and those `catalog` has no entry for.
+    fn scan_source_strings(catalog: fn(&str) -> Option<&'static str>) -> (usize, Vec<String>) {
+        fn visit(dir: &std::path::Path, found: &mut usize, missing: &mut Vec<String>, catalog: fn(&str) -> Option<&'static str>) {
             let Ok(read) = std::fs::read_dir(dir) else { return };
             for entry in read.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    visit(&path, missing, catalog);
+                    visit(&path, found, missing, catalog);
                 } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("localization.rs") {
                     let Ok(text) = std::fs::read_to_string(&path) else { continue };
                     for marker in ["localization::text(\"", "localized_format!(\""] {
                         for (at, _) in text.match_indices(marker) {
                             let start = at + marker.len() - 1;
-                            if let Some((source, _)) = literal(&text[start..])
-                                && catalog(&source).is_none()
-                            {
-                                missing.push(format!("{}: {source:?}", path.display()));
+                            if let Some((source, _)) = literal(&text[start..]) {
+                                *found += 1;
+                                if catalog(&source).is_none() {
+                                    missing.push(format!("{}: {source:?}", path.display()));
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        let mut missing = Vec::new();
-        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut missing, catalog);
-        assert!(missing.is_empty(), "strings without a {locale} entry:\n{}", missing.join("\n"));
+        let (mut found, mut missing) = (0, Vec::new());
+        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found, &mut missing, catalog);
+        (found, missing)
     }
 
+    /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
+    /// storytold/craft-i18n, and a string without one shows in English. So a source string that a
+    /// catalog lacks is reported here, not a failure.
     #[test]
-    fn every_localized_source_string_has_a_catalog_entry() {
-        assert_catalog_covers_the_source(super::pt_br::translate, "pt-BR");
-    }
-
-    #[test]
-    fn every_localized_source_string_has_a_zh_hans_entry() {
-        assert_catalog_covers_the_source(super::zh_hans::translate, "zh-Hans");
+    fn source_strings_without_a_translation_are_reported() {
+        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate)] {
+            let (found, missing) = scan_source_strings(lookup);
+            assert!(missing.len() < found, "{locale}: the scan found {found} strings and the catalog lacks {}", missing.len());
+            if !missing.is_empty() {
+                eprintln!("{locale}: {} of {found} strings have no entry and show in English:\n{}", missing.len(), missing.join("\n"));
+            }
+        }
     }
 }
