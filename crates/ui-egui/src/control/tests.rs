@@ -426,6 +426,32 @@ fn a_very_long_screenshot_path_is_refused_before_it_is_retained() {
 }
 
 #[test]
+fn scripted_single_click_completes_spot_on_the_release_pass() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.run("edit.mode", json!({"mode": "spot"})).unwrap();
+    a.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    warm(&mut a, &ctx);
+    let (track, clip) = a
+        .engine
+        .session()
+        .tracks
+        .iter()
+        .find_map(|track| track.clips().iter().find(|c| c.is_audio() && c.start == 0).map(|c| (track.id, c.id)))
+        .unwrap();
+    let (_, [_, top, _, bottom]) = *a.edit_layout.rows.iter().find(|(t, _)| *t == track.0).unwrap();
+    let pos = pos2(a.edit_layout.timeline[0] + 60.0, (top + bottom) / 2.0);
+    let (req, reply) = ControlRequest::new("ui.click", json!({"x":pos.x,"y":pos.y}));
+    run_request(&mut a, &ctx, &req);
+    for _ in 0..3 {
+        let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(a.engine.session().edit.selected_clips, [clip]);
+    assert!(matches!(a.dialogs.open, Some(crate::dialogs::Dialog::Spot(_))));
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+}
+
+#[test]
 fn spot_deadline_distinguishes_an_applied_click_from_undelivered_input() {
     let (mut a, ctx) = (app(), egui::Context::default());
     crate::framework::install_headless(&ctx);
@@ -1140,6 +1166,57 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     a.dialogs.open = None;
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
+}
+
+#[test]
+fn scoped_close_reports_the_preserved_editor_after_hiding_other_windows() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let id = a.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
+    a.run("edit.select", json!({"clips":[id.0]})).unwrap();
+    let roots = AutomationRoots::none();
+    file_access::confine(Some(&roots), || crate::menus::invoke_menu(&mut a, "window.waveform_editor", "Clip > Waveform Editor"));
+    assert!(a.wave_editor.is_none());
+    a.run("window.waveform_editor", json!({"clip":id.0})).unwrap();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    for (method, params) in [
+        ("command", json!({"id":"window.close"})),
+        ("ui.menu.invoke", json!({"id":"window.hide_floating"})),
+        ("ui.menu.invoke", json!({"path":"Window > Close Window"})),
+    ] {
+        a.ui.show_transport = true;
+        a.ui.show_big_counter = true;
+        let (tx, rx) = channel();
+        let req = ControlRequest::for_agent(method.into(), params, tx, scope.clone());
+        run_request(&mut a, &ctx, &req);
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], a.ui.announcement);
+        assert!(a.wave_editor.is_some());
+        assert!(!a.ui.show_transport && !a.ui.show_big_counter);
+    }
+    let (req, rx) = ControlRequest::new("ui.menu.invoke", json!({"id":"window.hide_floating"}));
+    run_request(&mut a, &ctx, &req);
+    assert_eq!(rx.try_recv().unwrap()["ok"], true);
+    assert!(a.wave_editor.is_none());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn hidden_paste_requests_paint_until_completion_or_document_replacement() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(true);
+    let (tx, rx) = channel();
+    a.pending_paste = Some(rx);
+    for _ in 0..2 {
+        let output = ctx.run_logic(&raw, |ctx| a.logic(ctx));
+        assert!(output.viewport_commands.get(&ViewportId::ROOT).is_some_and(|v| v.contains(&ViewportCommand::RequestPaintWhileHidden)));
+    }
+    a.document_replaced();
+    assert!(a.pending_paste.is_none());
+    drop(tx);
 }
 
 #[test]

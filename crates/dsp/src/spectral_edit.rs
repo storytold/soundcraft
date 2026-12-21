@@ -57,6 +57,17 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// A flat lasso adds no frequencies, but must not invalidate the other
+    /// gestures in a union. This check also works without any audio context.
+    pub fn has_frequency_extent(&self) -> bool {
+        match self {
+            Self::Union(parts) => parts.iter().any(Self::has_frequency_extent),
+            Self::Lasso(points) => points.first().is_some_and(|first| points.iter().any(|pt| pt.1 != first.1)),
+            Self::Band(lo, hi) => lo < hi,
+            Self::Brush { points, hz, .. } => !points.is_empty() && *hz > 0.,
+        }
+    }
+
     fn write_intervals<'a>(&'a self, out: &mut Vec<(&'a Shape, usize, usize)>) {
         match self {
             Self::Union(parts) => {
@@ -66,7 +77,7 @@ impl Shape {
             }
             Self::Band(..) => out.push((self, 0, usize::MAX)),
             Self::Lasso(points) => {
-                if points.first().is_none_or(|first| points.iter().all(|pt| pt.1 == first.1)) {
+                if !self.has_frequency_extent() {
                     return;
                 }
                 // Give each probe only the samples between its own cuts.
@@ -570,10 +581,6 @@ pub fn process_padded(
     let ramp = (rate as usize / 500).max(1).min(range.len().div_ceil(2));
     let mut spans = Vec::new();
     shape.write_intervals(&mut spans);
-    spans.retain(|(shape, _, _)| match shape {
-        Shape::Lasso(p) => p.first().is_some_and(|first| p.iter().any(|pt| pt.1 != first.1)),
-        _ => true,
-    });
     if spans.is_empty() {
         return Err("Draw a wider spectral selection");
     }
