@@ -217,3 +217,12 @@ Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 The acceptance test `crates/automation/tests/it/agent_tasks.rs` drives a realistic session end to end
 through MCP only (mixing, plugins, routing, editing with undo, markers, tempo, automation, bounce,
 save and reopen).
+
+### MIDI note timing
+
+The CLI and MCP use the same `midi.note_add` command. Its explicit
+`start_ticks` and `length_ticks` values are musical ticks, with 960 ticks
+per quarter note. At 120 BPM, one second spans 1920 ticks. At 60 BPM, it
+spans 960 ticks. Convert seconds using the session tempo, accounting for
+tempo changes when scheduling across them. For example, at a constant
+120 BPM, `start_ticks: 11520` places a note six seconds into a clip.
