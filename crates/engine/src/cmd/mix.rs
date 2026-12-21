@@ -1257,10 +1257,30 @@ fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
     str_param(p, "param").map_or(Ok(AutoParam::Volume), |s| AutoParam::parse(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
+/// Refuses a plug-in lane whose parameter the plug-in in that slot doesn't have, on any of
+/// `tracks`: a typo must not look like success. An empty slot, and a plug-in whose parameters
+/// aren't known here, can't be checked and pass.
+fn check_plugin_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
+    let AutoParam::Plugin { slot, param: name } = param else {
+        return Ok(());
+    };
+    for t in tracks {
+        let ins = e.session().track(*t).and_then(|tr| tr.mixer.inserts.get(usize::from(*slot))).and_then(Option::as_ref);
+        if let Some(info) = ins.and_then(|i| super::clap::plugin_info(&i.plugin))
+            && !info.params.iter().any(|x| x.id == name.as_str())
+        {
+            return Err(bad(cmd, format!("`{}` has no parameter `{name}`", info.id)));
+        }
+    }
+    Ok(())
+}
+
 /// With `from` (a write pass's previous point), the points between `from` and `at` are removed first.
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.set_point", p)?;
     let param = lane_param(p, "automation.set_point")?;
+    check_plugin_lane(e, "automation.set_point", &tracks, &param)?;
     let at = position_param(e, "automation.set_point", p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let from = position_param(e, "automation.set_point", p, "from")?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.set_point", "`value` required"))? as f32;
@@ -1277,9 +1297,11 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"at": at, "value": v}))
 }
 
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_range", p)?;
     let param = lane_param(p, "automation.write_range")?;
+    check_plugin_lane(e, "automation.write_range", &tracks, &param)?;
     let r = range_param(e, "automation.write_range", p)?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.write_range", "`value` required"))? as f32;
     let s = e.session_mut();

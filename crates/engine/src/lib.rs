@@ -109,6 +109,9 @@ pub enum TransportRequest {
     TogglePlay,
     Record,
     Locate(Samples),
+    /// Return to Zero: locate to sample 0 like `Locate(0)`. Unlike an ordinary locate, a host whose
+    /// transport is stopped once it reaches this request also brings the timeline start into view.
+    ReturnToZero,
     PlaySelection,
     Pause,
     HalfSpeed,

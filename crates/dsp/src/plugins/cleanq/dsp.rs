@@ -839,6 +839,8 @@ pub struct CleanQDsp {
     solo_bq: Biquad,
     out_gain_s: f64,
     bypass_s: f64,
+    /// The bands are decoded for one channel (see [`CleanQDsp::set_mono`]).
+    mono: bool,
 
     ctl_counter: i32,
     dyn_counter: i32,
@@ -880,6 +882,7 @@ impl CleanQDsp {
             solo_bq: Biquad::default(),
             out_gain_s: 1.0,
             bypass_s: 0.0,
+            mono: false,
             ctl_counter: 0,
             dyn_counter: 0,
             sr_counter: 0,
@@ -932,6 +935,23 @@ impl CleanQDsp {
         b.dirty = true;
     }
 
+    /// Whether the bands are decoded for one channel (see [`CleanQDsp::set_mono`]).
+    pub fn mono(&self) -> bool {
+        self.mono
+    }
+
+    /// Decodes the bands for one channel (`mono`) or two. On one channel that channel is both
+    /// sides, so a band placed Left or Right works as Stereo. A change takes effect at the next
+    /// control step, or at once through [`CleanQDsp::reset_live`].
+    pub fn set_mono(&mut self, mono: bool) {
+        if mono != self.mono {
+            self.mono = mono;
+            for b in &mut self.bands {
+                b.dirty = true;
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ init
     /// Resets every band and smoother; the bands' knob values go back to their defaults too, so
     /// the owner pushes every value again before the next block. The global knob values are kept.
@@ -977,10 +997,10 @@ impl CleanQDsp {
     /// (a live re-prepare). No allocation.
     pub fn reset_live(&mut self, sample_rate: f64) {
         self.fs = if sample_rate > 0.0 { sample_rate } else { 48000.0 };
-        let (fs, p_att, p_rel) = (self.fs, self.p_att, self.p_rel);
+        let (fs, p_att, p_rel, mono) = (self.fs, self.p_att, self.p_rel, self.mono);
         for b in &mut self.bands {
             // Every value derived again from the knobs, as `map_params` does when dirty.
-            Self::map_params(fs, p_att, p_rel, b);
+            Self::map_params(fs, p_att, p_rel, mono, b);
             clear_band(b);
             b.env = 0.0;
             b.dyn_off = 0.0;
@@ -1041,7 +1061,7 @@ impl CleanQDsp {
 
     // ------------------------------------------------------------------ main
     /// In place on the first `num_channels` buffers. The bands and the solo act on the first two
-    /// (with one channel the right input is the left); the output stage (trim, invert, auto gain,
+    /// (with one channel the right input is the left; see [`CleanQDsp::set_mono`]); the output stage (trim, invert, auto gain,
     /// bypass) also applies to any further channels, so a surround strip keeps its balance.
     /// Frames run up to `num_samples` or the longest channel; a channel shorter than that reads
     /// as the other one of the pair past its end (as silence beyond the pair) and is not written there.
@@ -1146,13 +1166,14 @@ impl CleanQDsp {
 
     // ------------------------------------------------------------------ mapping
     /// Decodes a band's knob values. Takes the globals it reads instead of `self`, so a band can
-    /// be borrowed alone.
-    fn map_params(fs: f64, p_att: f32, p_rel: f32, b: &mut Band) {
+    /// be borrowed alone. On one channel (`mono`) a band placed Left or Right works as Stereo: the
+    /// right output is not written there, so a Right band would do nothing and its solo be silent.
+    fn map_params(fs: f64, p_att: f32, p_rel: f32, mono: bool, b: &mut Band) {
         let m = unpack_mode(b.p_mode);
         b.used = m.on >= ON_BYPASSED;
         b.active = m.on == ON_ACTIVE;
         b.type_ = m.type_;
-        b.place = m.place;
+        b.place = if mono && (m.place == PLACE_LEFT || m.place == PLACE_RIGHT) { PLACE_STEREO } else { m.place };
         b.order = slope_to_order(m.slope);
 
         let d = unpack_dyn(b.p_dyn_pack);
@@ -1204,9 +1225,9 @@ impl CleanQDsp {
     }
 
     // ------------------------------------------------------------------ control rate (every 16 samples)
-    fn control_band(fs: f64, p_att: f32, p_rel: f32, b: &mut Band) {
+    fn control_band(fs: f64, p_att: f32, p_rel: f32, mono: bool, b: &mut Band) {
         if b.dirty {
-            Self::map_params(fs, p_att, p_rel, b);
+            Self::map_params(fs, p_att, p_rel, mono, b);
         }
 
         if !b.used {
@@ -1285,7 +1306,8 @@ impl CleanQDsp {
                 let mut g = 0.0;
 
                 for b in &self.bands {
-                    if b.used && b.active {
+                    // On one channel the side signal is silent, so a Side band changes nothing.
+                    if b.used && b.active && !(self.mono && b.place == PLACE_SIDE) {
                         g += band_mag_db(b, w);
                     }
                 }
@@ -1313,9 +1335,9 @@ impl CleanQDsp {
     }
 
     fn control(&mut self) {
-        let (fs, p_att, p_rel) = (self.fs, self.p_att, self.p_rel);
+        let (fs, p_att, p_rel, mono) = (self.fs, self.p_att, self.p_rel, self.mono);
         for b in &mut self.bands {
-            Self::control_band(fs, p_att, p_rel, b);
+            Self::control_band(fs, p_att, p_rel, mono, b);
         }
 
         let byp_target = if self.p_bypass_p > 0.5f32 { 1.0 } else { 0.0 };
