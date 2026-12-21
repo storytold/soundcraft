@@ -50,6 +50,17 @@ impl TranscriptionState {
     pub fn transcribing(&self) -> bool {
         self.transcribe.is_some()
     }
+
+    /// The session was replaced: stops a transcription of the old one and lets go of it, so the
+    /// new session neither waits for it nor is told how it ended. The worker ends by itself at the
+    /// job's next step.
+    pub(crate) fn session_replaced(&mut self) {
+        if let Some(r) = self.transcribe.take() {
+            r.job.stop();
+            // Speech Models, if it is still open, takes the focus back
+            self.models_focused = false;
+        }
+    }
 }
 
 /// Runs `work` on a thread of its own and returns the job and the channel its result comes back
@@ -699,6 +710,29 @@ mod tests {
         assert!(h.query_by_label("Preparing…").is_none(), "it still says preparing while a clip is heard");
         h.key_press(egui::Key::Escape);
         until_done(&mut h);
+    }
+
+    /// A transcription belongs to the session it was started in: replacing that session stops it,
+    /// and the new session neither waits for it nor hears how it ended.
+    #[test]
+    fn a_replaced_session_stops_its_transcription() {
+        let mut h = harness(true);
+        h.run_steps(2);
+        h.state_mut().run("ui.transcribe_clips", serde_json::json!({})).unwrap();
+        h.run_steps(2);
+        let job = Arc::downgrade(&h.state().transcription.transcribe.as_ref().unwrap().job);
+        h.state_mut().document_replaced();
+        assert!(!h.state().transcription.transcribing(), "the new session waits for the old one's job");
+        for _ in 0..500 {
+            if job.strong_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(job.strong_count(), 0, "the old session's job still runs");
+        h.run_steps(2);
+        assert!(h.query_by_label("Stop").is_none(), "the progress window is still open");
+        assert!(!h.state().ui.status.contains("stopped"), "{}", h.state().ui.status);
     }
 
     #[test]
