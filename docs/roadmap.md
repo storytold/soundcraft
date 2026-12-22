@@ -77,7 +77,7 @@ AAX, `.ptx` and Avid cloud features.
 ## After beta (to full parity, a further ~600–900 h)
 
 Control surfaces (G-10), immersive delivery (G-12), the rest of the built-in plugin catalogue
-(G-08), Elastic Audio depth (G-15), session templates and browser (G-16), video depth (G-17),
+(G-08), Elastic Audio depth (G-15), a template browser (G-16), video depth (G-17),
 speech-to-text (G-18), notation and instrument depth (G-20), compressed export (G-21), and the
 remaining languages.
 

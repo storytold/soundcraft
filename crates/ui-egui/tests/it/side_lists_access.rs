@@ -2,13 +2,64 @@
 //! can read them and tests can reach them by label instead of by geometry.
 
 use egui::accesskit::{Role, Toggled};
-use egui::vec2;
+use egui::{Event, Key, Modifiers, Shape, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+use soundcraft_ui_egui::{Services, SoundApp, localization, panels};
+
+#[test]
+fn the_focused_clip_filter_announces_its_name_and_search_text() {
+    let mut session = Session::default();
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let kick = Clip::audio(session.new_clip_id(), "Granite Kick", SourceId(1), 0, 0, 100);
+    let snare = Clip::audio(session.new_clip_id(), "Silver Snare", SourceId(1), 0, 100, 100);
+    session.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([kick, snare]);
+    let app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| {
+            soundcraft_ui_egui::framework::install_headless(ctx);
+            soundcraft_ui_egui::fonts::install(ctx, false);
+        })
+        .with_size(vec2(420.0, 300.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let _language = localization::enter(localization::Language::French);
+                let _ = ui.button("Before clips");
+                panels::clip_list(app, ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let paints = |h: &Harness<'_, SoundApp>, label: &str| {
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == label))
+    };
+    assert!(paints(&h, "🔍 Rechercher des clips"), "the empty field keeps its existing hint");
+    assert!(paints(&h, "Granite Kick") && paints(&h, "Silver Snare"), "both clips start visible");
+
+    h.get_by_role_and_label(Role::Button, "Before clips").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Before clips").is_focused());
+    h.key_press_modifiers(Modifiers::NONE, Key::Tab);
+    h.run_steps(2);
+    let field = h.get_by_role_and_label(Role::TextInput, "Rechercher des clips");
+    assert!(field.is_focused(), "Tab reaches the named text field");
+    assert!(field.value().unwrap_or_default().is_empty(), "the hint is not the field's value");
+
+    h.event(Event::Text("KICK".into()));
+    h.run_steps(2);
+    let field = h.get_by_role_and_label(Role::TextInput, "Rechercher des clips");
+    assert!(field.is_focused());
+    assert_eq!(field.value().as_deref(), Some("KICK"));
+    assert!(paints(&h, "Granite Kick") && !paints(&h, "Silver Snare"), "the typed value still filters by clip name");
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Before clips").is_focused(), "Shift+Tab leaves the field");
+}
 
 fn harness() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -52,4 +103,65 @@ fn groups_list_rows_are_named_and_report_whether_the_group_is_active() {
     h.run_steps(2);
     assert!(h.state().engine.session().groups.iter().all(|g| !g.active));
     assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Rhythm").accesskit_node().toggled(), Some(Toggled::False));
+}
+
+#[test]
+fn a_focused_group_row_suspends_and_resumes_its_group_from_the_keyboard() {
+    let mut h = harness();
+    let active = |h: &Harness<'static, SoundApp>| h.state().engine.session().groups.iter().any(|g| g.active);
+    assert!(active(&h));
+    for (key, want) in [(egui::Key::Enter, false), (egui::Key::Space, true)] {
+        h.get_by_role_and_label(Role::CheckBox, "Rhythm").focus();
+        h.run_steps(2);
+        h.key_press(key);
+        h.run_steps(2);
+        assert_eq!(active(&h), want, "{key:?}");
+        let row = h.get_by_role_and_label(Role::CheckBox, "Rhythm");
+        assert_eq!(row.accesskit_node().toggled(), Some(if want { Toggled::True } else { Toggled::False }), "{key:?}");
+        assert!(row.accesskit_node().is_focused(), "{key:?}: focus stays on the row");
+        assert!(ringed(&h, row.rect()), "{key:?}: the focused row shows a focus ring");
+        assert!(!h.state().engine.transport.playing, "{key:?} on the row is for the row, not the transport");
+    }
+}
+
+/// Whether this frame painted the selected-row fill under the centre of `row`.
+fn highlighted(h: &Harness<'static, SoundApp>, row: egui::Rect) -> bool {
+    fn walk(shape: &egui::Shape, fill: egui::Color32, at: egui::Pos2) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, fill, at)),
+            egui::Shape::Rect(r) => r.fill == fill && r.rect.contains(at),
+            _ => false,
+        }
+    }
+    let fill = soundcraft_ui_egui::theme::Tokens::current().row_selected;
+    h.output().shapes.iter().any(|s| walk(&s.shape, fill, row.center()))
+}
+
+/// Whether this frame outlined `row` in the text colour, the Groups list's focus ring.
+fn ringed(h: &Harness<'static, SoundApp>, row: egui::Rect) -> bool {
+    fn walk(shape: &egui::Shape, ink: egui::Color32, row: egui::Rect) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, ink, row)),
+            egui::Shape::Rect(r) => {
+                r.stroke.color == ink && r.stroke.width > 0.0 && r.rect.contains_rect(row.shrink(1.0)) && row.contains_rect(r.rect)
+            }
+            _ => false,
+        }
+    }
+    let ink = soundcraft_ui_egui::theme::Tokens::current().text;
+    h.output().shapes.iter().any(|s| walk(&s.shape, ink, row))
+}
+
+#[test]
+fn an_active_group_row_is_highlighted_like_a_selected_row_until_it_is_suspended() {
+    let mut h = harness();
+    let row = h.get_by_role_and_label(Role::CheckBox, "Rhythm").rect();
+    assert!(highlighted(&h, row), "the active group's row is highlighted");
+    h.get_by_role_and_label(Role::CheckBox, "Rhythm").click();
+    h.run_steps(2);
+    assert!(h.state().engine.session().groups.iter().all(|g| !g.active));
+    assert!(!highlighted(&h, row), "the suspended group's row is not");
+    h.get_by_role_and_label(Role::CheckBox, "Rhythm").click();
+    h.run_steps(2);
+    assert!(highlighted(&h, row), "turned back on, it is highlighted again");
 }
