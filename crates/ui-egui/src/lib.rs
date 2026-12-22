@@ -562,6 +562,9 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The hardware inputs of each audio take armed for this pass, in `take_plan`'s order: the plan
+    /// follows the input offsets of these while the pass records, as it follows the record offset.
+    take_inputs: Vec<Vec<usize>>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
     pub ui: UiState,

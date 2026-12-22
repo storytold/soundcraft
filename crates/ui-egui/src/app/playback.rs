@@ -247,16 +247,25 @@ impl SoundApp {
         }
     }
 
-    /// While a pass records, its plan follows the record offset, which places the take at the
-    /// punch-out, and is autosaved again: a take recovered after a crash is placed by the same
-    /// offset as on finishing. It follows once more at the punch-out, for an offset changed on
-    /// that frame; a take in its punch tail keeps the offset of its punch-out.
+    /// While a pass records, its plan follows the record offset and each take's input offset,
+    /// which place the take as they are at the punch-out, and is autosaved again: a take recovered
+    /// after a crash is placed by the same offsets as on finishing. It follows once more at the
+    /// punch-out, for an offset changed on that frame; a take in its punch tail keeps the offsets
+    /// of its punch-out.
     pub(crate) fn follow_record_offset(&mut self) {
         let offset = Samples::default().saturating_sub(self.ui.record_offset);
         let recording = self.engine.transport.recording;
-        let Some(plan) = self.take_plan.as_mut().filter(|p| recording && p.placement_offset != offset) else { return };
+        let inputs: Vec<Samples> = self.take_inputs.iter().map(|inputs| take_input_offset(&self.ui.input_offsets, inputs)).collect();
+        let Some(plan) = self.take_plan.as_mut().filter(|_| recording) else { return };
+        let mut changed = plan.placement_offset != offset;
         plan.placement_offset = offset;
-        if let Some(root) = self.autosave_dir.clone() {
+        if plan.takes.len() == inputs.len() {
+            for (take, input_offset) in plan.takes.iter_mut().zip(inputs) {
+                changed |= take.input_offset != input_offset;
+                take.input_offset = input_offset;
+            }
+        }
+        if changed && let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
     }
@@ -302,7 +311,9 @@ impl SoundApp {
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
+        let inputs = plan.iter().map(|(_, inputs, _)| inputs.clone()).collect();
         r.arm(plan, files)?;
+        self.take_inputs = inputs;
         Ok(takes)
     }
 
@@ -1574,6 +1585,26 @@ mod tests {
         assert_eq!(app.take_plan.as_ref().map(|p| p.placement_offset), Some(480), "frozen at the punch-out");
         app.end_take_tail();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An input offset changed while the pass records reaches the plan, as the record offset
+    /// does: the take is placed by the input offset at the punch-out. One changed in the punch tail
+    /// does not move it.
+    #[test]
+    fn the_take_plan_follows_an_input_offset_changed_while_recording() {
+        // A negative record offset keeps the input open after the punch-out: a tail to change it in.
+        let mut app = app_punching(-480);
+        // The take records In 15 (channel 14).
+        app.take_inputs = vec![vec![14]];
+        app.ui.input_offsets = vec![crate::input_offsets::InputOffset { first: 15, last: 16, samples: 42 }];
+        app.follow_record_offset();
+        assert_eq!(app.take_plan.as_ref().map(|p| p.takes[0].input_offset), Some(42), "followed while recording");
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        app.ui.input_offsets.clear();
+        app.follow_record_offset();
+        assert_eq!(app.take_plan.as_ref().map(|p| p.takes[0].input_offset), Some(42), "frozen at the punch-out");
+        app.end_take_tail();
     }
 
     /// A record offset changed on the frame of the Stop, after the plan followed it, still

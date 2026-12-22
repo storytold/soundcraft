@@ -60,6 +60,7 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_inputs: Vec::new(),
             take_tail: None,
             ui: UiState::default(),
             audio_health_report: None,
