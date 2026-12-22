@@ -4,6 +4,7 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, EngineError, autosave, demo::demo_engine, io};
+use soundcraft_time::MAX_POSITION;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -89,7 +90,8 @@ fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
     from.dedup();
     from.into_iter().all(|at| {
         let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(at, at.saturating_add(4 * 48_000)), 512);
-        out.iter().flatten().all(|x| x.is_finite())
+        // An empty render would pass as finite: a clip at `i64::MAX` gives one.
+        !out.is_empty() && out.iter().all(|c| !c.is_empty() && c.iter().all(|x| x.is_finite()))
     })
 }
 
@@ -131,6 +133,24 @@ fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
 
 fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
     proptest::collection::vec((any::<u32>(), any::<u8>()), 0..5)
+}
+
+#[test]
+fn a_damaged_recording_start_is_recovered_onto_the_timeline() {
+    for start in [i64::MIN, i64::MAX] {
+        let base = scratch("start");
+        let root = base.path().join("Autosave");
+        let (dir, mut plan, take, take_bytes) = crashed_recording(&root);
+        plan["start"] = json!(start);
+        plan["punch"] = Value::Null;
+        std::fs::write(dir.join("recording.json"), plan.to_string()).unwrap();
+        std::fs::write(&take, &take_bytes).unwrap();
+        let mut e = Engine::default();
+        autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
+        let starts: Vec<i64> = e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.start).collect();
+        assert!(!starts.is_empty() && starts.iter().all(|at| (-MAX_POSITION..=MAX_POSITION).contains(at)), "{starts:?}");
+        assert!(renders_finite(&e, &HashSet::new()));
+    }
 }
 
 proptest! {
