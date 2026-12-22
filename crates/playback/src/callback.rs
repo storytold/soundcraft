@@ -231,6 +231,7 @@ fn new_engine(sr: f32) -> MixEngine {
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.set_external_instances(true);
     m.metronome = true;
+    m.measure_loudness(true);
     m
 }
 
@@ -311,6 +312,18 @@ impl AudioState {
                         self.forget_shared.extend_from_slice(&gone);
                     }
                     self.forget_meters();
+                }
+                Cmd::ResetLoudness => {
+                    self.mix.reset_loudness();
+                    // Nothing is rendered while the transport is stopped, so say so here.
+                    self.unsent.loudness = self.mix.main_loudness;
+                    self.unsent.loudness_resets_done += 1;
+                    self.unsent.fresh = true;
+                    if let Ok(mut m) = self.shared.meters.try_lock() {
+                        m.loudness = self.unsent.loudness;
+                        m.loudness_resets_done = self.unsent.loudness_resets_done;
+                        m.fresh = true;
+                    }
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
@@ -761,9 +774,13 @@ impl AudioState {
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
         self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        // Monitoring an input with the transport stopped comes through here too.
+        self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
         self.forget_meters();
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            m.loudness = self.unsent.loudness;
+            m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
         }
     }
@@ -874,8 +891,14 @@ impl AudioState {
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
+            // Nothing is measured while stopped, but the mix may have started its measurement again (another
+            // main format, a session at another rate): what it holds now is what is shown, less the readings
+            // of the moment.
+            self.unsent.loudness = self.mix.main_loudness.while_stopped();
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
+                m.loudness = self.unsent.loudness;
+                m.loudness_resets_done = self.unsent.loudness_resets_done;
             }
             return;
         }
@@ -1181,6 +1204,9 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The impulse response each of those was made with, for built-ins that play one: the decoded
+    /// audio itself, since another session can have other audio under the same source id.
+    impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// The state generation each slot's instance was made for (see [`StateGenerations`]).
     made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
@@ -1205,6 +1231,7 @@ impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            impulses: HashMap::new(),
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
@@ -1247,6 +1274,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.impulses.remove(&key);
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
@@ -1274,6 +1302,7 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
+    out.loudness = source.shown_loudness();
 }
 
 impl Side {
@@ -1336,10 +1365,11 @@ impl Side {
         self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
     }
 
-    /// Creates the third-party instances `s` needs that the audio thread does not have yet: for a
-    /// slot whose plugin, channel count or state generation (`gens`) changed. A stored state
-    /// alone never replaces an instance (it may be the instance's own state read back), and a
-    /// new generation always does, whatever its bytes.
+    /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
+    /// built-ins with an impulse response to work out) and that the audio thread does not have yet:
+    /// for a slot whose plugin, channel count, state generation (`gens`) or impulse response
+    /// changed. A stored state alone never replaces an instance (it may be the instance's own state
+    /// read back), and a new generation always does, whatever its bytes.
     pub(crate) fn prepare(&mut self, s: &Session, gens: &StateGenerations) -> Vec<PreparedInstance> {
         self.collect_garbage();
         let sr = s.sample_rate.as_f64() as f32;
@@ -1360,8 +1390,15 @@ impl Side {
         for spec in specs {
             let key = (spec.track, spec.slot);
             let generation = gens.get(&key).copied().unwrap_or(0);
+            let impulse = spec.impulse.and_then(|id| s.pool.get(id));
+            let same_impulse = match (self.impulses.get(&key), impulse) {
+                (Some(had), Some(now)) => std::ptr::eq(had.as_ptr(), Arc::as_ptr(now)),
+                (None, None) => true,
+                _ => false,
+            };
             if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch)
                 && self.made_for.get(&key).copied().unwrap_or(0) == generation
+                && same_impulse
             {
                 continue;
             }
@@ -1369,7 +1406,10 @@ impl Side {
             let was_live = self.shadow.get(&key).is_some_and(|(id, ch, made)| *made && *id == spec.id && *ch == spec.ch);
             self.forget(key);
             self.made_for.insert(key, generation);
-            let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
+            let made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
+            if let Some(impulse) = impulse {
+                self.impulses.insert(key, Arc::downgrade(impulse));
+            }
             if made.is_none() && was_live {
                 self.failed.push(key);
             }

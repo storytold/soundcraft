@@ -96,9 +96,13 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
+    let Ok(keep_take) = app.preserve_unplaced_take() else { return };
     app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
+            if keep_take {
+                app.release_autosave(true);
+            }
             app.document_replaced();
             if missing.is_empty() {
                 crate::localized_format!("Opened {name}", name = name)

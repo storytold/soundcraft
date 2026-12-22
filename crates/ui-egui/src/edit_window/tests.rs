@@ -622,6 +622,57 @@ fn a_shift_press_drag_keeps_the_selected_tracks() {
     assert!(s.edit.selection.end > sample_at(s, timeline(&h), b.x));
 }
 
+/// #2638: a Shift-press drag keeps a selected track that has no row in the Edit window (a hidden one), and adds no hidden track that was
+/// not selected, also when the hidden tracks sit before visible rows.
+#[test]
+fn a_shift_press_drag_keeps_a_selected_hidden_track() {
+    let mut h = harness(5);
+    let ids = row_ids(&h);
+    let (hidden, other) = (ids[1], ids[2]);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.hide", &json!({"tracks": [hidden.0, other.0], "hidden": true})).unwrap();
+    e.execute("edit.select", &json!({"tracks": [ids[0].0, hidden.0], "start": 0, "end": 48_000})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), [ids[0], ids[3], ids[4]], "the hidden tracks have no row");
+    // Up from the last row to the first: the rows span the unselected hidden track, which must stay out.
+    let (from, to) = (lane_point(&h, 2) + vec2(100.0, 0.0), lane_point(&h, 0) + vec2(300.0, 0.0));
+    drag_with(&mut h, from, to, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], hidden, ids[3], ids[4]], "the drag dropped the hidden track, or added one that was not selected");
+}
+
+/// #2638: a kept hidden track does not pull in the unselected members of its edit group; a dragged row still does.
+#[test]
+fn a_shift_drag_adds_group_members_only_for_the_dragged_rows() {
+    let mut h = harness(6);
+    let ids = row_ids(&h);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.hide", &json!({"tracks": [ids[1].0, ids[2].0], "hidden": true})).unwrap();
+    e.execute("track.group", &json!({"tracks": [ids[1].0, ids[2].0], "name": "Hidden pair"})).unwrap();
+    e.execute("track.group", &json!({"tracks": [ids[4].0, ids[5].0], "name": "Visible pair"})).unwrap();
+    e.execute("edit.select", &json!({"tracks": [ids[0].0, ids[1].0], "start": 0, "end": 48_000, "exact": true})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), [ids[0], ids[3], ids[4], ids[5]]);
+    let (from, to) = (lane_point(&h, 1) + vec2(100.0, 0.0), lane_point(&h, 2) + vec2(300.0, 0.0));
+    drag_with(&mut h, from, to, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], ids[1], ids[3], ids[4], ids[5]], "the hidden group member came in, or the dragged row's member stayed out");
+}
+
+/// #2638: a Shift-click (no drag) on a track of an active edit group still brings in its group partner.
+#[test]
+fn a_shift_click_adds_the_group_members_of_the_clicked_track() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    h.state_mut().engine.execute("track.group", &json!({"tracks": [ids[2].0, ids[3].0], "name": "Pair"})).unwrap();
+    h.run_steps(2);
+    let (first, grouped) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(200.0, 0.0));
+    click(&mut h, first);
+    click_with(&mut h, grouped, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], ids[2], ids[3]], "the clicked track's group partner stayed out");
+}
+
 /// #2041: a Shift-press inside the selection on another track keeps the whole range; the drag only grows it.
 #[test]
 fn a_shift_press_drag_inside_the_selection_keeps_both_ends() {
@@ -3508,6 +3559,102 @@ fn alt_click_on_a_marker_deletes_it() {
     assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Alt-delete me"));
 }
 
+/// #1685: dragging a marker on its ruler moves it, as one undo step; a drag from empty ruler moves none.
+#[test]
+fn dragging_a_marker_on_its_ruler_moves_it() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.execute("markers.add", &json!({"at": 48_000, "name": "Drag me"})).unwrap();
+    let mut h = harness_with(engine);
+    let start_of = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Drag me").map(|m| m.start);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), 48_000);
+    let y = timeline(&h).min.y - 11.5;
+    let before: Vec<_> = s.markers.iter().map(|m| m.start).collect();
+
+    // From empty ruler, well clear of every marker: nothing moves.
+    let clear = (0..)
+        .map(|k| x + 40.0 + 30.0 * k as f32)
+        .find(|cx| {
+            s.markers
+                .iter()
+                .all(|m| (x_of(&s, timeline(&h), m.start) - cx).abs() > 20.0 && (x_of(&s, timeline(&h), m.start) - cx - 120.0).abs() > 20.0)
+        })
+        .unwrap();
+    drag(&mut h, pos2(clear, y), pos2(clear + 120.0, y));
+    let after: Vec<_> = h.state().engine.session().markers.iter().map(|m| m.start).collect();
+    assert_eq!(after, before, "a drag that grabs no marker moves none");
+
+    // Escape cancels the drag: the release that follows does not drop the marker.
+    start_drag(&mut h, pos2(x, y));
+    h.hover_at(pos2(x + 120.0, y));
+    h.step();
+    h.key_press(egui::Key::Escape);
+    h.drop_at(pos2(x + 120.0, y));
+    h.step();
+    assert_eq!(start_of(&h), Some(48_000), "a drag cancelled with Escape leaves the marker where it was");
+
+    // Only the primary button drags a marker: a right-button drag leaves it where it was.
+    let button = |h: &mut Harness<SoundApp>, pos: Pos2, pressed: bool| {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    };
+    h.hover_at(pos2(x, y));
+    button(&mut h, pos2(x, y), true);
+    for k in 1..=8 {
+        h.hover_at(pos2(x + 15.0 * k as f32, y));
+    }
+    button(&mut h, pos2(x + 120.0, y), false);
+    assert_eq!(start_of(&h), Some(48_000), "a right-button drag leaves the marker where it was");
+
+    drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
+    let moved = start_of(&h).unwrap();
+    assert!(moved > 48_000, "the marker follows the drag to the right: {moved}");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(start_of(&h), Some(48_000), "one undo puts the marker back");
+}
+
+/// A press between two close markers drags the one nearest the pointer, not the first one in reach.
+#[test]
+fn dragging_between_close_markers_moves_the_nearest() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    let spp = engine.session().edit.zoom.samples_per_px;
+    let near_at = 48_000 + (4.0 * spp) as i64;
+    engine.execute("markers.add", &json!({"at": 48_000, "name": "Earlier"})).unwrap();
+    engine.execute("markers.add", &json!({"at": near_at, "name": "Later"})).unwrap();
+    let mut h = harness_with(engine);
+    let start_of = |h: &Harness<SoundApp>, name: &str| h.state().engine.session().markers.iter().find(|m| m.name == name).map(|m| m.start);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), near_at);
+    assert!((x - x_of(&s, timeline(&h), 48_000)).abs() < 8.0, "both markers are in reach of the press");
+    let y = timeline(&h).min.y - 11.5;
+
+    drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
+    assert!(start_of(&h, "Later").unwrap() > near_at, "the marker under the pointer moves");
+    assert_eq!(start_of(&h, "Earlier"), Some(48_000), "the other marker in reach stays put");
+}
+
+/// In Grid mode a drag that slides only a pixel or two sideways leaves an off-grid marker where it was.
+#[test]
+fn a_nearly_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.session_mut().edit.edit_mode = soundcraft_model::EditMode::Grid;
+    let at = 48_123;
+    assert_ne!(engine.session().snap_to_grid(at), at, "the marker starts off the grid");
+    engine.execute("markers.add", &json!({"at": at, "name": "Off grid"})).unwrap();
+    let mut h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), at);
+    let y = timeline(&h).min.y - 11.5;
+
+    drag(&mut h, pos2(x, y), pos2(x + 2.0, y + 40.0));
+    let start = h.state().engine.session().markers.iter().find(|m| m.name == "Off grid").map(|m| m.start);
+    assert_eq!(start, Some(at), "a drag that wobbles a little on its way down does not snap the marker");
+}
+
 /// An Alt-click deletes the marker; it doesn't pick it for the Color Palette, so the one picked before stays picked.
 /// A plain click, which recalls the marker, does pick it.
 #[test]
@@ -3831,6 +3978,91 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// The live regions announcing `message`: polite status nodes, as screen readers hear them.
+fn said(h: &Harness<SoundApp>, message: &str) -> Vec<String> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    h.query_all_by_role(egui::accesskit::Role::Status)
+        .filter(|n| n.accesskit_node().label().is_some_and(|l| l == message) && n.accesskit_node().live() == egui::accesskit::Live::Polite)
+        .map(|n| format!("{:?}", n.accesskit_node().id()))
+        .collect()
+}
+
+#[test]
+fn a_status_said_away_from_focus_is_announced() {
+    let mut h = harness(1);
+    let message = "The sampler's sample isn't in this session: load kick.wav again";
+    h.state_mut().ui.say(message.into());
+    h.run_steps(2);
+    assert_eq!(said(&h, message).len(), 1, "a message said away from focus is read out, once");
+}
+
+/// The same message said again is read out again, in the Edit and the Mix window, even when a
+/// frame is laid out twice (a pass discarded and run again): it arrives as a new live region.
+#[test]
+fn the_same_status_again_is_announced_again() {
+    for window in ["window.edit", "window.mix"] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run(window, json!({})).unwrap();
+        let discard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let again = discard.clone();
+        let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+                if again.take() {
+                    ctx.request_discard("a second layout pass in this frame");
+                }
+            },
+            app,
+        );
+        let message = "The sampler's sample isn't in this session: load kick.wav again";
+        h.state_mut().ui.say(message.into());
+        h.run_steps(3);
+        let first = said(&h, message);
+        assert_eq!(first.len(), 1, "{window}: the message is read out");
+        h.state_mut().ui.say(message.into());
+        discard.set(true);
+        h.run_steps(2);
+        let second = said(&h, message);
+        assert_eq!(second.len(), 1, "{window}: said again, it is read out once");
+        assert_ne!(first, second, "{window}: as a new live region, so screen readers say it again");
+    }
+}
+
+/// In a narrow Edit window a long status stays left of the Undo text on the right of the status
+/// bar, instead of running into it.
+#[test]
+fn a_long_status_stops_before_the_undo_text_in_a_narrow_edit_window() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    let mut app = SoundApp::new(engine, None, crate::Services::default());
+    let names = (1..=6).map(|i| format!("a long sample file name {i}.wav")).collect::<Vec<_>>().join(", ");
+    app.ui.say(format!("The sampler's sample isn't in this session: load {names} again"));
+    let width = 700.0;
+    let mut h = Harness::builder().with_size(vec2(width, 600.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let text = |needle: &str| {
+        h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(needle) => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+    let status = text("isn't in this session").expect("the status bar shows the status");
+    let undo = text("Undo").expect("the status bar shows the Undo text");
+    assert!(status.max.x < undo.min.x, "the status stops before the Undo text: {status:?} {undo:?}");
+    assert!(status.max.x <= width, "and inside the window: {status:?}");
 }
 
 /// The Edit window's open/close button for `folder`: named for what it does, described by the
