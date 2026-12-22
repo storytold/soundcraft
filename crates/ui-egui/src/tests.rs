@@ -698,6 +698,29 @@ fn a_save_with_no_state_capture_keeps_queued_instrument_params() {
     assert_eq!(instrument_state(&app, keys), kept);
 }
 
+/// A value queued for one instrument doesn't reach the one that replaces it, whether that has the
+/// parameter or not, and doesn't keep its state from being stored.
+#[test]
+fn a_queued_editor_value_does_not_follow_a_swapped_instrument() {
+    for (plugin, shares_id) in [("drum_synth", false), ("subtractive_synth", true)] {
+        assert_eq!(soundcraft_dsp::plugin_info(plugin).unwrap().param("cutoff").is_some(), shares_id, "{plugin}");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+        editor_frame(&mut app, &[keys], &[], &[], 44);
+        assert_eq!(app.editor_instrument_params.len(), 1);
+        app.engine.execute("mix.instrument", &json!({"track": keys.0, "plugin": plugin})).unwrap();
+        let before = instrument_param(&app, keys, "cutoff");
+        assert_ne!(before, Some(1000.0), "{plugin} starts with its own values");
+
+        let failed = app.store_plugin_states(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, vec![7, 1])]);
+        assert!(failed.is_empty(), "{plugin}: {failed:?}");
+        assert_eq!(instrument_state(&app, keys), Some(vec![7, 1]), "{plugin}: the new instrument's state is stored");
+        assert_eq!(instrument_param(&app, keys, "cutoff"), before, "{plugin}: the old instrument's value isn't");
+        assert!(app.editor_instrument_params.is_empty(), "{plugin}: nothing keeps the session unsaved");
+    }
+}
+
 #[test]
 fn queued_instrument_params_are_discarded_when_the_instrument_or_document_is_gone() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
