@@ -730,7 +730,7 @@ impl ParameterValueResolver {
             let (min_text, max_text) = (shown_text(&min_text), shown_text(&max_text));
             return Err(bad(self.cmd, format!("`{shown}` is out of range for `{}` ({min_text} … {max_text})", param.id)));
         }
-        if !plugin_text_matches(text, &rendered) {
+        if !plugin_text_matches(text, &rendered) && !text_matches_across_units(text, &rendered, &min_text, &max_text) {
             return Err(self.invalid_text(param, text, true));
         }
         Ok(self.store(param, parsed))
@@ -815,6 +815,12 @@ struct LeadingNumber {
     step: f64,
     /// Bytes consumed in the trimmed input.
     end: usize,
+}
+
+impl LeadingNumber {
+    fn scaled(self, ratio: f64) -> Self {
+        Self { value: self.value * ratio, step: self.step * ratio, end: self.end }
+    }
 }
 
 fn split_first(text: &str) -> Option<(char, &str)> {
@@ -944,16 +950,71 @@ fn plugin_text_matches(text: &str, rendered: &str) -> bool {
     }
 }
 
-/// `text` is a bare number outside the numeric display at the parameter's endpoints.
+/// The unit after the number at the start of `text`, normalized: `khz` for `20.00 kHz`, empty for a
+/// bare number.
+fn unit_after(text: &str, number: &LeadingNumber) -> String {
+    normalize_param_text(text.trim().get(number.end..).unwrap_or_default())
+}
+
+/// How many of `to` one `from` is, for units a display switches between as the value grows:
+/// `Hz` and `kHz`, `ms` and `s`, or a bare number and `k`. `None` when they aren't related so.
+fn unit_ratio(from: &str, to: &str) -> Option<f64> {
+    let thousand = |small: &str, large: &str| large.strip_prefix('k') == Some(small) || (!large.is_empty() && small.strip_prefix('m') == Some(large));
+    if from == to {
+        Some(1.0)
+    } else if thousand(to, from) {
+        Some(1000.0)
+    } else if thousand(from, to) {
+        Some(0.001)
+    } else {
+        None
+    }
+}
+
+/// The smaller of the units at the parameter's endpoints, which a bare number is taken to be in
+/// (`500` between `20.0 Hz` and `20.00 kHz` is 500 Hz).
+fn smaller_unit(a: String, b: String) -> String {
+    if unit_ratio(&a, &b).is_some_and(|r| r > 1.0) { b } else { a }
+}
+
+/// As [`plugin_text_matches`], for a display that shows the value in another unit than `text`:
+/// `5000` or `5000 Hz`, shown as `5.00 kHz`.
+fn text_matches_across_units(text: &str, rendered: &str, min_text: &str, max_text: &str) -> bool {
+    let (Some(input), Some(display)) = (leading_float(text), leading_float(rendered)) else {
+        return false;
+    };
+    let mut unit = unit_after(text, &input);
+    if unit.is_empty() {
+        let (Some(min_n), Some(max_n)) = (leading_float(min_text), leading_float(max_text)) else {
+            return false;
+        };
+        unit = smaller_unit(unit_after(min_text, &min_n), unit_after(max_text, &max_n));
+    }
+    unit_ratio(&unit, &unit_after(rendered, &display))
+        .is_some_and(|ratio| ratio != 1.0 && numbers_agree(input.value * ratio, display.value, display.step))
+}
+
+/// `text` is a bare number outside the numeric display at the parameter's endpoints. Endpoints in
+/// related units (`20.0 Hz` and `20.00 kHz`) are compared in the smaller one; in unrelated units
+/// they say nothing about a bare number, so there is no range error.
 /// The slack is half the endpoint's last digit (so `30.4` is still inside a `30` that has no
 /// decimals) and not the round-trip's relative tolerance, which would widen the legal range.
 fn text_outside_display_range(text: &str, min_text: &str, max_text: &str) -> bool {
     let Some(number) = entire_number(text) else {
         return false;
     };
-    let (Some(min_n), Some(max_n)) = (leading_float(min_text), leading_float(max_text)) else {
+    let (Some(mut min_n), Some(mut max_n)) = (leading_float(min_text), leading_float(max_text)) else {
         return false;
     };
+    let (min_unit, max_unit) = (unit_after(min_text, &min_n), unit_after(max_text, &max_n));
+    match unit_ratio(&min_unit, &max_unit) {
+        Some(ratio) if ratio > 1.0 => min_n = min_n.scaled(ratio),
+        Some(ratio) if ratio < 1.0 => max_n = max_n.scaled(1000.0),
+        Some(_) => {}
+        // `0` and `100 %`: one end without its unit is still the same scale.
+        None if min_unit.is_empty() || max_unit.is_empty() => {}
+        None => return false,
+    }
     let (lo, lo_step, hi, hi_step) = if min_n.value <= max_n.value {
         (min_n.value, min_n.step, max_n.value, max_n.step)
     } else {

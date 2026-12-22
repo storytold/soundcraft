@@ -915,6 +915,35 @@ fn parameter_text_outside_the_displayed_range_is_flagged() {
     assert!(text_outside_display_range("30", "12.0 dB", "-24.0 dB"));
 }
 
+/// A hosted filter shows `20.0 Hz` at its low end and `20.00 kHz` at its high end.
+#[test]
+fn a_display_that_changes_unit_takes_the_numbers_between_its_ends() {
+    let (min, max) = ("20.0 Hz", "20.00 kHz");
+    let accepted = |text: &str, rendered: &str| {
+        !text_outside_display_range(text, min, max) && (plugin_text_matches(text, rendered) || text_matches_across_units(text, rendered, min, max))
+    };
+    assert!(accepted("500", "500.0 Hz"));
+    assert!(accepted("5000", "5.00 kHz"));
+    assert!(accepted("5000 Hz", "5.00 kHz"));
+    assert!(accepted("0.5 kHz", "500.0 Hz"));
+    assert!(accepted("5 kHz", "5.00 kHz"));
+    assert!(accepted("20000", "20.00 kHz"));
+    // Outside, or shown as another value than the one typed.
+    assert!(text_outside_display_range("5", min, max));
+    assert!(text_outside_display_range("20050", min, max), "not clamped to 20 kHz without a word");
+    assert!(!accepted("5000", "6.00 kHz"));
+    // Milliseconds to seconds, a bare number to `k`, and the larger end first.
+    assert!(!text_outside_display_range("1500", "10 ms", "2.00 s"));
+    assert!(text_matches_across_units("1500", "1.50 s", "10 ms", "2.00 s"));
+    assert!(!text_outside_display_range("500", "20", "20.0k"));
+    assert!(text_matches_across_units("5000", "5.0k", "20", "20.0k"));
+    assert!(!text_outside_display_range("500", max, min));
+    assert!(text_outside_display_range("30000", max, min));
+    // Unrelated units give no range; one end without its unit still does.
+    assert!(!text_outside_display_range("500", "1 beat", "4 bars"));
+    assert!(text_outside_display_range("150", "0", "100 %"));
+}
+
 /// A parser that answers 0 for every unknown string, the Ample Guitar failure mode.
 struct GarbageParsesAsZero;
 
@@ -966,6 +995,49 @@ impl Plugin for GarbageParsesAsZero {
             return Some("0".to_string());
         }
         Some(format!("{:.0}", f64::from(value) * 100.0))
+    }
+}
+
+/// A filter whose text switches from Hz to kHz, clamping what it parses as hosted plugins do.
+struct HzThenKhz;
+
+impl Plugin for HzThenKhz {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        soundcraft_dsp::plugin_info("subtractive_synth").unwrap()
+    }
+    fn prepare(&mut self, _sample_rate: f32, _max_block: usize, _channels: usize) {}
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _id: &str, _value: f32) -> bool {
+        true
+    }
+    fn param(&self, _id: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        let param = self.info().param(id)?;
+        let number = leading_float(text)?.value as f32;
+        Some((if text.to_lowercase().contains('k') { number * 1000.0 } else { number }).clamp(param.min, param.max))
+    }
+
+    fn value_text(&mut self, _id: &str, value: f32) -> Option<String> {
+        Some(if value < 1000.0 { format!("{value:.1} Hz") } else { format!("{:.2} kHz", value / 1000.0) })
+    }
+}
+
+#[test]
+fn a_number_is_accepted_when_the_plugin_shows_it_in_another_unit() {
+    let info = soundcraft_dsp::plugin_info("subtractive_synth").unwrap();
+    let cutoff = info.param("cutoff").unwrap();
+    assert!(cutoff.min < 500.0 && cutoff.max > 5000.0, "the range spans both units");
+    let mut resolver = ParameterValueResolver::with_instance("mix.insert_param", &Insert::new(info.id), 48_000.0, Box::new(HzThenKhz));
+    for (text, hz) in [("500", 500.0), ("5000", 5000.0), ("5000 Hz", 5000.0), ("5 kHz", 5000.0), ("0.5 kHz", 500.0)] {
+        assert_eq!(resolver.resolve(cutoff, &json!(text)).unwrap(), hz, "{text}");
+    }
+    for text in ["1", "90000"] {
+        let e = resolver.resolve(cutoff, &json!(text)).unwrap_err().to_string();
+        assert!(e.contains("out of range"), "{e}");
     }
 }
 
