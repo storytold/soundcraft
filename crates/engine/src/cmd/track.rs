@@ -364,6 +364,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         new_track_row(e, p, &mut inputs)?
     };
+    place_after_selection(e.session_mut(), &ids);
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
@@ -1151,6 +1152,35 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
     for (offset, track) in moved.into_iter().enumerate() {
         s.tracks.insert((insert_at + offset).min(s.tracks.len()), track);
+    }
+}
+
+/// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last. The
+/// engine then keeps each folder's block whole (see [`crate::folders`]).
+fn place_after_selection(s: &mut Session, created: &[TrackId]) {
+    let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
+        return;
+    };
+    let parent = s.track(anchor).and_then(|t| t.folder);
+    let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
+    s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
+    // Below the anchor's block, or above the master faders beside a selected master.
+    let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
+        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+    } else {
+        crate::folders::track_block(s, anchor).map(|block| block.end)
+    };
+    let at = at.unwrap_or(s.tracks.len());
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    for (offset, mut track) in moved.into_iter().enumerate() {
+        track.folder = parent;
+        if let Some(bus) = &bus
+            && track.mixer.output == Route::Main
+        {
+            track.mixer.output = bus.clone();
+        }
+        s.tracks.insert(at + offset, track);
     }
 }
 

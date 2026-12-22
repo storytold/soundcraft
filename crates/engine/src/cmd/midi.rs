@@ -4,7 +4,7 @@ use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{Clip, ClipContent, ClipId, Session};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -34,6 +34,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
+        cmd!(
+            noundo "midi.reference_tracks",
+            "Show Notes in MIDI Editor",
+            [],
+            None,
+            "{tracks?, shown?: bool} (toggles when omitted) — MIDI tracks whose notes the MIDI Editor shows, read-only, behind the edited clip",
+            has_tracks,
+            reference_tracks
+        ),
     ]
 }
 
@@ -154,6 +163,54 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
     }
     Ok(json!({"view": view.id()}))
+}
+
+/// `edit.flags` key that marks a track as a MIDI Editor reference track.
+fn reference_flag(t: TrackId) -> String {
+    format!("midi_editor.reference.{}", t.0)
+}
+
+/// The MIDI tracks whose notes the MIDI Editor shows behind the edited clip, in track order.
+/// A flag left by a deleted track is ignored, and no later track gets its id: only Undo rewinds the
+/// ID counter, and [`reference_kept_by_undo`] leaves out the tracks it removes.
+pub fn midi_reference_tracks(s: &Session) -> Vec<TrackId> {
+    s.tracks.iter().filter(|t| t.kind.is_midi() && s.edit.flag(&reference_flag(t.id))).map(|t| t.id).collect()
+}
+
+/// The reference flags `to` needs changed, with their new values, to show the tracks `from` shows:
+/// Undo and Redo keep them, like [`KEPT_BY_UNDO`]. Only tracks in both sessions count. Undo rewinds
+/// the ID counter, so a flag kept for a track it removed would show the next track made, and a track
+/// it brings back comes with its own flag.
+pub(crate) fn reference_kept_by_undo(from: &Session, to: &Session) -> Vec<(String, bool)> {
+    let changed = |id| {
+        let flag = reference_flag(id);
+        let shown = from.edit.flag(&flag);
+        (to.edit.flag(&flag) != shown && to.track(id).is_some()).then_some((flag, shown))
+    };
+    from.tracks.iter().filter(|t| t.kind.is_midi()).filter_map(|t| changed(t.id)).collect()
+}
+
+fn reference_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.reference_tracks";
+    // `tracks_param` reads only a list, so a name or number there would fall through to the
+    // selected tracks and change the wrong ones.
+    if p.get("tracks").is_some_and(|v| !v.is_null() && !v.is_array()) {
+        return Err(bad(CMD, "`tracks` must be a list of track ids or names"));
+    }
+    let tracks = tracks_required(e, CMD, p)?;
+    let s = e.session();
+    if let Some(t) = tracks.iter().find_map(|id| s.track(*id).filter(|t| !t.kind.is_midi())) {
+        return Err(bad(CMD, format!("{} is not a MIDI track", t.name)));
+    }
+    let shown = match p.get("shown") {
+        None => !tracks.iter().all(|t| s.edit.flag(&reference_flag(*t))),
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`shown` must be true or false"))?,
+    };
+    let s = e.session_mut();
+    for t in &tracks {
+        s.edit.set_flag(&reference_flag(*t), shown);
+    }
+    Ok(json!({"shown": shown, "tracks": tracks, "reference": midi_reference_tracks(e.session())}))
 }
 
 pub(super) fn seq_ref<'a>(e: &'a Engine, id: ClipId, cmd: &str) -> Result<&'a Sequence> {
@@ -586,6 +643,81 @@ mod tests {
         assert_eq!(r["indices"], json!([1]));
         let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
         assert_eq!(notes["notes"][1]["start"], 720);
+    }
+
+    #[test]
+    fn reference_tracks_toggle_and_are_saved_with_the_session() {
+        let mut e = Engine::default();
+        let keys = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let pad = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Pad"]})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [pad]);
+        let back = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(midi_reference_tracks(&back), [pad], "the choice is saved with the session");
+        // Toggling a mix of on and off turns them all on; toggling again turns them all off.
+        e.execute("midi.reference_tracks", &json!({"tracks": [keys.0, pad.0]})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [keys, pad]);
+        e.execute("midi.reference_tracks", &json!({"tracks": [keys.0, pad.0]})).unwrap();
+        assert!(midi_reference_tracks(e.session()).is_empty());
+    }
+
+    #[test]
+    fn reference_tracks_refuse_audio_tracks_and_change_nothing() {
+        let mut e = Engine::default();
+        e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
+        let bass = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Bass"));
+        let before = e.session().edit.flags.clone();
+        assert!(e.execute("midi.reference_tracks", &json!({"tracks": ["Pad", bass.0]})).is_err());
+        assert_eq!(e.session().edit.flags, before);
+    }
+
+    #[test]
+    fn reference_tracks_refuse_a_tracks_value_that_is_not_a_list() {
+        let mut e = Engine::default();
+        let keys = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Keys"));
+        e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
+        e.execute("edit.select", &json!({"tracks": ["Keys"]})).unwrap();
+        let before = e.session().edit.flags.clone();
+        for tracks in [json!("Pad"), json!(keys.0), json!({"a": 1}), json!(true)] {
+            assert!(e.execute("midi.reference_tracks", &json!({"tracks": tracks})).is_err(), "{tracks}");
+            assert_eq!(e.session().edit.flags, before, "{tracks} changed the selected tracks");
+        }
+        // A null means the same as leaving it out: the selected tracks.
+        e.execute("midi.reference_tracks", &json!({"tracks": null})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [keys]);
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_reference_tracks() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi", "name": "Keys"})).unwrap();
+        e.execute("track.new", &json!({"kind": "midi", "name": "Lead"})).unwrap();
+        let lead = e.session().track_by_name("Lead").unwrap().id;
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60})).unwrap();
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Lead"], "shown": true})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [lead], "undoing a note must not hide Lead");
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Lead"], "shown": false})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert!(midi_reference_tracks(e.session()).is_empty(), "nor redoing it show Lead again");
+    }
+
+    #[test]
+    fn a_track_made_after_undo_does_not_take_over_a_reference_flag() {
+        let mut e = Engine::default();
+        let new_track = |e: &mut Engine, name: &str| {
+            e.execute("track.new", &json!({"kind": "midi", "name": name})).unwrap();
+            e.session().track_by_name(name).unwrap().id
+        };
+        let pad = new_track(&mut e, "Pad");
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Pad"], "shown": true})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [pad], "Pad comes back as it was");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(new_track(&mut e, "Bells"), pad, "Undo rewound the ID counter");
+        assert!(midi_reference_tracks(e.session()).is_empty(), "nobody chose to show Bells");
     }
 
     #[test]

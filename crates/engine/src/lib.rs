@@ -312,6 +312,13 @@ pub struct Engine {
     /// True while `execute_merged` runs a command that continues the current gesture, whose
     /// step it will drop (see `merge_snapshot_mut`).
     merge_continuing: bool,
+    /// Times (ms) of the current tap-tempo series, oldest first (see `event.tap_tempo`).
+    tap_times: Vec<f64>,
+    /// The document the tap series' undo step restores and the one its last change left: later taps join that step
+    /// while it is the last one and the document hasn't changed since, apart from navigation.
+    tap_step: Option<(Arc<Session>, Arc<Session>)>,
+    /// The tick of the tempo change the current tap series sets; a tap that lands on another one starts a new series.
+    tap_event: Option<i64>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
     undo_name: Option<&'static str>,
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
@@ -474,6 +481,9 @@ impl Engine {
             merge_key: None,
             merge_hold: None,
             merge_continuing: false,
+            tap_times: Vec::new(),
+            tap_step: None,
+            tap_event: None,
             undo_name: None,
             merge_start: None,
             merge_capture: None,
@@ -677,6 +687,9 @@ impl Engine {
         self.merge_key = None;
         self.merge_start = None;
         self.last_selection = None;
+        self.tap_times.clear();
+        self.tap_step = None;
+        self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
@@ -792,6 +805,8 @@ impl Engine {
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
         self.merge_start = None;
+        // The next edit's step can restore this same document, so a later tap must not take it for the series' own.
+        self.tap_step = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.zoom_fit.forget_gone(&cur, &self.doc);
@@ -827,15 +842,17 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
-    /// MIDI Editor's view and tool.
+    /// MIDI Editor's view, tool and the other tracks it shows.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
+        let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
         let ed = &self.doc.edit;
         if ed.edit_mode != from.edit.edit_mode
             || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f))
             || values.iter().any(|k| ed.values.get(*k) != from.edit.values.get(*k))
+            || !reference.is_empty()
         {
             let ed = &mut Arc::make_mut(&mut self.doc).edit;
             ed.edit_mode = from.edit.edit_mode;
@@ -847,6 +864,9 @@ impl Engine {
                     Some(v) => ed.values.insert(k.to_string(), *v),
                     None => ed.values.remove(k),
                 };
+            }
+            for (flag, shown) in reference {
+                ed.set_flag(&flag, shown);
             }
         }
     }
