@@ -1095,7 +1095,7 @@ mod record_tests {
         let both = plan(48_000, 96_000, vec![take(vox, &v, 96_000), take(gtr, &g, 0)]);
         let done = finish_recording(&mut e, &both, vec![(vox, v.clone()), (gtr, g.clone())]);
         assert_eq!(done.clips.len(), 1, "the guitar's take is placed");
-        assert_eq!(done.kept_for_offset, [v.clone()], "only the vocal's is reported");
+        assert_eq!(done.kept_for_offset, vec![v.clone()], "only the vocal's is reported");
         assert!(v.exists() && g.exists());
 
         // The input offset alone moves a 1 s punch at the end of the range out.
