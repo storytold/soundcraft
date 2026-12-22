@@ -11,7 +11,10 @@
 //! peak the System Usage window shows, and its own count of those underruns, with a reset of its
 //! own (so resetting the window does not reset `audio.health`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 /// Audio the average and peak are taken over before they are published, in seconds.
 const WINDOW_S: f64 = 0.5;
@@ -92,7 +95,7 @@ impl LoadMeter {
         if !(load.is_finite() && load_f.is_finite() && buffer_ms_f.is_finite()) {
             return;
         }
-        if self.reset.swap(false, Relaxed) {
+        if self.reset.swap(false, Acquire) {
             *w = LoadWindow::default();
             // A callback that was running during the reset can have published these after it. The
             // counts stay: whatever is in them came after the reset's reading.
@@ -143,8 +146,7 @@ impl LoadMeter {
     /// next, never in neither. Lock-free.
     pub(crate) fn take(&self) -> AudioLoad {
         let f = |a: &AtomicU32| f32::from_bits(a.swap(0, Relaxed));
-        self.reset.store(true, Relaxed);
-        AudioLoad {
+        let taken = AudioLoad {
             measured: self.measured.load(Relaxed),
             average: f(&self.average),
             peak: f(&self.peak),
@@ -153,7 +155,11 @@ impl LoadMeter {
             callbacks: self.callbacks.swap(0, Relaxed),
             xruns: self.shown_xruns(self.xruns.swap(0, Relaxed)),
             buffer_ms: f(&self.buffer_ms),
-        }
+        };
+        // Last: the callback that sees it clears the average and peak, which must not happen before
+        // they are read here.
+        self.reset.store(true, Release);
+        taken
     }
 
     fn shown_xruns(&self, count: u64) -> Option<u64> {
