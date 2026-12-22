@@ -2505,6 +2505,10 @@ mod tests {
         let _ = std::fs::remove_file(&take);
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
         assert!(exists, "the take file stays: the offset may be mistyped, and Undo can't bring a deleted file back");
-        assert!(app.ui.status.contains("before the record start"), "the status names the record start: {}", app.ui.status);
+        let status = &app.ui.status;
+        assert!(
+            status.contains("record offset") && status.contains(&take.display().to_string()),
+            "the status names the offset and the file: {status}"
+        );
     }
 }

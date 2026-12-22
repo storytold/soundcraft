@@ -995,7 +995,7 @@ mod record_tests {
         write_take(&punch, 48_000);
         let done = finish_recording(&mut e, &plan(48_000, 96_000, &punch), vec![(vox, punch.clone())]);
         assert!(done.clips.is_empty(), "the take lands after the punch range");
-        assert_eq!(done.kept_for_offset, [punch.clone()]);
+        assert_eq!(done.kept_for_offset, vec![punch.clone()]);
         assert!(punch.exists(), "the offset moved it out: the recording stays on disk");
 
         // Stopped 0.5 s before the punch-in (at 24,000, after a pre-roll from 0) with -96,000:
@@ -1041,7 +1041,7 @@ mod record_tests {
         write_take(&looped, 91_200);
         let done = finish_recording(&mut e, &plan(-96_000, &looped), vec![(vox, looped.clone())]);
         assert!(done.clips.is_empty(), "every pass the take held is before its first sample");
-        assert_eq!(done.kept_for_offset, [looped.clone()]);
+        assert_eq!(done.kept_for_offset, vec![looped.clone()]);
         assert!(looped.exists(), "the offset moved it out: the recording stays on disk");
 
         // Without the offset the same take keeps its passes.
