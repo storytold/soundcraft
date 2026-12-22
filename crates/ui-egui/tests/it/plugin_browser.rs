@@ -342,7 +342,7 @@ fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
 /// A folder the CLAP host searches, empty when it was added, now holding a working plugin file and a broken one. The
 /// caller holds [`crate::plugin_manager::scanning_hosts`].
 fn folder_with_new_plugins() {
-    let fixture = crate::track_preset_state::common::fixture_dir().join("vendor/Fixture.clap");
+    let fixture = crate::common::fixture_dir().join("vendor/Fixture.clap");
     let library = if cfg!(target_os = "macos") { fixture.join("Contents/MacOS/Fixture") } else { fixture };
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("browser-scan-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
