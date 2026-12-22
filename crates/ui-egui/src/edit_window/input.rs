@@ -446,7 +446,12 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// Handle one track lane: clip context menus, drag-and-drop sources, sampler drops, and the active tool's selection,
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
+    // Keep the lane registered for context menus and drops during navigation.
     let resp = lane_menu_and_drops(app, ui, track, lane, tl);
+    // A middle-button pan must never start or finish an edit gesture.
+    if app.edit_layout.middle_pan_frame {
+        return;
+    }
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let mods = ui.input(|i| i.modifiers);
@@ -549,8 +554,10 @@ fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at:
         let r = if at < sel.start { Range::new(at, sel.end) } else { Range::new(sel.start, at) };
         json!({"start": r.start, "end": r.end})
     } else if extend && !s.edit.selected_tracks.is_empty() {
-        let tracks: Vec<u64> = s.edit.selected_tracks.iter().chain([&track]).map(|t| t.0).collect();
-        json!({"tracks": tracks, "start": sel.start.min(at), "end": sel.end.max(at)})
+        let mut wanted = std::collections::HashSet::from([track.0]);
+        wanted.extend(super::drag::edit_group_members(s, &wanted).into_iter().chain(s.edit.selected_tracks.iter().map(|t| t.0)));
+        let tracks: Vec<u64> = s.tracks.iter().map(|t| t.id.0).filter(|t| wanted.contains(t)).collect();
+        json!({"tracks": tracks, "start": sel.start.min(at), "end": sel.end.max(at), "exact": true})
     } else {
         json!({"tracks": [track.0], "start": at})
     };
@@ -592,6 +599,13 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         }
         return;
     };
+    if crate::dialogs::audio_clip(app.engine.session(), c).is_some()
+        && ui.button(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
+    {
+        app.dialogs.open_clip_gain(app.engine.session(), c);
+        ui.close();
+        return;
+    }
     // A clip of the edit selection acts on the whole selection (the commands default to it); any other clip acts alone.
     let in_selection = clip_in_selection(app.engine.session(), c);
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
