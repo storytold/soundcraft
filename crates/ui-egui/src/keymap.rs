@@ -211,8 +211,9 @@ pub const MODS: [&str; 4] = ["Shift", "Ctrl", "Alt", "Cmd"];
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Column {
     /// The menus, in the menu bar's order: the commands of one menu are together.
-    #[default]
     Tags,
+    /// By name, which is how the list opens.
+    #[default]
     Command,
     Keys,
 }

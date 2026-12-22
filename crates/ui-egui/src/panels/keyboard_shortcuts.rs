@@ -11,13 +11,19 @@ use crate::{SoundApp, shortcuts};
 use egui::{Align, Align2, Button, Color32, Key, Label, Layout, PointerButton, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 /// The height of every row of the list.
-const LINE: f32 = 22.0;
+const LINE: f32 = 20.0;
+/// The size of the text in the list.
+const TEXT: f32 = 12.0;
 const TAGS_WIDTH: f32 = 200.0;
 const KEYS_WIDTH: f32 = 180.0;
 const CONFLICT_WIDTH: f32 = 260.0;
 const RESET_WIDTH: f32 = 58.0;
 /// The part of the keys column the modifier keys are in, set against its right edge.
-const MODS_WIDTH: f32 = 62.0;
+const MODS_WIDTH: f32 = 66.0;
+/// The ground of a tag and of OK, and the text on them: the same in the light and the dark theme.
+const TAG: Color32 = Color32::from_rgb(66, 96, 188);
+const DEFAULT_BUTTON: Color32 = Color32::from_rgb(30, 104, 214);
+const ON_BLUE: Color32 = Color32::WHITE;
 /// The modifier keys as a Mac writes them, in the order they are shown in.
 const MAC_SIGNS: [(&str, &str); 4] = [("Shift", "⇧"), ("Cmd", "⌘"), ("Alt", "⌥"), ("Ctrl", "⌃")];
 /// The modifier filters: the place of the key in [`keymap::MODS`], and its name on the button.
@@ -78,17 +84,41 @@ struct View<'a> {
 }
 
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
-    let mut open = app.ui.show_shortcuts;
+    let open = app.ui.show_shortcuts;
     if !open {
         app.ui.shortcut_edit = Editing { search: std::mem::take(&mut app.ui.shortcut_edit.search), ..Editing::default() };
         return;
     }
-    if app.ui.shortcut_edit.before.is_none() {
+    // Its first pass: the window comes to the front, as a dialog does.
+    let opened = app.ui.shortcut_edit.before.is_none();
+    if opened {
         app.ui.shortcut_edit.before = Some(app.ui.shortcuts.clone());
     }
     let mac = ctx.os().is_mac();
     let mut close = None;
-    super::windows::win(ctx, &mut open, "Keyboard Shortcuts", vec2(1080.0, 620.0), |ui| close = body(app, ui, mac));
+    let builder =
+        crate::os_window::builder().with_title(text("Keyboard Shortcuts")).with_inner_size([1080.0, 620.0]).with_min_inner_size([760.0, 320.0]);
+    ctx.show_viewport_immediate(viewport(), builder, |ui, class| {
+        if class == egui::ViewportClass::EmbeddedWindow {
+            // A backend with one window draws it inside that one, whose pass took the keys.
+            close = body(app, ui, mac);
+            return;
+        }
+        ui.set_style(ui.ctx().global_style());
+        if opened {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        // This window's key presses are its own: the main window's pass never sees them.
+        let ctx = ui.ctx().clone();
+        if !keymap::listen(app, &ctx) {
+            keymap::search_key(app, &ctx);
+        }
+        egui::CentralPanel::default().show(ui, |ui| close = body(app, ui, mac));
+        // The title bar's close button leaves the shortcuts as they were, as Cancel does.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            close = close.take().or(Some(Close::Cancel));
+        }
+    });
     if matches!(close, Some(Close::Cancel))
         && let Some(before) = app.ui.shortcut_edit.before.take()
     {
@@ -96,6 +126,11 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         keymap::sync(&app.ui.shortcuts);
     }
     app.ui.show_shortcuts = open && close.is_none();
+}
+
+/// The window's own OS window.
+pub(crate) fn viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("soundcraft.shortcuts")
 }
 
 fn body(app: &mut SoundApp, ui: &mut Ui, mac: bool) -> Option<Close> {
@@ -173,16 +208,26 @@ fn filters(edit: &mut Editing, ui: &mut Ui, tags: &[String], mac: bool, signs: b
     });
 }
 
-/// The font a shortcut's modifier keys are written in: larger than the text beside it, as the
-/// signs are drawn small in their face.
+/// The font a shortcut's modifier keys are written in.
 fn sign_font(ui: &Ui) -> egui::FontId {
-    egui::FontId::new(egui::TextStyle::Body.resolve(ui.style()).size * 1.35, egui::FontFamily::Name(crate::fonts::SIGNS.into()))
+    let _ = ui;
+    egui::FontId::new(TEXT + 1.0, egui::FontFamily::Name(crate::fonts::SIGNS.into()))
+}
+
+/// The line round a button of this window.
+fn outline(ui: &Ui) -> Stroke {
+    Stroke::new(1.0, ui.visuals().text_color().gamma_multiply(0.45))
+}
+
+/// A button of this window: a line round it and its name in bold.
+fn outlined(ui: &Ui, name: &str) -> Button<'static> {
+    Button::new(RichText::new(text(name)).font(crate::theme::bold(TEXT))).stroke(outline(ui)).min_size(vec2(64.0, 0.0))
 }
 
 /// A button that stays down while what it names is on, with a key's sign after the name.
 fn toggle(ui: &mut Ui, on: &mut bool, name: &str, sign: &str) -> egui::Response {
     let mut label = egui::text::LayoutJob::default();
-    let body = egui::TextStyle::Button.resolve(ui.style());
+    let body = crate::theme::bold(TEXT);
     label.append(text(name), 0.0, egui::TextFormat { font_id: body, color: Color32::PLACEHOLDER, valign: Align::Center, ..Default::default() });
     if !sign.is_empty() {
         label.append(
@@ -191,7 +236,7 @@ fn toggle(ui: &mut Ui, on: &mut bool, name: &str, sign: &str) -> egui::Response 
             egui::TextFormat { font_id: sign_font(ui), color: Color32::PLACEHOLDER, valign: Align::Center, ..Default::default() },
         );
     }
-    let button = ui.add(Button::new(label).selected(*on));
+    let button = ui.add(Button::new(label).selected(*on).stroke(outline(ui)));
     button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, *on, text(name)));
     if button.clicked() {
         *on = !*on;
@@ -414,14 +459,16 @@ fn footer(app: &mut SoundApp, ui: &mut Ui, mac: bool) -> Option<Close> {
     let mut close = None;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button(text("OK")).on_hover_text(text("Keep the changes and close the window")).clicked() {
+            let ok =
+                Button::new(RichText::new(text("OK")).font(crate::theme::bold(TEXT)).color(ON_BLUE)).fill(DEFAULT_BUTTON).min_size(vec2(64.0, 0.0));
+            if ui.add(ok).on_hover_text(text("Keep the changes and close the window")).clicked() {
                 close = Some(Close::Ok);
             }
-            if ui.button(text("Cancel")).on_hover_text(text("Leave the shortcuts as they were when the window opened")).clicked() {
+            if ui.add(outlined(ui, "Cancel")).on_hover_text(text("Leave the shortcuts as they were when the window opened")).clicked() {
                 close = Some(Close::Cancel);
             }
             let any_changed = !app.ui.shortcuts.0.is_empty();
-            if ui.add_enabled(any_changed, Button::new(text("Reset All"))).clicked() {
+            if ui.add_enabled(any_changed, outlined(ui, "Reset All")).clicked() {
                 keymap::restore(app, None, mac);
             }
             let hint = if app.ui.shortcut_edit.listening.is_some() {
@@ -451,7 +498,7 @@ fn row(ui: &mut Ui, r: &Row, striped: bool, view: &View<'_>) -> Option<Action> {
         rules(ui, &columns);
         let mut action = chosen(ui, &whole, r, listening);
         action = tag_chips(ui, tags, r, view.tag).or(action);
-        cell(ui, name, RichText::new(&r.label));
+        cell(ui, name, RichText::new(&r.label).size(TEXT));
         keys_cell(ui, keys, r, listening, view.signs);
         action = clash_cell(ui, conflict, r, view.asked).or(action);
         if r.changed {
@@ -522,15 +569,21 @@ fn chosen(ui: &Ui, whole: &egui::Response, r: &Row, listening: bool) -> Option<A
 fn tag_chips(ui: &mut Ui, rect: Rect, r: &Row, filter: &str) -> Option<Action> {
     let mut ui = part(ui, rect, Layout::left_to_right(Align::Center));
     ui.spacing_mut().item_spacing.x = 3.0;
-    ui.spacing_mut().button_padding = vec2(5.0, 0.0);
-    let ground = ui.visuals().selection.bg_fill;
-    let ink = crate::theme::Tokens::current().text_on(ground);
+    ui.spacing_mut().button_padding = vec2(4.0, 1.0);
+    ui.spacing_mut().interact_size.y = LINE - 3.0;
+    let (ground, ink) = (TAG, ON_BLUE);
     let mut action = None;
     for tag in &r.tags {
         let on = tag == filter;
-        let fill = if on { ground } else { ground.gamma_multiply(0.7) };
+        let fill = if on { ground.gamma_multiply(0.7) } else { ground };
         let stroke = if on { Stroke::new(1.0, ink) } else { Stroke::NONE };
-        let chip = ui.add(Button::new(RichText::new(tag).small().color(ink)).fill(fill).stroke(stroke).corner_radius(3.0).sense(Sense::CLICK));
+        let chip = ui.add(
+            Button::new(RichText::new(tag).font(crate::theme::bold(TEXT - 1.0)).color(ink))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(3.0)
+                .sense(Sense::CLICK),
+        );
         if chip.on_hover_text(text("List only the commands with this tag")).clicked() {
             action = Some(Action::Tag(tag.clone()));
         }
@@ -542,18 +595,18 @@ fn tag_chips(ui: &mut Ui, rect: Rect, r: &Row, filter: &str) -> Option<Action> {
 /// after them, so the keys of every row are under one another.
 fn keys_cell(ui: &mut Ui, rect: Rect, r: &Row, listening: bool, signs: bool) {
     if listening {
-        cell(ui, rect, RichText::new(text("Press the keys…")).strong());
+        cell(ui, rect, RichText::new(text("Press the keys…")).size(TEXT).strong());
         return;
     }
     let (Some(chord), Some(keys)) = (&r.chord, &r.keys) else {
-        cell(ui, rect, RichText::new(text("<none>")).weak());
+        cell(ui, rect, RichText::new(text("<none>")).size(TEXT).italics().weak());
         return;
     };
     let (mods, key) = if signs { signed(chord) } else { (String::new(), keys.clone()) };
     let (left, right) = rect.split_left_right_at_x(rect.left() + MODS_WIDTH);
     let font = sign_font(ui);
     part(ui, left, Layout::right_to_left(Align::Center)).add(Label::new(RichText::new(mods).font(font)).selectable(false));
-    cell(ui, right, RichText::new(key));
+    cell(ui, right, RichText::new(key).size(TEXT));
 }
 
 /// A chord with the Mac's signs for its modifier keys, and its key by name.

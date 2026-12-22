@@ -337,9 +337,9 @@ fn a_column_title_sorts_the_list_by_it_and_the_other_way_round_the_second_time()
     let mut app = demo();
     app.ui.show_shortcuts = true;
     let mut h = harness(app);
-    assert_eq!(h.state().ui.shortcut_edit.sort, keymap::Sort::default(), "by menu to begin with");
-    click(&mut h, "Sort by Command");
-    assert_eq!(h.state().ui.shortcut_edit.sort, keymap::Sort { column: keymap::Column::Command, descending: false });
+    assert_eq!(h.state().ui.shortcut_edit.sort, keymap::Sort { column: keymap::Column::Command, descending: false }, "by name to begin with");
     click(&mut h, "Sort by Command");
     assert!(h.state().ui.shortcut_edit.sort.descending);
+    click(&mut h, "Sort by Tags");
+    assert_eq!(h.state().ui.shortcut_edit.sort, keymap::Sort { column: keymap::Column::Tags, descending: false });
 }

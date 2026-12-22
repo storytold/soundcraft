@@ -71,9 +71,10 @@ const HAN: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
 /// Key symbols: the Shift, Control and Option signs a Mac writes its shortcuts with, which the
-/// faces above do not all have.
+/// faces above do not all have. The first is the bold face of the font the Mac's own menus wrote
+/// them in for years: its signs are as heavy as the text beside them.
 #[cfg(not(target_arch = "wasm32"))]
-const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/Apple Symbols.ttf", 0)];
+const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/LucidaGrande.ttc", 1), ("/System/Library/Fonts/Apple Symbols.ttf", 0)];
 /// The name of the family a shortcut's modifier keys are written in.
 pub const SIGNS: &str = "signs";
 /// Font files larger than this are skipped: egui keeps the whole file in memory.
