@@ -1,7 +1,6 @@
 # Target-app parity: SoundCraft vs Avid Pro Tools
 
 > **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-21 · **Change:** trivial (IR Reverb among the built-in processors; previously trivial: record-enable no longer forces input monitoring; an Options toggle turns it back on, #42; previously minor: archived the 27 October–15 November progress recap; Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (record-enable no longer forces input monitoring; an Options toggle turns it back on, #42; previously minor: archived the 27 October–15 November progress recap; Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged; previously trivial: localization: system CJK font fallback for the interface, #141) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
 
 The authoritative assessment of how close SoundCraft is to Pro Tools. [`ROADMAP.md`](../ROADMAP.md)
 summarizes it, [`gaps.md`](gaps.md) itemizes every shortfall, and the per-dimension docs go deeper:

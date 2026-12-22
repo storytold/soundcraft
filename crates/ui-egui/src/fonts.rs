@@ -35,8 +35,8 @@ const BOLD: &[(&str, u32)] = &[
 ];
 /// Japanese fallback (kana and Japanese Han forms), appended after every family so Japanese
 /// session, track, clip and marker names draw whatever the interface language. It is the
-/// Japanese-shaped Han face: when the interface language is Japanese, or before the Chinese face
-/// otherwise (see `cjk_order`), shared ideographs keep Japanese glyph forms. The Noto Sans CJK
+/// Japanese-shaped Han face: for a Japanese interface it draws first (see `cjk_order`); for a
+/// Chinese interface the Han face draws first and this fills in kana. The Noto Sans CJK
 /// collection's face 0 is its Japanese face, and `NotoSansJP` ships as a single-face file.
 #[cfg(not(target_arch = "wasm32"))]
 const JAPANESE: &[(&str, u32)] = &[
@@ -192,7 +192,7 @@ fn cjk_order(language: &str) -> [&'static str; 3] {
         Some("zh") => ["system-han", "system-japanese", "system-hangul"],
         Some("ko") => ["system-hangul", "system-japanese", "system-han"],
         Some("ja") => ["system-japanese", "system-han", "system-hangul"],
-        _ => ["system-japanese", "system-han", "system-hangul"],
+        _ => ["system-han", "system-japanese", "system-hangul"],
     }
 }
 
@@ -358,10 +358,11 @@ mod tests {
         // Hangul last.
         assert_eq!(cjk_order("zh-Hans"), ["system-han", "system-japanese", "system-hangul"]);
         assert_eq!(cjk_order("zh-Hant"), ["system-han", "system-japanese", "system-hangul"]);
-        // Every non-CJK language keeps main's order: Japanese shapes for shared ideographs, Han
-        // for what the Japanese face lacks, Hangul last.
-        assert_eq!(cjk_order("en"), ["system-japanese", "system-han", "system-hangul"]);
-        assert_eq!(cjk_order("pt-BR"), ["system-japanese", "system-han", "system-hangul"]);
+        // Every other language keeps main's order: Han shapes for shared ideographs, Japanese
+        // for what the Han face lacks (kana), Hangul last. main has no Japanese face in the
+        // list, so Han was first there; this keeps that.
+        assert_eq!(cjk_order("en"), ["system-han", "system-japanese", "system-hangul"]);
+        assert_eq!(cjk_order("pt-BR"), ["system-han", "system-japanese", "system-hangul"]);
         // Japanese draws shared ideographs in Japanese shapes first.
         assert_eq!(cjk_order("ja"), ["system-japanese", "system-han", "system-hangul"]);
         assert_eq!(cjk_order("ja-jp"), ["system-japanese", "system-han", "system-hangul"]);
