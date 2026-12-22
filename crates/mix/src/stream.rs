@@ -1276,9 +1276,15 @@ mod tests {
         .unwrap();
         let stream = streamed(&audio).unwrap();
         assert!(!stream.playback_error());
-        broken.store(true, Ordering::Relaxed);
-        stream.hint(0, true);
+        {
+            // The reader thread, which runs beside every test, sees the hint the next time it takes this stream.
+            let _paused = lock(&stream.gate);
+            broken.store(true, Ordering::Relaxed);
+            stream.hint(0, true);
+        }
         worker_step();
+        // That pass leaves the stream to the reader thread if it has it: then wait until it is done.
+        drop(lock(&stream.gate));
         assert!(stream.playback_error());
         assert_eq!(stream.read_failures(), 0);
     }
