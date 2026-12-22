@@ -177,6 +177,11 @@ fn main() {
         }
     }
 
+    /// The window was asked for the clipboard's text.
+    fn asks_for_paste(commands: &[egui::ViewportCommand], what: &str) {
+        assert!(commands.contains(&egui::ViewportCommand::RequestPaste), "{what}: {commands:?}");
+    }
+
     /// In a focused text field the menu's keys edit the text, as they do without the menu bar:
     /// ⌘C copies the selection, ⌘X cuts it, ⌘V asks for the clipboard and ⌘Z undoes the cut in
     /// the field, while the session's own Undo stays where it was (shortcuts stand aside while a
@@ -289,7 +294,7 @@ fn main() {
         assert!(focused(), "the field still has the keyboard");
         assert!(press("v", 9), "⌘V in the field");
         let (_, commands) = typing(app, menu, &mut text);
-        assert!(commands.contains(&egui::ViewportCommand::RequestPaste), "⌘V asks the window for the clipboard: {commands:?}");
+        asks_for_paste(&commands, "⌘V asks the window for the clipboard");
 
         settle(app, menu, &mut text, &undo, true);
         assert!(focused(), "the field still has the keyboard");
@@ -302,7 +307,7 @@ fn main() {
         // A held key repeats in a field, as it does without the menu bar.
         assert!(bar.performKeyEquivalent(&dequeue(nsapp, &key_down("v", 9, NSEventModifierFlags::Command, true))));
         let (_, commands) = typing(app, menu, &mut text);
-        assert!(commands.contains(&egui::ViewportCommand::RequestPaste), "a held ⌘V pastes again: {commands:?}");
+        asks_for_paste(&commands, "a held ⌘V pastes again");
 
         // A click (Return in the open menu) on Cut and then Undo edits the field too.
         let select_world = || {
@@ -349,6 +354,89 @@ fn main() {
         app.ui.mix_separate = false;
         app.engine.execute("edit.select_none", &json!({})).expect("nothing selected");
         settle(app, menu, &mut text, &copy, false);
+    }
+
+    /// One frame of the app with its menu bar: the input events it got from the menu, and the
+    /// viewport commands it sent.
+    type Frame<'a> = dyn Fn(&mut SoundApp, &mut NativeMenu) -> (Vec<egui::Event>, Vec<egui::ViewportCommand>) + 'a;
+
+    /// With no text field, ⌘C, ⌘V and ⌘X are Edit › Copy, Paste and Cut on the session's clips, as
+    /// they are without the menu bar (`shortcuts::clipboard_keys`), also right after the key that
+    /// enabled them.
+    fn clip_keys(nsapp: &NSApplication, app: &mut SoundApp, menu: &mut NativeMenu, edit: &NSMenu, frame: &Frame) {
+        let bar = nsapp.mainMenu().expect("a main menu");
+        let item =
+            |title: &str| (0..edit.numberOfItems()).filter_map(|i| edit.itemAtIndex(i)).find(|it| it.title().to_string() == title).expect(title);
+        let (copy, cut, paste) = (item("Copy"), item("Cut"), item("Paste"));
+        let track = app.engine.session().tracks.first().map(|t| t.id.0).expect("a demo track");
+        // The menu refreshes its enabled items a few times a second (`SYNC_EVERY`): run frames until
+        // `item` is enabled, for at most five seconds.
+        let synced = |app: &mut SoundApp, menu: &mut NativeMenu, item: &objc2_app_kit::NSMenuItem| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            frame(app, menu);
+            while !item.isEnabled() {
+                assert!(std::time::Instant::now() < until, "{} never became enabled", item.title());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                frame(app, menu);
+            }
+        };
+
+        // A disabled item's key equivalent queues nothing: with nothing selected, Copy is disabled and
+        // ⌘C doesn't run it.
+        assert!(!copy.isEnabled(), "nothing selected yet");
+        bar.performKeyEquivalent(&dequeue(nsapp, &key_down("c", 8, NSEventModifierFlags::Command, false)));
+        let (events, _) = frame(app, menu);
+        assert!(events.is_empty(), "a disabled item's key equivalent adds nothing: {events:?}");
+
+        app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
+        synced(app, menu, &copy);
+        assert!(!paste.isEnabled(), "no clips to paste yet");
+        assert!(
+            bar.performKeyEquivalent(&dequeue(nsapp, &key_down("c", 8, NSEventModifierFlags::Command, false))),
+            "⌘C is Edit › Copy's key equivalent"
+        );
+        frame(app, menu);
+        // Edit › Paste is enabled only with clips on the clipboard: ⌘C put them there, and the menu shows
+        // it in the same frame. AppKit drops the key equivalent of an item still shown disabled, so a ⌘V
+        // soon after would otherwise be lost.
+        assert!(paste.isEnabled(), "Paste is enabled in the frame that copied");
+        let last_edit = |app: &SoundApp| app.engine.undo_label().map(str::to_owned);
+        assert_ne!(last_edit(app).as_deref(), Some("Paste"));
+        assert!(
+            bar.performKeyEquivalent(&dequeue(nsapp, &key_down("v", 9, NSEventModifierFlags::Command, false))),
+            "⌘V is Edit › Paste's key equivalent"
+        );
+        frame(app, menu);
+        assert_eq!(last_edit(app).as_deref(), Some("Paste"), "⌘V pasted the clips");
+
+        app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
+        synced(app, menu, &cut);
+        assert!(
+            bar.performKeyEquivalent(&dequeue(nsapp, &key_down("x", 7, NSEventModifierFlags::Command, false))),
+            "⌘X is Edit › Cut's key equivalent"
+        );
+        frame(app, menu);
+        assert_eq!(last_edit(app).as_deref(), Some("Cut"), "⌘X cut the selected clips");
+
+        // Keys in a hurry, a frame apart: AppKit drops the key equivalent of an item still shown
+        // disabled, so each frame must leave the menu showing what that frame changed. ⌘A selects,
+        // so ⌘C and ⌘X work at once.
+        let cmd = |chars: &str, code: u16| key_down(chars, code, NSEventModifierFlags::Command, false);
+        app.engine.execute("edit.undo", &json!({})).expect("the cut undone");
+        assert_ne!(last_edit(app).as_deref(), Some("Cut"));
+        app.engine.execute("edit.select_none", &json!({})).expect("nothing selected");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cut.isEnabled() || copy.isEnabled() {
+            assert!(std::time::Instant::now() < until, "Cut and Copy never became disabled");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            frame(app, menu);
+        }
+        assert!(bar.performKeyEquivalent(&dequeue(nsapp, &cmd("a", 0))), "⌘A is Edit › Select All's key equivalent");
+        frame(app, menu);
+        assert!(copy.isEnabled() && cut.isEnabled(), "Copy and Cut are enabled in the frame that selected");
+        bar.performKeyEquivalent(&dequeue(nsapp, &cmd("x", 7)));
+        frame(app, menu);
+        assert_eq!(last_edit(app).as_deref(), Some("Cut"), "⌘X right after ⌘A cut the selection");
     }
 
     /// With label text selected and nothing selected in the session, Edit › Copy is enabled and
@@ -433,8 +521,6 @@ fn main() {
     };
     let edit = submenu(&bar, "Edit");
     let copy = edit.itemAtIndex(index(&edit, "Copy")).expect("Edit › Copy");
-    let cut = edit.itemAtIndex(index(&edit, "Cut")).expect("Edit › Cut");
-    let paste = edit.itemAtIndex(index(&edit, "Paste")).expect("Edit › Paste");
     assert_eq!((copy.keyEquivalent().to_string().as_str(), copy.keyEquivalentModifierMask()), ("c", NSEventModifierFlags::Command), "⌘C");
     let app_menu = submenu(&bar, "SoundCraft");
     let quit = app_menu.itemAtIndex(index(&app_menu, "Quit SoundCraft")).expect("Quit");
@@ -519,69 +605,7 @@ fn main() {
     assert!(events.is_empty(), "Return in the menu is a click: {events:?}");
     assert_eq!(app.ui.show_transport, transport, "Return on Transport toggled it");
 
-    // With no text field, ⌘C, ⌘V and ⌘X are Edit › Copy, Paste and Cut on the session's clips, as
-    // they are without the menu bar (`shortcuts::clipboard_keys`).
-    let track = app.engine.session().tracks.first().map(|t| t.id.0).expect("a demo track");
-    // The menu refreshes its enabled items a few times a second (`SYNC_EVERY`): run frames until
-    // `item` is enabled, for at most five seconds.
-    let synced = |app: &mut SoundApp, menu: &mut NativeMenu, item: &objc2_app_kit::NSMenuItem| {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        frame(app, menu);
-        while !item.isEnabled() {
-            assert!(std::time::Instant::now() < until, "{} never became enabled", item.title());
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            frame(app, menu);
-        }
-    };
-
-    // A disabled item's key equivalent queues nothing: with nothing selected, Copy is disabled and
-    // ⌘C doesn't run it.
-    assert!(!copy.isEnabled(), "nothing selected yet");
-    bar.performKeyEquivalent(&dequeue(&key_down("c", 8, NSEventModifierFlags::Command, false)));
-    let (events, _) = frame(&mut app, &mut menu);
-    assert!(events.is_empty(), "a disabled item's key equivalent adds nothing: {events:?}");
-
-    app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
-    synced(&mut app, &mut menu, &copy);
-    assert!(!paste.isEnabled(), "no clips to paste yet");
-    assert!(bar.performKeyEquivalent(&dequeue(&key_down("c", 8, NSEventModifierFlags::Command, false))), "⌘C is Edit › Copy's key equivalent");
-    frame(&mut app, &mut menu);
-    // Edit › Paste is enabled only with clips on the clipboard: ⌘C put them there, and the menu shows
-    // it in the same frame. AppKit drops the key equivalent of an item still shown disabled, so a ⌘V
-    // soon after would otherwise be lost.
-    assert!(paste.isEnabled(), "Paste is enabled in the frame that copied");
-    let last_edit = |app: &SoundApp| app.engine.undo_label().map(str::to_owned);
-    assert_ne!(last_edit(&app).as_deref(), Some("Paste"));
-    assert!(bar.performKeyEquivalent(&dequeue(&key_down("v", 9, NSEventModifierFlags::Command, false))), "⌘V is Edit › Paste's key equivalent");
-    frame(&mut app, &mut menu);
-    assert_eq!(last_edit(&app).as_deref(), Some("Paste"), "⌘V pasted the clips");
-
-    app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
-    synced(&mut app, &mut menu, &cut);
-    assert!(bar.performKeyEquivalent(&dequeue(&key_down("x", 7, NSEventModifierFlags::Command, false))), "⌘X is Edit › Cut's key equivalent");
-    frame(&mut app, &mut menu);
-    assert_eq!(last_edit(&app).as_deref(), Some("Cut"), "⌘X cut the selected clips");
-
-    // Keys in a hurry, a frame apart: AppKit drops the key equivalent of an item still shown
-    // disabled, so each frame must leave the menu showing what that frame changed. ⌘A selects,
-    // so ⌘C and ⌘X work at once.
-    let cmd = |chars: &str, code: u16| key_down(chars, code, NSEventModifierFlags::Command, false);
-    app.engine.execute("edit.undo", &json!({})).expect("the cut undone");
-    assert_ne!(last_edit(&app).as_deref(), Some("Cut"));
-    app.engine.execute("edit.select_none", &json!({})).expect("nothing selected");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while cut.isEnabled() || copy.isEnabled() {
-        assert!(std::time::Instant::now() < until, "Cut and Copy never became disabled");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        frame(&mut app, &mut menu);
-    }
-    assert!(bar.performKeyEquivalent(&dequeue(&cmd("a", 0))), "⌘A is Edit › Select All's key equivalent");
-    frame(&mut app, &mut menu);
-    assert!(copy.isEnabled() && cut.isEnabled(), "Copy and Cut are enabled in the frame that selected");
-    bar.performKeyEquivalent(&dequeue(&cmd("x", 7)));
-    frame(&mut app, &mut menu);
-    assert_eq!(last_edit(&app).as_deref(), Some("Cut"), "⌘X right after ⌘A cut the selection");
-
+    clip_keys(&nsapp, &mut app, &mut menu, &edit, &frame);
     text_field_keys(&nsapp, &ctx, &mut app, &mut menu, &edit);
     label_text_copy(&nsapp, &ctx, &mut app, &mut menu, &edit);
 
