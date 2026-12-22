@@ -38,6 +38,7 @@ mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
+mod tempo_follow;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
