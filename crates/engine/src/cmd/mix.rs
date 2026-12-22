@@ -1,7 +1,7 @@
 //! Mixer, insert, send and automation commands.
 use super::{
     CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
-    tracks_required,
+    tracks_required, validate_automation_target,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Plugin",
             [],
             None,
-            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {id: value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}",
+            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: index from 0 | letter from a, plugin: id, params?: {id: value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}",
             has_selection,
             insert
         ),
@@ -111,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bypass Insert",
             [],
             None,
-            "{track? (absent: the first selected track) | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [0..9 | a..j], value?: bool (set all; absent flips each)} (empty slots are skipped)",
+            "{track? (absent: the first selected track) | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [index from 0 | letter from a], value?: bool (set all; absent flips each)} (empty slots are skipped)",
             has_selection,
             insert_bypass
         ),
@@ -549,7 +549,7 @@ fn automation_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"mode": m}))
 }
 
-fn slot_of(p: &Value, key: &str, max: usize) -> Option<usize> {
+pub(super) fn slot_of(p: &Value, key: &str, max: usize) -> Option<usize> {
     slot_value(p.get(key)?, max)
 }
 
@@ -566,11 +566,16 @@ fn slot_value(v: &Value, max: usize) -> Option<usize> {
     (i < max).then_some(i)
 }
 
-fn slot_error(cmd: &str, max: usize) -> EngineError {
-    bad(cmd, format!("`slot` must be 0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char))
+/// The slots a command takes, as its errors name them: `0..9 or a..j` for ten.
+fn slot_range(max: usize) -> String {
+    format!("0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char)
 }
 
-fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
+pub(super) fn slot_error(cmd: &str, max: usize) -> EngineError {
+    bad(cmd, format!("`slot` must be {}", slot_range(max)))
+}
+
+pub(super) fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
     let t = tracks_required(e, cmd, p)?.first().copied().ok_or_else(|| bad(cmd, "no track"))?;
     let slot = slot_of(p, "slot", max).ok_or_else(|| slot_error(cmd, max))?;
     Ok((t, slot))
@@ -780,11 +785,11 @@ fn bypass_slots(p: &Value) -> Result<Vec<usize>> {
         (Some(_), Some(_)) => return Err(bad(BYPASS, "pass `slot` or `slots`, not both")),
         (Some(_), None) => return slot_of(p, "slot", INSERT_SLOTS).map(|s| vec![s]).ok_or_else(|| slot_error(BYPASS, INSERT_SLOTS)),
         (None, Some(Value::Array(a))) if !a.is_empty() => a,
-        _ => return Err(bad(BYPASS, "`slot` or `slots` (a non-empty list of 0..9 or a..j) required")),
+        _ => return Err(bad(BYPASS, format!("`slot` or `slots` (a non-empty list of {}) required", slot_range(INSERT_SLOTS)))),
     };
     let mut out = Vec::with_capacity(list.len());
     for v in list {
-        let s = slot_value(v, INSERT_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be 0..9 or a..j, not {v}")))?;
+        let s = slot_value(v, INSERT_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be {}, not {v}", slot_range(INSERT_SLOTS))))?;
         if !out.contains(&s) {
             out.push(s);
         }
@@ -962,10 +967,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"set": set.len(), "linked": linked, "skipped": skipped}))
 }
 
-/// The used insert slots `mix.insert_transfer` or `mix.insert_move` would take plugins from or
-/// replace (both slots of either; see [`Engine::plugin_slots_moved`]). A replaced plugin's live
-/// state is what Undo brings back, so it must be stored first too. A move the command would refuse
-/// for its destination (a bad slot, the slot it is already in) names none.
+/// The used plugin slots `mix.insert_transfer` or `mix.insert_move` (both insert slots of either)
+/// or `mix.instrument_transfer` (both tracks' instrument slots) would take plugins from or replace
+/// (see [`Engine::plugin_slots_moved`]). A replaced plugin's live state is what Undo brings back,
+/// so it must be stored first too. A move the command would refuse names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
         "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),
@@ -976,9 +981,29 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
                 _ => Vec::new(),
             }
         }
+        "mix.instrument_transfer" => {
+            let from = tracks_required(e, id, p).ok().and_then(|t| t.first().copied());
+            let to = track_param(e, id, p, "to_track").ok().flatten();
+            let has_slot = |t| super::instrument::has_instrument_slot(e, t);
+            let has_instrument = |t| e.session().track(t).is_some_and(|tr| tr.instrument.is_some());
+            match (from, to) {
+                // The instrument it replaces is named too: Undo brings that one back with the state
+                // it last stored, so a host must store its live state first or refuse.
+                (Some(from), Some(to))
+                    if from != to && has_slot(from) && has_slot(to) && has_instrument(from) && super::flag_param(p, id, "copy").is_ok() =>
+                {
+                    vec![(from, soundcraft_mix::INSTRUMENT_SLOT), (to, soundcraft_mix::INSTRUMENT_SLOT)]
+                }
+                _ => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     };
-    let used = |&(t, k): &(TrackId, usize)| e.session().track(t).is_some_and(|tr| tr.mixer.inserts.get(k).is_some_and(Option::is_some));
+    let used = |&(t, k): &(TrackId, usize)| {
+        e.session().track(t).is_some_and(|tr| {
+            if k == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
+        })
+    };
     slots.into_iter().filter(used).collect()
 }
 
@@ -1009,7 +1034,7 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     const CMD: &str = "mix.insert_transfer";
     let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
     let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
-    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`to_slot` must be 0..9 or a..j"))?;
+    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, format!("`to_slot` must be {}", slot_range(INSERT_SLOTS))))?;
     let copy = super::flag_param(p, CMD, "copy")?;
     if (t, from) == (to_t, to) {
         return Err(bad(CMD, "the insert is already in that slot"));
@@ -1175,10 +1200,31 @@ fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
     str_param(p, "param").map_or(Ok(AutoParam::Volume), |s| AutoParam::parse(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
+/// Refuses a plug-in lane whose parameter the plug-in in that slot doesn't have, on any of
+/// `tracks`: a typo must not look like success. An empty slot, and a plug-in whose parameters
+/// aren't known here, can't be checked and pass.
+fn check_plugin_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
+    let AutoParam::Plugin { slot, param: name } = param else {
+        return Ok(());
+    };
+    for t in tracks {
+        let ins = e.session().track(*t).and_then(|tr| tr.mixer.inserts.get(usize::from(*slot))).and_then(Option::as_ref);
+        if let Some(info) = ins.and_then(|i| super::clap::plugin_info(&i.plugin))
+            && !info.params.iter().any(|x| x.id == name.as_str())
+        {
+            return Err(bad(cmd, format!("`{}` has no parameter `{name}`", info.id)));
+        }
+    }
+    Ok(())
+}
+
 /// With `from` (a write pass's previous point), the points between `from` and `at` are removed first.
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.set_point", p)?;
     let param = lane_param(p, "automation.set_point")?;
+    check_plugin_lane(e, "automation.set_point", &tracks, &param)?;
+    validate_automation_target(e, "automation.set_point", &tracks, &param)?;
     let at = position_param(e, "automation.set_point", p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let from = position_param(e, "automation.set_point", p, "from")?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.set_point", "`value` required"))? as f32;
@@ -1195,9 +1241,12 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"at": at, "value": v}))
 }
 
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_range", p)?;
     let param = lane_param(p, "automation.write_range")?;
+    check_plugin_lane(e, "automation.write_range", &tracks, &param)?;
+    validate_automation_target(e, "automation.write_range", &tracks, &param)?;
     let r = range_param(e, "automation.write_range", p)?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.write_range", "`value` required"))? as f32;
     let s = e.session_mut();
@@ -1262,6 +1311,15 @@ fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
 fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_to_current", p)?;
     let r = range_param(e, "automation.write_to_current", p)?;
+    if !all {
+        // The lane written is the one in each track's view, which can name a parameter the plug-in
+        // in that slot has since stopped offering for automation.
+        for t in &tracks {
+            let Some(tr) = e.session().track(*t) else { continue };
+            let param = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
+            validate_automation_target(e, "automation.write_to_current", &[*t], &param)?;
+        }
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {

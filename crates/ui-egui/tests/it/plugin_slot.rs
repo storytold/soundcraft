@@ -356,6 +356,7 @@ fn a_thumbnail_for_a_mistyped_track_is_refused_not_taken_from_the_selected_one()
 
 #[test]
 fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(app(true));
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(4);

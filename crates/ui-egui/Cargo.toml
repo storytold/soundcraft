@@ -51,6 +51,7 @@ craft-control = { workspace = true, features = ["agents"] }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
+tempfile = "3"
 
 [lints]
 workspace = true

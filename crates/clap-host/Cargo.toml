@@ -32,9 +32,8 @@ serde_json.workspace = true
 clap-sys = "0.5"
 libloading = "0.9"
 
-# The isolated unsafe helper crate: this crate opts out of the workspace
-# `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere and allows it solely on the
-# FFI module (`src/ffi.rs`). The rest mirrors `[workspace.lints]`.
+# The workspace forbids `unsafe_code`; this crate denies it by default and
+# allows it only in `ffi` and the platform pipe/process polling in `isolated.rs`.
 [lints.rust]
 unsafe_code = "deny"
 

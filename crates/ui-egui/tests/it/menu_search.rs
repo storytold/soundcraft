@@ -4,7 +4,7 @@
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::Route;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
@@ -177,6 +177,46 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     type_text(&mut h, "ver");
     press(&mut h, Key::Enter);
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus(&h, "Verb")));
+}
+
+/// Browsing categories keeps the route unchanged until an actual destination is chosen.
+#[test]
+fn output_menu_groups_destinations_without_changing_their_routes() {
+    let mut engine = vox();
+    engine.execute("mix.new_bus", &json!({"name": "Vocal Room"})).unwrap();
+    let bus = engine.session().bus_by_name("Vocal Room").unwrap().id;
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Output for Vox");
+    let bus_button = h.get_by_label("Bus");
+    assert_eq!(bus_button.accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label("Vocal Room").is_none());
+    assert!(h.query_by_label(&main).is_none());
+    h.get_by_label("Bus").hover();
+    h.run_steps(3);
+    assert_eq!(h.get_by_label("Bus").accesskit_node().data().is_expanded(), Some(true));
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    h.get_by_label("Vocal Room").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus));
+
+    open(&mut h, "Output for Vox");
+    h.get_by_label("Output").focus();
+    h.run_steps(1);
+    assert!(h.get_by_label("Output").is_focused(), "the submenu trigger receives focus before Enter");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(true));
+    assert!(h.query_by_label(&main).is_some(), "the expanded Output submenu exposes Main");
+    press(&mut h, Key::ArrowLeft);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label(&main).is_none(), "the collapsed Output submenu hides Main");
+    h.get_by_label("Output").hover();
+    h.run_steps(3);
+    h.get_by_label(&main).click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    assert_eq!(h.state().engine.session().busses.len(), 1);
 }
 
 /// The I/O menus' search finds the hardware inputs, the main output and "no input/output", not just buses.

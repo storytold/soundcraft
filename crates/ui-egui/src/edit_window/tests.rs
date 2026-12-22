@@ -1,6 +1,9 @@
 use super::*;
 use egui::accesskit::Role;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 
 /// A trim cannot snap to the clip's own old boundary in Clips/Markers mode.
 #[test]
@@ -34,6 +37,61 @@ fn track_header_selectors_have_accessible_names() {
     h.run();
     assert!(h.query_by_role_and_label(Role::ComboBox, "Track view").is_some());
     assert!(h.query_by_role_and_label(Role::ComboBox, "Automation mode").is_some());
+}
+
+/// The last Edit status message can be read again without becoming a second live announcement or Tab stop.
+#[test]
+fn edit_status_message_is_a_stable_non_live_label() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let first = "Cannot record: no MIDI input device is connected";
+    h.state_mut().ui.status = first.into();
+    h.state_mut().ui.announcement = first.into();
+    h.state_mut().ui.announcements = 1;
+    h.run_steps(2);
+
+    let first_label = h.get_by_role_and_label(Role::Label, first);
+    let first_node = first_label.accesskit_node();
+    let id = first_node.id();
+    assert_eq!(first_node.value().as_deref(), Some(first), "a Label exposes its text as its AccessKit value");
+    assert_eq!(first_node.data().live(), None, "the readable label is not another live region");
+    assert!(!first_node.data().supports_action(egui::accesskit::Action::Focus), "the label does not add a Tab stop");
+    assert_eq!(
+        h.query_all_by_label(first)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                node.role() == Role::Status && node.data().live() == Some(egui::accesskit::Live::Polite)
+            })
+            .count(),
+        1,
+        "the explicit polite announcement remains a single live region"
+    );
+
+    h.run_steps(2);
+    assert_eq!(h.get_by_role_and_label(Role::Label, first).accesskit_node().id(), id, "unchanged frames keep the same node identity");
+
+    let second = "Imported 3 audio files";
+    h.state_mut().ui.status = second.into();
+    h.state_mut().ui.announcement = second.into();
+    h.state_mut().ui.announcements = 2;
+    h.run_steps(2);
+    let second_label = h.get_by_role_and_label(Role::Label, second);
+    assert_eq!(second_label.accesskit_node().id(), id, "a changed message updates the stable label");
+    assert_eq!(
+        h.query_all_by_label(second)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                node.role() == Role::Status && node.data().live() == Some(egui::accesskit::Live::Polite)
+            })
+            .count(),
+        1,
+        "the changed message still has one polite announcement"
+    );
+
+    h.state_mut().ui.status.clear();
+    h.state_mut().ui.announcement.clear();
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Label, second).is_none(), "clearing the status removes its readable label");
+    assert!(h.query_by_role_and_label(Role::Status, second).is_none(), "clearing the status removes the old announcement node");
 }
 
 /// Repeated per-track selectors and toggles must name their track and publish their current
@@ -562,6 +620,57 @@ fn a_shift_press_drag_keeps_the_selected_tracks() {
     assert_eq!(s.edit.selected_tracks, [ids[0], ids[2]]);
     assert_eq!(s.edit.selection.start, sample_at(s, timeline(&h), a.x));
     assert!(s.edit.selection.end > sample_at(s, timeline(&h), b.x));
+}
+
+/// #2638: a Shift-press drag keeps a selected track that has no row in the Edit window (a hidden one), and adds no hidden track that was
+/// not selected, also when the hidden tracks sit before visible rows.
+#[test]
+fn a_shift_press_drag_keeps_a_selected_hidden_track() {
+    let mut h = harness(5);
+    let ids = row_ids(&h);
+    let (hidden, other) = (ids[1], ids[2]);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.hide", &json!({"tracks": [hidden.0, other.0], "hidden": true})).unwrap();
+    e.execute("edit.select", &json!({"tracks": [ids[0].0, hidden.0], "start": 0, "end": 48_000})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), [ids[0], ids[3], ids[4]], "the hidden tracks have no row");
+    // Up from the last row to the first: the rows span the unselected hidden track, which must stay out.
+    let (from, to) = (lane_point(&h, 2) + vec2(100.0, 0.0), lane_point(&h, 0) + vec2(300.0, 0.0));
+    drag_with(&mut h, from, to, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], hidden, ids[3], ids[4]], "the drag dropped the hidden track, or added one that was not selected");
+}
+
+/// #2638: a kept hidden track does not pull in the unselected members of its edit group; a dragged row still does.
+#[test]
+fn a_shift_drag_adds_group_members_only_for_the_dragged_rows() {
+    let mut h = harness(6);
+    let ids = row_ids(&h);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.hide", &json!({"tracks": [ids[1].0, ids[2].0], "hidden": true})).unwrap();
+    e.execute("track.group", &json!({"tracks": [ids[1].0, ids[2].0], "name": "Hidden pair"})).unwrap();
+    e.execute("track.group", &json!({"tracks": [ids[4].0, ids[5].0], "name": "Visible pair"})).unwrap();
+    e.execute("edit.select", &json!({"tracks": [ids[0].0, ids[1].0], "start": 0, "end": 48_000, "exact": true})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), [ids[0], ids[3], ids[4], ids[5]]);
+    let (from, to) = (lane_point(&h, 1) + vec2(100.0, 0.0), lane_point(&h, 2) + vec2(300.0, 0.0));
+    drag_with(&mut h, from, to, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], ids[1], ids[3], ids[4], ids[5]], "the hidden group member came in, or the dragged row's member stayed out");
+}
+
+/// #2638: a Shift-click (no drag) on a track of an active edit group still brings in its group partner.
+#[test]
+fn a_shift_click_adds_the_group_members_of_the_clicked_track() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    h.state_mut().engine.execute("track.group", &json!({"tracks": [ids[2].0, ids[3].0], "name": "Pair"})).unwrap();
+    h.run_steps(2);
+    let (first, grouped) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(200.0, 0.0));
+    click(&mut h, first);
+    click_with(&mut h, grouped, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], ids[2], ids[3]], "the clicked track's group partner stayed out");
 }
 
 /// #2041: a Shift-press inside the selection on another track keeps the whole range; the drag only grows it.
@@ -1951,6 +2060,81 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
 }
 
+/// A lane left behind by a replaced plug-in is still drawn. A drag the engine refuses must not
+/// delete the point it started from.
+#[test]
+fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
+    engine.execute("track.view", &json!({"track": kick.0, "view": "plugin:a:input_gain"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 200.0);
+    h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "plugin:a:input_gain", "at": at, "value": 0.5})).unwrap();
+    h.state_mut().engine.execute("mix.insert", &json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    h.run_steps(2);
+    let points =
+        |h: &Harness<SoundApp>| h.state().engine.session().track(kick).and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
+    let before = points(&h);
+    assert_eq!(before.len(), 1);
+    let s = h.state().engine.session_arc();
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &param);
+    let k = (before[0].value.clamp(lo, hi) - lo) / (hi - lo);
+    let grab = pos2(x_of(&s, tl, before[0].at), lane.max.y - 4.0 - k * (lane.height() - 8.0));
+    drag(&mut h, grab, grab + vec2(60.0, 0.0));
+    assert_eq!(points(&h), before, "the point stays where it was");
+    assert!(h.state().ui.status.contains("input_gain"), "status: {}", h.state().ui.status);
+}
+
+/// A point at the last position the timeline allows can't be cleared on its own (the range
+/// would be empty, which clears the whole lane), so dragging it must not wipe the lane.
+#[test]
+fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
+    use soundcraft_time::MAX_POSITION;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let spp = engine.session().edit.zoom.samples_per_px;
+    engine.execute("view.scroll", &json!({"to": MAX_POSITION - (400.0 * spp) as i64})).unwrap();
+    let earlier = MAX_POSITION - (200.0 * spp) as i64;
+    for at in [earlier, MAX_POSITION] {
+        engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let points = |h: &Harness<SoundApp>| {
+        h.state()
+            .engine
+            .session()
+            .track(kick)
+            .and_then(|t| t.lane(&AutoParam::Volume))
+            .map(|l| l.points.iter().map(|p| p.at).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    assert_eq!(points(&h), [earlier, MAX_POSITION]);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let grab = pos2(x_of(&s, tl, MAX_POSITION), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    assert!(tl.contains(grab), "the last point is on screen");
+    drag(&mut h, grab, grab + vec2(-60.0, -10.0));
+    let after = points(&h);
+    assert!(after.contains(&earlier), "the other point stays: {after:?}");
+    assert_eq!(after.len(), 2, "the dragged point is still there: {after:?}");
+    let (at, value) = volume_points(&h, kick)[1];
+    assert_eq!(at, MAX_POSITION, "it keeps its position");
+    assert!(value > -40.0, "dragged up, its value rises: {value}");
+}
+
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
 /// the clip there: the screen position of each, and the clips as they were.
 fn breakpoints_over_a_clip(tool: &str) -> (Harness<'static, SoundApp>, TrackId, [Pos2; 2], Vec<Clip>) {
@@ -2379,7 +2563,7 @@ fn the_rating_stars_follow_the_rating_switch_whatever_the_name_switch_says() {
 }
 
 #[test]
-fn collapsed_folders_paint_only_visible_active_descendant_spans() {
+fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     use egui::accesskit::Action;
     use egui_kittest::kittest::NodeT;
     use soundcraft_model::{ChannelFormat, Playlist};
@@ -2397,10 +2581,15 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
     let first = session.add_track(TrackKind::Audio, channel, Some("Direct"));
     let deep = session.add_track(TrackKind::Audio, channel, Some("Nested audio"));
     let last = session.add_track(TrackKind::Audio, channel, Some("Other direct"));
+    let extra = session.add_track(TrackKind::Audio, channel, Some("Fourth member"));
     let beyond = session.add_track(TrackKind::Audio, channel, Some("Beyond view"));
     let outside = session.add_track(TrackKind::Audio, channel, Some("Outside"));
-    for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (beyond, offscreen)] {
+    for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (extra, parent), (beyond, offscreen)] {
         session.track_mut(child).unwrap().folder = Some(folder);
+    }
+    let colors = [[177, 23, 111], [22, 137, 191], [184, 141, 31], [125, 51, 187]];
+    for (track, color) in [first, deep, last, extra].into_iter().zip(colors) {
+        session.track_mut(track).unwrap().color = color;
     }
     session.edit.main_counter = TimeFormat::Samples;
     session.edit.zoom.scroll = 10_000;
@@ -2413,7 +2602,9 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
     let s = h.state_mut().engine.session_mut();
     for (track, start, len) in [
         (first, 5_000, 20_000),
-        (deep, 40_000, 8_000),
+        (first, 20_000, 13_000),
+        (deep, 18_000, 8_000),
+        (extra, 65_000, 6_000),
         (last, right - 8_000, 16_000),
         (outside, 65_000, 7_000),
         (last, right + 30_000, 4_000),
@@ -2435,20 +2626,20 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
         click(h, point);
         h.run_steps(2);
     };
-    let blocks = |h: &Harness<SoundApp>, id| -> Vec<(f32, f32)> {
+    let blocks = |h: &Harness<SoundApp>, id| -> Vec<(Color32, Rect)> {
         let row = folder_row(h, id);
         let lane = lane_rect(h.state().engine.session(), h.state().engine.session().track(id).unwrap(), row, tl);
-        let accent = Tokens::current().accent;
+        let fills = colors.map(crate::theme::rgb);
         let mut spans: Vec<_> = h
             .output()
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                Shape::Rect(r) if r.fill == accent && lane.contains(r.rect.center()) => Some((r.rect.min.x, r.rect.max.x)),
+                Shape::Rect(r) if fills.contains(&r.fill) && lane.contains(r.rect.center()) => Some((r.fill, r.rect)),
                 _ => None,
             })
             .collect();
-        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        spans.sort_by(|(_, a), (_, b)| a.min.y.total_cmp(&b.min.y));
         spans
     };
     let x = |h: &Harness<SoundApp>, at| x_of(h.state().engine.session(), tl, at);
@@ -2462,26 +2653,89 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
         assert!(!node.data().supports_action(Action::Click), "{label} cannot be clicked through accessibility");
         assert_eq!(preview.children().count(), 0, "{label} is one graphic for the lane");
     };
-    let times = |h: &Harness<SoundApp>, intervals: &[(Samples, Samples)]| {
+    let times = |h: &Harness<SoundApp>, rows: &[(&str, Samples, Samples)]| {
         let s = h.state().engine.session();
-        let mut text = String::from("Collapsed folder. Clips play at these times.");
-        for &(start, end) in intervals {
-            let start = s.format_position(start, TimeFormat::Samples);
-            let end = s.format_position(end, TimeFormat::Samples);
-            text.push_str(&format!(" From {start} to {end}."));
+        let names = rows
+            .iter()
+            .map(|&(name, start, end)| {
+                let start = s.format_position(start, TimeFormat::Samples);
+                let end = s.format_position(end, TimeFormat::Samples);
+                format!("{name}: From {start} to {end}.")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("Collapsed folder. Clips play at these times. {names}")
+    };
+
+    let assert_marker = |h: &Harness<SoundApp>, id, expected| {
+        let row = folder_row(h, id);
+        let lane = lane_rect(h.state().engine.session(), h.state().engine.session().track(id).unwrap(), row, tl);
+        let markers: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let Shape::Text(text) = &shape.shape else { return None };
+                let digits = text.galley.text().strip_prefix('+')?;
+                if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                    return None;
+                }
+                let glyphs = text.visual_bounding_rect();
+                row.contains(glyphs.center()).then_some((text.galley.text(), glyphs, shape.clip_rect))
+            })
+            .collect();
+        if let Some(expected) = expected {
+            let [(label, glyphs, clip)] = markers.as_slice() else { panic!("expected one folder overflow marker: {markers:?}") };
+            assert_eq!(*label, expected);
+            assert!(row.intersect(*clip).contains_rect(*glyphs));
+            assert!(glyphs.right() < row.left() + 114.0, "the count must fit in the track header");
+            let badge = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::Rect(rect) = &shape.shape else { return None };
+                    (rect.fill == Tokens::current().counter_bg && rect.rect.contains_rect(*glyphs)).then_some(rect.rect.intersect(shape.clip_rect))
+                })
+                .expect("the count has a painted background");
+            assert!(badge.right() < lane.left(), "badge {badge:?} must be disjoint from lane {lane:?}");
+        } else {
+            assert!(markers.is_empty(), "{markers:?}");
         }
-        text
+    };
+
+    let assert_blocks = |h: &Harness<SoundApp>, id, expected: &[(usize, Samples, Samples)]| {
+        let painted = blocks(h, id);
+        assert_eq!(painted.len(), expected.len());
+        for ((fill, rect), &(color, start, end)) in painted.iter().zip(expected) {
+            assert_eq!(*fill, crate::theme::rgb(colors[color]));
+            let end_x = if end == right { tl.max.x } else { x(h, end) };
+            assert_eq!((rect.min.x, rect.max.x), (x(h, start), end_x));
+        }
+        assert!(
+            painted
+                .windows(2)
+                .all(|rows| rows[0].1.max.y < rows[1].1.min.y || (rows[0].1.top() == rows[1].1.top() && rows[0].1.right() < rows[1].1.left()))
+        );
     };
 
     assert!(blocks(&h, parent).is_empty());
     assert_preview(&h, "Parent", "Expanded folder. Clips are shown on their tracks.");
+    // Engine::new normalizes folder blocks. The collapsed preview follows the open lane order.
+    let member_order: Vec<_> = row_ids(&h).into_iter().filter(|id| [deep, first, last, extra].contains(id)).collect();
+    assert_eq!(member_order, [deep, first, last, extra]);
     toggle(&mut h, nested);
-    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    let nested_preview = [(1, 18_000, 26_000)];
+    assert_blocks(&h, nested, &nested_preview);
     assert!(!row_ids(&h).contains(&deep));
-    assert_preview(&h, "Nested", &times(&h, &[(40_000, 48_000)]));
+    assert_preview(&h, "Nested", &times(&h, &[("Nested audio", 18_000, 26_000)]));
     toggle(&mut h, parent);
-    assert_eq!(blocks(&h, parent), [(tl.min.x, x(&h, 25_000)), (x(&h, 40_000), x(&h, 48_000)), (x(&h, right - 8_000), tl.max.x)]);
-    assert_preview(&h, "Parent", &times(&h, &[(10_000, 25_000), (40_000, 48_000), (right - 8_000, right)]));
+    let parent_preview = [(1, 18_000, 26_000), (0, 10_000, 33_000), (2, right - 8_000, right), (3, 65_000, 71_000)];
+    let parent_names =
+        [("Nested audio", 18_000, 26_000), ("Direct", 10_000, 33_000), ("Other direct", right - 8_000, right), ("Fourth member", 65_000, 71_000)];
+    assert_blocks(&h, parent, &parent_preview);
+    assert_preview(&h, "Parent", &times(&h, &parent_names));
+    assert_marker(&h, parent, None);
     assert!(h.query_by_role_and_label(Role::Image, "Nested clip preview").is_none());
     assert!(h.query_by_role_and_label(Role::Image, "Outside clip preview").is_none());
     assert!(row_ids(&h).contains(&outside));
@@ -2489,18 +2743,84 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
     toggle(&mut h, empty);
     assert!(blocks(&h, empty).is_empty());
     assert_preview(&h, "Empty", "Collapsed folder. No clips on the active playlists.");
-    assert_preview(&h, "Offscreen", "Collapsed folder. No clips in view.");
+    assert_preview(&h, "Offscreen", "Collapsed folder. No clips in view. Beyond view: None");
 
-    let point = pos2(x(&h, 44_000), folder_row(&h, parent).center().y);
+    h.state_mut().run("track.height", json!({"tracks": [parent.0], "height": 16.0})).unwrap();
+    h.run_steps(2);
+    // A short folder fits only the first three rows. The fourth is named and counted separately.
+    assert_blocks(&h, parent, &parent_preview[..3]);
+    assert_preview(&h, "Parent", &format!("{}\nPreview rows not shown (1): Fourth member.", times(&h, &parent_names[..3])));
+    assert_marker(&h, parent, Some("+1"));
+
+    // The compact middle row reaches across the location where the old lane badge painted.
+    let s = h.state_mut().engine.session_mut();
+    let middle_start = right - 900;
+    let middle_end = right - 400;
+    let middle = test_clip(s.new_clip_id().0, middle_start, middle_end - middle_start);
+    let middle_id = middle.id;
+    s.track_mut(first).unwrap().playlist_mut().unwrap().clips.push(middle);
+    h.run_steps(2);
+    assert_blocks(&h, parent, &[parent_preview[0], parent_preview[1], (0, middle_start, middle_end), parent_preview[2]]);
+    assert_marker(&h, parent, Some("+1"));
+
+    let row = folder_row(&h, parent);
+    click(&mut h, pos2(row.left() + 64.0, row.top() + 8.0));
+    assert!(h.state().engine.session().edit.selected_tracks.contains(&parent));
+    click(&mut h, pos2(row.left() + 119.5, row.top() + 8.0));
+    assert!(h.query_by_label("Duplicate...").is_none(), "a folder has no Playlists button");
+    let ordinary = folder_row(&h, outside);
+    click(&mut h, pos2(ordinary.left() + 119.5, ordinary.top() + 8.0));
+    assert!(h.query_by_label("Duplicate...").is_some(), "an ordinary track keeps its Playlists button");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.state_mut().engine.session_mut().track_mut(first).unwrap().playlist_mut().unwrap().clips.retain(|clip| clip.id != middle_id);
+    h.run_steps(2);
+
+    let point = blocks(&h, parent)[1].1.center();
     click(&mut h, point);
     assert!(h.state().engine.session().edit.selected_clips.is_empty(), "a preview is not a selectable clip");
+
+    // The narrow view intersects only the fourth member, whose row does not fit.
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    let original_zoom = (zoom.scroll, zoom.samples_per_px);
+    (zoom.scroll, zoom.samples_per_px) = (60_000, 8.0);
+    h.run_steps(2);
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(
+        &h,
+        "Parent",
+        "Collapsed folder. Clips in view are on hidden preview rows. Nested audio: None\nDirect: None\nOther direct: None\nPreview rows not shown (1): Fourth member.",
+    );
+    assert_marker(&h, parent, Some("+1"));
+
+    // Both omitted rows count even when neither has a clip in the horizontal view.
+    let session = h.state_mut().engine.session_mut();
+    let fifth = session.add_track(TrackKind::Audio, channel, Some("Fifth member"));
+    let far_clip = test_clip(session.new_clip_id().0, right + 40_000, 4_000);
+    let track = session.track_mut(fifth).unwrap();
+    track.folder = Some(parent);
+    track.playlist_mut().unwrap().clips.push(far_clip);
+    session.edit.zoom.scroll = 40_000;
+    h.run_steps(2);
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(
+        &h,
+        "Parent",
+        "Collapsed folder. No clips in view. Nested audio: None\nDirect: None\nOther direct: None\nPreview rows not shown (2): Fourth member, Fifth member.",
+    );
+    assert_marker(&h, parent, Some("+2"));
+
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    (zoom.scroll, zoom.samples_per_px) = original_zoom;
+
     toggle(&mut h, parent);
     assert!(blocks(&h, parent).is_empty());
-    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    assert_marker(&h, parent, None);
+    assert_blocks(&h, nested, &nested_preview);
     toggle(&mut h, nested);
     assert!(row_ids(&h).contains(&deep));
     assert_preview(&h, "Nested", "Expanded folder. Clips are shown on their tracks.");
-    assert_eq!(h.state().engine.session().track(deep).unwrap().clips()[0].range(), Range::new(40_000, 48_000));
+    assert_eq!(h.state().engine.session().track(deep).unwrap().clips()[0].range(), Range::new(18_000, 26_000));
 }
 
 #[test]
@@ -2851,6 +3171,9 @@ fn a_click_in_a_track_while_playing_moves_the_insertion_point_and_the_arrow_not_
     let (mut h, at) = playing_from_an_insertion_point();
     let (s, tl) = (h.state().engine.session(), timeline(&h));
     assert!(matches!(arrow_xs(&h)[..], [a] if (a - x_of(s, tl, at)).abs() < 0.01), "{:?} is not on the insertion point", arrow_xs(&h));
+    // With the app's clock held, from the next frame on nothing but the click can move playback.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    h.step();
     let before = h.state().position();
     let b = lane_point(&h, 0) + vec2(300.0, 0.0);
     click(&mut h, b);
@@ -2860,12 +3183,9 @@ fn a_click_in_a_track_while_playing_moves_the_insertion_point_and_the_arrow_not_
     assert_eq!(s.edit.selected_tracks, row_ids(&h)[..1]);
     let x = x_of(s, timeline(&h), want);
     assert!(matches!(arrow_xs(&h)[..], [a] if (a - x).abs() < 0.01), "{:?} is not on {x}", arrow_xs(&h));
-    // Playback went on from where it was: it neither stopped nor jumped to the click. The harness steps
-    // 1/60 s per frame (800 samples at 48 kHz) and the click takes five of them (measured: 4 000 samples),
-    // so allow seven. The old bound, one second, let a seek up to 60 frames ahead pass.
-    let pos = h.state().position();
+    // Playback goes on from where it was: it neither stopped nor jumped to the click.
     assert!(h.state().is_playing());
-    assert!(pos >= before && pos < before + 7 * 800 && pos < want, "playback went from {before} to {pos}, the click is at {want}");
+    assert_eq!(h.state().position(), before, "the click is at {want}");
     step_to_insertion_on(&mut h);
     assert!(matches!(insertion_xs(&h)[..], [i] if (i - x).abs() < 0.01), "{:?} is not on {x}", insertion_xs(&h));
     assert_eq!(insertion_rows(&h), [0]);
@@ -3375,6 +3695,102 @@ fn alt_click_on_a_marker_deletes_it() {
     assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Alt-delete me"));
 }
 
+/// #1685: dragging a marker on its ruler moves it, as one undo step; a drag from empty ruler moves none.
+#[test]
+fn dragging_a_marker_on_its_ruler_moves_it() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.execute("markers.add", &json!({"at": 48_000, "name": "Drag me"})).unwrap();
+    let mut h = harness_with(engine);
+    let start_of = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Drag me").map(|m| m.start);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), 48_000);
+    let y = timeline(&h).min.y - 11.5;
+    let before: Vec<_> = s.markers.iter().map(|m| m.start).collect();
+
+    // From empty ruler, well clear of every marker: nothing moves.
+    let clear = (0..)
+        .map(|k| x + 40.0 + 30.0 * k as f32)
+        .find(|cx| {
+            s.markers
+                .iter()
+                .all(|m| (x_of(&s, timeline(&h), m.start) - cx).abs() > 20.0 && (x_of(&s, timeline(&h), m.start) - cx - 120.0).abs() > 20.0)
+        })
+        .unwrap();
+    drag(&mut h, pos2(clear, y), pos2(clear + 120.0, y));
+    let after: Vec<_> = h.state().engine.session().markers.iter().map(|m| m.start).collect();
+    assert_eq!(after, before, "a drag that grabs no marker moves none");
+
+    // Escape cancels the drag: the release that follows does not drop the marker.
+    start_drag(&mut h, pos2(x, y));
+    h.hover_at(pos2(x + 120.0, y));
+    h.step();
+    h.key_press(egui::Key::Escape);
+    h.drop_at(pos2(x + 120.0, y));
+    h.step();
+    assert_eq!(start_of(&h), Some(48_000), "a drag cancelled with Escape leaves the marker where it was");
+
+    // Only the primary button drags a marker: a right-button drag leaves it where it was.
+    let button = |h: &mut Harness<SoundApp>, pos: Pos2, pressed: bool| {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    };
+    h.hover_at(pos2(x, y));
+    button(&mut h, pos2(x, y), true);
+    for k in 1..=8 {
+        h.hover_at(pos2(x + 15.0 * k as f32, y));
+    }
+    button(&mut h, pos2(x + 120.0, y), false);
+    assert_eq!(start_of(&h), Some(48_000), "a right-button drag leaves the marker where it was");
+
+    drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
+    let moved = start_of(&h).unwrap();
+    assert!(moved > 48_000, "the marker follows the drag to the right: {moved}");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(start_of(&h), Some(48_000), "one undo puts the marker back");
+}
+
+/// A press between two close markers drags the one nearest the pointer, not the first one in reach.
+#[test]
+fn dragging_between_close_markers_moves_the_nearest() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    let spp = engine.session().edit.zoom.samples_per_px;
+    let near_at = 48_000 + (4.0 * spp) as i64;
+    engine.execute("markers.add", &json!({"at": 48_000, "name": "Earlier"})).unwrap();
+    engine.execute("markers.add", &json!({"at": near_at, "name": "Later"})).unwrap();
+    let mut h = harness_with(engine);
+    let start_of = |h: &Harness<SoundApp>, name: &str| h.state().engine.session().markers.iter().find(|m| m.name == name).map(|m| m.start);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), near_at);
+    assert!((x - x_of(&s, timeline(&h), 48_000)).abs() < 8.0, "both markers are in reach of the press");
+    let y = timeline(&h).min.y - 11.5;
+
+    drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
+    assert!(start_of(&h, "Later").unwrap() > near_at, "the marker under the pointer moves");
+    assert_eq!(start_of(&h, "Earlier"), Some(48_000), "the other marker in reach stays put");
+}
+
+/// In Grid mode a drag that slides only a pixel or two sideways leaves an off-grid marker where it was.
+#[test]
+fn a_nearly_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.session_mut().edit.edit_mode = soundcraft_model::EditMode::Grid;
+    let at = 48_123;
+    assert_ne!(engine.session().snap_to_grid(at), at, "the marker starts off the grid");
+    engine.execute("markers.add", &json!({"at": at, "name": "Off grid"})).unwrap();
+    let mut h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), at);
+    let y = timeline(&h).min.y - 11.5;
+
+    drag(&mut h, pos2(x, y), pos2(x + 2.0, y + 40.0));
+    let start = h.state().engine.session().markers.iter().find(|m| m.name == "Off grid").map(|m| m.start);
+    assert_eq!(start, Some(at), "a drag that wobbles a little on its way down does not snap the marker");
+}
+
 /// An Alt-click deletes the marker; it doesn't pick it for the Color Palette, so the one picked before stays picked.
 /// A plain click, which recalls the marker, does pick it.
 #[test]
@@ -3443,6 +3859,83 @@ fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     assert!((long_center_x - plate.center().x).abs() <= 1.0, "shortened name should be centered (center was at {long_center_x})");
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
+}
+
+/// The clip menu offers split and join only where they would act on the edit selection (storytold/soundcraft#1678).
+#[test]
+fn clip_menu_offers_split_and_join_by_selection() {
+    use soundcraft_model::{ChannelFormat, SourceId, TrackKind};
+    // One track: two clips from different files side by side, then two split pieces of one file.
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut ids = Vec::new();
+    for (src, offset, start) in [(1, 0, 0), (2, 0, 1_000), (3, 0, 5_000), (3, 1_000, 6_000)] {
+        let id = s.new_clip_id();
+        s.track_mut(t).and_then(Track::playlist_mut).unwrap().clips.push(Clip::audio(id, "c", SourceId(src), offset, start, 1_000));
+        ids.push(id);
+    }
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    let items = |s: &Session, clicked| super::input::clip_edit_items(s, clicked).into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+    let select = |s: &mut Session, start, end| {
+        s.edit.selected_tracks = vec![t];
+        s.edit.selected_clips.clear();
+        s.edit.selection = Range::new(start, end);
+    };
+
+    // An insertion point inside a clip: split it, nothing to join.
+    select(&mut s, 500, 500);
+    assert_eq!(items(&s, a), vec!["edit.separate"]);
+    // A clip outside the selection gets none of them.
+    assert!(items(&s, b).is_empty());
+    // Separate leaves a locked clip whole, so the menu does not offer it there.
+    for lock in [(|c: &mut Clip| c.time_locked = true) as fn(&mut Clip), |c: &mut Clip| c.edit_locked = true] {
+        let mut locked = s.clone();
+        lock(&mut locked.track_mut(t).and_then(Track::playlist_mut).unwrap().clips[0]);
+        assert!(!items(&locked, a).contains(&"edit.separate"));
+    }
+    // A range over two clips from different files: Consolidate joins them; Heal cannot and Separate is hidden.
+    select(&mut s, 0, 2_000);
+    assert_eq!(items(&s, b), vec!["edit.consolidate"]);
+    // Consolidate refuses a range that holds a locked clip, so the menu does not offer it then.
+    for lock in [(|c: &mut Clip| c.time_locked = true) as fn(&mut Clip), |c: &mut Clip| c.edit_locked = true] {
+        let mut locked = s.clone();
+        lock(&mut locked.track_mut(t).and_then(Track::playlist_mut).unwrap().clips[0]);
+        assert!(!items(&locked, b).contains(&"edit.consolidate"));
+    }
+    // An insertion point on the seam of two pieces of one file: Heal joins them.
+    select(&mut s, 6_000, 6_000);
+    assert!(items(&s, d).contains(&"edit.heal"));
+    assert!(!items(&s, c).contains(&"edit.consolidate"));
+    // Heal refuses a seam with a fade on it, so the menu does not offer it there.
+    let mut faded = s.clone();
+    faded.find_clip_mut(c).unwrap().fade_out.len = 100;
+    assert!(!items(&faded, d).contains(&"edit.heal"));
+    // Consolidate skips a selected video track, so neither its clips nor their locks count: beside an audio track
+    // with clips to join the menu offers it, beside one with a single clip or on its own it does not.
+    let v = s.add_track(TrackKind::Video, ChannelFormat::Mono, None);
+    for (src, start) in [(4, 0), (5, 1_000)] {
+        let id = s.new_clip_id();
+        s.track_mut(v).and_then(Track::playlist_mut).unwrap().clips.push(Clip::video(id, "v", SourceId(src), 0, start, 1_000));
+    }
+    s.track_mut(v).and_then(Track::playlist_mut).unwrap().clips[0].time_locked = true;
+    let picture = s.track(v).unwrap().clips()[1].id;
+    select(&mut s, 0, 2_000);
+    s.edit.selected_tracks.push(v);
+    assert!(items(&s, b).contains(&"edit.consolidate"));
+    s.edit.selection = Range::new(1_000, 2_000);
+    assert!(!items(&s, b).contains(&"edit.consolidate"));
+    s.edit.selection = Range::new(0, 2_000);
+    s.edit.selected_tracks = vec![v];
+    assert!(!items(&s, picture).contains(&"edit.consolidate"));
+    // A selected clip the selection no longer reaches: clicking another track's name keeps the clip selected, and
+    // Separate would cut that track's clip instead.
+    let t2 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let long = s.new_clip_id();
+    s.track_mut(t2).and_then(Track::playlist_mut).unwrap().clips.push(Clip::audio(long, "e", SourceId(6), 0, 0, 2_000));
+    select(&mut s, 0, 1_000);
+    s.edit.selected_clips = vec![a];
+    s.edit.selected_tracks = vec![t2];
+    assert!(items(&s, a).is_empty());
 }
 
 /// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a
@@ -3698,6 +4191,91 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// The live regions announcing `message`: polite status nodes, as screen readers hear them.
+fn said(h: &Harness<SoundApp>, message: &str) -> Vec<String> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    h.query_all_by_role(egui::accesskit::Role::Status)
+        .filter(|n| n.accesskit_node().label().is_some_and(|l| l == message) && n.accesskit_node().live() == egui::accesskit::Live::Polite)
+        .map(|n| format!("{:?}", n.accesskit_node().id()))
+        .collect()
+}
+
+#[test]
+fn a_status_said_away_from_focus_is_announced() {
+    let mut h = harness(1);
+    let message = "The sampler's sample isn't in this session: load kick.wav again";
+    h.state_mut().ui.say(message.into());
+    h.run_steps(2);
+    assert_eq!(said(&h, message).len(), 1, "a message said away from focus is read out, once");
+}
+
+/// The same message said again is read out again, in the Edit and the Mix window, even when a
+/// frame is laid out twice (a pass discarded and run again): it arrives as a new live region.
+#[test]
+fn the_same_status_again_is_announced_again() {
+    for window in ["window.edit", "window.mix"] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run(window, json!({})).unwrap();
+        let discard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let again = discard.clone();
+        let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+                if again.take() {
+                    ctx.request_discard("a second layout pass in this frame");
+                }
+            },
+            app,
+        );
+        let message = "The sampler's sample isn't in this session: load kick.wav again";
+        h.state_mut().ui.say(message.into());
+        h.run_steps(3);
+        let first = said(&h, message);
+        assert_eq!(first.len(), 1, "{window}: the message is read out");
+        h.state_mut().ui.say(message.into());
+        discard.set(true);
+        h.run_steps(2);
+        let second = said(&h, message);
+        assert_eq!(second.len(), 1, "{window}: said again, it is read out once");
+        assert_ne!(first, second, "{window}: as a new live region, so screen readers say it again");
+    }
+}
+
+/// In a narrow Edit window a long status stays left of the Undo text on the right of the status
+/// bar, instead of running into it.
+#[test]
+fn a_long_status_stops_before_the_undo_text_in_a_narrow_edit_window() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    let mut app = SoundApp::new(engine, None, crate::Services::default());
+    let names = (1..=6).map(|i| format!("a long sample file name {i}.wav")).collect::<Vec<_>>().join(", ");
+    app.ui.say(format!("The sampler's sample isn't in this session: load {names} again"));
+    let width = 700.0;
+    let mut h = Harness::builder().with_size(vec2(width, 600.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let text = |needle: &str| {
+        h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(needle) => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+    let status = text("isn't in this session").expect("the status bar shows the status");
+    let undo = text("Undo").expect("the status bar shows the Undo text");
+    assert!(status.max.x < undo.min.x, "the status stops before the Undo text: {status:?} {undo:?}");
+    assert!(status.max.x <= width, "and inside the window: {status:?}");
 }
 
 /// The Edit window's open/close button for `folder`: named for what it does, described by the
@@ -6347,4 +6925,287 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     h.run_steps(2);
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
+}
+
+/// Middle dragging over a clip pans both axes without taking its edit gesture.
+#[test]
+fn middle_drag_pans_both_axes_without_editing_the_clip_or_selection() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.execute("track.new", &json!({"count": 20})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 60.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+    h.state_mut().run("edit.select", json!({"clips": [clip.id]})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": "selector"})).unwrap();
+    let s = h.state().engine.session();
+    let press = pos2((x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) * 0.5, lane.center().y);
+    let selection = s.edit.selection;
+    let timeline_selection = s.edit.timeline_selection;
+    let clips = s.edit.selected_clips.clone();
+    let tracks = s.edit.selected_tracks.clone();
+    let cursor = h.state().position();
+    let undo = h.state().engine.undo_history().len();
+    let scroll = s.edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.hover_at(press);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.push(button(press, true));
+    h.step();
+    let end = press - vec2(40.0, 24.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(end));
+    h.step();
+    assert!(h.state().engine.session().edit.zoom.scroll > scroll);
+    assert!(h.state().edit_layout.scroll_y > y);
+    h.input_mut().events.push(button(end, false));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection, selection);
+    assert_eq!(s.edit.timeline_selection, timeline_selection);
+    assert_eq!(s.edit.selected_clips, clips);
+    assert_eq!(s.edit.selected_tracks, tracks);
+    assert_eq!(h.state().position(), cursor);
+    assert_eq!(h.state().engine.undo_history().len(), undo);
+    let after = s.find_clip(clip.id).unwrap().1;
+    assert_eq!((after.start, after.end()), (clip.start, clip.end()));
+    assert!(h.state().edit_layout.middle_pan.is_none());
+
+    // The next primary click still places an insertion point.
+    let s = h.state().engine.session();
+    let x = tl.max.x - 60.0;
+    let at = h
+        .state()
+        .edit_layout
+        .rows
+        .iter()
+        .find_map(|(id, r)| {
+            let track = s.track(TrackId(*id))?;
+            let lane = lane_rect(s, track, rect(*r), tl).intersect(tl);
+            let p = pos2(x, lane.center().y);
+            (lane.height() > 12.0 && clip_at(track, sample_at(s, tl, x)).is_none()).then_some(p)
+        })
+        .expect("a visible empty lane");
+    let expected = super::input::snap(s, sample_at(s, tl, at.x));
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(expected));
+}
+
+#[test]
+fn middle_pan_cancels_on_pointer_gone_and_cannot_start_outside_the_timeline() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    let outside = pos2(tl.min.x - 20.0, tl.min.y + 20.0);
+    h.hover_at(outside);
+    h.input_mut().events.push(button(outside, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(tl.center()));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    h.input_mut().events.push(button(tl.center(), false));
+    h.step();
+    h.hover_at(tl.center());
+    h.input_mut().events.push(button(tl.center(), true));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    h.input_mut().events.push(egui::Event::PointerGone);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn middle_pan_uses_the_press_position_for_queued_motion_and_stops_on_focus_loss() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let press = tl.center();
+    let end = press - vec2(32.0, 20.0);
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(press),
+        egui::Event::PointerButton { pos: press, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(end),
+    ]);
+    h.step();
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    h.step();
+    assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
+    let actual = h.state().engine.session().edit.zoom.scroll;
+    assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
+    assert!(h.state().edit_layout.scroll_y > y);
+    h.input_mut().focused = false;
+    h.input_mut().events.push(egui::Event::WindowFocused(false));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn queued_motion_into_the_timeline_does_not_move_the_press_origin() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let outside = pos2(tl.min.x - 20.0, tl.min.y + 20.0);
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(outside),
+        egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(tl.center()),
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+    assert_eq!(h.state().edit_layout.scroll_y, y);
+}
+
+/// A middle pan leaves sampler drop targets registered for the current UI pass.
+#[test]
+fn middle_pan_keeps_instrument_lane_and_shell_drop_routing() {
+    #[derive(Debug)]
+    struct Dropped(std::path::PathBuf);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        fn bytes_async(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + '_>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn step_with_hook(h: &mut Harness<SoundApp>) {
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
+
+    let engine = soundcraft_engine::demo::demo_engine();
+    let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let s = h.state().engine.session();
+    let row = h.state().edit_layout.rows.iter().find(|(id, _)| *id == keys.0).unwrap().1;
+    let lane = lane_rect(s, s.track(keys).unwrap(), rect(row), tl).intersect(tl);
+    assert!(lane.is_positive());
+    let press = lane.center();
+    let end = press - vec2(32.0, 0.0);
+    let selection = s.edit.selection;
+    let clips = s.edit.selected_clips.clone();
+    let tracks = s.edit.selected_tracks.clone();
+    let scroll = s.edit.zoom.scroll;
+    let undo = h.state().engine.undo_history().len();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(press),
+        egui::Event::PointerButton { pos: press, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(end),
+    ]);
+    step_with_hook(&mut h);
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    step_with_hook(&mut h);
+    assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
+    let actual = h.state().engine.session().edit.zoom.scroll;
+    assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("sample.wav".into())));
+    step_with_hook(&mut h);
+    let reads = h.state_mut().take_sample_reads();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].track, keys);
+    assert!(h.state_mut().take_dropped_files().is_empty());
+
+    // A drop outside the timeline's sampler lane still goes to the shell.
+    let outside = pos2(tl.min.x - 20.0, tl.min.y - 10.0);
+    h.input_mut().events.extend([
+        egui::Event::PointerButton { pos: end, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(outside),
+    ]);
+    step_with_hook(&mut h);
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("outside.wav".into())));
+    step_with_hook(&mut h);
+    assert!(h.state_mut().take_sample_reads().is_empty());
+    assert_eq!(h.state_mut().take_dropped_files().len(), 1);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection, selection);
+    assert_eq!(s.edit.selected_clips, clips);
+    assert_eq!(s.edit.selected_tracks, tracks);
+    assert_eq!(h.state().engine.undo_history().len(), undo);
+}
+
+#[test]
+fn hidden_edit_cancels_middle_pan_before_reentry() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    h.input_mut().events.extend([
+        egui::Event::PointerButton {
+            pos: p - vec2(10.0, 0.0),
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+}
+
+#[test]
+fn middle_pan_stops_at_release_before_later_motion() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton {
+            pos: p - vec2(10.0, 0.0),
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll + soundcraft_time::to_samples(10.0 * spp));
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn middle_pan_focus_round_trip_cancels_before_later_motion() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    h.input_mut().events.extend([
+        egui::Event::WindowFocused(false),
+        egui::Event::WindowFocused(true),
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
 }
