@@ -499,6 +499,7 @@ impl Plugin for Vst3Plugin {
             units: self.ids.iter().map(|id| units.remove(id).unwrap_or_default()).collect(),
             ids: self.ids.clone(),
             maps: self.maps.clone(),
+            track: None,
         }))
     }
 
@@ -529,6 +530,8 @@ struct Vst3Editor {
     units: Vec<String>,
     ids: Vec<u32>,
     maps: Vec<Mapping>,
+    /// The name of the track the plugin sits on, for the window title.
+    track: Option<String>,
 }
 
 impl Vst3Editor {
@@ -562,7 +565,13 @@ impl PluginEditor for Vst3Editor {
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened (e.g. during setup) are stale.
         let _ = self.host.take_edits();
-        self.link.open(self.info.name)
+        self.link.open(&soundcraft_dsp::editor_title(self.info.name, self.track.as_deref()))
+    }
+
+    fn set_track_name(&mut self, name: &str) {
+        self.link.set_channel_name(name);
+        self.track = Some(name.to_string());
+        self.link.set_title(&soundcraft_dsp::editor_title(self.info.name, Some(name)));
     }
 
     fn close(&mut self) {

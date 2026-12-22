@@ -2,7 +2,8 @@ use super::events::ostream_write;
 use super::host::HostState;
 use super::sizer::{GuiSizer, SizeTarget};
 use super::{
-    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_void, clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_state, clap_window, hostwin,
+    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_void, clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_state, clap_plugin_track_info,
+    clap_window, hostwin,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{clap_plugin_posix_fd_support, clap_plugin_timer_support};
@@ -43,6 +44,8 @@ pub(super) struct GuiInner {
     pub(super) plugin: *const clap_plugin,
     pub(super) gui: *const clap_plugin_gui,
     pub(super) state: *const clap_plugin_state,
+    /// The plugin's `clap.track-info` (null without it).
+    pub(super) track_info: *const clap_plugin_track_info,
     /// The plugin instance exists (cleared by `Instance::drop` before it destroys the plugin).
     pub(super) alive: bool,
     pub(super) created: bool,
@@ -79,6 +82,7 @@ impl Default for GuiLink {
                 plugin: std::ptr::null(),
                 gui: std::ptr::null(),
                 state: std::ptr::null(),
+                track_info: std::ptr::null(),
                 alive: false,
                 created: false,
                 visible: false,
@@ -314,6 +318,41 @@ impl GuiLink {
         // SAFETY: live plugin (`alive`, under the lock); the stream and its context live on this
         // frame for the call.
         unsafe { save(g.plugin, &stream) }.then_some(out)
+    }
+
+    /// Gives the plugin the name of its track (`clap.track-info`): kept for the plugin's `get`, and
+    /// announced through its `changed` on the main thread (only kept elsewhere).
+    pub fn set_track_name(&self, name: &str) {
+        *self.host.track_name.lock().unwrap_or_else(PoisonError::into_inner) = Some(name.to_string());
+        if !on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        // SAFETY: `track_info` is null or the plugin's static extension vtable, valid while `alive`.
+        let changed = if g.alive { unsafe { g.track_info.as_ref() }.and_then(|t| t.changed) } else { None };
+        if let Some(f) = changed {
+            // SAFETY: live plugin (under the lock), main thread; it may call `get` back, which
+            // takes only the host state's own lock.
+            unsafe { f(g.plugin) };
+        }
+    }
+
+    /// Retitles the open editor: its host window, or a floating one through `suggest_title`. Main
+    /// thread only (no-op elsewhere, or with no editor open).
+    pub fn set_title(&self, title: &str) {
+        if !on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        if !g.created || g.closing {
+            return;
+        }
+        if let Some(w) = &g.window {
+            w.set_title(title);
+        } else if let (Some(f), Ok(t)) = (GuiLink::vt(&g).and_then(|v| v.suggest_title), CString::new(title)) {
+            // SAFETY: live plugin with a created floating GUI, main thread; `t` outlives the call.
+            unsafe { f(g.plugin, t.as_ptr()) };
+        }
     }
 
     /// Closes (destroys) the editor.

@@ -364,6 +364,19 @@ pub trait PluginEditor: Send {
     fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
         None
     }
+    /// Tells the plugin the name of the track it sits on (VST3 `IInfoListener`, CLAP
+    /// `clap.track-info`), which some plugins show, and puts it in the editor window's title
+    /// ([`editor_title`]). Main thread only; call it again when the track is renamed.
+    fn set_track_name(&mut self, _name: &str) {}
+}
+
+/// The title of a plugin's editor window: the track's name, then the plugin's, so several open
+/// editors of one plugin can be told apart. Just the plugin's name without a track name.
+pub fn editor_title(plugin: &str, track: Option<&str>) -> String {
+    match track.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{t} — {plugin}"),
+        None => plugin.to_string(),
+    }
 }
 
 /// Reads a plugin's state on the main (UI) thread while the instance processes on the audio

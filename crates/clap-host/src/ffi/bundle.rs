@@ -2,10 +2,11 @@ use super::gui::{GuiInner, GuiLink};
 use super::host::{HostState, host_get_extension, host_request_callback, host_request_process, host_request_restart};
 use super::instance::Instance;
 use super::{
-    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_PLUGIN_FACTORY_ID,
-    CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap, MAX_FEATURES, MAX_PLUGINS_PER_FACTORY, Mutex, OnceLock, Path, PathBuf, PoisonError, c_void,
-    clap_host, clap_plugin_audio_ports, clap_plugin_entry, clap_plugin_factory, clap_plugin_gui, clap_plugin_latency, clap_plugin_note_ports,
-    clap_plugin_params, clap_plugin_state, clap_version_is_compatible, read_cstr, scan,
+    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_EXT_TRACK_INFO,
+    CLAP_EXT_TRACK_INFO_COMPAT, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap, MAX_FEATURES, MAX_PLUGINS_PER_FACTORY,
+    Mutex, OnceLock, Path, PathBuf, PoisonError, c_void, clap_host, clap_plugin_audio_ports, clap_plugin_entry, clap_plugin_factory, clap_plugin_gui,
+    clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params, clap_plugin_state, clap_plugin_track_info, clap_version_is_compatible,
+    read_cstr, scan,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_plugin_posix_fd_support, clap_plugin_timer_support};
@@ -226,11 +227,16 @@ impl Bundle {
         inst.state_ext = inst.extension::<clap_plugin_state>(CLAP_EXT_STATE);
         inst.render = inst.extension::<clap_plugin_render>(CLAP_EXT_RENDER);
         let gui = inst.extension::<clap_plugin_gui>(CLAP_EXT_GUI);
+        let mut track_info = inst.extension::<clap_plugin_track_info>(CLAP_EXT_TRACK_INFO);
+        if track_info.is_null() {
+            track_info = inst.extension::<clap_plugin_track_info>(CLAP_EXT_TRACK_INFO_COMPAT);
+        }
         inst.gui = Arc::new(GuiLink {
             inner: Mutex::new(GuiInner {
                 plugin,
                 gui,
                 state: inst.state_ext,
+                track_info,
                 alive: true,
                 created: false,
                 visible: false,

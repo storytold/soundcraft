@@ -1,7 +1,7 @@
 //! VST3 editors on the process main thread (`harness = false`: the standard harness never runs
 //! tests there). Opening a real window would flash on screen, so this only checks what the
-//! main thread changes without one: the view probe and the parameter round trip through the
-//! controller. The window itself is exercised manually (see `installed_plugins_smoke`).
+//! main thread changes without one: the view probe, the parameter round trip through the
+//! controller and the track name it is told. The window itself is exercised manually (see `installed_plugins_smoke`).
 
 mod common;
 
@@ -39,6 +39,13 @@ fn main() {
     assert_eq!(ed.value_text("7", 1.5), None);
     assert_eq!(ed.value_text("3", 1.0), None);
     assert_eq!(ed.value_text("nope", 0.5), None);
+    // The controller's `IInfoListener` learns the name of the plugin's track, and a new one on a
+    // rename (the fixture keeps the last one at the end of its controller state).
+    for name in ["Kick", "Überkick 2"] {
+        ed.set_track_name(name);
+        let state = soundcraft_dsp::Plugin::save_state(&mut p).expect("state");
+        assert!(state.ends_with(name.as_bytes()), "{name}: {:?}", String::from_utf8_lossy(&state));
+    }
     drop(p);
     assert_eq!(ed.value_text("13", 0.375), None, "the plugin is gone");
     assert!(!ed.is_open());

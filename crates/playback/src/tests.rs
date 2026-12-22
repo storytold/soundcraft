@@ -818,6 +818,48 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
     assert!(side.changed_states().is_empty());
 }
 
+/// An editor that records the track names it is given.
+struct Named(Arc<Mutex<Vec<String>>>);
+
+impl PluginEditor for Named {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn set_track_name(&mut self, name: &str) {
+        self.0.lock().unwrap().push(name.to_string());
+    }
+}
+
+/// A plugin learns the name of its track when its editor arrives and again when the track is
+/// renamed, not on every session update; a new editor in the slot learns it too.
+#[test]
+fn editors_learn_their_track_name_once_and_again_on_rename() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().name = "Kick".into();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(got.clone())));
+    side.prepare(&s, &StateGenerations::new());
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(*got.lock().unwrap(), ["Kick"], "told once");
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"], "told again on rename");
+    let again = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(again.clone())));
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(*again.lock().unwrap(), ["Kick In"], "a new editor in the slot");
+}
+
 #[test]
 fn side_creates_each_missing_instance_once() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

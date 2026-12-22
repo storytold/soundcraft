@@ -1,3 +1,4 @@
+use super::host::HostAttributes;
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
@@ -436,6 +437,43 @@ impl EditorLink {
         if let Some(c) = &g.controller {
             // SAFETY: valid controller, main thread.
             unsafe { c.setParamNormalized(id, n.clamp(0.0, 1.0)) };
+        }
+    }
+
+    /// Tells the plugin the name of its track: `IInfoListener::setChannelContextInfos` on the
+    /// controller (or else the component), with the name and its length. Main thread only; no-op
+    /// when the plugin doesn't listen or is gone.
+    pub fn set_channel_name(&self, name: &str) {
+        use sv::ChannelContext::{IInfoListener, IInfoListenerTrait as _, kChannelNameKey, kChannelNameLengthKey};
+        use sv::IAttributeListTrait as _;
+        if !window::on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        let listener =
+            g.controller.as_ref().and_then(|c| c.cast::<IInfoListener>()).or_else(|| g.component.as_ref().and_then(|c| c.cast::<IInfoListener>()));
+        let (Some(listener), Some(list)) = (listener, ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>()) else {
+            return;
+        };
+        let text: Vec<u16> = name.encode_utf16().filter(|&c| c != 0).chain(Some(0)).collect();
+        // SAFETY: our own attribute list, which copies the value; the keys are static NUL-terminated
+        // strings and `text` is NUL-terminated UTF-16 that outlives the call.
+        unsafe {
+            list.setString(kChannelNameKey, text.as_ptr());
+            list.setInt(kChannelNameLengthKey, i64::try_from(text.len().saturating_sub(1)).unwrap_or(0));
+        }
+        // SAFETY: valid listener (the instance clears the controller and component under this lock
+        // before it terminates), main thread; the list is alive for the call and the plugin takes its
+        // own reference if it keeps it.
+        unsafe { listener.setChannelContextInfos(list.as_ptr()) };
+    }
+
+    /// Retitles the open editor's window. Main thread only (no-op elsewhere, or with no window).
+    pub fn set_title(&self, title: &str) {
+        if window::on_main_thread()
+            && let Some(w) = &self.lock().window
+        {
+            w.set_title(title);
         }
     }
 

@@ -16,7 +16,10 @@
 //!
 //! The gain plugin also implements `clap.state` (gain and mode as two little-endian f64s) and a
 //! floating-only `clap.gui` without a real window: showing it "edits" the gain to 0.25 in the GUI,
-//! reported as an output parameter event by the next `process`.
+//! reported as an output parameter event by the next `process`. It implements `clap.track-info`
+//! too: told the track info changed, it asks the host for it. It logs the track name it gets and
+//! the editor titles the host suggests as warnings through the host's `clap.log`, where the editor
+//! test reads them.
 #![allow(clippy::missing_safety_doc, non_upper_case_globals)]
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -31,6 +34,7 @@ use clap_sys::ext::log::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
 use clap_sys::ext::render::*;
+use clap_sys::ext::track_info::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
 use clap_sys::id::clap_id;
@@ -530,9 +534,38 @@ unsafe extern "C" fn gui_set_scale(_p: *const clap_plugin, scale: f64) -> bool {
 }
 
 unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_char) {
-    assert!(unsafe { fx(p) }.gui_created);
-    assert!(!unsafe { CStr::from_ptr(title) }.to_bytes().is_empty());
+    let f = unsafe { fx(p) };
+    assert!(f.gui_created);
+    let title = unsafe { CStr::from_ptr(title) }.to_string_lossy();
+    assert!(!title.is_empty());
+    unsafe { tell_host(f, &format!("title: {title}")) };
 }
+
+/// Logs `msg` as a warning through the host's `clap.log`.
+unsafe fn tell_host(f: &Fx, msg: &str) {
+    let host = unsafe { &*f.host };
+    let log = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
+    let log = unsafe { log.as_ref() }.and_then(|l| l.log).expect("host log extension");
+    let msg = std::ffi::CString::new(msg).unwrap();
+    unsafe { log(f.host, CLAP_LOG_WARNING, msg.as_ptr()) };
+}
+
+/// `clap.track-info`: the host says the track info changed; ask for it and log the name.
+unsafe extern "C" fn track_info_changed(p: *const clap_plugin) {
+    let f = unsafe { fx(p) };
+    let host = unsafe { &*f.host };
+    let ext = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_TRACK_INFO.as_ptr()) } as *const clap_host_track_info;
+    let get = unsafe { ext.as_ref() }.and_then(|t| t.get).expect("host track-info extension");
+    let mut info: clap_track_info = unsafe { std::mem::zeroed() };
+    let name = if unsafe { get(f.host, &mut info) } && info.flags & CLAP_TRACK_INFO_HAS_TRACK_NAME != 0 {
+        unsafe { CStr::from_ptr(info.name.as_ptr()) }.to_string_lossy().into_owned()
+    } else {
+        "(none)".to_string()
+    };
+    unsafe { tell_host(f, &format!("track name: {name}")) };
+}
+
+static TRACK_INFO: clap_plugin_track_info = clap_plugin_track_info { changed: Some(track_info_changed) };
 
 unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
@@ -596,6 +629,8 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
         &STATE as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI && !synth {
         &GUI as *const _ as *const c_void
+    } else if id == CLAP_EXT_TRACK_INFO && !synth {
+        &TRACK_INFO as *const _ as *const c_void
     } else if id == CLAP_EXT_RENDER && unsafe { fx(p) }.wide.is_some() {
         &RENDER as *const _ as *const c_void
     } else {

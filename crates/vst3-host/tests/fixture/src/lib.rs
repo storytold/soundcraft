@@ -6,7 +6,8 @@
 //!   9 hidden, 11 bypass. Starts at gain 0.5 (its state) although the declared default is 1.0.
 //!   Reports 3 samples of latency, 16 in mode C (at once, but never announced with
 //!   `restartComponent`, like a plugin that announces it later from a timer). State: the component stores the gain (one LE f64), the
-//!   controller the Freq value (one LE f64). Its controller has an editor view (`IPlugView`,
+//!   controller the Freq value (one LE f64), then the track name the host last gave its
+//!   `IInfoListener` (UTF-8; nothing before it was given one). Its controller has an editor view (`IPlugView`,
 //!   320×240, no real drawing) supporting NSView/HWND/X11, resizable between 200×150 and
 //!   1200×900 (`canResize`, `checkSizeConstraint` clamps into that range).
 //! - "Fixture Synth" (`Instrument|Synth`): a single-component instrument (the component is also
@@ -301,6 +302,8 @@ impl IAudioProcessorTrait for GainProcessor {
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
+    /// The track name from the host's last `setChannelContextInfos` (empty before one).
+    channel: std::sync::Mutex<String>,
     _live: Live,
 }
 
@@ -365,7 +368,26 @@ impl IPlugViewTrait for View {
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController, IConnectionPoint);
+    type Interfaces = (IEditController, IConnectionPoint, ChannelContext::IInfoListener);
+}
+
+impl ChannelContext::IInfoListenerTrait for GainController {
+    unsafe fn setChannelContextInfos(&self, list: *mut IAttributeList) -> tresult {
+        let Some(l) = (unsafe { ComRef::from_raw(list) }) else { return kInvalidArgument };
+        let mut name: String128 = [0; 128];
+        if unsafe { l.getString(ChannelContext::kChannelNameKey, name.as_mut_ptr(), size_of::<String128>() as u32) } != kResultOk {
+            return kResultFalse;
+        }
+        let units: Vec<u16> = name.iter().copied().take_while(|&c| c != 0).collect();
+        let mut length = 0i64;
+        let told = if unsafe { l.getInt(ChannelContext::kChannelNameLengthKey, &mut length) } == kResultOk && length == units.len() as i64 {
+            String::from_utf16_lossy(&units)
+        } else {
+            "(a name length that does not match the name)".to_string()
+        };
+        *self.channel.lock().unwrap() = told;
+        kResultOk
+    }
 }
 
 impl IPluginBaseTrait for GainController {
@@ -423,9 +445,10 @@ impl IEditControllerTrait for GainController {
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let mut bytes = f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes();
+        let mut bytes = f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes().to_vec();
+        bytes.extend_from_slice(self.channel.lock().unwrap().as_bytes());
         let mut n = 0;
-        unsafe { s.write(bytes.as_mut_ptr().cast(), 8, &mut n) }
+        unsafe { s.write(bytes.as_mut_ptr().cast(), bytes.len() as i32, &mut n) }
     }
     unsafe fn getParameterCount(&self) -> i32 {
         GAIN_PARAMS.len() as i32
@@ -981,6 +1004,7 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainController {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
+                channel: std::sync::Mutex::new(String::new()),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()

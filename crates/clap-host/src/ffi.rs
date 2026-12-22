@@ -29,6 +29,9 @@ use clap_sys::ext::params::{
 };
 use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
+use clap_sys::ext::track_info::{
+    CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT, CLAP_TRACK_INFO_HAS_TRACK_NAME, clap_host_track_info, clap_plugin_track_info, clap_track_info,
+};
 #[cfg(all(unix, not(target_os = "macos")))]
 use clap_sys::ext::{
     posix_fd_support::{CLAP_EXT_POSIX_FD_SUPPORT, clap_host_posix_fd_support, clap_plugin_posix_fd_support},
@@ -107,6 +110,16 @@ unsafe fn read_cstr(p: *const c_char) -> Option<String> {
 fn read_name(buf: &[c_char]) -> String {
     let bytes: Vec<u8> = buf.iter().take_while(|c| **c != 0).map(|c| u8::from_ne_bytes(c.to_ne_bytes())).collect();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Writes `s` into a fixed-size `char[N]` name buffer as UTF-8, cut on a character boundary to
+/// leave room for the NUL it always ends with.
+fn write_name(s: &str, dst: &mut [c_char]) {
+    let Some(room) = dst.len().checked_sub(1) else { return };
+    let text = &s[..s.floor_char_boundary(room)];
+    for (d, b) in dst.iter_mut().zip(text.bytes().chain(Some(0))) {
+        *d = c_char::from_ne_bytes([b]);
+    }
 }
 
 // ---- host window for embedded editors ------------------------------------------------------
