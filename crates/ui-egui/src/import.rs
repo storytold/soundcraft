@@ -495,6 +495,29 @@ mod tests {
         assert_eq!((s.tracks.len(), s.track(track).unwrap().clips().len()), (1, 1), "on the track it was dropped on");
     }
 
+    /// Cancel lets go of a dropped file that is waiting for the decode started for its ghost, as of any other
+    /// import: what that decode sends afterwards is not placed, and the next import waits until it has ended.
+    #[test]
+    fn cancel_lets_go_of_a_dropped_file_waiting_for_its_hover_decode() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let wav = tone_wav("hover-cancelled.wav");
+        let rate = app.engine.session().sample_rate.hz();
+        let (tx, rx) = std::sync::mpsc::channel();
+        place(&mut app, json!({"path": wav, "at": 480}), Prepared::Decoding { rate, rx });
+        assert!(app.imports.busy());
+        cancel_imports(&mut app);
+        assert!(!app.imports.busy());
+        start(&mut app, json!({"path": tone_wav("after-cancel.wav")}));
+        step(&mut app, &ctx);
+        assert_eq!(app.imports.spawned, 0, "the next file waits for the cancelled decode to end");
+        tx.send(soundcraft_engine::io::decode_import(&wav, rate).map_err(|e| e.to_string())).unwrap();
+        settle(&mut app, &ctx);
+        let s = app.engine.session();
+        assert_eq!(s.sources.len(), 1, "only the file imported after the cancel");
+        assert!(app.ui.status.starts_with("Imported after-cancel.wav"), "{}", app.ui.status);
+    }
+
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.
     #[test]
     fn import_runs_in_the_background_and_places_one_undoable_clip() {
