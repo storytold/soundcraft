@@ -53,7 +53,9 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 ```
 
 The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel.
+channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
+hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
+track's input monitor on.
 
 ## 3. Play
 
