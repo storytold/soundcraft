@@ -177,3 +177,31 @@ fn a_sends_name_opens_its_fader_and_its_letter_its_menu() {
     assert!(h.query_by_label("Remove send").is_some(), "the letter opens the change/remove menu");
     assert_eq!(h.state().ui.send_window, None, "and not the fader");
 }
+
+/// The mixer pans a mono track's send and leaves the channels of a wider one where they are. So a stereo track's send
+/// has its pan off, in the Send window and in the send's options menu, and says why.
+#[test]
+fn only_a_mono_tracks_send_has_a_pan_to_turn() {
+    let role = egui::accesskit::Role::Slider;
+    for (format, on) in [("mono", true), ("stereo", false)] {
+        let (mut h, vox) = harness();
+        h.state_mut().engine.execute("track.change_width", &json!({"tracks": [vox.0], "format": format})).unwrap();
+        h.get_by_label("Verb, Send A level for Vox").click();
+        h.run_steps(3);
+        let knob = h.get_by_role_and_label(role, "Send pan (drag; double-click centres)");
+        let at = knob.rect().center();
+        assert_eq!(!knob.accesskit_node().is_disabled(), on, "{format}: the Send window's pan");
+        h.hover_at(at);
+        h.run_steps(60);
+        assert_eq!(h.query_by_label_contains("Only a mono track's send").is_some(), !on, "{format}: the reason shows on hover");
+
+        let slot = h.get_by_label("Verb, Send A level for Vox").rect().center();
+        h.hover_at(slot);
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: slot, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+        let slider = h.get_by_role_and_label(role, "Pan");
+        assert_eq!(!slider.accesskit_node().is_disabled(), on, "{format}: the options menu's pan");
+    }
+}
