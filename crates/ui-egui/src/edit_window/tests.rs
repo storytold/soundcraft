@@ -3730,13 +3730,14 @@ fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
 #[cfg(target_os = "macos")]
 #[test]
 fn dragging_the_status_bar_moves_the_window() {
-    let drag_sends_start_drag = |at: Pos2| {
+    use egui::PointerButton;
+    let drag_sends_start_drag = |at: Pos2, button| {
         let mut h = harness_with(soundcraft_engine::demo::demo_engine());
         let mut sent = false;
         // kittest runs one frame per queued event and keeps only the last frame's output.
         for step in 0..4 {
             if step == 0 {
-                h.drag_at(at);
+                h.event(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: egui::Modifiers::NONE });
             } else {
                 h.hover_at(at + vec2(10.0 * step as f32, 0.0));
             }
@@ -3748,8 +3749,11 @@ fn dragging_the_status_bar_moves_the_window() {
     // The harness window is 900 high; the status bar is the bottom 22 points, the dock tabs the 22 above it.
     let midi_tab = pos2(40.0, 900.0 - 22.0 - 11.0);
     let below_tabs = pos2(400.0, 900.0 - 11.0);
-    assert!(drag_sends_start_drag(below_tabs), "the status bar should move the window");
-    assert!(!drag_sends_start_drag(midi_tab), "a dock tab keeps its own press");
+    assert!(drag_sends_start_drag(below_tabs, PointerButton::Primary), "the status bar should move the window");
+    assert!(!drag_sends_start_drag(midi_tab, PointerButton::Primary), "a dock tab keeps its own press");
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        assert!(!drag_sends_start_drag(below_tabs, button), "{button:?} should leave the window in place");
+    }
 }
 
 /// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a

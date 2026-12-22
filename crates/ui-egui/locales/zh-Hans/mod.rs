@@ -1082,7 +1082,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Start to Fill Selection" => "开头填充选区",
         "Start to Insertion" => "开头到插入点",
         "Starting Number" => "起始编号",
-        "Status bar" => "状态栏",
         "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => "导入时保留片段的固定增益和转场时长。效果和近似处理的说明见导入警告。",
         "Step Input..." => "步进输入...",
         "Stereo" => "立体声",
