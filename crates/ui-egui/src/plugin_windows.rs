@@ -111,7 +111,7 @@ impl SoundApp {
             if keep && reusable == Some(at) {
                 self.ui.reusable_plugin_window = None;
             }
-            if self.player_behind() {
+            if self.slot_instance_outdated(at) {
                 // The editor open now may be the replaced plugin's: the new one's opens instead.
                 self.open_slot_editor(at);
             } else if let Some(p) = &self.player
@@ -181,6 +181,21 @@ impl SoundApp {
     /// date, not the generations alone, tells that the instance is the session's.
     fn player_behind(&self) -> bool {
         self.player.is_some() && (self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count)
+    }
+
+    /// Whether the player's instance in `at` is one it drops or replaces when it takes the
+    /// session: the slot's plugin, channel count or state generation changed since it last did.
+    /// A change elsewhere in the session leaves it alone, so an editor the user closed stays
+    /// closed.
+    fn slot_instance_outdated(&self, at: Slot) -> bool {
+        let Some(p) = &self.player else { return false };
+        if !self.player_behind() {
+            return false;
+        }
+        let specs = soundcraft_mix::instance_specs(self.engine.session());
+        let spec = specs.iter().find(|s| (s.track, s.slot) == at);
+        let spec = spec.map(|s| (s.id.as_str(), s.ch, self.engine.state_generation(at.0, at.1)));
+        !p.holds_instance(at.0, at.1, spec)
     }
 
     fn open_editor_now(&mut self, at: Slot) {

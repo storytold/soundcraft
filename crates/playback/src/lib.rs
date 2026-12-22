@@ -526,6 +526,14 @@ impl Player {
         self.side().generation((track, slot))
     }
 
+    /// Whether the player keeps its instance in this slot when it takes a session that needs
+    /// `spec` there: `(plugin id, channel count, state generation)` (see
+    /// [`soundcraft_mix::instance_specs`]), or `None` for a slot with no instance of that kind.
+    /// False when taking that session replaces or drops the instance.
+    pub fn holds_instance(&self, track: TrackId, slot: usize, spec: Option<(&str, usize, u64)>) -> bool {
+        self.side().holds((track, slot), spec)
+    }
+
     /// Reads the state of every live third-party plugin, for saving the session.
     pub fn capture_states(&self) -> PluginStates {
         self.side().capture_states()

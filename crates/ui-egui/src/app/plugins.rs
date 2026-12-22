@@ -430,6 +430,23 @@ mod tests {
     }
 
     #[test]
+    fn an_open_window_doesnt_reopen_a_closed_editor_for_a_change_elsewhere() {
+        let (mut app, t, open) = app_with_editors();
+        let is_open = |slot: usize| open[slot].load(std::sync::atomic::Ordering::Relaxed);
+        app.run("window.plugin", json!({"track": t, "slot": 0, "keep": true})).unwrap();
+        app.open_inserted();
+        assert!(is_open(0));
+        // The user closes the editor; the player is up to date, then a change unrelated to the slot is pending.
+        open[0].store(false, std::sync::atomic::Ordering::Relaxed);
+        app.last_rev = app.engine.revision;
+        app.last_gen_count = app.engine.state_generation_count();
+        app.run("track.rename", json!({"track": t, "name": "Lead"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        app.open_inserted();
+        assert!(!is_open(0), "the closed editor stays closed");
+    }
+
+    #[test]
     fn an_editor_waiting_for_the_player_stays_closed_when_its_window_closes_first() {
         let (mut app, t, open) = app_with_editors();
         app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "chorus"})).unwrap();
