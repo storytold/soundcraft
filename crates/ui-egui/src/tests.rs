@@ -87,6 +87,11 @@ fn opening_a_session_that_lacks_audio_says_so() {
     }
     app.run("session.revert", json!({})).unwrap();
     assert_eq!(app.ui.status, "Opened Song", "the files are back");
+    // As the browser opens it: a session file alone brings no audio.
+    let bytes = app.engine.session().to_json().unwrap().into_bytes();
+    crate::dialogs::open_session_bytes(&mut app, "Song.scraft".into(), bytes);
+    assert_eq!(app.ui.status, format!("Opened Song.scraft ({} missing media)", files.len()));
+    assert_eq!(app.ui.announcement, app.ui.status, "read in the browser: heard as well as seen");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

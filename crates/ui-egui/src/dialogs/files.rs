@@ -97,17 +97,17 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     }
     let _ = app.run("transport.stop", json!({}));
     let Ok(keep_take) = app.preserve_unplaced_take() else { return };
-    app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
+    match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
             if keep_take {
                 app.release_autosave(true);
             }
             app.document_replaced();
-            opened(&name, missing.len())
+            app.ui.say(opened(&name, missing.len()));
         }
-        Err(e) => crate::localization::error_text(&e.to_string()),
-    };
+        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+    }
 }
 
 /// What the status line says of an opened session, `missing` of whose files are missing or cut off.
