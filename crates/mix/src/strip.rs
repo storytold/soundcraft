@@ -425,6 +425,8 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         if chased {
             let from_clips = chase_controllers(s, t, pos, inst);
             strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
+            strip.live.resend_controllers(inst.plugin.as_mut());
         }
         // Live sources that went away (a port that lost input, an input the track no longer
         // listens to) let go first, before anything of this block reaches the instrument. The

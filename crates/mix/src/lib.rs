@@ -574,10 +574,11 @@ impl MixEngine {
             if instrument.is_some() && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
                 continue;
             }
-            match instrument {
+            let reset = match instrument {
                 Some(i) => st.live.drop_auditions(Some(i.plugin.as_mut())),
                 None => st.live.drop_auditions(None),
-            }
+            };
+            st.restore_controllers |= reset;
         }
     }
 

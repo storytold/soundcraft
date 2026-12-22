@@ -2732,6 +2732,27 @@ fn a_held_bend_is_sent_again_after_the_ringing_reset() {
 }
 
 #[test]
+fn a_held_bend_comes_back_with_a_track_made_inactive_while_its_audition_rang() {
+    let (mut s, t, mut eng, log) = ringer_session(true);
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+    let bend = [0xE0, 0, 0x60];
+    live_peak(&mut eng, &s, &[(bend[0], bend[1], bend[2])], 1);
+    audition_peak(&mut eng, &s, &[on], 4);
+    audition_peak(&mut eng, &s, &[off], 1);
+    log.lock().unwrap().clear();
+    s.track_mut(t).unwrap().inactive = true;
+    audition_peak(&mut eng, &s, &[], 2);
+    assert!(log.lock().unwrap().contains(&[0xFF, 0, 0]), "the release still ringing goes with a reset");
+    // Active again, with the device's bend held as before and nothing new from it.
+    s.track_mut(t).unwrap().inactive = false;
+    audition_peak(&mut eng, &s, &[], 2);
+    let log = log.lock().unwrap();
+    let last = log.iter().rfind(|m| m[0] & 0xF0 == 0xE0 || **m == [0xFF, 0, 0] || **m == [0xB0, 121, 0]);
+    assert_eq!(last, Some(&bend), "the bend is what the instrument was told last: {log:?}");
+}
+
+#[test]
 fn a_release_playback_runs_to_its_end_on_rings_out_then_resets() {
     let (s, t, mut eng, log) = ringer_session(false);
     let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
