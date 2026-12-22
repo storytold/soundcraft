@@ -319,13 +319,21 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
+/// `len` samples at `from` Hz counted at `to` Hz, to the nearest sample (half upward), uncapped.
+/// In integers: a float product can put an exact half just below it and round it down.
+pub fn converted_len(len: u64, from: u32, to: u32) -> u64 {
+    let from = u128::from(from.max(1));
+    let rounded = (u128::from(len) * u128::from(to) + from / 2) / from;
+    u64::try_from(rounded).unwrap_or(u64::MAX)
+}
+
 /// The number of samples [`resample`] gives for `len` samples converted from `from` to `to` Hz,
 /// so a caller can lay out converted audio before converting it.
 pub fn resampled_len(len: usize, from: u32, to: u32) -> usize {
     if from == 0 || to == 0 || from == to {
         return len;
     }
-    ((len as f64 * (f64::from(to) / f64::from(from))).round() as usize).min(MAX_OFFLINE_SAMPLES)
+    usize::try_from(converted_len(len as u64, from, to)).unwrap_or(usize::MAX).min(MAX_OFFLINE_SAMPLES)
 }
 
 /// High-quality windowed-sinc sample-rate conversion from `from` Hz to `to` Hz.
@@ -417,9 +425,7 @@ impl StreamResampler {
 
     /// Output samples in all for the input so far.
     fn total_out(&self) -> u64 {
-        let from = u128::from(self.from.max(1));
-        let rounded = (u128::from(self.received) * u128::from(self.to) + from / 2) / from;
-        u64::try_from(rounded).unwrap_or(u64::MAX)
+        converted_len(self.received, self.from, self.to)
     }
 
     /// The input sample at absolute index `j`; silence outside what arrived.
@@ -1035,6 +1041,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_exact_half_sample_gives_the_same_length_streamed_and_whole() {
+        // 24 000 × 8 001 / 48 000 = 4 000.5, which a float product puts just below the half.
+        let x = vec![0.25f32; 24_000];
+        let mut r = StreamResampler::new(1, 48_000, 8_001);
+        let mut got = r.push(std::slice::from_ref(&x)).remove(0);
+        got.extend(r.finish().remove(0));
+        assert_eq!(got.len(), resample(&[x], 48_000, 8_001)[0].len());
     }
 
     #[test]

@@ -934,14 +934,9 @@ fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: Samp
     }
     let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
     let channels = if fold && render_channels > 2 { 2 } else { render_channels };
-    // Integer round-to-nearest (half upward), not a saturated float cast. u128 keeps every
-    // input-rate/output-rate product exact on native and WASM platforms.
-    let numerator = (source_frames as u128)
-        .checked_mul(u128::from(rate.hz()))
-        .and_then(|n| n.checked_add(u128::from(s.sample_rate.hz() / 2)))
-        .ok_or_else(|| bounce_error("bounce conversion length overflow"))?;
-    let frames =
-        usize::try_from(numerator / u128::from(s.sample_rate.hz())).map_err(|_| bounce_error("bounce output length exceeds platform limits"))?;
+    // The resampler's own length, so the planned count is the one it delivers.
+    let frames = soundcraft_dsp::offline::converted_len(source_frames as u64, s.sample_rate.hz(), rate.hz());
+    let frames = usize::try_from(frames).map_err(|_| bounce_error("bounce output length exceeds platform limits"))?;
     if frames == 0 {
         return Err(bounce_error("bounce converts to zero output frames; select a longer range"));
     }
