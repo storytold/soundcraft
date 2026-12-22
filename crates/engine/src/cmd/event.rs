@@ -766,13 +766,21 @@ mod tests {
         assert_eq!(e.session().tempo.tempos().iter().map(|t| t.bpm).collect::<Vec<_>>(), [50.0, 70.0]);
     }
 
-    /// A start without an end is a point. That is not "nothing is selected", which changes every tempo.
+    /// A start without an end is a point, and a null end is no position. Neither is "nothing is selected", which changes
+    /// every tempo. Before the start of the session there is no tempo to change.
     #[test]
-    fn tempo_scale_refuses_an_empty_range_it_is_given() {
+    fn tempo_scale_refuses_a_range_without_a_tempo() {
         let mut e = crate::Engine::default();
         e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
         let before = e.session().tempo.clone();
-        for range in [json!({"factor": 0.5, "start": 24_000}), json!({"factor": 0.5, "start": 24_000, "end": 24_000})] {
+        for mut range in [
+            json!({"start": 24_000}),
+            json!({"start": 24_000, "end": 24_000}),
+            json!({"end": null}),
+            json!({"length": null}),
+            json!({"start": -48_000, "end": 0}),
+        ] {
+            range["factor"] = json!(0.5);
             e.execute("event.tempo_scale", &range).unwrap_err();
             assert_eq!(e.session().tempo, before, "{range}");
         }

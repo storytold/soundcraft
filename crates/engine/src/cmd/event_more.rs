@@ -296,7 +296,8 @@ fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(super) fn tempo_scale(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.tempo_scale";
     let factor = f64_or(p, "factor", 1.0);
-    let given = ["start", "end", "length"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    // As in `range_param`, only a null `start` is left out.
+    let given = p.get("start").is_some_and(|v| !v.is_null()) || p.get("end").is_some() || p.get("length").is_some();
     if !given && e.session().edit.selection.is_empty() {
         e.session_mut().tempo.scale_tempos(factor).map_err(|err| bad(id, err.to_string()))?;
     } else {
@@ -309,6 +310,10 @@ pub(super) fn tempo_scale(e: &mut Engine, p: &Value) -> Result<Value> {
 /// Sets each tempo from `t0` up to `t1` to what `new` makes of it, and returns how many there are. From `t1` on,
 /// the tempo stays as it was.
 fn change_tempos(s: &mut Session, id: &str, t0: i64, t1: i64, new: impl Fn(f64) -> f64) -> Result<usize> {
+    // The first tempo is at tick 0, and `set_tempo` puts an earlier one there: behind the range.
+    if t1 <= 0 {
+        return Err(bad(id, "the selection is before the start of the session"));
+    }
     let after = s.tempo.tempo_at_tick(t1);
     let had_end = s.tempo.tempos().iter().any(|x| x.tick == t1);
     let mut events: Vec<(i64, f64)> = s.tempo.tempos().iter().filter(|x| x.tick > t0 && x.tick < t1).map(|x| (x.tick, x.bpm)).collect();
