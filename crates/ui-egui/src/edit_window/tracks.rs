@@ -545,6 +545,7 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
             let _ = app.run("track.view", json!({"track": id, "view": o}));
         }
     }
+    send_views(app, ui, track);
     for (slot, ins) in track.mixer.inserts.iter().enumerate() {
         let Some(ins) = ins else { continue };
         let Some(info) = soundcraft_dsp::plugin_info(&ins.plugin) else { continue };
@@ -553,6 +554,30 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
                 let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
                 if ui.button(p.name).clicked() {
                     let _ = app.run("track.view", json!({"track": id, "view": v}));
+                }
+            }
+        });
+    }
+}
+
+/// The lanes of the sends in use, each only where playback follows it: a send's pan is automated from mono to stereo,
+/// and its mute on all routes but ambisonic ones.
+fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    if !track.kind.is_audio_path() || track.kind == TrackKind::Master {
+        return;
+    }
+    let s = app.engine.session_arc();
+    let from = soundcraft_mix::strip_processing_format(track, soundcraft_mix::main_channels(&s));
+    for (letter, send) in ('a'..).zip(&track.mixer.sends) {
+        let Some(soundcraft_model::Route::Bus(bus)) = send.as_ref().map(|x| &x.target) else { continue };
+        let Some(to) = s.busses.iter().find(|b| b.id == *bus).map(|b| b.format) else { continue };
+        let panned = from.channels() == 1 && to == soundcraft_model::ChannelFormat::Stereo;
+        let gated = !from.is_ambisonic() && !to.is_ambisonic();
+        ui.menu_button(crate::localized_format!("Send {letter}", letter = letter.to_ascii_uppercase()), |ui| {
+            for (name, what, followed) in [("Level", "level", true), ("Pan", "pan", panned), ("Mute", "mute", gated)] {
+                let view = format!("send_{letter}_{what}");
+                if followed && ui.selectable_label(track.view == view, crate::localization::text(name)).clicked() {
+                    let _ = app.run("track.view", json!({"track": track.id.0, "view": view}));
                 }
             }
         });
