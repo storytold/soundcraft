@@ -281,6 +281,14 @@ fn a_path_another_track_uses_is_bold_in_the_io_menus() {
         engine.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
         engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
     }
+    // A MIDI track plays into its output only when it has an instrument of its own.
+    for (name, output, plugin) in [("Pads", "Synth", Some("drum_synth")), ("Cues", "Click", None)] {
+        let track = engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap()["tracks"][0].clone();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+        if let Some(plugin) = plugin {
+            engine.execute("mix.instrument", &json!({"track": track, "plugin": plugin})).unwrap();
+        }
+    }
     let main = engine.session().outputs[0].name.clone();
     let mut h = harness(engine);
 
@@ -291,10 +299,12 @@ fn a_path_another_track_uses_is_bold_in_the_io_menus() {
 
     open(&mut h, "Output for Keys");
     assert_eq!(in_use(&h, &["no output"]), [""; 0]);
-    for (submenu, rows, used) in [("Output", vec![main.as_str()], main.as_str()), ("Bus", vec!["Verb", "Delay"], "Verb")] {
+    for (submenu, rows, used) in
+        [("Output", vec![main.as_str()], vec![main.as_str()]), ("Bus", vec!["Verb", "Delay", "Synth", "Click"], vec!["Verb", "Synth"])]
+    {
         h.get_by_label(submenu).hover();
         h.run_steps(3);
-        assert_eq!(in_use(&h, &rows), [used]);
+        assert_eq!(in_use(&h, &rows), used);
     }
     type_text(&mut h, "e");
     assert_eq!(in_use(&h, &["Verb", "Delay"]), ["Verb"], "the search's rows, too");

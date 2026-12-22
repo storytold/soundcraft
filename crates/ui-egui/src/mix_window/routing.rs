@@ -100,8 +100,9 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
 fn used_by_others(s: &soundcraft_model::Session, id: TrackId, input: bool) -> (HashSet<String>, HashSet<String>) {
     let (mut paths, mut busses) = (HashSet::new(), HashSet::new());
     // A MIDI or instrument track's input is a MIDI device and channel. A track with no audio path has the default routes
-    // without using them.
-    for t in s.tracks.iter().filter(|t| t.id != id && t.kind.is_audio_path() && !(input && t.kind.is_midi())) {
+    // without using them, but the instrument of a MIDI track plays into the track's output.
+    let used = |t: &Track| if input { t.kind.is_audio_path() && !t.kind.is_midi() } else { t.kind.is_audio_path() || t.instrument.is_some() };
+    for t in s.tracks.iter().filter(|t| t.id != id && used(t)) {
         match if input { &t.mixer.input } else { &t.mixer.output } {
             Route::Bus(b) => busses.extend(s.bus(*b).map(|b| b.name.clone())),
             Route::Hardware(h) if input => {
