@@ -175,16 +175,23 @@ fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter(name, extensions)
 }
 
+/// The files an open dialog offers for `purpose`, a command that reads one: what they are called, and their extensions.
+fn open_filter(purpose: &str) -> (&'static str, &'static [&'static str]) {
+    match purpose {
+        "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
+        "file.import_aaf" => ("AAF session data", &["aaf"]),
+        "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
+        "file.import_video" => ("Video", &["mp4", "mov", "m4v"]),
+        "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
+    }
+}
+
 fn services() -> Services {
     Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
-            let d = match purpose {
-                "session.open" | "session.new" => open_dialog("SoundCraft Session", &["scraft"]),
-                "file.import_aaf" => open_dialog("AAF session data", &["aaf"]),
-                "file.import_midi" => open_dialog("MIDI", &["mid", "midi", "smf"]),
-                _ => open_dialog("Audio", craft_audio::DECODE_EXTENSIONS),
-            };
-            d.pick_file()
+            let (name, extensions) = open_filter(purpose);
+            open_dialog(name, extensions).pick_file()
         })),
         pick_open_many: Some(Box::new(|_purpose: &str| open_dialog("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default())),
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
@@ -563,6 +570,25 @@ mod tests {
         }
         assert_eq!(patterns.iter().filter(|p| *p == "123").count(), 1);
         assert!(patterns.iter().all(|p| extensions.iter().any(|ext| p.eq_ignore_ascii_case(ext))));
+    }
+
+    /// Browse in File > Import offers what the command reads: only Audio… reads any audio file (#728).
+    #[test]
+    fn each_import_offers_the_files_it_reads() {
+        let imports: Vec<_> = soundcraft_engine::command_specs().iter().filter(|c| c.menu == ["File", "Import"]).map(|c| c.id).collect();
+        for (id, ext) in [
+            ("file.import_audio", "wav"),
+            ("file.import_midi", "mid"),
+            ("file.import_video", "mov"),
+            ("file.import_session_data", "scraft"),
+            ("file.import_clip_groups", "scgrp"),
+        ] {
+            assert!(imports.contains(&id), "{id} is in the menu");
+            assert!(super::open_filter(id).1.contains(&ext), "{id} offers .{ext} files");
+        }
+        for id in imports {
+            assert_eq!(super::open_filter(id).1.contains(&"wav"), id == "file.import_audio", "{id}");
+        }
     }
 
     #[test]
