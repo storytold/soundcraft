@@ -967,8 +967,8 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
     let mut ui = column_ui(ui, col, r);
     if col == "instruments" {
-        if rows > 0 && track.kind == TrackKind::Instrument {
-            crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
+        if rows > 0 {
+            crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
         }
         return;
     }

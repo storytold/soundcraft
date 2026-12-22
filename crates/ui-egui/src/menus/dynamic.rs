@@ -258,13 +258,20 @@ mod tests {
 
     #[test]
     fn picking_the_sampler_makes_it_the_tracks_instrument() {
+        // A MIDI track has one to pick too, but starts without one.
+        for (kind, checked) in [("instrument", 1), ("midi", 0)] {
+            picks_the_sampler(kind, checked);
+        }
+    }
+
+    fn picks_the_sampler(kind: &str, checked: usize) {
         let mut app = app();
-        let inst = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let inst = app.run("track.new", json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [inst]})).unwrap();
         let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
         assert!(enabled);
         let before: Vec<_> = picks(&entries).into_iter().filter(|p| p.1).map(|p| p.0.to_string()).collect();
-        assert_eq!(before.len(), 1, "exactly the current instrument is checked");
+        assert_eq!(before.len(), checked, "exactly the current instrument is checked");
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).expect("Built-in lists the Sampler");
         assert!(!before.contains(&"Sampler".to_string()));
         run(&mut app, &sampler);

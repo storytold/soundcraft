@@ -423,9 +423,12 @@ fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The first selected instrument track, in track order.
+/// The first selected instrument track, in track order, or else the first selected MIDI track, which can have an
+/// instrument of its own too.
 fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::TrackId> {
-    s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Instrument && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id)
+    use soundcraft_model::TrackKind;
+    let first = |kind| s.tracks.iter().find(|t| t.kind == kind && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id);
+    first(TrackKind::Instrument).or_else(|| first(TrackKind::Midi))
 }
 
 fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str, &str)]) {
@@ -1395,6 +1398,19 @@ mod tests {
         assert_eq!(instrument_track(e.session()), None, "an audio track has no instrument");
         e.execute("edit.select", &json!({"tracks": [audio, inst]})).unwrap();
         assert_eq!(instrument_track(e.session()).map(|t| t.0), Some(inst));
+    }
+
+    /// A MIDI track has an instrument of its own to pick, as in the Mix window. Selected together with an instrument
+    /// track it plays, the menu stays with that one, wherever the two are.
+    #[test]
+    fn track_instrument_menu_targets_a_midi_track_when_no_instrument_track_is_selected() {
+        let mut e = soundcraft_engine::Engine::default();
+        let [above, inst, below] =
+            ["midi", "instrument", "midi"].map(|kind| e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+        for (selected, target) in [(vec![above], above), (vec![below], below), (vec![above, below], above), (vec![above, inst, below], inst)] {
+            e.execute("edit.select", &json!({"tracks": selected})).unwrap();
+            assert_eq!(instrument_track(e.session()).map(|t| t.0), Some(target), "selected: {selected:?}");
+        }
     }
 
     #[test]
