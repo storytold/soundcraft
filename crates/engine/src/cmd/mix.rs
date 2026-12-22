@@ -197,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot keeps the key as given (case and inner spacing kept). An occupied slot with no parameter list is an error.",
+            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
@@ -206,7 +206,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Write Automation",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot keeps the key as given (case and inner spacing kept). An occupied slot with no parameter list is an error.",
+            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             write_range
         ),
@@ -215,7 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Automation",
             [],
             None,
-            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot keeps the key as given (case and inner spacing kept). An occupied slot with no parameter list is cleared only when the key is the lane's exact stored id.",
+            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             clear_lane
         ),
@@ -1797,90 +1797,35 @@ fn parsed_lane(p: &Value, cmd: &str) -> Result<AutoParam> {
         .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
-/// A `plugin:<slot>:<key>` lane against the plugin in that slot.
+/// A `plugin:<slot>:<key>` lane against the plugin in that slot: the lane of the parameter whose
+/// id or name (case-insensitive) is `key`, stored under the parameter's id. A key the plugin
+/// doesn't have is an error.
 ///
-/// [`AutoParam::parse`] ASCII-lowercases the whole lane, so ids and names are matched
-/// case-insensitively and the stored lane uses the parameter's id. Every plugin key is
-/// capped at [`super::param_key::MAX_PARAM_KEY_CHARS`] before an empty slot keeps it.
-/// An occupied slot whose plugin has no parameter list is an error. [`clear_lane`] is
-/// the exception: pass `exact_id_if_unknown` and the caller's original id text
-/// (`original_id`). Plugin ids are case-sensitive; only the `plugin:` prefix and the slot
-/// are not. With no metadata, clear matches that original text. When metadata does not
-/// resolve the key, clear matches a stored lane id exactly before it errors. AU and VST3
-/// have no group separate from the name; CLAP names already include `Module/Name`.
+/// An empty slot, and a plugin whose parameters aren't known here (not installed, say), have
+/// nothing to resolve against: the key is kept as given, so a session's lanes on a missing plugin
+/// can still be edited by their id. Every key is capped at
+/// [`super::param_key::MAX_PARAM_KEY_CHARS`]. AU and VST3 have no group separate from the name;
+/// CLAP names already include `Module/Name`.
 pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &str) -> Result<AutoParam> {
-    resolve_automation_lane_in(tr, param, cmd, false, None)
-}
-
-fn resolve_automation_lane_in(
-    tr: &soundcraft_model::Track,
-    param: &AutoParam,
-    cmd: &str,
-    exact_id_if_unknown: bool,
-    original_id: Option<&str>,
-) -> Result<AutoParam> {
     let AutoParam::Plugin { slot, param: key } = param else {
         return Ok(param.clone());
     };
-    // Before either early return: an empty slot must not store a key the resolver would reject.
-    if key.chars().nth(super::param_key::MAX_PARAM_KEY_CHARS).is_some()
-        || original_id.is_some_and(|id| id.chars().nth(super::param_key::MAX_PARAM_KEY_CHARS).is_some())
-    {
+    // Before the early return: a slot with nothing to resolve against must not store a key the resolver would reject.
+    if key.chars().nth(super::param_key::MAX_PARAM_KEY_CHARS).is_some() {
         return Err(bad(cmd, super::param_key::ResolveError::TooLong.to_string()));
     }
-    let Some(insert) = tr.plugin_at(*slot) else {
+    let Some(info) = tr.plugin_at(*slot).and_then(|insert| super::clap::plugin_info(&insert.plugin)) else {
         return Ok(param.clone());
     };
-    let Some(info) = super::clap::plugin_info(&insert.plugin) else {
-        if exact_id_if_unknown {
-            return Ok(plugin_lane(*slot, original_id.unwrap_or(key)));
-        }
-        return Err(bad(cmd, format!("unknown plugin {} in slot {}; use the parameter id", insert.plugin, automation_slot_label(*slot))));
-    };
-    match super::param_key::resolve_automation_param(info, key) {
-        Ok(resolved) => Ok(AutoParam::Plugin { slot: *slot, param: resolved.id.to_string() }),
-        Err(err) if exact_id_if_unknown => {
-            let id = original_id.unwrap_or(key);
-            if has_stored_plugin_id(tr, *slot, id) { Ok(plugin_lane(*slot, id)) } else { Err(bad(cmd, err.to_string())) }
-        }
-        Err(err) => Err(bad(cmd, err.to_string())),
-    }
+    let resolved = super::param_key::resolve_automation_param(info, key).map_err(|err| bad(cmd, err.to_string()))?;
+    Ok(AutoParam::Plugin { slot: *slot, param: resolved.id.to_string() })
 }
 
-fn plugin_lane(slot: u8, id: &str) -> AutoParam {
-    AutoParam::Plugin { slot, param: id.to_string() }
-}
-
-/// `plugin:` and the slot are case-insensitive. The id after the second colon is not: it is the
-/// caller's text, trimmed with the whole lane but not lowercased.
-fn original_plugin_key(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let rest = trimmed.to_ascii_lowercase().strip_prefix("plugin:")?.to_string();
-    let (slot, _) = rest.split_once(':')?;
-    let prefix = "plugin:".len().checked_add(slot.len())?.checked_add(1)?;
-    trimmed.get(prefix..).map(str::to_string)
-}
-
-fn has_stored_plugin_id(tr: &soundcraft_model::Track, slot: u8, id: &str) -> bool {
-    tr.automation.iter().any(|lane| matches!(&lane.param, AutoParam::Plugin { slot: stored, param } if *stored == slot && param == id))
-}
-
-/// Insert slots are `A`–`J`. The instrument lane is `instrument`.
-fn automation_slot_label(slot: u8) -> String {
-    if slot == soundcraft_model::INSTRUMENT_AUTO_SLOT { "instrument".to_string() } else { char::from(b'A'.saturating_add(slot.min(25))).to_string() }
-}
-
-fn resolve_automation_lanes(
-    session: &Session,
-    tracks: &[TrackId],
-    param: &AutoParam,
-    cmd: &str,
-    exact_id_if_unknown: bool,
-) -> Result<Vec<(TrackId, AutoParam)>> {
+fn resolve_automation_lanes(session: &Session, tracks: &[TrackId], param: &AutoParam, cmd: &str) -> Result<Vec<(TrackId, AutoParam)>> {
     let mut out = Vec::with_capacity(tracks.len());
     for id in tracks {
         let tr = session.track(*id).ok_or_else(|| bad(cmd, "no track"))?;
-        out.push((*id, resolve_automation_lane_in(tr, param, cmd, exact_id_if_unknown, None)?));
+        out.push((*id, resolve_automation_lane(tr, param, cmd)?));
     }
     Ok(out)
 }
@@ -1911,7 +1856,7 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
     // Resolve every track before writing, so one unknown name leaves the others untouched.
     check_instrument_lane(e, cmd, &tracks, &parsed)?;
-    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd, false)?;
+    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
     let s = e.session_mut();
     for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
@@ -1933,7 +1878,7 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, cmd, p)?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
     check_instrument_lane(e, cmd, &tracks, &parsed)?;
-    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd, false)?;
+    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
     let s = e.session_mut();
     for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
@@ -1968,9 +1913,7 @@ pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> 
 fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let cmd = "automation.clear";
     let tracks = tracks_required(e, cmd, p)?;
-    let raw = str_param(p, "param");
-    let parsed = if raw.is_some() { Some(parsed_lane(p, cmd)?) } else { None };
-    let original_id = raw.and_then(original_plugin_key);
+    let parsed = if str_param(p, "param").is_some() { Some(parsed_lane(p, cmd)?) } else { None };
     let r = range_param(e, cmd, p)?;
     let (a, b) = if r.is_empty() { (i64::MIN, i64::MAX) } else { (r.start, r.end) };
     let lanes: Vec<(TrackId, Option<AutoParam>)> = match &parsed {
@@ -1978,7 +1921,12 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
             let mut out = Vec::with_capacity(tracks.len());
             for id in &tracks {
                 let tr = e.session().track(*id).ok_or_else(|| bad(cmd, "no track"))?;
-                out.push((*id, Some(resolve_automation_lane_in(tr, param, cmd, true, original_id.as_deref())?)));
+                let lane = match resolve_automation_lane(tr, param, cmd) {
+                    // A lane left behind by a plugin since replaced goes by its exact stored id.
+                    Err(_) if tr.lane(param).is_some() => param.clone(),
+                    resolved => resolved?,
+                };
+                out.push((*id, Some(lane)));
             }
             out
         }

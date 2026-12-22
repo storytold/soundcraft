@@ -1465,7 +1465,7 @@ fn an_empty_slot_rejects_an_oversized_automation_key() {
 }
 
 #[test]
-fn an_occupied_slot_without_metadata_keeps_only_an_exact_clear() {
+fn a_missing_plugins_lane_is_edited_by_its_id() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({})).unwrap();
     let t = e.session().tracks[0].id;
@@ -1475,18 +1475,27 @@ fn an_occupied_slot_without_metadata_keeps_only_an_exact_clear() {
         tr.mixer.inserts[0] = Some(Insert::new("clap:vendor.missing"));
         tr.lane_mut(&stored).set_point(0, 0.5);
     }
-    let depth = e.revision;
-    let err = e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:Gain", "at": 10, "value": 1.0})).unwrap_err().to_string();
-    assert!(err.contains("unknown plugin clap:vendor.missing in slot A; use the parameter id"), "{err}");
-    assert_eq!(plugin_lanes(&e, t), vec![(0, "7".to_string())]);
-    let points = e.session().track(t).and_then(|tr| tr.lane(&stored)).map(|lane| lane.points.len());
-    assert_eq!(points, Some(1));
-    assert_eq!(e.revision, depth);
+    let points =
+        |e: &Engine| e.session().track(t).and_then(|tr| tr.lane(&stored)).map(|lane| lane.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>());
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:7", "at": 10, "value": 1.0})).unwrap();
+    assert_eq!(points(&e), Some(vec![(0, 0.5), (10, 1.0)]));
+    e.execute("automation.write_range", &json!({"track": t.0, "param": "plugin:a:7", "start": 20, "end": 30, "value": 0.25})).unwrap();
+    let written = points(&e).unwrap();
+    assert!(written.contains(&(20, 0.25)) && written.contains(&(30, 0.25)), "{written:?}");
+
+    // The shown lane: what the app draws on, Write to Current and Paste go to the same lane.
+    e.session_mut().track_mut(t).unwrap().view = "plugin:a:7".into();
+    e.execute("automation.write_to_current", &json!({"track": t.0, "start": 40, "end": 50})).unwrap();
+    e.execute("edit.copy", &json!({"tracks": [t.0], "start": 0, "end": 15})).unwrap();
+    let pasted = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 100})).unwrap();
+    assert!(pasted["points"].as_u64().unwrap() > 0, "{pasted}");
+    let all = points(&e).unwrap();
+    assert!(all.iter().any(|p| p.0 == 40) && all.iter().any(|p| p.0 >= 100), "{all:?}");
+    assert_eq!(plugin_lanes(&e, t), vec![(0, "7".to_string())], "no other lane is made");
 
     // A name is not resolved without metadata, so it does not clear the id lane.
     let missed = e.execute("automation.clear", &json!({"track": t.0, "param": "plugin:a:Gain"})).unwrap();
     assert_eq!(missed["removed"], 0);
-    assert_eq!(e.session().track(t).and_then(|tr| tr.lane(&stored)).map(|lane| lane.points.len()), Some(1));
 
     let cleared = e.execute("automation.clear", &json!({"track": t.0, "param": "plugin:a:7"})).unwrap();
     assert!(cleared["removed"].as_u64().unwrap_or(0) > 0, "{cleared}");
@@ -1516,16 +1525,9 @@ fn clear_keeps_an_uppercase_id_when_the_plugin_has_no_metadata() {
     assert!(cleared["removed"].as_u64().unwrap_or(0) > 0, "{cleared}");
     assert_eq!(e.session().track(t).and_then(|tr| tr.lane(&stored)).map(|lane| lane.points.len()), Some(0));
 
-    let depth = e.revision;
-    // Set and write still refuse a slot with no parameter list.
-    let err = e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:Gain", "at": 0, "value": 1.0})).unwrap_err().to_string();
-    assert!(err.contains("unknown plugin clap:vendor.missing in slot A; use the parameter id"), "{err}");
-    let err = e
-        .execute("automation.write_range", &json!({"track": t.0, "param": "plugin:a:Gain", "start": 0, "end": 10, "value": 1.0}))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("unknown plugin"), "{err}");
-    assert_eq!(e.revision, depth);
+    // Writing keeps the caller's case too.
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "Plugin:a:Gain", "at": 5, "value": 1.0})).unwrap();
+    assert_eq!(plugin_lanes(&e, t), vec![(0, "Gain".to_string())]);
 
     // The 200-character cap still applies to an exact clear.
     let key = "G".repeat(201);

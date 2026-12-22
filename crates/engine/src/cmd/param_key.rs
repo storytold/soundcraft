@@ -157,13 +157,13 @@ fn resolve<'a>(info: &'a PluginInfo, key: &str, ids_ignore_case: bool) -> Result
     let named: Vec<&ParamInfo> = info.params.iter().filter(|param| normalize_key(param.name) == needle).collect();
     match named.as_slice() {
         [one] => Ok(*one),
-        [] => Err(ResolveError::Unknown { key: shown_key(trimmed), plugin: info.name.to_string(), suggestions: suggestions(info, trimmed) }),
+        [] => Err(ResolveError::Unknown { key: shown_key(trimmed), plugin: plugin_label(info), suggestions: suggestions(info, trimmed) }),
         many => Err(ambiguous(info, trimmed, many)),
     }
 }
 
 fn ambiguous(info: &PluginInfo, trimmed: &str, hits: &[&ParamInfo]) -> ResolveError {
-    ResolveError::Ambiguous { key: shown_key(trimmed), plugin: info.name.to_string(), hits: hits.iter().copied().map(label).collect() }
+    ResolveError::Ambiguous { key: shown_key(trimmed), plugin: plugin_label(info), hits: hits.iter().copied().map(label).collect() }
 }
 
 fn shown_key(trimmed: &str) -> String {
@@ -178,6 +178,11 @@ fn fold_case(text: &str) -> String {
         }
     }
     out
+}
+
+/// The plugin as people see it and the id a script uses: `EQ 7-Band (eq_7band)`.
+fn plugin_label(info: &PluginInfo) -> String {
+    format!("{} ({})", info.name, info.id)
 }
 
 fn label(param: &ParamInfo) -> String {
@@ -302,7 +307,7 @@ mod tests {
     fn an_unknown_key_suggests_containing_names_then_shared_words_then_the_first_few() {
         let info = plugin(&STRUM);
         let contained = resolve_param(&info, "strum").unwrap_err().to_string();
-        assert_eq!(contained, "strum is not a parameter of Test Plugin; did you mean: S-Strum Time (1598), S-Strum Toggle (1575)");
+        assert_eq!(contained, "strum is not a parameter of Test Plugin (test); did you mean: S-Strum Time (1598), S-Strum Toggle (1575)");
 
         let shared = resolve_param(&info, "toggle zebra").unwrap_err().to_string();
         assert!(shared.contains("did you mean: S-Strum Toggle (1575)"), "{shared}");
@@ -316,7 +321,7 @@ mod tests {
     #[test]
     fn an_ambiguous_name_lists_ids() {
         let err = resolve_param(&plugin(&AMBIGUOUS), "gain").unwrap_err().to_string();
-        assert_eq!(err, "gain matches several parameters of Test Plugin: Gain (a), GAIN (b) - use the id");
+        assert_eq!(err, "gain matches several parameters of Test Plugin (test): Gain (a), GAIN (b) - use the id");
     }
 
     #[test]
