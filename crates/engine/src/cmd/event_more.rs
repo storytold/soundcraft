@@ -291,11 +291,13 @@ fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"factor": factor, "events": events}))
 }
 
-/// Multiplies the tempos inside the range by `factor`, or all of the session's when the range is empty.
+/// Multiplies the tempos inside the range by `factor`, or all of the session's when none is given and nothing is
+/// selected. An empty range that was given is refused, as by the other curves.
 pub(super) fn tempo_scale(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.tempo_scale";
     let factor = f64_or(p, "factor", 1.0);
-    if range_param(e, id, p)?.is_empty() {
+    let given = ["start", "end", "length"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    if !given && e.session().edit.selection.is_empty() {
         e.session_mut().tempo.scale_tempos(factor).map_err(|err| bad(id, err.to_string()))?;
     } else {
         let (_, t0, t1) = selection_ticks(e, p, id)?;

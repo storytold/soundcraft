@@ -766,6 +766,18 @@ mod tests {
         assert_eq!(e.session().tempo.tempos().iter().map(|t| t.bpm).collect::<Vec<_>>(), [50.0, 70.0]);
     }
 
+    /// A start without an end is a point. That is not "nothing is selected", which changes every tempo.
+    #[test]
+    fn tempo_scale_refuses_an_empty_range_it_is_given() {
+        let mut e = crate::Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
+        let before = e.session().tempo.clone();
+        for range in [json!({"factor": 0.5, "start": 24_000}), json!({"factor": 0.5, "start": 24_000, "end": 24_000})] {
+            e.execute("event.tempo_scale", &range).unwrap_err();
+            assert_eq!(e.session().tempo, before, "{range}");
+        }
+    }
+
     /// `markers.add`/`markers.edit` take a `track`: the marker belongs to that track, `null` moves it
     /// back to a ruler, and an unknown track is refused without changing anything.
     #[test]
