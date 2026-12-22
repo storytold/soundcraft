@@ -139,8 +139,6 @@ fn a_plugin_given_to_the_slot_that_holds_it_keeps_its_settings() {
     }
 }
 
-/// #2877: the instrument a track already has, given to it again, keeps its settings and the document, and the status
-/// line doesn't say it was inserted.
 #[test]
 fn an_instrument_given_again_to_its_track_keeps_its_settings() {
     let _hosts = crate::plugin_manager::stable_hosts();

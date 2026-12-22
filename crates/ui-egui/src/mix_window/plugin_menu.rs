@@ -385,9 +385,8 @@ pub(crate) enum Kept {
     Failed(String),
 }
 
-/// Keeps insert `slot` on track `id` (or, with `INSTRUMENT_SLOT`, the track's instrument), and its
-/// settings, when it already holds `plugin`; `None` when it doesn't. A hosted plugin with no live instance (missing when the session opened, installed
-/// since) is made again, as picking it again always did.
+/// Keeps the insert (or, with `INSTRUMENT_SLOT`, the instrument) when the slot already holds `plugin`; a hosted one
+/// with no live instance is made again.
 pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> Option<Kept> {
     let track = app.engine.session().track(id)?;
     let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
@@ -399,7 +398,6 @@ pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
     }
     let state = held.state.clone();
     let slot = if instrument { json!("instrument") } else { json!(slot) };
-    // The slot's own state, given on purpose: the player loads it into a new instance.
     Some(match app.run("mix.insert_state", json!({"track": id.0, "slot": slot, "state": state})) {
         Ok(_) => Kept::Reloading,
         Err(e) => Kept::Failed(e),
@@ -419,9 +417,6 @@ pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
     true
 }
 
-/// Sets `plugin` as the instrument of track `id`, as picked from a menu. The one the track already
-/// has keeps its settings, which `mix.instrument` would put back to their defaults (#2877), and the
-/// status line says so.
 pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     if let Some(kept) = keep_held(app, id, slot, plugin) {
@@ -830,7 +825,6 @@ mod tests {
         assert_eq!(app.engine.session().tracks[0].mixer.inserts, before, "every insert keeps its settings and state");
     }
 
-    /// The same for a track's instrument, whose state `mix.insert_state` takes under another slot name.
     #[test]
     fn a_held_instrument_picked_again_is_reloaded_when_it_has_no_instance() {
         let mut engine = soundcraft_engine::Engine::default();

@@ -386,8 +386,6 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     app.plugin_browser.stale = true;
 }
 
-/// The note for a plugin picked for, or dropped on, the slot that already holds it: nothing is inserted, because a
-/// new insert would put its settings back to their defaults (#2563, #2877). `INSTRUMENT_SLOT` is the instrument's.
 pub(crate) fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
     use crate::mix_window::Kept;
     if slot == soundcraft_mix::INSTRUMENT_SLOT {
