@@ -44,6 +44,7 @@ const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
 const PROP_TAIL_TIME: u32 = 20;
 const PROP_SET_RENDER_CALLBACK: u32 = 23;
 const PROP_HOST_CALLBACKS: u32 = 27;
+const PROP_OFFLINE_RENDER: u32 = 37;
 
 const SCOPE_GLOBAL: u32 = 0;
 const SCOPE_INPUT: u32 = 1;
@@ -620,6 +621,12 @@ impl Instance {
         self.set_property(PROP_STREAM_FORMAT, scope, 0, &asbd)
     }
 
+    /// Tells the unit whether it renders offline (a bounce) or in realtime. False when the unit
+    /// has no such setting; it then renders the same way either way.
+    pub fn set_offline(&self, offline: bool) -> bool {
+        self.set_property(PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, &u32::from(offline)) == 0
+    }
+
     /// (Re)configures and initializes the unit for `sample_rate`, `max_frames`-frame slices and
     /// (preferably) `channels` channels on its main input and output buses. Returns the channel
     /// count it accepted. Not realtime-safe (allocates the buffers).
@@ -961,6 +968,25 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The unit keeps the setting through initialization, and takes the other one back.
+    #[test]
+    fn a_unit_is_told_whether_it_renders_offline() {
+        let code = u32::from_be_bytes;
+        let offline = |i: &Instance| {
+            let (mut v, mut size) = (u32::MAX, std::mem::size_of::<u32>() as u32);
+            // SAFETY: the property is a `UInt32`; `v`/`size` are locals of the right types.
+            let st = unsafe { AudioUnitGetProperty(i.unit, PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, (&mut v as *mut u32).cast(), &mut size) };
+            (st == 0).then_some(v)
+        };
+        let mut sampler = Instance::new(code(*b"aumu"), code(*b"samp"), code(*b"appl"), false).expect("AUSampler ships with macOS");
+        assert_eq!(offline(&sampler), Some(0));
+        assert!(sampler.set_offline(true));
+        sampler.configure(48_000.0, 512, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1));
+        assert!(sampler.set_offline(false));
+        assert_eq!(offline(&sampler), Some(0));
+    }
 
     #[test]
     fn host_callbacks_report_the_transport() {
