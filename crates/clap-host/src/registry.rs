@@ -942,10 +942,18 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 mod tests {
     use super::*;
 
+    /// Tests that use the process-wide registry run one at a time: several save and restore its
+    /// scan cache, and a scan in one must not replace the catalog another is probing.
+    fn serialized() -> MutexGuard<'static, ()> {
+        static L: OnceLock<Mutex<()>> = OnceLock::new();
+        L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The folders are walked and their files stat-ed with the registry unlocked, so its other callers (the plugin
     /// menu asks every frame) don't wait for a slow folder, while another scan does.
     #[test]
     fn a_scan_walks_the_folders_with_the_registry_unlocked() {
+        let _serialized = serialized();
         let (r, _, _) = plan_walked(lock(), false, false, |_, _| {
             let during = registry().try_lock().map(|r| r.scanning);
             assert!(matches!(during, Ok(true)), "the registry is free during the walk, marked as scanning");
@@ -954,26 +962,31 @@ mod tests {
         assert!(!r.scanning, "and no longer scanning after it");
     }
 
-    /// Whether `work` answers while the scan state around it stays busy. A probe that times out is
+    /// What `work` answered while the scan state around it stays busy. A probe that times out is
     /// released when the scan state ends, rather than joined here.
-    fn probe_answered(work: impl FnOnce() + Send + 'static) -> bool {
+    fn probe_result<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         let (tx, rx) = std::sync::mpsc::channel();
         let probe = std::thread::spawn(move || {
-            work();
-            let _ = tx.send(true);
+            let _ = tx.send(work());
         });
-        let answered = rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
-        if answered {
+        let answered = rx.recv_timeout(Duration::from_secs(5)).ok();
+        if answered.is_some() {
             let _ = probe.join();
         }
         answered
     }
 
+    /// Whether `work` answers while the scan state around it stays busy.
+    fn probe_answered(work: impl FnOnce() + Send + 'static) -> bool {
+        probe_result(work).is_some()
+    }
+
     /// Interactive insertion asks `plugin_info`, then the live insert is made through `instantiate`.
     /// For a plugin already running (whose copy and info are cached), both answer while a scan owns
-    /// the scanning state: only a plugin not yet known may wait for the scan.
+    /// the scanning state. The first-time cases below cover the lookup cache path instead.
     #[test]
     fn interactive_insertion_answers_while_a_scan_is_busy() {
+        let _serialized = serialized();
         const ID: &str = "clap:scan-during-insert";
         let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
             id: ID,
@@ -998,6 +1011,57 @@ mod tests {
         drop(r);
         assert!(info_answered, "a running insert's cached plugin info does not wait for the scan");
         assert!(instantiate_answered, "making another instance of a running insert does not wait for the scan");
+    }
+
+    /// "First-time" means no learned info or prior instance; the scan catalog has already found
+    /// the plugin, as a menu insertion requires. Its descriptor is already in the scan cache, so
+    /// neither call waits for an unrelated scan still reading. The test path is not a loadable plugin:
+    /// these probes time the lookup path up to that load attempt, which is where insertion first
+    /// leaves the registry. Their reaching it is checked in `failed`.
+    #[test]
+    fn first_time_insertion_answers_while_a_scan_is_busy() {
+        let _serialized = serialized();
+        const INFO_ID: &str = "clap:first-info-during-scan";
+        const INSTANCE_ID: &str = "clap:first-instance-during-scan";
+        let path = Path::new("FirstTime.clap");
+        let mut r = wait_idle(lock());
+        let before = r.scanned.clone();
+        let mut catalog = before.clone().unwrap_or_default();
+        catalog.retain(|d| d.id != INFO_ID && d.id != INSTANCE_ID);
+        catalog.push(desc(INFO_ID, path));
+        catalog.push(desc(INSTANCE_ID, path));
+        r.scanned = Some(catalog);
+        let (mut r, (info_answered, instantiate_answered)) =
+            unlocked(r, false, || (probe_result(move || plugin_info(INFO_ID).is_none()), probe_result(move || instantiate(INSTANCE_ID).is_err())));
+        let info_reached_load = r.failed.get(INFO_ID).is_some_and(|p| p.as_path() == path);
+        let instantiate_reached_load = r.failed.get(INSTANCE_ID).is_some_and(|p| p.as_path() == path);
+        r.scanned = before;
+        r.failed.remove(INFO_ID);
+        r.failed.remove(INSTANCE_ID);
+        drop(r);
+        assert_eq!(info_answered, Some(true), "learning a cataloged plugin's info for the first time does not wait for the scan");
+        assert_eq!(instantiate_answered, Some(true), "making a cataloged plugin's first instance does not wait for the scan");
+        assert!(info_reached_load, "the info probe reached the plugin load path rather than a cached answer");
+        assert!(instantiate_reached_load, "the instantiate probe reached the plugin load path rather than a cached answer");
+    }
+
+    /// Once a catalog exists, an id missing from it is unknown now, not a reason to queue behind
+    /// the scan already reading. The negative answer is immediate too.
+    #[test]
+    fn an_uncataloged_insert_is_refused_while_a_scan_is_busy() {
+        let _serialized = serialized();
+        const ID: &str = "clap:uncataloged-during-scan";
+        let mut r = wait_idle(lock());
+        let before = r.scanned.clone();
+        let catalog = before.clone().unwrap_or_default().into_iter().filter(|d| d.id != ID).collect();
+        r.scanned = Some(catalog);
+        let (mut r, (info_answered, instantiate_answered)) = unlocked(r, false, || {
+            (probe_result(move || plugin_info(ID).is_none()), probe_result(move || matches!(instantiate(ID), Err(ClapError::NotFound(_)))))
+        });
+        r.scanned = before;
+        drop(r);
+        assert_eq!(info_answered, Some(true), "an uncataloged plugin info lookup answers unknown without waiting for the scan");
+        assert_eq!(instantiate_answered, Some(true), "an uncataloged instantiate lookup answers unknown without waiting for the scan");
     }
 
     #[test]
@@ -1117,6 +1181,7 @@ mod tests {
     /// A scan for new plugins that finds every file unchanged reports nothing read, however many plugins are listed.
     #[test]
     fn a_scan_that_reads_nothing_says_so() {
+        let _serialized = serialized();
         let dir = std::env::temp_dir().join(format!("sc-clap-read-nothing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Kept.clap");
@@ -1151,6 +1216,7 @@ mod tests {
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.
     #[test]
     fn a_scan_counts_the_files_it_took_in() {
+        let _serialized = serialized();
         let dir = std::env::temp_dir().join(format!("sc-clap-took-in-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("New.clap");
