@@ -145,13 +145,15 @@ pub struct Clipboard {
     pub auto_names: std::collections::BTreeMap<u64, soundcraft_model::AutoName>,
     /// The audio sources of the copied clips, as the session they came from held them.
     pub sources: Vec<CopiedSource>,
+    /// The sample rate of the session the audio clips were copied from, which their positions count in.
+    pub source_rate: Option<u32>,
 }
 
-/// A source of a copied clip: its entry in the session and its audio.
+/// A source of a copied clip: its entry in the session and its audio, if it was loaded.
 #[derive(Debug, Clone)]
 pub struct CopiedSource {
     pub source: soundcraft_model::Source,
-    pub audio: soundcraft_model::PoolAudio,
+    pub audio: Option<soundcraft_model::PoolAudio>,
 }
 
 /// Whether both are the same decoded audio (not just equal-looking).
@@ -166,8 +168,28 @@ fn same_audio(a: &soundcraft_model::PoolAudio, b: &soundcraft_model::PoolAudio) 
 
 impl PartialEq for CopiedSource {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source && same_audio(&self.audio, &other.audio)
+        let audio = match (&self.audio, &other.audio) {
+            (Some(a), Some(b)) => same_audio(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.source == other.source && audio
     }
+}
+
+/// `src` of `s` as the clipboard keeps it. A linked or offline file is only known by its path, so a
+/// relative one, which means `s`'s folder, is made absolute.
+fn anchored(src: &soundcraft_model::Source, s: &Session, loaded: bool) -> soundcraft_model::Source {
+    let mut source = src.clone();
+    if (!loaded || crate::io::linked(&source))
+        && std::path::Path::new(&source.path).is_relative()
+        && let Some(folder) = &s.folder
+    {
+        // The folder itself is relative when the session was opened by a relative path.
+        let joined = folder.join(&source.path);
+        source.path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+    }
+    source
 }
 
 impl Clipboard {
@@ -195,42 +217,46 @@ impl Clipboard {
         self.auto_names = self.tracks.iter().flatten().filter_map(|c| c.auto_name).filter_map(|k| Some((k, s.auto_names.get(&k)?.clone()))).collect();
     }
 
-    /// Keep a copy of the audio sources that the copied audio clips play, as `s` holds them. A
-    /// linked file's path is kept absolute, since a relative one means `s`'s folder.
+    /// Keep a copy of the audio sources that the copied audio clips play, as `s` holds them, loaded
+    /// or offline, and the sample rate of `s`.
     pub fn keep_sources(&mut self, s: &Session) {
         self.sources.clear();
+        self.source_rate = self.tracks.iter().flatten().any(|c| c.source().is_some()).then(|| s.sample_rate.hz());
         for id in self.tracks.iter().flatten().filter_map(Clip::source) {
             if self.sources.iter().any(|c| c.source.id == id) {
                 continue;
             }
-            let (Some(src), Some(audio)) = (s.source(id), s.pool.media(id)) else { continue };
-            let mut source = src.clone();
-            if crate::io::linked(&source)
-                && std::path::Path::new(&source.path).is_relative()
-                && let Some(folder) = &s.folder
-            {
-                source.path = folder.join(&source.path).to_string_lossy().into_owned();
-            }
-            self.sources.push(CopiedSource { source, audio: audio.clone() });
+            let Some(src) = s.source(id) else { continue };
+            let audio = s.pool.media(id).cloned();
+            self.sources.push(CopiedSource { source: anchored(src, s, audio.is_some()), audio });
         }
     }
 
     /// Before a paste into `s`: point the copied audio clips at sources that `s` holds. A source
-    /// numbered the same in `s` that has the very same audio is used as it is; any other goes into
-    /// `s` under a new number, because a number only means something in the session it came from.
+    /// numbered the same in `s` that has the very same audio (or, offline, names the same file) is
+    /// used as it is; any other goes into `s` under a new number, because a number only means
+    /// something in the session it came from.
     pub fn adopt_sources(&mut self, s: &mut Session) {
         let mut ids = std::collections::BTreeMap::new();
         for copied in &mut self.sources {
             let old = copied.source.id;
-            let held = s.source(old).is_some() && s.pool.media(old).is_some_and(|a| same_audio(a, &copied.audio));
+            let held = s.source(old).is_some_and(|h| match &copied.audio {
+                Some(audio) => s.pool.media(old).is_some_and(|a| same_audio(a, audio)),
+                None => {
+                    let c = &copied.source;
+                    h.name == c.name && h.channels == c.channels && h.frames == c.frames && anchored(h, s, false).path == c.path
+                }
+            });
             if !held {
                 let id = soundcraft_model::SourceId(s.alloc());
                 copied.source.id = id;
                 let mut src = copied.source.clone();
-                // A linked file stays linked; other audio is copied into this session on Save.
-                src.unsaved = !crate::io::linked(&src);
+                // A linked file stays linked; other loaded audio is copied into this session on Save.
+                src.unsaved = copied.audio.is_some() && !crate::io::linked(&src);
                 s.sources.push(src);
-                s.pool.insert(id, copied.audio.clone());
+                if let Some(audio) = &copied.audio {
+                    s.pool.insert(id, audio.clone());
+                }
             }
             ids.insert(old, copied.source.id);
         }
