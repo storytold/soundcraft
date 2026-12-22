@@ -40,8 +40,8 @@ pub use midi_take::{
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, take_file_samples,
-    take_header, take_into, take_part,
+    PublishedTakes, Recording, Take, add_recording, bytes_to_publish, finish_recording, finish_recording_keeping, finish_recording_published,
+    live_span, place_recording, publish_takes, record_folder, take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;

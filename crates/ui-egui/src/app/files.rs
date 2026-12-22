@@ -21,6 +21,7 @@ impl SoundApp {
         self.ops.clear_beat_analysis_range();
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
+        self.finishing = None;
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
@@ -31,7 +32,7 @@ impl SoundApp {
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
     /// taken (see `editor_states_due`): both read the plugins' states before autosaving.
     pub(crate) fn has_unsaved_changes(&self) -> bool {
-        self.engine.is_dirty() || !self.editor_states.is_empty()
+        self.engine.is_dirty() || !self.editor_states.is_empty() || self.finishing.is_some()
     }
 
     /// Every two minutes, copy a modified session to the autosave folder (not while recording).
@@ -109,6 +110,7 @@ impl SoundApp {
     /// With no autosave folder nothing can keep the plan: it is dropped, with a status saying
     /// so, instead of refusing every switch.
     pub(crate) fn preserve_unplaced_take(&mut self) -> Result<bool, String> {
+        self.finish_waiting_pass();
         if self.take_plan.is_none() || self.engine.transport.recording {
             return Ok(false);
         }
@@ -138,10 +140,11 @@ impl SoundApp {
     /// without it nothing knows where to place the take. (With no autosave folder nothing stays:
     /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.engine.transport.recording;
-        if recording {
+        let recording = self.engine.transport.recording || self.finishing.is_some();
+        if self.engine.transport.recording {
             self.stop_play();
         }
+        self.finish_waiting_pass();
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {
             self.capture_plugin_states();
