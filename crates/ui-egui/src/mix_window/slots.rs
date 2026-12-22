@@ -11,11 +11,10 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let t = Tokens::current();
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
-    let info = ins.and_then(|i| plugin_info(&i.plugin));
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
-    match info {
-        Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
+    match ins.map(shown_name) {
+        Some((name, color)) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, color, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
     let used = ins.is_some();
@@ -43,6 +42,12 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     }
     crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), r, id);
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
+}
+
+/// What the slot of `plugin` shows, and in which colour: its short name, or its id, dimmed, when it isn't installed here.
+pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> (&str, Color32) {
+    let t = Tokens::current();
+    plugin_info(&plugin.plugin).map_or((plugin.plugin.as_str(), t.text_dim), |info| (info.short_name, t.text))
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for

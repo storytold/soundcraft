@@ -4,7 +4,8 @@
 use egui::{Shape, vec2};
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_model::{Insert, TrackHeight};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 #[test]
 fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
@@ -44,6 +45,35 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     assert!(h.query_by_label("Insert A for Vox").is_none(), "a plain audio strip's Instrument section has no slot");
     for track in ["Vox", "Verb"] {
         assert!(h.query_by_label(&format!("Instrument for {track}")).is_none(), "{track}'s strip has no instrument slot");
+    }
+}
+
+/// Its id stands for its name, as in an insert's slot. An empty slot would say that the session has lost it.
+#[test]
+fn an_instrument_that_is_not_installed_shows_in_its_slot() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    let id = "clap:org.soundcraft.test.not-installed";
+    for window in [MainWindow::Mix, MainWindow::Edit] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let keys = &mut engine.session_mut().tracks[0];
+        keys.instrument = Some(Insert::new(id));
+        keys.height = TrackHeight::Large;
+        let mut app = SoundApp::new(engine, None, Services::default());
+        app.ui.window = window;
+        app.ui.mix_views.push("instruments".into());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        assert!(h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == id)), "{window:?}");
     }
 }
 
