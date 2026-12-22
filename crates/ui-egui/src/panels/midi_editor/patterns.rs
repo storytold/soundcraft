@@ -24,6 +24,8 @@ const MAP_MIN: f32 = 120.0;
 const MAP_MAX: f32 = 420.0;
 /// How wide a block's click target is when its neighbours leave it the room.
 const TARGET: f32 = 24.0;
+/// The narrowest the current block is drawn.
+const CURRENT_MIN: f32 = 4.0;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PatternUi {
@@ -40,6 +42,8 @@ struct Rename {
     clip: ClipId,
     text: String,
     focused: bool,
+    /// The field was drawn, or opened, in this pass ([`keep_hidden_name`]).
+    drawn: bool,
 }
 
 /// What was picked in the menu.
@@ -245,7 +249,7 @@ fn pick(app: &mut SoundApp, now: &Pattern, picked: Pick) {
         Pick::New => app.run("midi.pattern_new", json!({"clip": now.clip})).map(|v| rename(app, &v)),
         Pick::Duplicate => app.run("midi.pattern_duplicate", json!({"clip": now.clip})).map(|v| rename(app, &v)),
         Pick::Rename => {
-            app.midi.patterns.rename = Some(Rename { clip: now.clip, text: now.name.clone(), focused: false });
+            app.midi.patterns.rename = Some(Rename { clip: now.clip, text: now.name.clone(), focused: false, drawn: true });
             Ok(())
         }
     };
@@ -256,7 +260,8 @@ fn pick(app: &mut SoundApp, now: &Pattern, picked: Pick) {
 
 fn rename(app: &mut SoundApp, made: &Value) {
     if let Some(clip) = made["clip"].as_u64() {
-        app.midi.patterns.rename = Some(Rename { clip: ClipId(clip), text: made["name"].as_str().unwrap_or_default().to_string(), focused: false });
+        app.midi.patterns.rename =
+            Some(Rename { clip: ClipId(clip), text: made["name"].as_str().unwrap_or_default().to_string(), focused: false, drawn: true });
     }
 }
 
@@ -295,8 +300,20 @@ fn rename_field(app: &mut SoundApp, ui: &mut Ui, r: Rect, current: ClipId) -> Op
         }
         return Some(enter || escape);
     }
+    rename.drawn = true;
     app.midi.patterns.rename = Some(rename);
     None
+}
+
+/// End of a UI pass: a name field that is no longer drawn (the editor was closed, or another tab or
+/// window is in front) keeps what was typed, as leaving the field does.
+pub(crate) fn keep_hidden_name(app: &mut SoundApp) {
+    let Some(rename) = app.midi.patterns.rename.as_mut() else { return };
+    if !std::mem::take(&mut rename.drawn)
+        && let Some(rename) = app.midi.patterns.rename.take()
+    {
+        apply_name(app, &rename);
+    }
 }
 
 fn apply_name(app: &mut SoundApp, rename: &Rename) {
@@ -331,8 +348,9 @@ pub(super) fn map_to_edge(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f
 
 /// The part of the header, in x, where a click picks each block. A block thinner than [`TARGET`]
 /// reaches past its edges into its neighbours, which give way in proportion to their own width.
-/// `blocks` are the drawn edges in timeline order; the zones never overlap.
-fn click_zones(blocks: &[(f32, f32)], well: Rangef) -> Vec<(f32, f32)> {
+/// `blocks` are the drawn edges in timeline order; the zones never overlap. Where clips do (one placed
+/// over a time-locked clip), the `current` block, drawn on top, is clicked where it is seen.
+fn click_zones(blocks: &[(f32, f32)], current: usize, well: Rangef) -> Vec<(f32, f32)> {
     let middle = |(a, b): (f32, f32)| (a + b) / 2.0;
     let reach = |(a, b): (f32, f32)| ((b - a) / 2.0).max(TARGET / 2.0);
     let zone = |i: usize, block: (f32, f32)| {
@@ -342,7 +360,27 @@ fn click_zones(blocks: &[(f32, f32)], well: Rangef) -> Vec<(f32, f32)> {
         let hi = split(blocks.get(i + 1)).map_or(c + h, |x| x.min(c + h));
         (lo.min(c).max(well.min), hi.max(c).min(well.max))
     };
-    blocks.iter().enumerate().map(|(i, b)| zone(i, *b)).collect()
+    let mut zones: Vec<(f32, f32)> = blocks.iter().enumerate().map(|(i, b)| zone(i, *b)).collect();
+    if blocks.iter().zip(blocks.iter().skip(1)).all(|(a, b)| a.1 <= b.0) {
+        return zones;
+    }
+    let (Some(&(a, b)), Some(own)) = (blocks.get(current), zones.get_mut(current)) else { return zones };
+    if blocks.iter().enumerate().any(|(i, o)| i != current && o.0 < b && o.1 > a) {
+        *own = (a.max(well.min), b.max(a + CURRENT_MIN).min(well.max));
+    }
+    // The others give way, from the current block outwards.
+    let (mut before, mut after) = *own;
+    for z in zones.iter_mut().take(current).rev() {
+        z.1 = z.1.min(before);
+        z.0 = z.0.min(z.1);
+        before = z.0;
+    }
+    for z in zones.iter_mut().skip(current + 1) {
+        z.0 = z.0.max(after);
+        z.1 = z.1.max(z.0);
+        after = z.1;
+    }
+    zones
 }
 
 /// The song map: the whole song from left to right, a block per pattern, the current one filled,
@@ -380,7 +418,7 @@ pub(super) fn map(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32, widt
     let stop = app.midi.patterns.reached.and_then(|c| all.iter().position(|p| p.clip == c)).unwrap_or(current);
     let keys = keys_tip(ui);
     let (mut chosen, mut focused, mut current_lit) = (None, None, false);
-    for (i, ((p, block), zone)) in all.iter().zip(&blocks).zip(click_zones(&blocks, well.x_range())).enumerate() {
+    for (i, ((p, block), zone)) in all.iter().zip(&blocks).zip(click_zones(&blocks, current, well.x_range())).enumerate() {
         let hit = Rect::from_x_y_ranges(zone.0..=zone.1, area.y_range());
         // Only one block takes the keyboard's focus; the others still click.
         let resp = ui.interact(hit, group.with(p.clip.0), if i == stop { Sense::click() } else { Sense::CLICK });
@@ -410,7 +448,7 @@ pub(super) fn map(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32, widt
     }
     if let Some(b) = blocks.get(current) {
         // Last, so no neighbour covers it.
-        let r = Rect::from_x_y_ranges(b.0..=b.1.max(b.0 + 4.0), well.y_range());
+        let r = Rect::from_x_y_ranges(b.0..=b.1.max(b.0 + CURRENT_MIN), well.y_range());
         ui.painter().rect(
             r,
             2.0,
@@ -530,7 +568,7 @@ mod tests {
     #[test]
     fn a_short_pattern_is_easier_to_click_than_it_is_wide() {
         let blocks = [(0.0, 40.0), (40.0, 45.0), (45.0, 85.0)];
-        let zones = click_zones(&blocks, Rangef::new(0.0, 85.0));
+        let zones = click_zones(&blocks, 0, Rangef::new(0.0, 85.0));
         let width = |i: usize| zones[i].1 - zones[i].0;
         assert!(width(1) > 3.0 * 5.0, "the fill's target is {} wide", width(1));
         assert!(width(0) > width(1) && width(2) > width(1), "its neighbours keep most of theirs: {zones:?}");
@@ -540,8 +578,19 @@ mod tests {
     #[test]
     fn a_crowded_map_shares_its_width_and_leaves_no_block_out() {
         let blocks: Vec<(f32, f32)> = (0u16..100).map(|i| (f32::from(i) * 2.0, f32::from(i) * 2.0 + 2.0)).collect();
-        let zones = click_zones(&blocks, Rangef::new(0.0, 200.0));
+        let zones = click_zones(&blocks, 0, Rangef::new(0.0, 200.0));
         assert!(zones.iter().all(|z| z.1 - z.0 > 1.0), "{zones:?}");
+    }
+
+    /// A clip placed over a time-locked one leaves both on the track.
+    #[test]
+    fn a_pattern_over_another_is_clicked_where_it_is_drawn_while_it_is_current() {
+        let blocks = [(0.0, 120.0), (12.0, 24.0), (60.0, 80.0), (120.0, 160.0)];
+        for current in [1, 2] {
+            let zones = click_zones(&blocks, current, Rangef::new(0.0, 160.0));
+            assert_eq!(zones[current], blocks[current], "the current block's target is what is seen of it");
+            assert!(zones.windows(2).all(|z| z[0].1 <= z[1].0), "a click picks one pattern: {zones:?}");
+        }
     }
 
     /// The map's blocks and marks against what they are drawn on, in both themes.

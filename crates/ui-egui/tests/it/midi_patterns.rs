@@ -147,6 +147,21 @@ fn a_new_pattern_opens_its_name_to_type_over() {
 }
 
 #[test]
+fn a_name_being_typed_is_kept_when_the_editor_goes_out_of_sight() {
+    let (mut h, _) = harness("step_grid");
+    menu(&h, "Intro, bars 1 to 8").click();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "New").click();
+    h.run_steps(4);
+    h.event(Event::Text("Bridge".into()));
+    h.run_steps(2);
+    h.state_mut().run("window.midi_back", json!({})).unwrap();
+    h.run_steps(2);
+    let id = edited(&h).unwrap();
+    assert_eq!(h.state().engine.session().find_clip(id).unwrap().1.name, "Bridge");
+}
+
+#[test]
 fn alt_up_and_down_switch_in_every_view_and_leave_the_grid_cursor() {
     for view in VIEWS {
         let (mut h, ids) = harness(view);

@@ -377,8 +377,19 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
 
 /// Place `clip`, a copy of what `from` holds on the same track, as [`place_clip`] does. With
 /// Automation Follows Edit the automation under `from` is copied with it, as [`copy_clips`] does.
+/// Where the copy lasts longer or shorter than `from`, as it does at another tempo, each point keeps its
+/// musical place in it.
 pub fn place_copy(s: &mut Session, track: TrackId, from: Range, clip: Clip) {
-    let points = copy_automation(s, track, from);
+    let mut points = copy_automation(s, track, from);
+    if clip.length != from.len() {
+        let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+        let moved = tick(clip.start).saturating_sub(tick(from.start));
+        let last = clip.end().saturating_sub(1).max(clip.start);
+        for (_, p) in &mut points {
+            let at = s.tempo.tick_to_samples(tick(from.start.saturating_add(p.at)).saturating_add(moved), s.sample_rate);
+            p.at = at.clamp(clip.start, last).saturating_sub(clip.start);
+        }
+    }
     if let Some(t) = s.track_mut(track) {
         let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
         for param in params {
