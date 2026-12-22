@@ -65,8 +65,9 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
     Err(crate::cmd::bad(cmd, format!("`{name}` is too long to {verb} (at most {secs:.0} s)")))
 }
 
-/// Render clip gain into a new source and reset the clip's gain.
-pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId) -> Result<bool> {
+/// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
+/// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
     if !c.is_audio() {
@@ -79,6 +80,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     let mut tmp = s.clone();
     if let Some(pl) = tmp.track_mut(t).and_then(|x| x.playlist_mut()) {
         pl.clips = vec![c2];
+    }
+    if !effects {
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
     }
     let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };

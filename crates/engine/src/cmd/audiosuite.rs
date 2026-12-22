@@ -124,6 +124,8 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             c.gain_db = 0.0;
             c.gain_env.clear();
         }
+        // The clip keeps its effects as well, so they must not be in its new audio too.
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
         let render_session = if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
             pl.clips.retain(|c| c.id == id);
             &tmp

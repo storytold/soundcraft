@@ -236,7 +236,7 @@ fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let mut n = 0;
     for id in &ids {
-        if crate::io::render_clip_gain(e, "clip.effects_render", *id)? {
+        if crate::io::render_clip_gain(e, "clip.effects_render", *id, true)? {
             n += 1;
         }
         let s = e.session_mut();
@@ -603,5 +603,32 @@ mod tests {
         assert!((c.stretch - 1.0).abs() < 1e-9);
         let after = soundcraft_mix::render_clips(e.session(), t, range);
         assert!(max_abs_diff(&before, &after) < 1e-5);
+    }
+
+    /// The clip keeps its effects, so the audio these commands make must not have them too.
+    #[test]
+    fn clip_effects_are_heard_once_after_the_clip_gets_new_audio() {
+        for (command, mut params) in [
+            ("clip.gain_render", json!({})),
+            ("audiosuite.process", json!({"process": "duplicate"})),
+            ("audiosuite.process", json!({"process": "reverse"})),
+        ] {
+            let mut s = Session::default();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
+            let src = crate::io::add_source(&mut s, "steady", buf, None, soundcraft_model::FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(&mut s, t, Clip::audio(id, "steady", src, 0, 0, 4_800));
+            let mut e = Engine::new(s);
+            e.execute("clip.effects_set", &json!({"clip": id.0, "params": {"gain": -6.0}})).unwrap();
+            let range = soundcraft_time::Range::new(0, 4_800);
+            let before = soundcraft_mix::render_clips(e.session(), t, range);
+            params["clips"] = json!([id.0]);
+            e.execute(command, &params).unwrap();
+            assert_ne!(e.session().track(t).unwrap().clips()[0].source(), Some(src), "{command} {params} makes new audio");
+            let after = soundcraft_mix::render_clips(e.session(), t, range);
+            let diff = max_abs_diff(&before, &after);
+            assert!(diff < 1e-5, "{command} {params} changed the audio by {diff}");
+        }
     }
 }
