@@ -8,9 +8,9 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteV
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the insertion point goes to its middle}", always, |e, p| zoom(e, 0.5, None, p)),
-        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the insertion point goes to its middle}", always, |e, p| zoom(e, 2.0, None, p)),
-        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else the insertion point goes to the middle of width_px?)}", always, |e, p| {
+        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
+        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
+        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?)}", always, |e, p| {
             let f = p.get("factor").and_then(Value::as_f64).filter(|f| *f > 0.0).ok_or_else(|| bad("view.zoom_by", "factor must be a positive number"))?;
             zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64), p)
         }),
@@ -146,7 +146,7 @@ const MAX_SPP: f64 = 1_000_000.0;
 const CURSOR_PX: f64 = 500.0;
 
 fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
-    let insertion = e.session().edit.selection.start as f64;
+    let selection = e.session().edit.selection;
     let middle = p.get("width_px").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map_or(CURSOR_PX, |w| w / 2.0);
     let z = e.zoom_mut();
     let (old, scroll) = (z.samples_per_px, z.scroll as f64);
@@ -155,7 +155,12 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
         z.scroll = soundcraft_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
     } else {
         // Without a pointer the edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
-        z.scroll = soundcraft_time::to_samples(insertion - middle * new).clamp(0, MAX_POSITION);
+        // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
+        // middle (within a sample: scroll is in whole ones).
+        let to_end = selection.end.saturating_sub(z.scroll);
+        let end_is_centred = selection.start < z.scroll && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
+        let centre = if end_is_centred { selection.end } else { selection.start };
+        z.scroll = soundcraft_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
     Ok(json!({"samples_per_px": new, "scroll": z.scroll}))
@@ -340,6 +345,24 @@ mod tests {
                 let (spp, scroll) = view(&e);
                 let x = (start as f64 - scroll as f64) / spp;
                 assert!((x - width / 2.0).abs() < 1.0, "{id} from {start}: cursor at {x}px");
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_keeps_the_end_of_a_selection_in_the_middle_once_it_is_there() {
+        let width = 1400.0;
+        let (start, end) = (100_000, 1_000_001);
+        for id in ["view.zoom_in", "view.zoom_out"] {
+            let mut e = Engine::default();
+            e.execute("view.zoom_set", &json!({"samples_per_px": 77.7})).unwrap();
+            e.execute("edit.select", &json!({"start": start, "end": end})).unwrap();
+            e.execute("view.scroll", &json!({"to": end - soundcraft_time::to_samples(width / 2.0 * 77.7)})).unwrap();
+            for step in 0..3 {
+                e.execute(id, &json!({"width_px": width})).unwrap();
+                let (spp, scroll) = view(&e);
+                let x = (end - scroll) as f64 / spp;
+                assert!((x - width / 2.0).abs() < 1.0, "{id}, step {step}: selection end at {x}px");
             }
         }
     }
