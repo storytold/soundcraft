@@ -258,9 +258,10 @@ fn ctrl_message(kind: CtrlKind, value: i32, transpose: i64) -> [u8; 3] {
 /// `t` before the clip-time position `pos`, as channel-1 messages: control changes in number
 /// order (so bank select, CC 0 and 32, comes before the program), then bend, pressure and
 /// program. A controller with no event before `pos` sends nothing, and the channel-mode
-/// messages (CC 120-127) are never chased. Returns the control changes that were given a value,
-/// bit `n` for CC `n`.
-pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8; 3])) -> u128 {
+/// messages (CC 120-127) are never chased. Each value comes with the clip-time position of the
+/// event that set it, so tracks sharing a channel can keep the latest one. Returns the control
+/// changes that were given a value, bit `n` for CC `n`.
+pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut(Samples, [u8; 3])) -> u128 {
     const BEND: usize = 128;
     const PRESSURE: usize = 129;
     const PROGRAM: usize = 130;
@@ -305,7 +306,7 @@ pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8;
             n => CtrlKind::Cc(u8::try_from(n).unwrap_or(0)),
         };
         if at != i64::MIN {
-            f(ctrl_message(kind, value, 0));
+            f(at, ctrl_message(kind, value, 0));
             if slot < 128 {
                 sent |= 1u128 << slot;
             }
@@ -319,7 +320,7 @@ pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8;
 /// given a value, bit `n` for CC `n`.
 pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot) -> u128 {
     inst.plugin.midi(0, [0xB0, 121, 0]);
-    chase_events(s, t, pos.saturating_sub(midi_offset(s, t)), |message| inst.plugin.midi(0, message))
+    chase_events(s, t, pos.saturating_sub(midi_offset(s, t)), |_, message| inst.plugin.midi(0, message))
 }
 
 /// Session audio shared with a sample-playing instrument.

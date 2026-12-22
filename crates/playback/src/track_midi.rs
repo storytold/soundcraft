@@ -11,9 +11,10 @@
 //! held note, then sustain pedal up where the clips left it down; on Stop, an All Notes Off
 //! (CC 123) on each channel used, as the system is then at rest. A start or locate, after those
 //! releases, sends the last value of each controller, pitch bend, channel pressure and program
-//! change before the play position: bank select and program first (every track's, where tracks
-//! share a channel), then the other controllers, and only then the position's notes, in that
-//! order at the port. No Reset All Controllers, no channel-mode message and no default values:
+//! change before the play position: bank select and program first, then the other controllers,
+//! and only then the position's notes, in that order at the port. Tracks sharing a channel are
+//! chased together: each value is the latest event's of any of them, as straight playback
+//! leaves it. No Reset All Controllers, no channel-mode message and no default values:
 //! only real events are chased. Routing changes while playing are followed the same way:
 //! a track that leaves a channel ends its notes there (and the pedal, if it was the last track
 //! there), and a track that arrives is chased.
@@ -58,6 +59,15 @@ const LATE_RELEASE: u8 = 7;
 /// Bank select (CC 0 and 32), which must reach the device before the program it chooses from.
 fn bank_select(message: &[u8; 3]) -> bool {
     message[0] & 0xf0 == 0xb0 && matches!(message[1], 0 | 32)
+}
+
+/// Which value a chased message sets on its channel: the controller number, or 128 and up for
+/// pitch bend, channel pressure and program.
+fn chase_slot(message: &[u8; 3]) -> u16 {
+    match message[0] & 0xf0 {
+        0xb0 => u16::from(message[1]),
+        status => 128 + u16::from(status >> 4),
+    }
 }
 
 /// The rank of a controller-type message at a position, see [`Pending`].
@@ -217,23 +227,38 @@ impl TrackMidi {
         self.used = 0;
     }
 
-    /// Send the last values before `at` of each of `tracks` on its channel ([`chase_events`]
-    /// values): first every track's bank select and program, then every track's other
-    /// controllers, pitch bend and pressure. A program change can reset a synth's controllers, so
-    /// they follow it, also when another track on the same channel set them; bank select must
-    /// precede it.
-    fn chase(&mut self, s: &Session, tracks: &[(TrackId, u8)], at: i64, send: &mut dyn FnMut(&[u8])) {
-        let mut values = Vec::new();
-        for &(id, channel) in tracks {
-            if let Some(t) = s.track(id) {
-                chase_events(s, t, at.saturating_sub(midi_offset(s, t)), |message| values.push((channel, message)));
-            }
+    /// Send the last values before `at` on each channel of `tracks` ([`chase_events`] values).
+    /// Where tracks share a channel, each controller, program, pitch bend and pressure takes the
+    /// value of the latest event of any of them, as straight playback leaves it (at equal
+    /// positions the later track's, which playback sends last). Only values of the tracks
+    /// `arriving` picks are sent, unless one of those set the channel's bank or program: then
+    /// every value on that channel follows, since a program change can reset a synth's
+    /// controllers. Bank select and program go first, then the other controllers, pitch bend
+    /// and pressure.
+    fn chase(&mut self, s: &Session, tracks: &[(TrackId, u8)], arriving: impl Fn(&(TrackId, u8)) -> bool, at: i64, send: &mut dyn FnMut(&[u8])) {
+        // (channel, slot, position, message, from an arriving track)
+        let mut values: Vec<(u8, u16, i64, [u8; 3], bool)> = Vec::new();
+        let channels = tracks.iter().filter(|t| arriving(t)).fold(0u16, |c, &(_, channel)| c | 1 << channel);
+        for routed in tracks.iter().filter(|&&(_, channel)| channels & (1 << channel) != 0) {
+            let (id, channel) = *routed;
+            let Some(t) = s.track(id) else { continue };
+            let offset = midi_offset(s, t);
+            let new = arriving(routed);
+            chase_events(s, t, at.saturating_sub(offset), |when, message| {
+                let when = when.saturating_add(offset);
+                let slot = chase_slot(&message);
+                match values.iter_mut().find(|v| v.0 == channel && v.1 == slot) {
+                    Some(v) if when >= v.2 => *v = (channel, slot, when, message, new),
+                    Some(_) => {}
+                    None => values.push((channel, slot, when, message, new)),
+                }
+            });
         }
-        let program = |m: &[u8; 3]| m[0] & 0xf0 == 0xc0;
-        // Within a track, `chase_events` gives bank select before the program.
-        let first = |m: &[u8; 3]| bank_select(m) || program(m);
-        let order = values.iter().filter(|(_, m)| first(m)).chain(values.iter().filter(|(_, m)| !first(m)));
-        for &(channel, message) in order {
+        let first = |m: &[u8; 3]| bank_select(m) || m[0] & 0xf0 == 0xc0;
+        let reset = values.iter().filter(|v| v.4 && first(&v.3)).fold(0u16, |c, v| c | 1 << v.0);
+        values.retain(|v| v.4 || reset & (1 << v.0) != 0);
+        values.sort_by_key(|v| (!first(&v.3), v.0, v.1));
+        for (channel, _, _, message, _) in values {
             self.send_on(channel, message, send);
         }
     }
@@ -242,7 +267,7 @@ impl TrackMidi {
     fn begin(&mut self, s: &Session, start: i64, send: &mut dyn FnMut(&[u8])) {
         let mut present = std::mem::take(&mut self.present);
         unmuted(s, &self.port, start, &mut present);
-        self.chase(s, &present, start, send);
+        self.chase(s, &present, |_| true, start, send);
         self.present = present;
         self.cursor = Some(start);
     }
@@ -260,10 +285,11 @@ impl TrackMidi {
                 self.send_on(channel, [0xb0, 64, 0], send);
             }
         }
-        let arrived: Vec<(TrackId, u8)> = here.iter().filter(|routed| !self.present.contains(routed)).copied().collect();
-        if !arrived.is_empty() {
-            self.chase(s, &arrived, at, send);
+        let present = std::mem::take(&mut self.present);
+        if here.iter().any(|routed| !present.contains(routed)) {
+            self.chase(s, &here, |routed| !present.contains(routed), at, send);
         }
+        self.present = present;
         self.arriving = std::mem::replace(&mut self.present, here);
     }
 

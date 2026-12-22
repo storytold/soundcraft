@@ -1353,7 +1353,7 @@ fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
         let shift = midi_offset(&s, track);
         // Playing from 0 first chases what the offset moved before it.
         let mut walked = Vec::new();
-        chase_events(&s, track, -shift, |message| walked.push((0, message)));
+        chase_events(&s, track, -shift, |_, message| walked.push((0, message)));
         clip_events(&s, track, -shift, 24 * 512 - shift, |event| match event {
             ClipEvent::Note { on, off, pitch, velocity } => {
                 walked.push(((on + shift).max(0), [0x90, pitch, velocity]));
@@ -1384,7 +1384,7 @@ fn the_chase_leaves_out_channel_mode_messages_so_they_cannot_wipe_the_chased_con
     let cid = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
     let mut chased = Vec::new();
-    let sent = chase_events(&s, s.track(t).unwrap(), 40_000, |message| chased.push(message));
+    let sent = chase_events(&s, s.track(t).unwrap(), 40_000, |_, message| chased.push(message));
     assert!(chased.contains(&[0xB0, 7, 100]), "{chased:?}");
     assert!(chased.iter().all(|m| !(m[0] & 0xF0 == 0xB0 && m[1] >= 120)), "no channel-mode message is chased: {chased:?}");
     assert_eq!(sent >> 120, 0, "nor reported as chased");

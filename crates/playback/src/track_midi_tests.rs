@@ -602,3 +602,114 @@ fn a_locate_while_playing_releases_the_old_note_before_the_chase_and_the_new_not
         "{wire:?}"
     );
 }
+
+/// The value each channel's controllers, program, pitch bend and channel pressure hold after
+/// `sent`, as a device keeps them.
+fn device_state(sent: &[Vec<u8>]) -> std::collections::BTreeMap<(u8, u16), u8> {
+    let mut state = std::collections::BTreeMap::new();
+    for m in sent {
+        let channel = m[0] & 0x0f;
+        let (slot, value) = match m[0] & 0xf0 {
+            0xb0 => (u16::from(m[1]), m[2]),
+            0xc0 => (200, m[1]),
+            0xd0 => (201, m[1]),
+            0xe0 => (202, m[2]),
+            _ => continue,
+        };
+        state.insert((channel, slot), value);
+    }
+    state
+}
+
+/// Tracks sharing a port and channel: a start chases, for each controller, the value the
+/// latest event of any of them left, the one straight playback leaves, not the last track's.
+#[test]
+fn a_start_on_a_shared_channel_chases_each_value_from_the_latest_event_of_any_track() {
+    let late = || {
+        vec![
+            cc(960, CtrlKind::Cc(7), 100),
+            cc(960, CtrlKind::Program, 3),
+            cc(960, CtrlKind::PitchBend, 12_000),
+            cc(960, CtrlKind::ChannelPressure, 90),
+        ]
+    };
+    let early = || {
+        vec![
+            cc(480, CtrlKind::Cc(7), 20),
+            cc(480, CtrlKind::Program, 7),
+            cc(480, CtrlKind::PitchBend, 2_000),
+            cc(480, CtrlKind::ChannelPressure, 10),
+            cc(480, CtrlKind::Cc(10), 40),
+        ]
+    };
+    // Equal positions: the later track's event goes out last in playback, so it is the one kept.
+    let tie_a = || vec![cc(720, CtrlKind::Cc(11), 50)];
+    let tie_b = || vec![cc(720, CtrlKind::Cc(11), 60)];
+    for (case, late_first, offset) in [("late track first", true, 0.0), ("late track last", false, 0.0), ("early track delayed", false, 9_000.0)] {
+        let mut s = session();
+        let (a, b) = if late_first { (late(), early()) } else { (early(), late()) };
+        let first = add_track(&mut s, TrackKind::Midi, vec![], [a, tie_a()].concat(), "DIN", 0);
+        let second = add_track(&mut s, TrackKind::Instrument, vec![], [b, tie_b()].concat(), "DIN", 0);
+        // A track offset moves its events: 9,000 samples puts the early track's tick 480
+        // (12,000) at 21,000, still before the late track's tick 960 (24,000).
+        let delayed = if late_first { second } else { first };
+        s.edit.values.insert(format!("midi.offset.{}", delayed.0), offset);
+        let base = Instant::now();
+        let mut played = Wire::new();
+        run(&mut TrackMidi::new("DIN"), &s, rolling(base, 1, 0), Duration::ZERO, Duration::from_millis(700), &mut played);
+        let mut chased = Wire::new();
+        run(&mut TrackMidi::new("DIN"), &s, rolling(base, 1, 1_440 * TICK), Duration::ZERO, Duration::from_millis(5), &mut chased);
+        let state = device_state(&bytes(&chased));
+        assert_eq!(state, device_state(&bytes(&played)), "{case}: chased {:?}", bytes(&chased));
+        assert_eq!(state.get(&(0, 7)), Some(&100), "{case}");
+        // The offset moves the first track's CC 11 past the tie, so its value is the later one.
+        let tie = if offset == 0.0 { 60 } else { 50 };
+        assert_eq!(state.get(&(0, 11)), Some(&tie), "{case}: at a tie the later track's value");
+        let sent = bytes(&chased);
+        let at = |m: &[u8]| sent.iter().position(|x| x == m).unwrap();
+        assert!(at(&[0xc0, 3]) < at(&[0xb0, 7, 100]) && at(&[0xc0, 3]) < at(&[0xb0, 10, 40]), "{case}: program first: {sent:?}");
+        assert_eq!(sent.iter().filter(|m| m[0] == 0xb0 && m[1] == 7).count(), 1, "{case}: one volume, not one per track: {sent:?}");
+    }
+}
+
+/// A track that starts playing on a channel another track already plays on (unmuted, or routed
+/// there) is chased together with that track: where the other track's event is later, its value
+/// stays.
+#[test]
+fn a_track_arriving_on_a_shared_channel_keeps_the_later_value_of_the_track_already_there() {
+    for unmute in [true, false] {
+        let mut s = session();
+        let there = add_track(&mut s, TrackKind::Midi, vec![], vec![cc(0, CtrlKind::Cc(7), 100), cc(0, CtrlKind::Program, 3)], "DIN", 0);
+        // Its clip starts at 600 samples, so its volume comes after the arriving track's (at 0);
+        // both are before the change at 50 ms (2,400 samples).
+        s.track_mut(there).unwrap().playlist_mut().unwrap().clips[0].start = 600;
+        let ctrls = vec![cc(0, CtrlKind::Cc(7), 20), cc(0, CtrlKind::Cc(10), 40)];
+        let late = add_track(&mut s, TrackKind::Midi, vec![], ctrls, if unmute { "DIN" } else { "Other" }, 0);
+        if unmute {
+            s.track_mut(late).unwrap().mixer.mute = true;
+        }
+        let sent = after_change(&mut s, |s| {
+            if unmute {
+                s.track_mut(late).unwrap().mixer.mute = false;
+            } else {
+                MidiOutput::store(&mut s.edit, late, Some(MidiOutput { device: "DIN", channel: 0 }));
+            }
+        });
+        let state = device_state(&sent);
+        assert_eq!(state.get(&(0, 10)), Some(&40), "unmute {unmute}: the arriving track's own value: {sent:?}");
+        assert_ne!(state.get(&(0, 7)), Some(&20), "unmute {unmute}: the earlier volume does not replace the later one: {sent:?}");
+    }
+}
+
+/// When the arriving track's program is the channel's latest, it can reset the synth's
+/// controllers, so the other values on that channel (the track already there's included) are
+/// sent again after it.
+#[test]
+fn a_program_from_an_arriving_track_is_followed_by_the_channels_other_values() {
+    let mut s = session();
+    add_track(&mut s, TrackKind::Midi, vec![], vec![cc(0, CtrlKind::Cc(7), 100)], "DIN", 0);
+    let late = add_track(&mut s, TrackKind::Midi, vec![], vec![cc(0, CtrlKind::Program, 9)], "DIN", 0);
+    s.track_mut(late).unwrap().mixer.mute = true;
+    let sent = after_change(&mut s, |s| s.track_mut(late).unwrap().mixer.mute = false);
+    assert_eq!(sent, [vec![0xc0, 9], vec![0xb0, 7, 100]], "{sent:?}");
+}
