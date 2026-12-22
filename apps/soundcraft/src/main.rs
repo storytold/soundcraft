@@ -181,7 +181,7 @@ fn open_filter(purpose: &str) -> (&'static str, &'static [&'static str]) {
         "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
         "file.import_aaf" => ("AAF session data", &["aaf"]),
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
-        "file.import_video" => ("Video", &["mp4", "mov", "m4v"]),
+        "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
         _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
     }
@@ -580,6 +580,7 @@ mod tests {
             ("file.import_audio", "wav"),
             ("file.import_midi", "mid"),
             ("file.import_video", "mov"),
+            ("file.import_video", "mkv"),
             ("file.import_session_data", "scraft"),
             ("file.import_clip_groups", "scgrp"),
         ] {
