@@ -474,17 +474,24 @@ fn take_automation(s: &mut Session, track: TrackId, start: Samples, end: Samples
     out
 }
 
-/// Puts `points` on a track, timed from `origin`. The plug-in there can have another parameter
-/// under the same id than the one on the track they come from: none go on one that it marks as
-/// not automatable.
 fn put_automation(s: &mut Session, track: TrackId, origin: Samples, points: &[(AutoParam, AutomationPoint)]) {
     let Some(t) = s.track_mut(track) else { return };
-    for lane in points.chunk_by(|a, b| a.0 == b.0) {
-        let Some((param, _)) = lane.first().filter(|(param, _)| crate::cmd::not_automatable(t, param).is_none()) else { continue };
-        for (_, p) in lane {
-            t.lane_mut(param).set_point(origin.saturating_add(p.at), p.value);
-        }
+    for (param, p) in points {
+        t.lane_mut(param).set_point(origin.saturating_add(p.at), p.value);
     }
+}
+
+/// Automation that doesn't come along with its clip: the lanes, each with the track it is on.
+type LeftOut = HashSet<(TrackId, AutoParam)>;
+
+/// Takes out of the `points` of a clip that goes from one track to another those that can't come along. The plug-in there
+/// can have another parameter under the same id: none go on one that it marks as not automatable.
+fn leave_out(s: &Session, (from, to): (TrackId, TrackId), points: &mut Vec<(AutoParam, AutomationPoint)>, left_out: &mut LeftOut) {
+    let Some(t) = s.track(to) else { return };
+    let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
+    let refused: HashSet<AutoParam> = params.into_iter().filter(|param| crate::cmd::not_automatable(t, param).is_some()).cloned().collect();
+    points.retain(|(param, _)| !refused.contains(param));
+    left_out.extend(refused.into_iter().map(|param| (from, param)));
 }
 
 /// How far Shuffle mode can push the material from `at` on before it runs into a locked clip
@@ -879,35 +886,36 @@ fn copy_sources(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec
 /// keeps its clip's gain, fades and other settings and plays the same material, and overwrites
 /// what it lands on (an original included) but not the other copies. With Automation Follows
 /// Edit the automation under each clip is copied too, replacing what was under the copy, as a
-/// paste does. Returns the copies' ids; none when they would land on the originals.
-pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Vec<ClipId> {
+/// paste does. Returns the copies' ids, none when they would land on the originals, and how many
+/// automation lanes didn't come along (see `leave_out`).
+pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> (Vec<ClipId>, usize) {
     let mut placed = copy_sources(s, ids, dest);
     let limit = placed.iter().map(|(_, _, c)| c.start.saturating_neg()).max();
     let delta = delta.max(limit.unwrap_or(0));
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     // Read every point before any lands, so one copy's automation never picks up another's.
-    let points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
+    let mut points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
     let mut out = Vec::with_capacity(placed.len());
     for (_, _, c) in &mut placed {
         c.id = s.new_clip_id();
         c.start = c.start.saturating_add(delta);
         out.push(c.id);
     }
-    for ((_, d, c), pts) in placed.iter().zip(&points) {
+    let mut left_out = LeftOut::new();
+    for ((t, d, c), pts) in placed.iter().zip(&mut points) {
+        leave_out(s, (*t, *d), pts, &mut left_out);
         if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
             let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
             for param in params {
-                if crate::cmd::not_automatable(t, param).is_none() {
-                    t.lane_mut(param).clear_range(c.start, c.end());
-                }
+                t.lane_mut(param).clear_range(c.start, c.end());
             }
         }
         put_automation(s, *d, c.start, pts);
     }
     put_clips(s, placed.into_iter().map(|(_, d, c)| (d, c)).collect());
-    out
+    (out, left_out.len())
 }
 
 /// With Automation Follows Edit, the points under `range` on a track, timed from its start, left
@@ -933,16 +941,18 @@ fn copy_automation(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam,
 /// so they keep their slots), pushing later clips right. A track whose copies would land back on
 /// their own clips gets none, so its originals stay where they are. With Automation Follows Edit
 /// the automation under each clip is copied with it. Refused, with the reason, where a move would
-/// be: a locked clip or a crossfade leaves no room. Returns the copies' ids.
-pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Result<Vec<ClipId>, &'static str> {
+/// be: a locked clip or a crossfade leaves no room. Returns the copies' ids, and how many
+/// automation lanes didn't come along (see `leave_out`).
+pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Result<(Vec<ClipId>, usize), &'static str> {
     let groups: Vec<(TrackId, Samples, Samples)> =
         shuffle_groups(s, ids, dest).into_iter().map(|(d, first)| (d, first, shuffle_slot(s, d, first.saturating_add(delta), &[]))).collect();
     // Each copy with the track its clip is on and the one it lands on.
     type Copy = (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>);
-    let copies: Vec<Copy> = copy_sources(s, ids, dest).into_iter().map(|(t, d, c)| (t, d, c.clone(), copy_automation(s, t, c.range()))).collect();
+    let mut copies: Vec<Copy> = copy_sources(s, ids, dest).into_iter().map(|(t, d, c)| (t, d, c.clone(), copy_automation(s, t, c.range()))).collect();
     let mut out = Vec::with_capacity(copies.len());
+    let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
-        let block: Vec<&Copy> = copies.iter().filter(|l| l.1 == d).collect();
+        let block: Vec<&mut Copy> = copies.iter_mut().filter(|l| l.1 == d).collect();
         // Copies landing on their own clips, on their own track, would only push them right.
         if at == first && block.iter().all(|l| l.0 == d) {
             continue;
@@ -950,10 +960,11 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
         let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
         make_room(s, d, at, len)?;
         let mut placed = Vec::with_capacity(block.len());
-        for (_, _, c, points) in block {
+        for (t, _, c, points) in block {
             let mut c = c.clone();
             c.id = s.new_clip_id();
             c.start = at.saturating_add(c.start.saturating_sub(first));
+            leave_out(s, (*t, d), points, &mut left_out);
             put_automation(s, d, c.start, points);
             out.push(c.id);
             placed.push(c);
@@ -963,7 +974,7 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
             pl.sort();
         }
     }
-    Ok(out)
+    Ok((out, left_out.len()))
 }
 
 /// Place moved clips, overwriting what they cover but not each other, so a crossfaded pair
@@ -1155,24 +1166,30 @@ pub fn shuffle_groups(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) 
 /// [`lift_plan`]), and the clips bound for each track land together, the earliest on the
 /// [`shuffle_slot`] nearest `delta` away, pushing later clips right. With Automation Follows Edit
 /// their automation travels with them. Refused, with the reason, when a locked clip or a
-/// crossfade leaves no room.
-pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Result<usize, &'static str> {
+/// crossfade leaves no room. Returns how many clips moved, and how many automation lanes didn't
+/// come along to another track (see `leave_out`).
+pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Result<(usize, usize), &'static str> {
     let groups: Vec<(TrackId, Samples, Samples)> =
         shuffle_groups(s, ids, dest).into_iter().map(|(d, first)| (d, first, shuffle_slot(s, d, first.saturating_add(delta), ids))).collect();
     let moving: HashSet<ClipId> = ids.iter().copied().collect();
     let sources: Vec<TrackId> = s.tracks.iter().filter(|t| t.clips().iter().any(|c| moving.contains(&c.id) && !locked(c))).map(|t| t.id).collect();
     let mut lifted = Vec::new();
     for t in sources {
-        lifted.extend(lift_all(s, t, &moving).into_iter().map(|(c, points)| (lands(dest, t), c, points)));
+        lifted.extend(lift_all(s, t, &moving).into_iter().map(|(c, points)| (t, lands(dest, t), c, points)));
     }
+    let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
-        let block: Vec<&(TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter().filter(|l| l.0 == d).collect();
-        let len = block.iter().map(|l| l.1.end()).max().unwrap_or(first).saturating_sub(first);
+        let block: Vec<&mut (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter_mut().filter(|l| l.1 == d).collect();
+        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
         make_room(s, d, at, len)?;
         let mut placed = Vec::new();
-        for (_, c, points) in block {
+        for (t, _, c, points) in block {
             let mut c = c.clone();
             c.start = at.saturating_add(c.start.saturating_sub(first));
+            // On its own track a clip keeps the automation that is there already.
+            if *t != d {
+                leave_out(s, (*t, d), points, &mut left_out);
+            }
             put_automation(s, d, c.start, points);
             placed.push(c);
         }
@@ -1181,7 +1198,7 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
             pl.sort();
         }
     }
-    Ok(lifted.len())
+    Ok((lifted.len(), left_out.len()))
 }
 
 /// How far a Grabber drag by `raw` moves `clip` in Grid mode: Absolute puts its sync point (its

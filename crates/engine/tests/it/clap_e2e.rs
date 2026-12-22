@@ -160,8 +160,27 @@ fn clips_moved_to_another_track_bring_no_automation_of_a_parameter_the_plugin_th
         let (mut e, [_, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
         e.execute("edit.mode", &json!({"mode": mode})).unwrap();
         let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0, "copy": copy})).unwrap();
-        assert_eq!(r["moved"], 1, "{mode}, copy: {copy}");
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "{mode}, copy: {copy}");
         assert_eq!(mode_and_gain_points(&e, to), [None, Some(1)], "{mode}, copy: {copy}");
+    }
+}
+
+/// Such automation can be there from before the plugin was, and it stays with the clip it is under.
+#[test]
+fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_there_does_not_automate() {
+    let (mut e, [track, _], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+    let s = e.session_mut();
+    let next = s.new_clip_id();
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(next, "dc", SourceId(77), 0, 1000, 1000));
+    e.execute("mix.insert", &json!({"track": track.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "by": 1000})).unwrap();
+    assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(0)));
+    assert_eq!(e.session().find_clip(clip).unwrap().1.start, 1000);
+    let track = e.session().track(track).unwrap();
+    for id in ["3", "7"] {
+        let points = &track.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap().points;
+        assert_eq!(points.iter().map(|p| p.at).collect::<Vec<_>>(), [1500], "parameter {id}");
     }
 }
 
