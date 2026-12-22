@@ -76,6 +76,20 @@ fn a_velocity_dragged_in_the_event_list_is_one_undo_step() {
 }
 
 #[test]
+fn a_velocity_dragged_while_another_field_is_typed_in_is_one_undo_step() {
+    let mut h = event_list();
+    // A click opens the field of the first note, and a drag elsewhere leaves it open.
+    press(&mut h, 0, 0);
+    press(&mut h, 1, 10);
+    let first = velocities(&h);
+    assert!(h.ctx.egui_wants_keyboard_input() && first[1] < 95, "{first:?}");
+    press(&mut h, 1, 10);
+    assert!(velocities(&h)[1] < first[1], "{:?}", velocities(&h));
+    undo(&mut h);
+    assert_eq!(velocities(&h), first);
+}
+
+#[test]
 fn a_velocity_typed_in_the_event_list_is_one_undo_step() {
     let mut h = event_list();
     // A click opens the field, with its text selected.

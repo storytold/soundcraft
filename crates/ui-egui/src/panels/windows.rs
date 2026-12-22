@@ -283,7 +283,8 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                         let params = json!({"clip": cid.0, "index": i, "velocity": v});
                         let _ = app.engine.execute_merged("midi.note_edit", &params, &format!("event_velocity:{}:{i}", cid.0));
                     }
-                    if velocity.lost_focus() {
+                    // Selecting typed text with the mouse is a drag too, but not the end of the edit.
+                    if velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus()) {
                         app.engine.end_merge();
                     }
                     ui.label(n.length.to_string());
