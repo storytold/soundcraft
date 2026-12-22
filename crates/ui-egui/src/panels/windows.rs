@@ -418,10 +418,12 @@ fn workspace_entries(
     // The window was not in the last frame: what is known of the folder may be from long ago.
     let opened = std::mem::replace(&mut folder.frame, frame).saturating_add(1) < frame;
     folder.reading.retain(|(of, slot)| {
-        if let Some(entries) = slot.get().filter(|_| of == dir) {
+        // Looked at once: a read that is done between two looks would be forgotten without being shown.
+        let found = slot.get();
+        if let Some(entries) = found.filter(|_| of == dir) {
             folder.read = Some((Arc::clone(entries), now));
         }
-        slot.get().is_none()
+        found.is_none()
     });
     let due = opened || folder.read.as_ref().is_none_or(|(_, at)| now - at > WORKSPACE_TTL);
     if due && folder.reading.iter().all(|(of, _)| of != dir) {
