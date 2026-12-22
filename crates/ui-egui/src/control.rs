@@ -25,6 +25,7 @@
 
 use crate::SoundApp;
 use crate::capture::CaptureSlot;
+pub use craft_automation::control::Dispatch;
 use craft_ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use soundcraft_engine::file_access::{self, AutomationRoots};
@@ -39,6 +40,9 @@ pub struct ControlRequest {
     /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
+    /// Shared with the sender: [`drain`] starts the request through it, unless the sender gave up
+    /// on the reply first.
+    pub dispatch: Dispatch,
 }
 
 /// What an agent's requests may do in the open window: the files they, and the input they queue
@@ -60,12 +64,12 @@ const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
         let (tx, rx) = channel();
-        (ControlRequest { method: method.into(), params, reply: tx, agent: None }, rx)
+        (ControlRequest { method: method.into(), params, reply: tx, agent: None, dispatch: Dispatch::default() }, rx)
     }
 
     /// An agent's request answered on `reply`, which may do what `scope` allows.
     pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
-        ControlRequest { method, params, reply, agent: Some(scope) }
+        ControlRequest { method, params, reply, agent: Some(scope), dispatch: Dispatch::default() }
     }
 }
 
@@ -470,7 +474,8 @@ fn err(e: impl std::fmt::Display) -> Value {
 }
 
 /// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered so later
-/// requests observe its result. A panicking handler still gets one error reply.
+/// requests observe its result. A request its sender gave up on is dropped without running. A panicking handler still
+/// gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
@@ -493,7 +498,10 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
             },
         };
         n += 1;
-        run_request(app, ctx, &req);
+        // A sender that gave up while the request waited was told it did not run.
+        if req.dispatch.start() {
+            run_request(app, ctx, &req);
+        }
         if n > 64 {
             break;
         }

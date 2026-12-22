@@ -46,14 +46,18 @@ const MAX_AUTH_LINE: usize = security::MAX_REQUEST_BYTES;
 /// because `mcp --connect` keeps its connection between an agent's tool calls.
 const IDLE_TIMEOUT: Duration = soundcraft_automation::control_token::IDLE_CLOSE;
 
-/// How long a connection may take to sign in, and stay idle after.
+/// How long a request waits for its reply before its client is told it timed out.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a connection may take to sign in, wait for a reply, and stay idle after.
 #[derive(Clone, Copy)]
 struct Limits {
     auth_deadline: Duration,
     idle: Duration,
+    reply: Duration,
 }
 
-const LIMITS: Limits = Limits { auth_deadline: AUTH_DEADLINE, idle: IDLE_TIMEOUT };
+const LIMITS: Limits = Limits { auth_deadline: AUTH_DEADLINE, idle: IDLE_TIMEOUT, reply: REPLY_TIMEOUT };
 
 /// The token file this run made, removed when the app quits ([`remove_token`]).
 static TOKEN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -211,7 +215,7 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -
 }
 
 /// Sign the connection in with `token` ([`sign_in`]), then answer newline-delimited JSON requests: bound each line,
-/// forward it to the UI thread with a 90 s reply deadline, and stop at EOF, invalid UTF-8, a closed request queue, a
+/// forward it to the UI thread and wait [`REPLY_TIMEOUT`] for the reply (a request still queued then never runs), and stop at EOF, invalid UTF-8, a closed request queue, a
 /// connection idle for [`IDLE_TIMEOUT`] (closed without a reply) or a line that isn't a request (see [`parse_request`]). That line gets one
 /// error reply first.
 fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: &str, limits: Limits) {
@@ -247,10 +251,11 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
         let reply = match parse_request(line) {
             Ok((id, method, params)) => {
                 let (req, rrx) = ControlRequest::new(method, params);
+                let dispatch = req.dispatch.clone();
                 match tx.try_send(req) {
                     Ok(()) => {
                         ctx.request_repaint();
-                        let mut r = rrx.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| json!({"ok": false, "error": "timeout"}));
+                        let mut r = rrx.recv_timeout(limits.reply).unwrap_or_else(|_| json!({"ok": false, "error": dispatch.give_up()}));
                         if let Some(o) = r.as_object_mut() {
                             o.insert("id".into(), id);
                         }
@@ -349,18 +354,29 @@ mod tests {
     /// The token the test servers sign connections in with.
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    /// The control server on a loopback port, with a stand-in UI that echoes each method;
-    /// connections sign in with [`TOKEN`] within `limits`.
-    fn serve_echo_with(limits: Limits) -> std::net::SocketAddr {
+    /// The control server on a loopback port and the requests it queues for the UI; connections
+    /// sign in with [`TOKEN`] within `limits`.
+    fn serve_queue(limits: Limits) -> (std::net::SocketAddr, Receiver<ControlRequest>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
         std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into(), limits));
+        (addr, rx)
+    }
+
+    /// A stand-in UI that echoes the method of each request.
+    fn echo(rx: Receiver<ControlRequest>) {
         std::thread::spawn(move || {
             for req in rx {
                 let _ = req.reply.send(json!({"ok": true, "method": req.method}));
             }
         });
+    }
+
+    /// [`serve_queue`] with the stand-in UI ([`echo`]) answering.
+    fn serve_echo_with(limits: Limits) -> std::net::SocketAddr {
+        let (addr, rx) = serve_queue(limits);
+        echo(rx);
         addr
     }
 
@@ -435,6 +451,31 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert!(closed(&mut BufReader::new(c)), "the idle connection stays open, or was answered");
+    }
+
+    /// A request the UI did not take in time is answered as not run and can no longer start, so a
+    /// client may send it again; the connection serves the requests after it.
+    #[test]
+    fn a_request_nobody_serves_in_time_is_not_run() {
+        let (addr, rx) = serve_queue(Limits { reply: Duration::from_millis(200), ..LIMITS });
+        let c = signed_in(addr);
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        let mut ask = |id: u64| {
+            writeln!(&c, "{}", json!({"id": id, "method": "ping"})).unwrap();
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["id"].as_u64(), Some(id), "{line}");
+            v
+        };
+        let v = ask(1);
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.starts_with("timeout") && e.contains("not run")), "{v}");
+        let late = rx.recv().unwrap();
+        assert!(!late.dispatch.start(), "the UI would still run a request its client was told is not run");
+        echo(rx);
+        // On a slow machine the stand-in UI can miss the short deadline too: ask until it answers.
+        assert!((2..100).any(|id| ask(id)["ok"] == true), "the connection serves nothing after a timeout");
     }
 
     #[test]

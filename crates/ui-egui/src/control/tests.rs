@@ -484,6 +484,60 @@ fn an_undelivered_gesture_is_canceled_without_wedging_the_next_request() {
     assert!(reply.try_recv().is_err(), "handle returns the reply for drain to send");
 }
 
+/// A request whose sender gave up on it before it started does not run, also when it waited behind a scripted
+/// gesture, and the request after it does.
+#[test]
+fn a_request_its_sender_gave_up_on_is_skipped() {
+    for behind_a_gesture in [false, true] {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        crate::framework::install_headless(&ctx);
+        warm(&mut a, &ctx);
+        let session = soundcraft_engine::inspect::session(&a.engine, true);
+        let undo = a.engine.undo_history();
+        let (tx, rx) = channel();
+        a.control_rx = Some(rx);
+        if behind_a_gesture {
+            tx.send(ControlRequest::new("ui.move", json!({"x": 10.0, "y": 10.0})).0).unwrap();
+            drain(&mut a, &ctx);
+            assert!(gesture_pending(&a), "the move waits for a UI pass");
+        }
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "track.new", "params": {"count": 1}}));
+        let dispatch = req.dispatch.clone();
+        tx.send(req).unwrap();
+        let (req, next) = ControlRequest::new("session.inspect", json!({"detail": "full"}));
+        tx.send(req).unwrap();
+        if behind_a_gesture {
+            drain(&mut a, &ctx);
+        }
+        let told = dispatch.give_up();
+        assert!(told.contains("not run"), "behind a gesture: {behind_a_gesture}: {told}");
+        drop(reply);
+
+        deliver_gestures(&mut a, &ctx);
+        drain(&mut a, &ctx);
+        let v = next.try_recv().expect("the next request runs");
+        assert!(v["result"] == session, "behind a gesture: {behind_a_gesture}: the abandoned request changed the session");
+        assert_eq!(a.engine.undo_history(), undo, "behind a gesture: {behind_a_gesture}: Undo gained the abandoned request");
+    }
+}
+
+/// A gesture that started and is answered after a later UI pass can still apply, so a sender that stops waiting for
+/// it is not told that it did not run.
+#[test]
+fn a_started_gesture_given_up_on_may_still_apply() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    let (tx, rx) = channel();
+    a.control_rx = Some(rx);
+    let (req, reply) = ControlRequest::new("ui.move", json!({"x": 10.0, "y": 10.0}));
+    let dispatch = req.dispatch.clone();
+    tx.send(req).unwrap();
+    drain(&mut a, &ctx);
+    assert!(reply.try_recv().is_err(), "the move is answered after a UI pass");
+    let told = dispatch.give_up();
+    assert!(told.contains("may still apply"), "{told}");
+}
+
 /// An expired scripted click sends no synthetic release, so it cannot click or drop, and a fresh click still
 /// works.
 #[test]
