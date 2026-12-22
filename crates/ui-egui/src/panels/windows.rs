@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
 use soundcraft_playback::devices::{AudioSystem, DeviceInfo};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audio_health(app, ctx);
@@ -329,40 +329,23 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(&dir).small());
             });
             ui.separator();
-            // Names stay paths: a name that is not valid Unicode is shown lossily, and opening it says so.
-            let mut entries: Vec<(std::path::PathBuf, String, bool)> = std::fs::read_dir(&dir)
-                .map(|rd| {
-                    rd.flatten()
-                        .filter_map(|e| {
-                            let path = e.path();
-                            let name = e.file_name().to_string_lossy().into_owned();
-                            if name.starts_with('.') {
-                                return None;
-                            }
-                            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-                            let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-                            (is_dir
-                                || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str())
-                                || ["mid", "midi", SESSION_EXTENSION].contains(&ext.as_str()))
-                            .then_some((path, name, is_dir))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            entries.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+            let entries = workspace_entries(ctx, &dir, read_workspace);
+            if entries.is_none() {
+                ui.label(egui::RichText::new(crate::localization::text("Reading the folder…")).small());
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (path, name, is_dir) in entries.into_iter().take(2000) {
-                    let label = if is_dir { format!("📁 {name}") } else { format!("🔊 {name}") };
+                for (path, name, is_dir) in entries.iter().flat_map(|entries| entries.iter()).take(2000) {
+                    let label = if *is_dir { format!("📁 {name}") } else { format!("🔊 {name}") };
                     let r = ui.selectable_label(false, label);
                     if r.double_clicked() {
-                        if is_dir {
+                        if *is_dir {
                             // The folder is kept as text in the preferences.
-                            match crate::dialogs::unicode(&path) {
+                            match crate::dialogs::unicode(path) {
                                 Ok(p) => app.ui.workspace_dir = p.to_owned(),
                                 Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
                             }
                         } else {
-                            crate::dialogs::open_path(app, &path);
+                            crate::dialogs::open_path(app, path);
                         }
                     }
                 }
@@ -372,6 +355,82 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
             );
         });
     app.ui.show_workspace = open;
+}
+
+/// What the Workspace window lists of a folder: the path and the name of each entry, and whether it is a folder.
+/// Names stay paths: a name that is not valid Unicode is shown lossily, and opening it says so.
+type WorkspaceEntries = Vec<(std::path::PathBuf, String, bool)>;
+
+/// The folders in `dir`, then the files a session can take in, each by name.
+fn read_workspace(dir: &str) -> WorkspaceEntries {
+    let mut entries: WorkspaceEntries = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                    let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+                    (is_dir || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str()) || ["mid", "midi", SESSION_EXTENSION].contains(&ext.as_str()))
+                        .then_some((path, name, is_dir))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    entries
+}
+
+/// How long the Workspace window shows a folder as it was read, in seconds, before it reads it again.
+const WORKSPACE_TTL: f64 = 2.0;
+
+/// The folder the Workspace window shows, kept between frames.
+#[derive(Clone, Default)]
+struct WorkspaceFolder {
+    dir: String,
+    /// What it held when it was last read, and when that came in (egui's input time).
+    read: Option<(Arc<WorkspaceEntries>, f64)>,
+    /// Filled by the read that runs now.
+    reading: Option<Arc<OnceLock<Arc<WorkspaceEntries>>>>,
+}
+
+/// What `dir` held when it was last read; nothing until its first read is done. `read` runs on a thread of its own, when
+/// the folder changes and again once [`WORKSPACE_TTL`] has passed since the last read came in, so that a slow drive or a
+/// large folder holds up no frame.
+fn workspace_entries(
+    ctx: &egui::Context,
+    dir: &str,
+    read: impl FnOnce(&str) -> WorkspaceEntries + Clone + Send + 'static,
+) -> Option<Arc<WorkspaceEntries>> {
+    let id = egui::Id::unique("workspace_folder");
+    let now = ctx.input(|i| i.time);
+    let mut folder = ctx
+        .data(|d| d.get_temp::<WorkspaceFolder>(id))
+        .filter(|folder| folder.dir == dir)
+        .unwrap_or_else(|| WorkspaceFolder { dir: dir.to_owned(), ..Default::default() });
+    if let Some(entries) = folder.reading.as_ref().and_then(|slot| slot.get().cloned()) {
+        folder.read = Some((entries, now));
+        folder.reading = None;
+    }
+    if folder.reading.is_none() && folder.read.as_ref().is_none_or(|(_, at)| now - at > WORKSPACE_TTL) {
+        let slot = Arc::new(OnceLock::new());
+        let (filled, dir, repaint) = (Arc::clone(&slot), dir.to_owned(), ctx.clone());
+        let work = move || {
+            let _ = filled.set(Arc::new(read(&dir)));
+            repaint.request_repaint();
+        };
+        // Without a thread to spare (the browser has none) it is read on this one.
+        if std::thread::Builder::new().name("workspace-folder".into()).spawn(work.clone()).is_err() {
+            work();
+        }
+        folder.reading = Some(slot);
+    }
+    let entries = folder.read.as_ref().map(|(entries, _)| Arc::clone(entries));
+    ctx.data_mut(|d| d.insert_temp(id, folder));
+    entries
 }
 
 /// Window Configurations window: capture the current UI state and restore a saved configuration after validating both
@@ -1097,5 +1156,115 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod workspace_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Holds back the reads that were given it until it is set.
+    type Gate = Arc<OnceLock<()>>;
+
+    /// Frames that show a folder, at times the test sets.
+    #[derive(Default)]
+    struct Frames {
+        ctx: egui::Context,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Frames {
+        /// What a frame at `time` shows of `dir`: here the folder's name and the number of the read that found it.
+        fn at(&self, time: f64, dir: &str, gate: &Gate) -> Option<String> {
+            let (reads, gate, frame) = (Arc::clone(&self.reads), Arc::clone(gate), std::thread::current().id());
+            let read = move |dir: &str| {
+                assert_ne!(std::thread::current().id(), frame, "a frame read the folder itself");
+                let number = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                gate.wait();
+                vec![(dir.into(), format!("{dir} {number}"), true)]
+            };
+            let mut shown = None;
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut output = self.ctx.run_ui(input, |ui| shown = workspace_entries(ui.ctx(), dir, read.clone()));
+            output.textures_delta.clear();
+            shown.map(|entries| entries[0].1.clone())
+        }
+
+        /// Waits until `n` reads have begun.
+        fn begun(&self, n: usize) {
+            let give_up = Instant::now() + Duration::from_secs(60);
+            while self.reads.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < give_up, "read {n} never began");
+                std::thread::yield_now();
+            }
+        }
+
+        /// Frames at `time`, as a host draws them: one whenever a repaint is asked for, until `dir` shows `expected`.
+        fn until(&self, time: f64, dir: &str, gate: &Gate, expected: &str) {
+            let give_up = Instant::now() + Duration::from_secs(60);
+            while self.at(time, dir, gate).as_deref() != Some(expected) {
+                while !self.ctx.has_requested_repaint() {
+                    assert!(Instant::now() < give_up, "{expected}: no repaint was asked for when the read was done");
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    /// The frames between two reads show what the last one found (#924).
+    #[test]
+    fn the_workspace_folder_is_not_read_with_every_frame() {
+        let (frames, open) = (Frames::default(), Gate::new(OnceLock::from(())));
+        frames.until(10.0, "a", &open, "a 1");
+        for i in 0..100 {
+            let time = 10.0 + WORKSPACE_TTL * f64::from(i) / 100.0;
+            assert_eq!(frames.at(time, "a", &open).as_deref(), Some("a 1"));
+        }
+        assert_eq!(frames.reads.load(Ordering::SeqCst), 1, "one read serves all these frames");
+        let later = 10.0 + 2.0 * WORKSPACE_TTL;
+        assert_eq!(frames.at(later, "a", &open).as_deref(), Some("a 1"), "the listing stays while the folder is read again");
+        frames.until(later, "a", &open, "a 2");
+    }
+
+    /// Frames go on while a folder on a slow drive is read, also those that show another folder by then (#924).
+    #[test]
+    fn a_frame_does_not_wait_for_the_workspace_folder() {
+        let (frames, open, closed) = (Frames::default(), Gate::new(OnceLock::from(())), Gate::default());
+        for i in 0..10 {
+            assert_eq!(frames.at(f64::from(i), "slow", &closed), None);
+        }
+        frames.begun(1);
+        frames.until(10.0, "quick", &open, "quick 2");
+        assert_eq!(frames.at(10.0, "slow", &closed), None, "the other folder's files are not shown as this one's");
+        closed.set(()).unwrap();
+        frames.until(10.0, "slow", &closed, "slow 3");
+    }
+
+    /// The window shows what the read finds: folders, then the files a session can take in.
+    #[test]
+    fn the_workspace_window_lists_folders_and_the_files_a_session_takes_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Takes")).unwrap();
+        for name in ["Bass.wav", "Notes.txt"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.show_workspace = true;
+        app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
+        // The bundled fonts, all a test has, lack the ⬆ of the button.
+        let builder = Harness::builder().allow_missing_glyphs().with_context_setup(crate::framework::install_headless);
+        let mut h = builder.build_ui_state(|ui, app| workspace(app, ui.ctx()), app);
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while h.query_by_label("Reading the folder…").is_some() {
+            assert!(Instant::now() < give_up, "the folder's content never came");
+            h.step();
+        }
+        let top = |label: &str| h.query_by_label(label).map(|entry| entry.rect().top());
+        assert!(top("📁 Takes").unwrap() < top("🔊 Bass.wav").unwrap());
+        assert_eq!(top("🔊 Notes.txt"), None);
     }
 }
