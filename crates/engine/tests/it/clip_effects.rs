@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use soundcraft_engine::{Engine, edit, io};
 use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, TrackId, TrackKind};
 use soundcraft_time::Range;
+use std::collections::BTreeSet;
 
 /// A stereo track with one clip, 48,000 samples long and silent from 20,000 to 30,000, whose Clip Effects have `gain`.
 fn voice(gain: f64, bypassed: bool) -> (Engine, TrackId, ClipId) {
@@ -27,6 +28,17 @@ fn effects(e: &Engine, clip: ClipId) -> (Vec<(String, f64)>, bool) {
     let edit = &e.session().edit;
     let settings = edit.values.iter().filter_map(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value))).collect();
     (settings, edit.flag(&format!("clip_fx.bypass.{}", clip.0)))
+}
+
+fn all_clips(e: &Engine) -> BTreeSet<ClipId> {
+    e.session().tracks.iter().flat_map(|t| &t.playlists).flat_map(|p| &p.clips).map(|c| c.id).collect()
+}
+
+/// The clips that the session keeps Clip Effects for.
+fn with_effects(e: &Engine) -> BTreeSet<ClipId> {
+    let edit = &e.session().edit;
+    let keys = edit.values.keys().chain(&edit.flags).filter_map(|key| key.strip_prefix("clip_fx."));
+    keys.filter_map(|key| key.split('.').find_map(|part| part.parse().ok()).map(ClipId)).collect()
 }
 
 fn clip_at(e: &Engine, track: TrackId, start: i64) -> ClipId {
@@ -67,11 +79,32 @@ fn every_piece_and_every_copy_of_a_clip_has_its_clip_effects() {
             for (command, params) in commands {
                 e.execute(command, params).unwrap();
             }
-            let clips: Vec<ClipId> = e.session().tracks.iter().flat_map(|t| &t.playlists).flat_map(|p| &p.clips).map(|c| c.id).collect();
+            let clips = all_clips(&e);
             assert!(clips.len() > 1, "{commands:?} makes a clip");
+            assert_eq!(with_effects(&e), clips, "a piece that is gone leaves nothing behind after {commands:?}");
             for clip in clips {
                 assert_eq!(effects(&e, clip), expected, "clip {} after {commands:?}", clip.0);
             }
+        }
+    }
+}
+
+#[test]
+fn a_clip_that_is_taken_out_leaves_no_clip_effects_behind_and_undo_brings_them_back() {
+    let (_, track, clip) = voice(-6.0, false);
+    let cases = [
+        ("edit.clear", json!({"tracks": [track], "start": 0, "end": 0, "clips": [clip]})),
+        ("edit.clear", json!({"tracks": [track], "start": 0, "end": 48_000})),
+        ("track.delete", json!({"tracks": [track]})),
+    ];
+    for (command, params) in cases {
+        for bypassed in [false, true] {
+            let (mut e, _, clip) = voice(-6.0, bypassed);
+            let before = effects(&e, clip);
+            e.execute(command, &params).unwrap();
+            assert!(all_clips(&e).is_empty() && with_effects(&e).is_empty(), "{command} {params}");
+            assert!(e.undo());
+            assert_eq!(effects(&e, clip), before, "{command} {params}");
         }
     }
 }

@@ -3,6 +3,8 @@
 //! bypassed. A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
 
 use soundcraft_model::{ClipId, Session};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// The Clip Effects of one clip.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,6 +38,40 @@ fn prefix(clip: ClipId) -> String {
 
 fn bypass(clip: ClipId) -> String {
     format!("clip_fx.bypass.{}", clip.0)
+}
+
+/// The clip whose Clip Effects the key of a value, or a flag, belongs to.
+fn owner(key: &str) -> Option<ClipId> {
+    let key = key.strip_prefix("clip_fx.")?;
+    let id = key.strip_prefix("bypass.").or_else(|| Some(key.split_once('.')?.0))?;
+    id.parse().ok().map(ClipId)
+}
+
+/// The clips that have Clip Effects in `s` but aren't in it.
+fn left_behind(s: &Session) -> BTreeSet<ClipId> {
+    let mut clips: BTreeSet<ClipId> = s.edit.values.keys().chain(&s.edit.flags).filter_map(|key| owner(key)).collect();
+    if !clips.is_empty() {
+        for clip in s.tracks.iter().flat_map(|t| &t.playlists).flat_map(|pl| &pl.clips) {
+            clips.remove(&clip.id);
+        }
+    }
+    clips
+}
+
+/// Drops the Clip Effects of the clips that an edit, which found the session as `before`, took out of `s`. Many an edit
+/// makes pieces only to throw them away, so what they leave behind would add up.
+pub(crate) fn forget_gone(before: &Session, s: &mut Arc<Session>) {
+    let mut gone = left_behind(s);
+    if !gone.is_empty() {
+        let earlier = left_behind(before);
+        gone.retain(|clip| !earlier.contains(clip));
+    }
+    if gone.is_empty() {
+        return;
+    }
+    let edit = &mut Arc::make_mut(s).edit;
+    edit.values.retain(|key, _| owner(key).is_none_or(|clip| !gone.contains(&clip)));
+    edit.flags.retain(|key| owner(key).is_none_or(|clip| !gone.contains(&clip)));
 }
 
 /// The id for a copy of `clip`, which gets the same Clip Effects.
