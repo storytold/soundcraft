@@ -208,8 +208,10 @@ pub(crate) fn hold_clip(e: &mut Engine) {
     if midi_follows_track(e.session()) {
         return;
     }
-    if let Some(now) = edited_midi_clip(e.session()).filter(|now| held_clip(e.session()) != Some(*now)) {
-        set(e, HELD_KEY, now.0 as f64);
+    // With no clip left to edit the old one is let go: after Undo a new clip can get its id.
+    let now = edited_midi_clip(e.session());
+    if now != held_clip(e.session()) {
+        set(e, HELD_KEY, now.map_or(0.0, |id| id.0 as f64));
     }
 }
 
@@ -366,6 +368,20 @@ mod tests {
         assert_ne!(edited_midi_clip(e.session()), Some(a));
         e.execute("edit.select_none", &json!({})).unwrap();
         assert_eq!(edited_midi_clip(e.session()), Some(b), "and stays there");
+    }
+
+    /// After Undo a new clip can get the id of the one that went, and it was not chosen to stay.
+    #[test]
+    fn the_last_clip_undone_is_let_go() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "A", "kind": "midi"})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": "A", "start": 0, "end": 96_000})).unwrap();
+        e.execute("edit.select", &json!({"tracks": ["A"], "start": 0})).unwrap();
+        e.execute("midi.follow_track", &json!({"on": false})).unwrap();
+        assert!(held_clip(e.session()).is_some());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(edited_midi_clip(e.session()), None);
+        assert_eq!(held_clip(e.session()), None);
     }
 
     #[test]
