@@ -431,6 +431,22 @@ fn each_drag_of_a_clip_effects_slider_that_has_the_keyboard_is_an_undo_step() {
 }
 
 #[test]
+fn an_arrow_key_after_a_drag_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let slider = h.get_by_role_and_label(Role::Slider, "Threshold");
+    let rail = slider.rect();
+    slider.focus();
+    h.run_steps(2);
+    drag_along(&mut h, rail, 0.8, 0.6);
+    let dragged = stored(&h, &key);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(2);
+    assert_ne!(stored(&h, &key), dragged);
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), dragged);
+}
+
+#[test]
 fn a_drag_with_a_value_box_open_during_an_automation_pass_joins_its_undo_step() {
     let (mut h, key) = kick_clip_effects();
     h.state_mut().run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
