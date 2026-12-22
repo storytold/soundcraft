@@ -98,7 +98,7 @@ impl SoundApp {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
-        let keep_take = replacing && self.preserve_unplaced_take()?;
+        let (keep_take, take_note) = if replacing { self.preserve_unplaced_take()? } else { (false, None) };
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -142,7 +142,7 @@ impl SoundApp {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
                     if let Some(missing) = v["missing"].as_array() {
-                        self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len()));
+                        self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
                     }
                 }
                 if tool_before.is_some_and(|t| t != soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session())) {

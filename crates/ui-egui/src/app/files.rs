@@ -107,18 +107,19 @@ impl SoundApp {
     /// Persist an unplaced take before the session holding its track IDs can be replaced.
     /// A failed write leaves the old session and plan in place; the caller must not switch.
     /// With no autosave folder nothing can keep the plan: it is dropped, with a status saying
-    /// so, instead of refusing every switch.
-    pub(crate) fn preserve_unplaced_take(&mut self) -> Result<bool, String> {
+    /// so, instead of refusing every switch. True when the plan was kept, and that status, for
+    /// a switch that has something to say of its own.
+    pub(crate) fn preserve_unplaced_take(&mut self) -> Result<(bool, Option<String>), String> {
         if self.take_plan.is_none() || self.engine.transport.recording {
-            return Ok(false);
+            return Ok((false, None));
         }
         if let Some(note) = self.drop_plan_without_autosave() {
-            self.ui.status = note;
-            return Ok(false);
+            self.ui.status.clone_from(&note);
+            return Ok((false, Some(note)));
         }
         self.capture_plugin_states();
         if self.write_autosave() {
-            return Ok(true);
+            return Ok((true, None));
         }
         let message = crate::localization::text("Could not preserve the unplaced recording. The session was not changed.").to_owned();
         self.ui.status = message.clone();
@@ -177,7 +178,7 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
-        let Ok(keep_current_take) = self.preserve_unplaced_take() else { return };
+        let Ok((keep_current_take, _)) = self.preserve_unplaced_take() else { return };
         if !keep_current_take {
             self.close_autosave();
         }

@@ -96,7 +96,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
-    let Ok(keep_take) = app.preserve_unplaced_take() else { return };
+    let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
@@ -104,18 +104,23 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
                 app.release_autosave(true);
             }
             app.document_replaced();
-            app.ui.say(opened(&name, missing.len()));
+            app.ui.say(opened(&name, missing.len(), take_note));
         }
         Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
     }
 }
 
-/// What the status line says of an opened session, `missing` of whose files are missing or cut off.
-pub(crate) fn opened(name: &str, missing: usize) -> String {
-    if missing == 0 {
+/// What the status line says of an opened session, `missing` of whose files are missing or cut off. The `take_note` that a
+/// take of the session before it won't be placed goes after it.
+pub(crate) fn opened(name: &str, missing: usize, take_note: Option<String>) -> String {
+    let opened = if missing == 0 {
         crate::localized_format!("Opened {name}", name = name)
     } else {
         crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing)
+    };
+    match take_note {
+        Some(note) => format!("{opened}. {note}"),
+        None => opened,
     }
 }
 
