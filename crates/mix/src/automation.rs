@@ -38,30 +38,6 @@ pub(crate) enum Level<'a> {
 }
 
 impl Level<'_> {
-    /// This level for the block of `frames` at `pos`. A static fader that moved since the previous
-    /// block (a fader drag during playback) ramps linearly in dB across this block from its
-    /// `previous` level, so the change does not step at the block boundary. A fresh strip (every
-    /// offline bounce) has no previous level and renders as before.
-    pub(crate) fn ramped(self, previous: &mut Option<f32>, pos: Samples, frames: usize) -> Self {
-        // An empty block renders nothing, so it must not consume a pending ramp.
-        if frames == 0 {
-            return self;
-        }
-        let Level::Fixed(db) = self else {
-            *previous = None;
-            return self;
-        };
-        match previous.replace(db).filter(|p| *p != db && p.is_finite() && db.is_finite()) {
-            // A one-frame block has no room for a ramp, so the new level applies at once;
-            // a ramp with from == to would keep the old level for that frame.
-            Some(start) if frames > 1 => {
-                let to = pos.saturating_add(i64::try_from(frames - 1).unwrap_or(i64::MAX));
-                Level::Ramp { from: pos, to, start, end: db }
-            }
-            _ => self,
-        }
-    }
-
     fn at(&self, pos: Samples) -> f32 {
         match self {
             Level::Fixed(v) => *v,
@@ -86,6 +62,32 @@ impl Level<'_> {
             Level::Ramp { to, .. } => (*to > pos).then_some(*to),
         }
     }
+}
+
+/// What the faders that act on a strip, its own and its VCA master's, left its level at when a block ended.
+#[derive(Clone, Copy)]
+pub(crate) struct FaderEnd {
+    /// The level of each in dB. `None` while automation drives it.
+    set: [Option<f32>; 2],
+    /// The level of both together at the last frame.
+    db: f32,
+}
+
+/// What goes on top of `faders` in the block of `frames` at `pos`. When a static fader moved since the previous block
+/// (a fader drag during playback), the level doesn't step at the block boundary: it goes on from where the previous
+/// block ended, linearly in dB, and is back at the faders at the end of this one. A fresh strip (every offline bounce)
+/// has no previous level and renders as before.
+pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], pos: Samples, frames: usize) -> Level<'static> {
+    // An empty block renders nothing, so it must not consume a pending ramp.
+    let Some(last) = frames.checked_sub(1) else { return Level::Fixed(0.0) };
+    let to = pos.saturating_add(i64::try_from(last).unwrap_or(i64::MAX));
+    let db = |at: Samples| faders.iter().map(|l| l.at(at)).sum::<f32>();
+    let set = faders.map(|l| if let Level::Fixed(db) = l { Some(db) } else { None });
+    let Some(end) = before.replace(FaderEnd { set, db: db(to) }) else { return Level::Fixed(0.0) };
+    let moved = end.set.iter().zip(&set).any(|(was, is)| was.is_some() && is.is_some() && was != is);
+    let start = end.db - db(pos);
+    // A one-frame block has no room for a ramp, so the new level applies at once.
+    if moved && last > 0 && start.is_finite() { Level::Ramp { from: pos, to, start, end: 0.0 } } else { Level::Fixed(0.0) }
 }
 
 /// A track's volume: its automation lane when the mode reads it, else the fader.

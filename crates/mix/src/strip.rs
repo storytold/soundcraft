@@ -1,4 +1,4 @@
-use super::automation::{Level, apply_gain, transport_at, volume_level};
+use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -70,12 +70,9 @@ pub(crate) struct Strip {
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
     pub(crate) gr: f32,
-    /// The static fader level (dB) the previous block ended on, so a fader move between blocks
-    /// ramps across the next block instead of stepping. `None` before the first block and while
-    /// volume automation drives the fader.
-    pub(crate) fader_db: Option<f32>,
-    /// The same for the level of the track's VCA master.
-    pub(crate) vca_db: Option<f32>,
+    /// The level the faders ended the previous block on, so a fader move between blocks ramps
+    /// across the next block instead of stepping. `None` before the first block.
+    pub(crate) fader_db: Option<FaderEnd>,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     clipbuf: Vec<Vec<f32>>,
@@ -195,7 +192,6 @@ impl Strip {
             muted: false,
             gr: 0.0,
             fader_db: None,
-            vca_db: None,
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
             latency: 0,
@@ -548,9 +544,10 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             strip.muted = true;
         }
     }
-    let volume = volume_level(t).ramped(&mut strip.fader_db, pos, frames);
-    let vca_level = vca_level.ramped(&mut strip.vca_db, pos, frames);
-    let levels = if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level] };
+    let volume = volume_level(t);
+    let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], pos, frames);
+    let levels =
+        if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
 

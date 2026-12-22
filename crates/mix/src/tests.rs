@@ -2655,24 +2655,35 @@ fn a_fader_move_between_blocks_ramps_across_the_next_block() {
     assert!(out[0].iter().all(|x| (x - quiet).abs() < 1e-5));
 }
 
-/// A steady track under a fader of its own kind at 0 dB: the Master, or the track's VCA Master.
-fn session_under(kind: TrackKind) -> (Session, TrackId) {
+/// A steady track under another fader at 0 dB: the Master, or the track's VCA Master.
+fn session_under(kind: TrackKind) -> (Session, TrackId, TrackId) {
     let (mut s, member) = session_with_dc(0.5, 4800);
     let fader = s.add_track(kind, ChannelFormat::Stereo, None);
     if kind == TrackKind::Vca {
         s.track_mut(member).unwrap().mixer.vca = Some(fader.0);
     }
-    (s, fader)
+    (s, member, fader)
+}
+
+fn set_level(s: &mut Session, t: TrackId, automated: bool, db: f32) {
+    let track = s.track_mut(t).unwrap();
+    if automated {
+        track.lane_mut(&AutoParam::Volume).points = vec![soundcraft_model::AutomationPoint { at: 0, value: db }];
+    } else {
+        track.mixer.volume_db = db;
+    }
 }
 
 #[test]
 fn a_master_or_vca_fader_move_between_blocks_ramps_too() {
-    for kind in [TrackKind::Master, TrackKind::Vca] {
-        let (mut s, fader) = session_under(kind);
+    for (kind, automated) in [(TrackKind::Master, false), (TrackKind::Vca, false), (TrackKind::Vca, true)] {
+        let (mut s, member, fader) = session_under(kind);
+        set_level(&mut s, member, automated, 0.0);
         let mut mixer = MixEngine::new(48_000.0, 512);
         let mut out = vec![vec![0.0; 512]; 2];
         mixer.render(&s, 0, 512, &mut out);
         let unity = out[0][511];
+        assert!(unity > 0.1, "{kind:?}: {unity}");
         s.track_mut(fader).unwrap().mixer.volume_db = -12.0;
         mixer.render(&s, 512, 512, &mut out);
         let quiet = unity * db_to_gain(-12.0);
@@ -2688,11 +2699,12 @@ fn a_master_or_vca_fader_move_between_blocks_ramps_too() {
 fn a_master_or_vca_fader_moved_before_a_seek_or_a_new_start_starts_at_its_new_level() {
     for kind in [TrackKind::Master, TrackKind::Vca] {
         for next in [2048, 512] {
-            let (mut s, fader) = session_under(kind);
+            let (mut s, _, fader) = session_under(kind);
             let mut mixer = MixEngine::new(48_000.0, 512);
             let mut out = vec![vec![0.0; 512]; 2];
             mixer.render(&s, 0, 512, &mut out);
             let quiet = out[0][511] * db_to_gain(-12.0);
+            assert!(quiet > 0.05, "{kind:?}: {quiet}");
             s.track_mut(fader).unwrap().mixer.volume_db = -12.0;
             if next == 512 {
                 // Playback was stopped here and goes on where it stopped.
@@ -2706,17 +2718,21 @@ fn a_master_or_vca_fader_moved_before_a_seek_or_a_new_start_starts_at_its_new_le
 
 #[test]
 fn a_level_handed_from_the_vca_to_its_member_during_playback_stays_the_same() {
-    let (mut s, vca) = session_under(TrackKind::Vca);
-    let member = s.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap().id;
-    s.track_mut(vca).unwrap().mixer.volume_db = -12.0;
-    let mut mixer = MixEngine::new(48_000.0, 512);
-    let mut out = vec![vec![0.0; 512]; 2];
-    mixer.render(&s, 0, 512, &mut out);
-    let before = out[0][511];
-    s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
-    s.track_mut(member).unwrap().mixer.volume_db = -12.0;
-    mixer.render(&s, 512, 512, &mut out);
-    assert!(out[0].iter().all(|x| (x - before).abs() < 1e-5), "{} from {before}", peak(&out[0]));
+    for automated in [false, true] {
+        let (mut s, member, vca) = session_under(TrackKind::Vca);
+        set_level(&mut s, member, automated, 0.0);
+        s.track_mut(vca).unwrap().mixer.volume_db = -12.0;
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0; 512]; 2];
+        mixer.render(&s, 0, 512, &mut out);
+        let before = out[0][511];
+        assert!(before > 0.05, "{before}");
+        s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
+        set_level(&mut s, member, automated, -12.0);
+        mixer.render(&s, 512, 512, &mut out);
+        let (low, high) = out[0].iter().fold((f32::MAX, f32::MIN), |(low, high), x| (low.min(*x), high.max(*x)));
+        assert!(before - low < 1e-5 && high - before < 1e-5, "automated: {automated}, {low} to {high} from {before}");
+    }
 }
 
 #[test]
