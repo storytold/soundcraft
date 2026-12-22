@@ -485,7 +485,7 @@ impl SoundApp {
     /// How late the sound is at a track's fader. A VCA Master's acts on its members' sound: on the earliest where they
     /// differ, as one curve can't be right for all of them then.
     fn fader_late(&self, track: TrackId) -> Samples {
-        let members = self.engine.session().tracks.iter().filter(|t| t.mixer.vca == Some(track.0));
+        let members = self.engine.session().tracks.iter().filter(|t| t.mixer.vca == Some(track.0) && !t.inactive);
         let theirs = members.filter_map(|t| self.meter_snapshot.tracks.get(&t.id)).map(|m| m.late.fader);
         theirs.min().unwrap_or_else(|| self.late(track).fader)
     }
@@ -557,6 +557,7 @@ impl SoundApp {
                         }
                         self.play_loop = None;
                         self.last_write_at = i64::MIN;
+                        self.write_start = at;
                         self.engine.transport.position = at;
                     } else {
                         self.start_play(at, None, None);

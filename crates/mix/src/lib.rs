@@ -378,6 +378,8 @@ impl MixEngine {
                 fx.reset();
             }
         }
+        // Playback starts anew, also when it goes on from where it stopped.
+        self.last_end = Samples::MIN;
         // Zeroed in place: rebuilding the entries would allocate on the audio thread at every
         // play, stop and locate.
         self.meters.values_mut().for_each(StripMeter::reset_levels);

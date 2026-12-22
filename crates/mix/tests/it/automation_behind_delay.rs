@@ -49,11 +49,11 @@ fn mix() -> Mix {
     Mix { session: s, vox, aux, vca, master }
 }
 
-/// A plugin that only makes the sound late.
-fn delay() -> Insert {
+/// A plugin that only makes the sound late, by `frames`.
+fn delay(frames: usize) -> Insert {
     let mut plugin = Insert::new("compressor");
     plugin.params.insert("ratio".into(), 1.0);
-    plugin.params.insert("lookahead".into(), LATE as f32 / 48.0);
+    plugin.params.insert("lookahead".into(), frames as f32 / 48.0);
     plugin
 }
 
@@ -81,9 +81,9 @@ fn curves(m: &Mix) -> Vec<Curve> {
     ]
 }
 
-/// Calls `check` with a name, the session, the session with a [`delay`] on each of its tracks, and the curve, for every
-/// curve and every one of these tracks.
-fn each(check: impl Fn(&str, &Session, &Session, &Curve)) {
+/// Calls `check` with a name, the session, the session with a [`delay`] of `frames` on each of its tracks, and the curve,
+/// for every curve and every one of these tracks.
+fn each(frames: usize, check: impl Fn(&str, &Session, &Session, &Curve)) {
     let m = mix();
     for curve in curves(&m) {
         let (name, track, param, [from, to]) = &curve;
@@ -93,7 +93,7 @@ fn each(check: impl Fn(&str, &Session, &Session, &Curve)) {
         lane.set_point(JUMP as i64, *to);
         for (place, on) in [("track", m.vox), ("return", m.aux), ("Master", m.master)] {
             let mut late = prompt.clone();
-            late.track_mut(on).unwrap().mixer.inserts[0] = Some(delay());
+            late.track_mut(on).unwrap().mixer.inserts[0] = Some(delay(frames));
             check(&format!("{name}, late on the {place}"), &prompt, &late, &curve);
         }
     }
@@ -107,7 +107,7 @@ fn differs(a: &[Vec<f32>], b: &[Vec<f32>]) -> Option<(usize, f32, f32)> {
 
 #[test]
 fn a_curve_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {
-    each(|what, prompt, late, _| {
+    each(LATE, |what, prompt, late, _| {
         // From the start, and from the jump on: the first sound has the new value then.
         for start in [0, JUMP as i64] {
             let [want, got] = [prompt, late].map(|s| render_range(s, Range::new(start, LEN as i64), BLOCK));
@@ -120,7 +120,7 @@ fn a_curve_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {
 /// The end of a loop is still on its way through the plugin when its start is reached again.
 #[test]
 fn what_is_still_on_its_way_at_a_jump_is_not_played_with_the_curve_before_the_new_position() {
-    each(|what, _, late, (_, track, param, [_, to])| {
+    each(LATE, |what, _, late, (_, track, param, [_, to])| {
         let mut flat = late.clone();
         let lane = flat.track_mut(*track).unwrap().lane_mut(param);
         lane.points.clear();
@@ -140,11 +140,54 @@ fn what_is_still_on_its_way_at_a_jump_is_not_played_with_the_curve_before_the_ne
     });
 }
 
+/// The pan is read on a grid of 64 samples, which the new position need not be on.
+#[test]
+fn what_is_still_on_its_way_at_a_jump_is_not_panned_as_before_the_new_position() {
+    let mut m = mix();
+    let to = JUMP as i64 + 40;
+    let t = m.session.track_mut(m.vox).unwrap();
+    t.mixer.sends[0] = None;
+    t.mixer.inserts[0] = Some(delay(LATE));
+    let lane = t.lane_mut(&AutoParam::Pan(0));
+    lane.set_point(to - 1, -1.0);
+    lane.set_point(to, 1.0);
+    let mut eng = MixEngine::new(48_000.0, BLOCK);
+    let mut out = vec![vec![0.0f32; BLOCK]; 2];
+    for at in (0..2 * LATE as i64).step_by(BLOCK).chain([to]) {
+        eng.render(&m.session, at, BLOCK, &mut out);
+    }
+    let loudest = |c: &[f32]| c.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(loudest(&out[0]) < 1e-4 && loudest(&out[1]) > 0.05, "left {}, right {}", loudest(&out[0]), loudest(&out[1]));
+}
+
+/// Stopping empties the plugin, so all that is heard then is from the place where playback goes on. The delay is shorter
+/// than a block, for the first block to have sound.
+#[test]
+fn playback_that_goes_on_where_it_stopped_starts_with_the_values_there() {
+    each(48, |what, _, late, _| {
+        let first_block = |stopped_there: bool| {
+            let mut eng = MixEngine::new(48_000.0, BLOCK);
+            let mut out = vec![vec![0.0f32; BLOCK]; 2];
+            if stopped_there {
+                for at in (0..JUMP as i64).step_by(BLOCK) {
+                    eng.render(late, at, BLOCK, &mut out);
+                }
+                eng.reset();
+            }
+            eng.render(late, JUMP as i64, BLOCK, &mut out);
+            out
+        };
+        let [want, got] = [false, true].map(first_block);
+        assert!(want.iter().flatten().any(|x| *x > 0.01), "{what}: it sounds");
+        assert_eq!(differs(&want, &got), None, "{what}");
+    });
+}
+
 /// The playhead stands still then, and the sound is the live input: nothing from before the playhead is on its way
 /// through the plugin.
 #[test]
 fn while_stopped_a_monitored_input_gets_the_values_at_the_playhead() {
-    each(|what, prompt, late, _| {
+    each(LATE, |what, prompt, late, _| {
         let [want, got] = [prompt, late].map(|s| {
             let mut eng = MixEngine::new(48_000.0, BLOCK);
             eng.monitor_only = true;
@@ -165,7 +208,7 @@ fn while_stopped_a_monitored_input_gets_the_values_at_the_playhead() {
 fn while_stopped_a_moved_fader_ramps_behind_a_plugin_that_is_late() {
     let m = mix();
     let mut late = m.session.clone();
-    late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay());
+    late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
     let [want, got] = [m.session, late].map(|mut s| {
         let mut eng = MixEngine::new(48_000.0, BLOCK);
         eng.monitor_only = true;
@@ -196,7 +239,7 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
         s.track_mut(dry).unwrap().mixer.sends[slot] = Some(send);
     }
     for id in [m.vox, m.aux, m.master] {
-        s.track_mut(id).unwrap().mixer.inserts[0] = Some(delay());
+        s.track_mut(id).unwrap().mixer.inserts[0] = Some(delay(LATE));
     }
     let mut eng = MixEngine::new(48_000.0, BLOCK);
     let mut out = vec![vec![0.0f32; BLOCK]; 2];

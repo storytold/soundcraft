@@ -205,7 +205,8 @@ pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) 
     }
     let at = here.div_euclid(PAN_STEP).saturating_mul(PAN_STEP);
     let left = usize::try_from(at.saturating_add(PAN_STEP).saturating_sub(here)).unwrap_or(1).max(1);
-    (at, start.saturating_add(left).min(frames))
+    // Playback need not start on the grid.
+    (at.max(clock.start), start.saturating_add(left).min(frames))
 }
 
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {

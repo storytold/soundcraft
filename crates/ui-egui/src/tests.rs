@@ -445,25 +445,31 @@ fn a_pass_behind_a_plugin_that_is_late_begins_where_playback_does() {
     app.handle_transport(0.0);
     write(&mut app, 48_500, -12.0);
     assert_eq!(level(&app, 48_000), -12.0, "jumped");
+    app.run("transport.play", json!({"from": 60_000})).unwrap();
+    app.handle_transport(0.0);
+    write(&mut app, 60_500, -15.0);
+    assert_eq!(level(&app, 60_000), -15.0, "played on from elsewhere");
     assert_eq!([level(&app, 23_520), level(&app, 72_000)], [-30.0; 2], "outside the loop");
 }
 
-/// A VCA Master's fader acts on its members' sound: on the earliest where they differ.
+/// A VCA Master's fader acts on its members' sound: on the earliest where they differ. An inactive one has none.
 #[test]
 fn a_written_point_is_where_the_sound_is_that_the_control_acts_on() {
     use soundcraft_mix::{Late, StripMeter};
     use soundcraft_model::{AutoParam, Route, SendSlot};
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-    app.run("track.new", json!({"count": 2})).unwrap();
+    app.run("track.new", json!({"count": 3})).unwrap();
     app.run("track.new", json!({"kind": "vca"})).unwrap();
     let s = app.engine.session_mut();
-    let [vox, keys, vca] = s.tracks.iter().map(|t| t.id).collect::<Vec<_>>()[..] else { panic!("three tracks") };
+    let [vox, keys, parked, vca] = s.tracks.iter().map(|t| t.id).collect::<Vec<_>>()[..] else { panic!("four tracks") };
+    s.track_mut(parked).unwrap().inactive = true;
     for (slot, pre_fader) in [(0, true), (1, false)] {
         let mut send = SendSlot::new(Route::None);
         send.pre_fader = pre_fader;
         s.track_mut(vox).unwrap().mixer.sends[slot] = Some(send);
     }
-    for (track, late) in [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500 }), (keys, Late { fader: 200, ..Late::default() })] {
+    let fader = |fader| Late { fader, ..Late::default() };
+    for (track, late) in [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500 }), (keys, fader(200)), (parked, fader(100))] {
         s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
         app.meter_snapshot.tracks.insert(track, StripMeter { late, ..StripMeter::default() });
     }

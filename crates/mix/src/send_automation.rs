@@ -102,7 +102,7 @@ pub(crate) struct Clock {
     position: Samples,
     age: u64,
     /// The first position it reads: see [`Self::not_before`].
-    start: Samples,
+    pub(crate) start: Samples,
 }
 
 impl Clock {
