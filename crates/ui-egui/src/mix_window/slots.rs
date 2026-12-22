@@ -30,7 +30,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let menu_resp = if used {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
         resp.clone().on_hover_text(crate::localized_format!(
-            "Click: open instrument · right-click: change · drag to another instrument track to move it · {alt}drag to copy it",
+            "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
             alt = alt
         ))
     } else {
