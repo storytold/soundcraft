@@ -1188,8 +1188,14 @@ mod tests {
             keys
         };
         for command in soundcraft_engine::command_specs() {
-            let Some((modifiers, key)) = command.shortcut.and_then(parse).filter(|(_, key)| *key != Key::Space) else { continue };
+            let Some((modifiers, key)) = command.shortcut.and_then(parse).filter(|keys| *keys != (Modifiers::NONE, Key::Space)) else { continue };
             assert_eq!(command_for(key, modifiers, true), Some(command.id), "{:?}", command.shortcut);
+            // Keys with code of their own are asked first. (Enter opens the window of a new memory location.)
+            let mut app = app_with_selection();
+            app.engine.journal.clear();
+            if super::fixed(&mut app, key, modifiers, true) && app.dialogs.open.is_none() {
+                assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{:?}", command.shortcut);
+            }
         }
         for (id, _, _, shortcut) in crate::menus::UI_COMMANDS {
             let Some((modifiers, key)) = shortcut.and_then(parse).filter(|_| *shortcut != Some("Cmd+=")) else { continue };
