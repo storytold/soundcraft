@@ -127,15 +127,22 @@ fn a_refusal_of_the_window_itself_is_heard() {
 /// These say it in a live region of their own, where it happened.
 #[test]
 fn a_refusal_that_is_said_where_it_happened_is_not_said_again() {
-    // The view switch of the MIDI Editor.
+    // The MIDI Editor: a tool with nothing to do on the neck, and a fret while the insertion point is outside the clip.
     let mut h = harness(demo_engine(), |app| {
         app.ui.show_midi_editor = true;
-        app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
+        let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 192_000})).unwrap()["clip"].clone();
+        app.run("edit.select", json!({"clips": [clip]})).unwrap();
+        app.run("transport.locate", json!({"at": 10_000_000})).unwrap();
+        app.run("midi.editor_view", json!({"view": "fretboard"})).unwrap();
     });
-    h.get_by_role_and_label(Role::RadioButton, "Fretboard (not available yet)").focus();
+    h.get_by_role_and_label(Role::RadioButton, "Erase").focus();
     h.run_steps(2);
     press(&mut h, Key::Space);
-    assert_eq!(saying(&h, "the fretboard view is not available yet").len(), 1, "{}", h.state().ui.status);
+    assert_eq!(saying(&h, "the Erase tool does nothing in the Fretboard view").len(), 1, "{}", h.state().ui.status);
+    h.get_by_role_and_label(Role::Button, "E4 · string 1 (E4), fret 0").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!(saying(&h, "the insertion point is outside the clip").len(), 1, "{}", h.state().ui.status);
     // New Session, with a template that isn't there.
     let mut h = harness(demo_engine(), |app| {
         app.dialogs.open = Some(Dialog::NewSession { name: "Song B".into(), sample_rate: 48_000, demo: false, template: gone() });

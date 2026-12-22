@@ -235,23 +235,51 @@ fn a_plugins_own_editor_closes_with_its_window() {
     for (slot, flag) in flags.iter().enumerate() {
         player.set_editor(vox, slot, Box::new(Editor(flag.clone())));
     }
-    h.state_mut().player = Some(player);
+    h.state_mut().set_player(Some(player));
     let is_open = |slot: usize| flags[slot].load(std::sync::atomic::Ordering::Relaxed);
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
     assert!(!is_open(0), "A's editor closed when the reusable window moved on to B");
-    h.state().player.as_ref().unwrap().open_editor(vox, 1).unwrap();
+    h.state().player().unwrap().open_editor(vox, 1).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
     assert!(!is_open(1), "B's editor closed with its window");
     // Hide All Floating Windows closes the windows and the editors that belong to them.
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
     h.state_mut().run("window.hide_floating", json!({})).unwrap();
     h.run_steps(4);
     assert!(open(&h).is_empty());
     assert!(!is_open(0), "A's editor closed with the hidden windows");
     assert!(h.get_by_label("Insert A for Vox").is_focused(), "focus went back to the insert");
+}
+
+/// A click that shows a plugin in a window opens its own editor with it, so reopening a closed
+/// window does not need a second click (#2683).
+#[test]
+fn showing_a_plugin_window_opens_its_own_editor() {
+    let mut h = harness();
+    let vox = track(&h, "Vox");
+    let player = soundcraft_playback::Player::new(std::sync::Arc::new(h.state().engine.session().clone()));
+    let flags: Vec<_> = (0..2).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
+    for (slot, flag) in flags.iter().enumerate() {
+        player.set_editor(vox, slot, Box::new(Editor(flag.clone())));
+    }
+    h.state_mut().set_player(Some(player));
+    let is_open = |slot: usize| flags[slot].load(std::sync::atomic::Ordering::Relaxed);
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(is_open(0), "the first click opened A's editor");
+    // Closing the window closes the editor; the next click opens both again.
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(!is_open(0) && open(&h).is_empty());
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(is_open(0), "reopening A opened its editor");
+    // The reusable window moving on to B closes A's editor and opens B's.
+    click(&mut h, "Insert B for Vox", Modifiers::NONE);
+    assert!(!is_open(0) && is_open(1));
+    // A kept window opens its editor too.
+    click(&mut h, "Insert A for Vox", Modifiers::SHIFT);
+    assert!(is_open(0), "a kept window opened A's editor");
 }
 
 /// A built-in instrument's slot opens its window on a click and closes it on the next, as an

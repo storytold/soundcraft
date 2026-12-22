@@ -704,6 +704,98 @@ fn plugin_states_are_read_without_the_audio_thread() {
     assert_eq!(side.capture_states(), want[1..]);
 }
 
+/// Answers parameter text. `window` is false for a parameter-only handle.
+struct Answer {
+    window: bool,
+    text: &'static str,
+    from_text: Option<f32>,
+    value: Option<f32>,
+}
+
+impl PluginEditor for Answer {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn has_window(&self) -> bool {
+        self.window
+    }
+    fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
+        Some(self.text.to_string())
+    }
+    fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
+        self.from_text
+    }
+    fn param(&self, _id: &str) -> Option<f32> {
+        self.value
+    }
+}
+
+#[test]
+fn live_plugins_follow_a_created_editor_and_a_window_is_optional() {
+    let player = Player::new(Arc::new(Session::default()));
+    let track = TrackId(7);
+    {
+        let mut side = player.side();
+        side.shadow.insert((track, 0), ("clap:live".into(), 2, true));
+        side.editors.insert((track, 0), Box::new(Answer { window: true, text: "LIVE", from_text: Some(0.5), value: Some(0.42) }));
+        side.shadow.insert((track, 1), ("clap:does.not.exist".into(), 2, false));
+        side.shadow.insert((track, 2), ("clap:no-editor".into(), 2, true));
+        side.shadow.insert((track, 3), ("au:param-only".into(), 2, true));
+        side.editors.insert((track, 3), Box::new(Answer { window: false, text: "AU", from_text: Some(1.0), value: Some(2.0) }));
+    }
+    assert!(player.has_editor(track, 0));
+    assert!(!player.has_editor(track, 1));
+    assert!(!player.has_editor(track, 2));
+    assert!(!player.has_editor(track, 3), "a parameter-only handle is not an editor window");
+
+    let mut live = player.live_plugins();
+    let at = |slot, plugin| LiveSlot { track, slot, plugin };
+    assert_eq!(live.plugin_id(track, 0).as_deref(), Some("clap:live"));
+    assert_eq!(live.value(at(0, "clap:live"), "gain"), Some(0.42));
+    assert_eq!(live.value_text(at(0, "clap:live"), "gain", 0.42).as_deref(), Some("LIVE"));
+    assert_eq!(live.value_from_text(at(0, "clap:live"), "gain", "x"), Some(0.5));
+    assert_eq!(live.plugin_id(track, 1), None, "a failed create is not a live source");
+    assert_eq!(live.value(at(1, "clap:does.not.exist"), "gain"), None);
+    assert_eq!(live.plugin_id(track, 2), None, "no editor handle, so text cannot be read");
+    assert_eq!(live.plugin_id(track, 3).as_deref(), Some("au:param-only"));
+    assert_eq!(live.value(at(3, "au:param-only"), "p"), Some(2.0));
+    assert_eq!(live.value_from_text(at(3, "au:param-only"), "p", "1"), Some(1.0));
+}
+
+#[test]
+fn a_live_answer_is_for_the_plugin_the_caller_expects_even_after_the_slot_changes() {
+    let player = Player::new(Arc::new(Session::default()));
+    let track = TrackId(7);
+    let at = LiveSlot { track, slot: 0, plugin: "clap:before" };
+    {
+        let mut side = player.side();
+        side.shadow.insert((track, 0), ("clap:before".into(), 2, true));
+        side.editors.insert((track, 0), Box::new(Answer { window: false, text: "BEFORE", from_text: Some(0.5), value: Some(0.25) }));
+    }
+    let mut live = player.live_plugins();
+    assert_eq!(live.plugin_id(track, 0).as_deref(), Some("clap:before"));
+    assert_eq!(live.value_text(at, "gain", 0.5).as_deref(), Some("BEFORE"));
+
+    // The slot is replaced between the caller's id check and its next call.
+    {
+        let mut side = player.side();
+        side.shadow.insert((track, 0), ("clap:after".into(), 2, true));
+        side.editors.insert((track, 0), Box::new(Answer { window: false, text: "AFTER", from_text: Some(0.9), value: Some(0.75) }));
+    }
+    assert_eq!(live.value_text(at, "gain", 0.5), None, "the new plugin does not answer for the old one");
+    assert_eq!(live.value_from_text(at, "gain", "x"), None);
+    assert_eq!(live.value(at, "gain"), None);
+    let after = LiveSlot { plugin: "clap:after", ..at };
+    assert_eq!(live.value_text(after, "gain", 0.5).as_deref(), Some("AFTER"));
+}
+
 struct Window;
 
 impl PluginEditor for Window {
@@ -755,6 +847,21 @@ fn a_value_set_in_an_editor_reaches_it_and_says_whether_it_shows() {
     assert!(!side.editor_set_param((TrackId(3), 0), "gain", -6.0), "no editor, nothing taken");
     assert_eq!(*got_vst.lock().unwrap(), [("gain".to_string(), -6.0)]);
     assert_eq!(*got_clap.lock().unwrap(), [("gain".to_string(), -6.0)]);
+}
+
+#[test]
+fn an_instance_is_held_only_for_the_plugin_channels_and_generation_it_was_made_for() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    assert!(side.holds(k, None), "nothing made, nothing needed");
+    assert!(!side.holds(k, Some(("clap:a", 2, 0))), "an instance not made yet isn't held");
+    side.shadow.insert(k, ("clap:a".to_string(), 2, true));
+    // Made for generation 0 (a slot never given a state on purpose).
+    assert!(side.holds(k, Some(("clap:a", 2, 0))));
+    assert!(!side.holds(k, Some(("clap:b", 2, 0))), "another plugin replaces it");
+    assert!(!side.holds(k, Some(("clap:a", 1, 0))), "another channel count replaces it");
+    assert!(!side.holds(k, Some(("clap:a", 2, 4))), "another state generation replaces it");
+    assert!(!side.holds(k, None), "a slot that needs none drops it");
 }
 
 #[test]
@@ -2568,16 +2675,16 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
 
 #[test]
 fn the_output_latency_is_the_last_plausible_report_of_the_stream() {
-    let latency = OutputLatency::default();
+    let latency = latency::ReportedLatency::default();
     assert_eq!(latency.get(), None, "nothing reported yet: recorded MIDI is not shifted");
-    latency.observe(None);
-    latency.observe(Some(std::time::Duration::from_secs(2)));
+    latency.observe(None, 480, 48_000);
+    latency.observe(Some(std::time::Duration::from_secs(2)), 480, 48_000);
     assert_eq!(latency.get(), None, "a missing or implausible report is not a measurement");
-    latency.observe(Some(std::time::Duration::from_micros(2_687)));
-    latency.observe(None);
-    latency.observe(Some(std::time::Duration::from_secs(5)));
+    latency.observe(Some(std::time::Duration::from_micros(2_687)), 480, 48_000);
+    latency.observe(None, 480, 48_000);
+    latency.observe(Some(std::time::Duration::from_secs(5)), 480, 48_000);
     assert_eq!(latency.get(), Some(std::time::Duration::from_micros(2_687)), "the last valid report stays");
-    latency.observe(Some(std::time::Duration::ZERO));
+    latency.observe(Some(std::time::Duration::ZERO), 480, 48_000);
     assert_eq!(latency.get(), Some(std::time::Duration::ZERO), "zero is a report");
 }
 
@@ -2592,18 +2699,18 @@ fn a_wasapi_output_report_is_not_taken_as_the_output_latency() {
     // cpal's WASAPI playback time is the frames written less the device position, which is
     // already the sample at the speakers, plus the stream latency again: not the time to when a
     // frame is heard, and not the same from one launch to the next.
-    let latency = OutputLatency::default();
+    let latency = latency::ReportedLatency::default();
     for report in wasapi_like_reports() {
-        latency.observe(OutputLatency::report_of(Some("WASAPI"), report));
+        latency.observe(latency::report_of(Some("WASAPI"), report), 480, 48_000);
     }
     assert_eq!(latency.get(), None, "WASAPI's report is not a measurement: shown as not reported, and MIDI is not shifted");
     // A stream whose audio system is not known is not shifted either.
-    latency.observe(OutputLatency::report_of(None, Some(std::time::Duration::from_millis(10))));
+    latency.observe(latency::report_of(None, Some(std::time::Duration::from_millis(10))), 480, 48_000);
     assert_eq!(latency.get(), None);
     // Core Audio and ASIO report the time to the speakers (the driver's own figures).
     for host in ["CoreAudio", "ASIO"] {
-        let latency = OutputLatency::default();
-        latency.observe(OutputLatency::report_of(Some(host), Some(std::time::Duration::from_micros(2_687))));
+        let latency = latency::ReportedLatency::default();
+        latency.observe(latency::report_of(Some(host), Some(std::time::Duration::from_micros(2_687))), 480, 48_000);
         assert_eq!(latency.get(), Some(std::time::Duration::from_micros(2_687)), "{host}");
     }
 }
@@ -2617,11 +2724,11 @@ fn on_wasapi_recorded_midi_stays_where_it_was_rendered() {
     tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     let mut reports = wasapi_like_reports();
-    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.shared.output_latency.observe(latency::report_of(Some("WASAPI"), reports.next().flatten()), 480, 48_000);
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
     feed.set_clock(3_000);
-    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.shared.output_latency.observe(latency::report_of(Some("WASAPI"), reports.next().flatten()), 480, 48_000);
     st.fill(&mut out, 2);
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
@@ -2632,7 +2739,7 @@ fn on_wasapi_recorded_midi_stays_where_it_was_rendered() {
 /// (from a callback to when its first frame is heard), with the feed's clock standing at 1 ms.
 fn latent_keyboard_session(frames: u64) -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>) {
     let (st, tx, feed, ..) = keyboard_session();
-    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)));
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)), 480, 48_000);
     feed.set_clock(1_000);
     (st, tx, feed)
 }
@@ -2669,6 +2776,26 @@ fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rend
     rec.clear();
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [49_024 - 96]);
+}
+
+#[test]
+fn recorded_midi_is_still_placed_by_the_last_report_after_a_stream_error() {
+    // An error that marks the stream lost hides the figures; a stream that keeps running (an ASIO
+    // driver can report an error and go on) keeps its offset: the key is placed as without the error.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    st.shared.output_latency.lose();
+    assert_eq!(st.shared.output_latency.get(), None, "the figure is hidden");
+    assert_eq!(st.shared.output_latency.recent(), None, "the figure is hidden");
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 49_024 - 96 - 480)]);
 }
 
 #[test]
@@ -2854,7 +2981,7 @@ fn a_loop_pass_does_not_stop_before_what_its_take_holds_when_the_output_latency_
     st.fill(&mut out, 2);
     // The output latency grows to 1920 frames (40 ms) before the pass ends: the heard playhead,
     // 2048 - 1920, is now before the key.
-    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(40_000)));
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(40_000)), 480, 48_000);
     let pass = feed.end_pass();
     tx.send(Cmd::Recording(false, pass)).unwrap();
     st.fill(&mut out, 2);

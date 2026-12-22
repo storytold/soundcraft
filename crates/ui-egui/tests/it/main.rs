@@ -3,6 +3,9 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
+#[path = "../../../clap-host/tests/common/mod.rs"]
+pub(crate) mod common;
+
 mod appearance;
 mod audio_device;
 mod audio_load;
@@ -45,6 +48,7 @@ mod media_catalog;
 mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
+mod midi_fretboard;
 mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
