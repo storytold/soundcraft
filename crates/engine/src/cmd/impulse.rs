@@ -1,0 +1,324 @@
+//! The built-in IR Reverb's impulse response: `mix.impulse_load` decodes an audio file
+//! (anything `file.import_audio` reads) into a session source at the session rate and makes it the
+//! response the reverb in an insert slot plays; `mix.impulse_clear` takes it away. The source is
+//! saved in `Audio Files/` with the session like any other audio, so a session reopens with its
+//! rooms. The reverb's own parameters (mix, pre-delay, length, gain) are set with
+//! `mix.insert_param`.
+use super::{CommandSpec, bad, has_selection, str_param};
+
+use crate::{Engine, EngineError, Result, cmd};
+use serde_json::{Value, json};
+use soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS;
+use soundcraft_model::{INSERT_SLOTS, Insert, TrackId};
+use std::path::Path;
+
+const REVERB: &str = "ir_reverb";
+const LOAD: &str = "mix.impulse_load";
+const CLEAR: &str = "mix.impulse_clear";
+
+/// Largest file decoded for a response (frames × channels): the reverb plays at most its first
+/// thirty seconds, in mono or stereo, and a file is read whole before it is cut.
+const MAX_IMPULSE_VALUES: usize = 192_000 * 120 * 2;
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            "mix.impulse_load",
+            "Load Impulse Response",
+            [],
+            None,
+            "{track?, slot, path}: the IR Reverb in that insert slot plays the audio file as its impulse response (mono or stereo; its first 30 s) → {track, slot, source, name, frames, channels, sample_rate}",
+            has_selection,
+            load
+        ),
+        cmd!(
+            "mix.impulse_clear",
+            "Clear Impulse Response",
+            [],
+            None,
+            "{track?, slot}: the IR Reverb in that insert slot plays no response",
+            has_selection,
+            clear
+        ),
+    ]
+}
+
+/// The track and slot a command names, which must hold the IR Reverb.
+fn reverb_slot(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, usize)> {
+    let (t, slot) = super::mix::track_slot(e, p, cmd, INSERT_SLOTS)?;
+    let held = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).map(|i| i.plugin.as_str());
+    match held {
+        Some(REVERB) => Ok((t, slot)),
+        Some(other) => Err(bad(cmd, format!("the slot holds `{other}`, not the IR Reverb"))),
+        None => Err(bad(cmd, "empty slot: insert the IR Reverb first (mix.insert, plugin `ir_reverb`)")),
+    }
+}
+
+fn reverb_mut<'a>(e: &'a mut Engine, cmd: &str, t: TrackId, slot: usize) -> Result<&'a mut Insert> {
+    e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad(cmd, "empty slot"))
+}
+
+fn load(e: &mut Engine, p: &Value) -> Result<Value> {
+    let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?.to_string();
+    let (t, slot) = reverb_slot(e, LOAD, p)?;
+    let bytes = crate::io::read_file(&path)?;
+    let name = Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
+    // Everything that can fail comes before the session is touched.
+    let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+    let (file, buf) = craft_audio::decode(&bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    if buf.frames() == 0 || buf.num_channels() == 0 {
+        return Err(EngineError::Io(format!("{name}: no audio")));
+    }
+    if buf.num_channels() > 2 {
+        let n = buf.num_channels();
+        return Err(EngineError::Io(format!("{name}: {n} channels; the IR Reverb plays a mono or a stereo impulse response")));
+    }
+    // Only what the reverb plays counts: it cuts a response at its longest.
+    let played = (f64::from(MAX_IMPULSE_SECONDS) * f64::from(buf.sample_rate)) as usize;
+    if buf.channels.iter().flat_map(|c| c.iter().take(played)).all(|v| *v == 0.0) {
+        return Err(EngineError::Io(format!("{name}: the file is silent, so it is no impulse response")));
+    }
+    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
+        .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
+    let channels = buf.num_channels();
+    let s = e.session_mut();
+    let src = crate::io::add_source(s, &name, buf, Some(&path), soundcraft_model::FileFormat::of(&file));
+    let (frames, rate, stem) = s.source(src).map_or((0, 0, String::new()), |x| (x.frames, x.sample_rate, x.name.clone()));
+    reverb_mut(e, LOAD, t, slot)?.sample = Some(src);
+    Ok(json!({"track": t, "slot": slot, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
+}
+
+fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (t, slot) = reverb_slot(e, CLEAR, p)?;
+    // Nothing to clear: the session is not touched, so no undo step is made and Redo stays.
+    let holds = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).is_some_and(|i| i.sample.is_some());
+    if !holds {
+        return Ok(json!({"track": t, "slot": slot, "cleared": null}));
+    }
+    let had = reverb_mut(e, CLEAR, t, slot)?.sample.take();
+    Ok(json!({"track": t, "slot": slot, "cleared": had}))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use crate::Engine;
+    use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
+    use serde_json::json;
+    use soundcraft_time::Range;
+    use std::path::{Path, PathBuf};
+
+    /// A scratch folder for one test.
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sc-impulse-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Writes generated audio (no recorded or third-party sound) as a 24-bit WAV.
+    fn wav(path: &Path, rate: u32, channels: Vec<Vec<f32>>) {
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int24);
+        std::fs::write(path, craft_audio::encode(&AudioBuffer { sample_rate: rate, channels }, &opts).unwrap()).unwrap();
+    }
+
+    /// `len` samples of silence with a click of `level` at `at`.
+    fn click(len: usize, at: usize, level: f32) -> Vec<f32> {
+        let mut v = vec![0.0; len];
+        v[at] = level;
+        v
+    }
+
+    /// A session with one mono audio track that plays a click at sample 1000, and the Convolution
+    /// Reverb, all wet, in its first insert slot.
+    fn clicked(d: &Path) -> (Engine, u64) {
+        let dry = d.join("dry.wav");
+        wav(&dry, 48_000, vec![click(48_000, 1000, 0.5)]);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": dry.to_string_lossy()})).unwrap();
+        let t = e.session().tracks.last().unwrap().id.0;
+        e.execute("mix.insert", &json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+        e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "mix", "value": 100.0})).unwrap();
+        (e, t)
+    }
+
+    /// Where the loudest sample of the first channel of the first `secs` seconds is.
+    fn loudest(e: &Engine, secs: i64) -> (usize, f32) {
+        let out = soundcraft_mix::render_range(e.session(), Range::new(0, 48_000 * secs), 512);
+        out[0].iter().copied().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap()
+    }
+
+    #[test]
+    fn a_loaded_response_is_what_the_track_sounds_through_and_undo_takes_it_away() {
+        let d = dir("load");
+        let (mut e, t) = clicked(&d);
+        // No response yet: the reverb lets the track through as it is.
+        let (dry_at, dry_level) = loudest(&e, 1);
+        assert_eq!(dry_at, 1000);
+        // A room that answers once, a quarter of a second late.
+        let room = d.join("room.wav");
+        wav(&room, 48_000, vec![click(24_000, 12_000, 0.8)]);
+        let r = e.execute("mix.impulse_load", &json!({"track": t, "slot": "a", "path": room.to_string_lossy()})).unwrap();
+        assert_eq!((r["frames"].as_u64(), r["channels"].as_u64(), r["name"].as_str()), (Some(24_000), Some(1), Some("room")));
+        let (at, level) = loudest(&e, 1);
+        assert_eq!(at, 13_000, "the click, a quarter of a second later");
+        // Whatever level the file was recorded at, a response of one click plays at the track's level.
+        assert!((level - dry_level).abs() < 0.01, "{level} against {dry_level}");
+        e.execute("mix.impulse_clear", &json!({"track": t, "slot": 0})).unwrap();
+        assert_eq!(loudest(&e, 1).0, 1000);
+        assert!(e.undo());
+        assert_eq!(loudest(&e, 1).0, 13_000, "undoing the clear brings the room back");
+        assert!(e.undo());
+        assert_eq!(loudest(&e, 1).0, 1000, "undoing the load takes it away");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_response_at_another_rate_keeps_its_timing_and_a_newer_one_replaces_it() {
+        let d = dir("rate");
+        let (mut e, t) = clicked(&d);
+        let room = d.join("room96.wav");
+        wav(&room, 96_000, vec![click(48_000, 24_000, 1.0); 2]);
+        let r = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+        assert_eq!((r["sample_rate"].as_u64(), r["channels"].as_u64()), (Some(48_000), Some(2)));
+        let at = loudest(&e, 1).0;
+        assert!((12_995..=13_005).contains(&at), "{at}");
+        let nearer = d.join("nearer.wav");
+        wav(&nearer, 48_000, vec![click(4800, 2400, 1.0)]);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": nearer.to_string_lossy()})).unwrap();
+        assert_eq!(loudest(&e, 1).0, 3400);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_is_not_a_response_or_not_a_reverb_is_refused_and_changes_nothing() {
+        let d = dir("refuse");
+        let (mut e, t) = clicked(&d);
+        let sources = e.session().sources.len();
+        let silent = d.join("silent.wav");
+        wav(&silent, 48_000, vec![vec![0.0; 4800]]);
+        let text = d.join("notes.wav");
+        std::fs::write(&text, b"not audio").unwrap();
+        let load = |e: &mut Engine, p: serde_json::Value| e.execute("mix.impulse_load", &p).unwrap_err().to_string();
+        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": silent.to_string_lossy()})).contains("silent"));
+        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": text.to_string_lossy()})).contains("notes.wav"));
+        // Silent in the thirty seconds the reverb plays: the click at 31 s would never sound.
+        let late = d.join("late.wav");
+        wav(&late, 8_000, vec![click(8_000 * 32, 8_000 * 31, 0.5)]);
+        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": late.to_string_lossy()})).contains("silent"));
+        // More than two channels: the reverb would play the first two only.
+        let quad = d.join("quad.wav");
+        wav(&quad, 48_000, vec![vec![0.0; 480], vec![0.0; 480], click(480, 10, 0.5), vec![0.0; 480]]);
+        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": quad.to_string_lossy()})).contains("4 channels"));
+        assert!(load(&mut e, json!({"track": t, "slot": 0})).contains("`path` required"));
+        assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("empty slot"));
+        e.execute("mix.insert", &json!({"track": t, "plugin": "gain", "slot": 1})).unwrap();
+        assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("not the IR Reverb"));
+        assert!(e.execute("mix.impulse_clear", &json!({"track": t, "slot": 1})).is_err());
+        assert_eq!(e.session().sources.len(), sources, "no source was added by a refused load");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Clearing a reverb that has no response does nothing: after a load is undone, it can still
+    /// be redone.
+    #[test]
+    fn clearing_a_reverb_without_a_response_leaves_redo_as_it_is() {
+        let d = dir("clear-noop");
+        let (mut e, t) = clicked(&d);
+        let ir = d.join("ir.wav");
+        wav(&ir, 48_000, vec![click(4800, 480, 1.0)]);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        let cleared = e.execute("mix.impulse_clear", &json!({"track": t, "slot": 0})).unwrap();
+        assert!(cleared["cleared"].is_null(), "{cleared}");
+        e.execute("edit.redo", &json!({})).unwrap();
+        let held = e.session().tracks.last().unwrap().mixer.inserts[0].as_ref().unwrap().sample;
+        assert!(held.is_some(), "the load is redone");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_session_saves_and_reopens_with_its_room_and_a_bounce_carries_it() {
+        let d = dir("save");
+        let (mut e, t) = clicked(&d);
+        let room = d.join("room.wav");
+        wav(&room, 48_000, vec![click(24_000, 12_000, 0.8)]);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+        e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "pre_delay", "value": 10.0})).unwrap();
+        let before = soundcraft_mix::render_range(e.session(), Range::new(0, 48_000), 512);
+        let path = d.join("film.scraft");
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        // The session keeps its own copy: the file the response came from can go.
+        std::fs::remove_file(&room).unwrap();
+        let mut again = Engine::default();
+        again.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let ins = again.session().tracks.last().unwrap().mixer.inserts[0].clone().unwrap();
+        assert_eq!(ins.plugin, "ir_reverb");
+        assert_eq!(ins.sample.and_then(|id| again.session().source(id)).map(|s| s.name.as_str()), Some("room"));
+        let after = soundcraft_mix::render_range(again.session(), Range::new(0, 48_000), 512);
+        assert_eq!(loudest(&again, 1).0, 13_480, "the room, and the pre-delay of 10 ms");
+        let diff = before[0].iter().zip(&after[0]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(diff < 1e-5, "same audio after reopening: {diff}");
+        // A bounce is the same sound, written to a file.
+        let mix = d.join("mix.wav");
+        again.execute("file.bounce_mix", &json!({"path": mix.to_string_lossy(), "bit_depth": "32f", "dither": false})).unwrap();
+        let (_, bounced) = craft_audio::decode(&std::fs::read(&mix).unwrap(), Some("wav")).unwrap();
+        let at = bounced.channels[0].iter().copied().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert_eq!(at, 13_480);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    /// A track imported from another session brings its reverb's response along, under a source of
+    /// this session: the donor's source id means nothing here, and may be another sound's.
+    #[test]
+    fn a_track_imported_from_another_session_keeps_its_response() {
+        let d = dir("import-track");
+        let (mut donor, t) = clicked(&d);
+        let ir = d.join("room.wav");
+        wav(&ir, 48_000, vec![click(4800, 480, 1.0)]);
+        donor.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
+        let name = donor.session().tracks.last().unwrap().name.clone();
+        let theirs = donor.session().tracks.last().unwrap().mixer.inserts[0].as_ref().unwrap().sample.unwrap();
+        let path = d.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        // Into an empty session, and into one whose own audio is under the donor's source ids.
+        let mut crowded = Engine::default();
+        let other = d.join("other.wav");
+        wav(&other, 48_000, vec![click(48_000, 10, 0.25)]);
+        for _ in 0..3 {
+            crowded.execute("file.import_audio", &json!({"path": other.to_string_lossy()})).unwrap();
+        }
+        assert!(crowded.session().source(theirs).is_some(), "the test wants the donor's id taken here");
+        for (mut e, alone) in [(Engine::default(), true), (crowded, false)] {
+            let r = e.execute("file.import_session_data", &json!({"path": path, "tracks": [name]})).unwrap();
+            assert_eq!(r["missing"], json!([]), "{r}");
+            let held =
+                e.session().tracks.iter().rev().find_map(|t| t.mixer.inserts.first()?.as_ref()?.sample).expect("the reverb still names a response");
+            assert_eq!(e.session().source(held).map(|s| s.name.as_str()), Some("room"), "and it is the donor's, not a sound of this session");
+            assert!(e.session().pool.get(held).is_some(), "with its audio");
+            // Heard where nothing else plays: the click comes back later, through the room.
+            let (at, level) = loudest(&e, 1);
+            assert!(!alone || (level > 0.1 && at > 1000), "the imported track plays through the room: {level} at {at}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A template keeps the reverb and its settings, and no response: the audio does not go with it.
+    #[test]
+    fn a_template_keeps_the_reverb_without_its_response() {
+        let d = dir("template");
+        let (mut e, t) = clicked(&d);
+        let ir = d.join("room.wav");
+        wav(&ir, 48_000, vec![click(4800, 480, 1.0)]);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
+        let path = d.join("with-reverb.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_template", &json!({"path": path})).unwrap();
+        let mut fresh = Engine::default();
+        fresh.execute("session.new", &json!({"template": path})).unwrap();
+        let reverb = fresh.session().tracks.iter().find_map(|t| t.mixer.inserts.first()?.clone()).expect("the reverb is in the template");
+        assert_eq!(reverb.plugin, "ir_reverb");
+        assert_eq!(reverb.sample, None, "it names no source: a template has none");
+        assert!(fresh.session().sources.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

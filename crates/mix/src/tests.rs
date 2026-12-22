@@ -687,7 +687,7 @@ fn external_instances_are_adopted_and_retired() {
     ins.params.insert("gain".into(), -6.0);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     let specs = instance_specs(&s);
-    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None }]);
+    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None, impulse: None }]);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
     // Nothing to adopt yet: the slot passes audio through (and sync never tried to load a
@@ -720,6 +720,99 @@ fn external_instances_are_adopted_and_retired() {
     render_block(&mut eng, &s, 21 * 512);
     assert_eq!(eng.take_retired().len(), 1);
     assert!(eng.drain_plugins().is_empty());
+}
+
+/// Counts the impulse responses its plugin is handed.
+struct Handed {
+    inner: Box<dyn Plugin>,
+    loads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for Handed {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn load_impulse(&mut self, impulse: Option<&dyn soundcraft_dsp::SampleSource>) -> bool {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.load_impulse(impulse)
+    }
+}
+
+#[test]
+fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut s, t) = session_with_dc(0.5, 48_000 * 4);
+    // A response is brought to one loudness, so `n` equal samples play a steady level √n times as high.
+    let response = |n: usize| Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; n]] }));
+    s.pool.insert(SourceId(910), response(4));
+    s.pool.insert(SourceId(911), response(2));
+    let mut ins = Insert::new("ir_reverb");
+    ins.params.insert("mix".into(), 100.0);
+    ins.sample = Some(SourceId(910));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let specs = instance_specs(&s);
+    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "ir_reverb".into(), ch: 1, state: None, impulse: Some(SourceId(910)) }]);
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prepared = |s: &Session| {
+        let spec = instance_specs(s).remove(0);
+        let made = create_spec_instance(&spec, s, 48_000.0, 512).unwrap();
+        vec![PreparedInstance {
+            track: t,
+            slot: 0,
+            id: spec.id,
+            ch: spec.ch,
+            plugin: Box::new(Handed { inner: made.plugin, loads: Arc::clone(&loads) }),
+        }]
+    };
+    let settled = |eng: &mut MixEngine, s: &Session, from: i64| (from..from + 20).map(|b| render_block(eng, s, b * 512)).last().unwrap();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    // Nothing handed over yet: the engine does not make the reverb itself, the track plays dry.
+    let dry = render_block(&mut eng, &s, 0);
+    assert!(dry > 0.3, "{dry}");
+    eng.adopt(prepared(&s));
+    let wet = settled(&mut eng, &s, 1);
+    assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
+    // Another response: the engine keeps playing the instance it has until the next one arrives.
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(911));
+    let wet = settled(&mut eng, &s, 21);
+    assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
+    eng.adopt(prepared(&s));
+    let wet = settled(&mut eng, &s, 41);
+    assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    // Cleared: the engine frees nothing itself and plays what it has until the reverb without a
+    // response arrives, which passes the track.
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = None;
+    let wet = settled(&mut eng, &s, 61);
+    assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    eng.adopt(prepared(&s));
+    let wet = settled(&mut eng, &s, 81);
+    assert!((wet / dry - 1.0).abs() < 1e-3, "{wet}");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(911));
+    assert_eq!(loads.load(Relaxed), 0, "no response is worked out or freed while rendering");
+    assert_eq!(eng.take_retired().len(), 2);
+    // Offline the engine works the response out itself, and again when only the response changes.
+    let mut offline = MixEngine::new(48_000.0, 512);
+    let wet = settled(&mut offline, &s, 0);
+    assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(910));
+    let wet = settled(&mut offline, &s, 21);
+    assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
 }
 
 struct Nan(Box<dyn Plugin>);
