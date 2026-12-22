@@ -500,6 +500,10 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
         o.insert("gain_db".into(), json!(done.gain_db));
         let warning = match outcome {
             crate::io::LoudnessOutcome::Reached => None,
+            crate::io::LoudnessOutcome::CeilingHeld if done.lufs <= soundcraft_dsp::MIN_DB => Some(format!(
+                "the {} dBTP true-peak ceiling lowered the gain until every 400 ms block fell under the -70 LUFS gate, so the file's loudness cannot be measured (target {} LUFS)",
+                t.true_peak_ceiling_db, t.lufs
+            )),
             crate::io::LoudnessOutcome::CeilingHeld => Some(format!(
                 "the {} dBTP true-peak ceiling held the gain back: {:.1} LUFS, short of the {} LUFS target",
                 t.true_peak_ceiling_db, done.lufs, t.lufs

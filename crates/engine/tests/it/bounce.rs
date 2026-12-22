@@ -450,6 +450,22 @@ fn a_target_at_the_gate_that_the_file_misses_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The ceiling can hold the gain so low that every 400 ms block falls under the -70 LUFS gate: the
+/// file's loudness cannot be measured, and the warning says that instead of quoting the sentinel.
+#[test]
+fn a_ceiling_that_takes_every_block_under_the_gate_says_so() {
+    let dir = scratch("bounce-lufs-ceiling-gate");
+    // A subsonic tone is nearly inaudible to the K-weighting, but its true peak is far over the ceiling.
+    let samples: Vec<f32> = (0..48_000 * 4).map(|i| 1.5 * (std::f32::consts::TAU * 0.18 * i as f32 / 48_000.0).sin()).collect();
+    let mut e = engine_with(samples);
+    let r = bounce_to(&mut e, &dir.join("Mix.wav"), serde_json::json!({"target_lufs": -16.0, "true_peak_ceiling_db": -1.0}));
+    assert!(r["lufs"].as_f64().unwrap() <= -70.0 && r["gain_db"].as_f64().unwrap() < 0.0, "{r}");
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("ceiling lowered the gain") && warning.contains("cannot be measured"), "{r}");
+    assert!(!warning.contains("-144"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// BS.1770 leaves the LFE out of loudness. A 7.1 bounce whose only sound is a low-level LFE tone
 /// has nothing to measure, so it must not be raised toward the target.
 #[test]
