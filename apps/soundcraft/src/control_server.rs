@@ -13,9 +13,11 @@
 //! Lines are bounded ([`MAX_LINE`]): a longer one is refused and the connection closed, without
 //! buffering the rest. So is the number of connections served at once ([`MAX_CONNECTIONS`]).
 
+use craft_automation::protocol::REPLY_DEADLINE;
 use craft_automation::security::{self, AuthStep, ServerHandshake};
 use serde_json::{Value, json};
 use soundcraft_ui_egui::ControlRequest;
+use soundcraft_ui_egui::control::Dispatch;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -255,7 +257,8 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
                 match tx.try_send(req) {
                     Ok(()) => {
                         ctx.request_repaint();
-                        let mut r = rrx.recv_timeout(limits.reply).unwrap_or_else(|_| json!({"ok": false, "error": dispatch.give_up()}));
+                        let mut r =
+                            rrx.recv_timeout(limits.reply).unwrap_or_else(|_| json!({"ok": false, "error": no_reply(&dispatch, limits.reply)}));
                         if let Some(o) = r.as_object_mut() {
                             o.insert("id".into(), id);
                         }
@@ -277,6 +280,13 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
             break;
         }
     }
+}
+
+/// What a client is told whose request got no reply in `waited`: whether it still can run. The shared texts name the
+/// agents channel's shorter deadline.
+fn no_reply(dispatch: &Dispatch, waited: Duration) -> String {
+    let [shared, waited] = [REPLY_DEADLINE, waited].map(|d| format!("{}s", d.as_secs()));
+    dispatch.give_up().replacen(&shared, &waited, 1)
 }
 
 /// Read sign-in frames until the connection is signed in with `token` (`true`) or refused, gone or out of time
@@ -476,6 +486,17 @@ mod tests {
         echo(rx);
         // On a slow machine the stand-in UI can miss the short deadline too: ask until it answers.
         assert!((2..100).any(|id| ask(id)["ok"] == true), "the connection serves nothing after a timeout");
+    }
+
+    /// A timeout names the time this channel waited, whether the request had started or not.
+    #[test]
+    fn a_timeout_names_how_long_the_client_waited() {
+        for started in [false, true] {
+            let dispatch = Dispatch::default();
+            assert!(!started || dispatch.start());
+            let told = no_reply(&dispatch, REPLY_TIMEOUT);
+            assert!(told.starts_with("timeout") && told.contains("90s") && !told.contains("60s"), "started: {started}: {told}");
+        }
     }
 
     #[test]
