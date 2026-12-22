@@ -37,9 +37,9 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// How the MIDI Editor shows the clip it edits. Only the piano roll exists so far; the Step
-/// Sequencer (#2394, whose `midi.step_grid` and `midi.step_set` commands it will host) and the
-/// fretboard are named so the editor's view switch can show them as not available yet.
+/// How the MIDI Editor shows the clip it edits: the piano roll, or the Step Sequencer (#2394, which
+/// edits through `midi.step_grid` and `midi.step_set`). The fretboard is named so the editor's view
+/// switch can show it as not available yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiEditorView {
     PianoRoll,
@@ -65,7 +65,7 @@ impl MidiEditorView {
 
     /// Whether the editor can show this view yet.
     pub fn available(self) -> bool {
-        self == MidiEditorView::PianoRoll
+        self != MidiEditorView::Fretboard
     }
 
     /// The view the MIDI Editor shows in `s`. A saved value naming a view that is not available
@@ -148,11 +148,7 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
     if !view.available() {
-        let name = match view {
-            MidiEditorView::StepGrid => "Step Sequencer",
-            _ => "fretboard",
-        };
-        return Err(bad("midi.editor_view", format!("the {name} view is not available yet")));
+        return Err(bad("midi.editor_view", "the fretboard view is not available yet"));
     }
     if MidiEditorView::current(e.session()) != view {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
@@ -160,7 +156,15 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"view": view.id()}))
 }
 
-fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
+pub(super) fn seq_ref<'a>(e: &'a Engine, id: ClipId, cmd: &str) -> Result<&'a Sequence> {
+    match e.session().find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(sequence),
+        Some(_) => Err(bad(cmd, "not a MIDI clip")),
+        None => Err(bad(cmd, "no such clip")),
+    }
+}
+
+pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
     match e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => Ok(sequence),
         Some(_) => Err(bad(cmd, "not a MIDI clip")),
@@ -405,10 +409,12 @@ mod tests {
     }
 
     #[test]
-    fn editor_view_keeps_the_piano_roll_and_refuses_views_not_built_yet() {
+    fn editor_view_switches_to_the_step_sequencer_and_refuses_views_not_built_yet() {
         let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_view", &json!({"view": "step_grid"})).unwrap()["view"], "step_grid");
+        assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "step_grid", "the view is kept");
         assert_eq!(e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap()["view"], "piano_roll");
-        for view in [json!("step_grid"), json!("fretboard"), json!("score"), json!(1), Value::Null] {
+        for view in [json!("fretboard"), json!("score"), json!(1), Value::Null] {
             let before = e.session().edit.values.clone();
             assert!(e.execute("midi.editor_view", &json!({"view": view})).is_err(), "{view} should be refused");
             assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");
