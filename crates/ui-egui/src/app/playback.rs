@@ -533,6 +533,7 @@ impl SoundApp {
                 false,
             ),
         };
+        self.write_pass.began.insert(key.clone(), at);
         self.write_pass.writing.insert(key, lane);
         if !cut
             && at > 0
@@ -677,7 +678,17 @@ impl SoundApp {
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
         for (t, param) in keys {
             if let Some(held) = self.level_now(t, &param) {
-                self.put_point(t, &param, at.saturating_sub(1).max(from), held, from);
+                let last = at.saturating_sub(1);
+                let writes_on = mode(self.engine.session(), t) == Some(M::Write);
+                if writes_on || self.write_pass.began.get(&(t, param.clone())) == Some(&at) {
+                    // A Write lane goes on from here; one that started on this very write has the
+                    // sample before as its pin to the old curve.
+                    self.put_point(t, &param, last.max(from), held, from);
+                } else {
+                    // The held value goes in the sample before `at`, which the step back keeps; a
+                    // last write at `at` or `last` leaves nothing before it to erase.
+                    self.put_point(t, &param, last, held, if from < last { from } else { i64::MIN });
+                }
             }
             if mode(self.engine.session(), t) == Some(M::Write) {
                 continue;

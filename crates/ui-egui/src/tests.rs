@@ -2210,6 +2210,30 @@ fn a_latch_locate_back_into_the_ride_then_stop_keeps_the_ride_flat() {
     assert_eq!(after, before, "two undos put the curve back");
 }
 
+/// A locate right after a writing frame: the ride holds its value to the sample before the playhead
+/// leaves and steps back there, instead of ramping back from the write before.
+#[test]
+fn a_locate_after_a_writing_frame_steps_back_instead_of_ramping() {
+    for mode in ["latch", "touch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20); // to 4 s, the last write at the playhead
+        if mode == "latch" {
+            let_go(&mut app);
+        }
+        let left = app.engine.transport.position;
+        app.run("transport.locate", json!({"at": sec * 2})).unwrap();
+        app.handle_transport(0.0);
+        let held = kick_volume(&app, left - 1);
+        assert!((held - -30.0).abs() < 0.5, "{mode}: the ride holds to the sample before the playhead left ({held})");
+        let back = kick_volume(&app, left);
+        assert!((back - -10.0).abs() < 0.5, "{mode}: the old curve plays where the playhead left ({back})");
+    }
+}
+
 /// Latch, then a locate forward past material never played, then Stop: the skipped span keeps the
 /// old curve, and the ride picks up again where the playhead landed.
 #[test]
