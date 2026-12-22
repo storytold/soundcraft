@@ -687,7 +687,7 @@ fn external_instances_are_adopted_and_retired() {
     ins.params.insert("gain".into(), -6.0);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     let specs = instance_specs(&s);
-    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None }]);
+    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None, impulse: None }]);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
     // Nothing to adopt yet: the slot passes audio through (and sync never tried to load a
@@ -720,6 +720,99 @@ fn external_instances_are_adopted_and_retired() {
     render_block(&mut eng, &s, 21 * 512);
     assert_eq!(eng.take_retired().len(), 1);
     assert!(eng.drain_plugins().is_empty());
+}
+
+/// Counts the impulse responses its plugin is handed.
+struct Handed {
+    inner: Box<dyn Plugin>,
+    loads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for Handed {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn load_impulse(&mut self, impulse: Option<&dyn soundcraft_dsp::SampleSource>) -> bool {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.load_impulse(impulse)
+    }
+}
+
+#[test]
+fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut s, t) = session_with_dc(0.5, 48_000 * 4);
+    // A response is brought to one loudness, so `n` equal samples play a steady level √n times as high.
+    let response = |n: usize| Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; n]] }));
+    s.pool.insert(SourceId(910), response(4));
+    s.pool.insert(SourceId(911), response(2));
+    let mut ins = Insert::new("ir_reverb");
+    ins.params.insert("mix".into(), 100.0);
+    ins.sample = Some(SourceId(910));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let specs = instance_specs(&s);
+    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "ir_reverb".into(), ch: 1, state: None, impulse: Some(SourceId(910)) }]);
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prepared = |s: &Session| {
+        let spec = instance_specs(s).remove(0);
+        let made = create_spec_instance(&spec, s, 48_000.0, 512).unwrap();
+        vec![PreparedInstance {
+            track: t,
+            slot: 0,
+            id: spec.id,
+            ch: spec.ch,
+            plugin: Box::new(Handed { inner: made.plugin, loads: Arc::clone(&loads) }),
+        }]
+    };
+    let settled = |eng: &mut MixEngine, s: &Session, from: i64| (from..from + 20).map(|b| render_block(eng, s, b * 512)).last().unwrap();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    // Nothing handed over yet: the engine does not make the reverb itself, the track plays dry.
+    let dry = render_block(&mut eng, &s, 0);
+    assert!(dry > 0.3, "{dry}");
+    eng.adopt(prepared(&s));
+    let wet = settled(&mut eng, &s, 1);
+    assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
+    // Another response: the engine keeps playing the instance it has until the next one arrives.
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(911));
+    let wet = settled(&mut eng, &s, 21);
+    assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
+    eng.adopt(prepared(&s));
+    let wet = settled(&mut eng, &s, 41);
+    assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    // Cleared: the engine frees nothing itself and plays what it has until the reverb without a
+    // response arrives, which passes the track.
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = None;
+    let wet = settled(&mut eng, &s, 61);
+    assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    eng.adopt(prepared(&s));
+    let wet = settled(&mut eng, &s, 81);
+    assert!((wet / dry - 1.0).abs() < 1e-3, "{wet}");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(911));
+    assert_eq!(loads.load(Relaxed), 0, "no response is worked out or freed while rendering");
+    assert_eq!(eng.take_retired().len(), 2);
+    // Offline the engine works the response out itself, and again when only the response changes.
+    let mut offline = MixEngine::new(48_000.0, 512);
+    let wet = settled(&mut offline, &s, 0);
+    assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(910));
+    let wet = settled(&mut offline, &s, 21);
+    assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
 }
 
 struct Nan(Box<dyn Plugin>);
@@ -3366,4 +3459,55 @@ fn the_lfe_low_pass_leaves_a_surround_tracks_own_lfe_channel_alone() {
     let filtered = render_range(&s, Range::new(0, 9_600), 512);
     assert!(settled_rms(&open[3]) > 0.3);
     assert_eq!(filtered, open);
+}
+
+/// The live loudness of a main mix in `fmt` with a 1 kHz tone on the one channel `at` picks.
+fn loudness_of_one_channel(fmt: ChannelFormat, at: impl Fn(&Speaker) -> bool) -> Loudness {
+    let ch = fmt.speakers().iter().position(at).unwrap();
+    let mut s = Session::default();
+    s.outputs[0].format = fmt;
+    let t = s.add_track(TrackKind::Audio, fmt, None);
+    let tone: Vec<f32> = (0..48_000).map(|i| 0.25 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin()).collect();
+    let mut channels = vec![vec![0.0f32; 48_000]; fmt.channels()];
+    channels[ch] = tone;
+    s.pool.insert(SourceId(1633), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(1633), 0, 0, 48_000));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.measure_loudness(true);
+    let mut out = vec![vec![0.0f32; 512]; fmt.channels()];
+    let mut pos = 0;
+    while pos < 48_000 {
+        eng.render(&s, pos, 512, &mut out);
+        pos += 512;
+    }
+    eng.main_loudness
+}
+
+/// BS.1770 leaves the LFE out of programme loudness in every format that has one, not only in
+/// 5.1: a tone on the LFE alone measures as no loudness, while its true peak is still read.
+#[test]
+fn the_lfe_is_left_out_of_loudness_in_every_surround_format() {
+    for fmt in [ChannelFormat::Surround51, ChannelFormat::Surround71, ChannelFormat::Atmos712, ChannelFormat::Atmos514] {
+        let lfe = loudness_of_one_channel(fmt, |sp| sp.is_lfe());
+        assert_eq!(lfe.integrated_lufs, soundcraft_dsp::MIN_DB, "{fmt:?}: {lfe:?}");
+        assert_eq!(lfe.momentary_lufs, soundcraft_dsp::MIN_DB, "{fmt:?}: {lfe:?}");
+        assert!(lfe.true_peak_db > -13.0, "{fmt:?}: {lfe:?}");
+        let centre = loudness_of_one_channel(fmt, |sp| *sp == Speaker::C);
+        assert!(centre.integrated_lufs > -20.0, "{fmt:?}: {centre:?}");
+    }
+}
+
+/// The +1.5 dB of BS.1770 goes to speakers at the sides (60 to 120 degrees, ear height): in 7.1
+/// the side surrounds, not the rear ones or a height speaker.
+#[test]
+fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
+    let front = loudness_of_one_channel(ChannelFormat::Surround71, |sp| *sp == Speaker::L).integrated_lufs;
+    let side = loudness_of_one_channel(ChannelFormat::Surround71, |sp| *sp == Speaker::Lss).integrated_lufs;
+    let rear = loudness_of_one_channel(ChannelFormat::Surround71, |sp| *sp == Speaker::Lrs).integrated_lufs;
+    let top = loudness_of_one_channel(ChannelFormat::Atmos712, |sp| sp.elevation() >= 30.0).integrated_lufs;
+    assert!((side - front - 1.49).abs() < 0.05, "side {side} front {front}");
+    assert!((rear - front).abs() < 0.01, "rear {rear} front {front}");
+    assert!((top - front).abs() < 0.01, "top {top} front {front}");
+    assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }

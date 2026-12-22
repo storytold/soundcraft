@@ -175,6 +175,21 @@ track) brings the track to the top of the Edit window and the left of the Mix wi
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown. With `"reveal":true`, a hidden track, or one in a closed folder, is
 shown first (`track.reveal`), as the Groups list's Tracks submenu does.
 
+`meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
+master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
+`max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
+readings cover. A value is `null` until it has been measured; `momentary_lufs` and `short_term_lufs` are
+also `null` while the transport is stopped. `available` is `false` when the app has no audio output to
+measure with, and then every value is `null`. `meters.loudness_reset` starts the measurement again and
+answers the cleared reading, so "reset, play the range, read" measures that range.
+`window.loudness {"value"?: bool}` shows or hides the Loudness window, which shows the same readings.
+Hide All Floating Windows (`window.hide_floating`) hides it too.
+Without the app there is no playing mix to measure: `file.bounce` reports the `lufs` of the range it
+renders. The two can differ a little: a bounce of a range also renders the tail that plugin latency
+leaves after the range's end, which playback of the range stops before; and for a main of 7.1 or wider
+the bounce does not yet weight the speakers as this meter does (#2257), so there the readings agree
+exactly only for stereo and 5.1.
+
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
 reply's `replaced`), and opens that window if none is open. With `"keep": true` (Shift-click) it
