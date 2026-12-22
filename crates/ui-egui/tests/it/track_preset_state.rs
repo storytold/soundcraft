@@ -1,8 +1,5 @@
 //! Track presets capture the hosted plugin's current state before writing the model.
 
-#[path = "../../../clap-host/tests/common/mod.rs"]
-mod common;
-
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_model::{ChannelFormat, Insert, TrackKind, b64};
@@ -11,7 +8,7 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 pub(crate) fn install_clap_fixture() {
     let _hosts = crate::plugin_manager::scanning_hosts();
-    common::fixture_dir();
+    crate::common::fixture_dir();
 }
 
 #[test]
