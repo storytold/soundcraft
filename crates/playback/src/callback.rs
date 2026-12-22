@@ -160,6 +160,12 @@ pub(crate) struct AudioState {
     fold: [(f32, f32); MAX_CHANNELS],
     pub(crate) pending_len: usize,
     read: f64,
+    /// The frames in `pending` took the playhead on (`pos` is past them): the transport rendered
+    /// them. Not so for a count-off block, nor while stopped.
+    pending_moved: bool,
+    /// Of the frames the transport rendered, those still in `pending` when the transport
+    /// stopped during a pass: the pass ends that far before the playhead, where it was heard.
+    stop_unplayed: i64,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
@@ -276,6 +282,8 @@ impl AudioState {
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
             read: 0.0,
+            pending_moved: false,
+            stop_unplayed: 0,
             device_rate,
             input: None,
             input_unread: false,
@@ -397,6 +405,7 @@ impl AudioState {
                 }
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
+                    self.stop_unplayed = if self.midi_stopped.is_some() { self.unplayed() } else { 0 };
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
                     if self.countoff.take().is_some() {
@@ -723,6 +732,17 @@ impl AudioState {
         self.midi_lost(lost);
     }
 
+    /// Session frames the transport rendered that the device has not played yet: the rest of
+    /// the block in `pending`, if that block took the playhead on. The playhead (`pos`) is that
+    /// far ahead of the next frame out. A block is cut short where a count-off ends or the loop
+    /// goes round, and the next one is whole: a callback may then leave part of it for the next.
+    fn unplayed(&self) -> i64 {
+        if !self.pending_moved || self.read >= self.pending_len as f64 {
+            return 0;
+        }
+        ((self.pending_len as f64 - self.read).ceil() as i64).clamp(0, self.pending_len as i64)
+    }
+
     /// Render the next block at the session rate into `pending`.
     fn render_next(&mut self, quantum: usize) {
         let mut n = quantum.clamp(1, BLOCK);
@@ -732,6 +752,7 @@ impl AudioState {
             let left = c.length().saturating_sub(elapsed).max(1);
             n = n.min(usize::try_from(left).unwrap_or(BLOCK));
             self.render_block(n, Some((c, elapsed)));
+            self.pending_moved = false;
             let elapsed = elapsed.saturating_add(n as i64);
             self.countoff = (elapsed < c.length()).then_some((c, elapsed));
             self.publish_countoff();
@@ -756,6 +777,8 @@ impl AudioState {
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = None;
+                    // Everything rendered before was played: this block comes once it is.
+                    self.stop_unplayed = 0;
                 }
                 self.playing = false;
                 self.end = None;
@@ -770,9 +793,11 @@ impl AudioState {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
             self.pending_len = BLOCK;
+            self.pending_moved = false;
             return;
         }
         self.render_block(n, None);
+        self.pending_moved = self.playing;
         if self.playing {
             self.pos += n as i64;
             self.rolled = self.rolled.saturating_add(n as i64);
@@ -845,17 +870,20 @@ impl AudioState {
         // though the command that starts it is only read below.
         let running = self.recording && (self.playing || self.midi_stopped.is_some());
         let begun = self.midi.as_ref().is_some_and(|f| f.begin_pending());
+        // Where the player is: the playhead less what the transport rendered that is not played
+        // yet. A pass the transport stopped in ends where it was heard at the stop.
+        let unplayed = if !self.playing && self.midi_stopped.is_some() { self.stop_unplayed } else { self.unplayed() };
         let pass = Pass {
             record: running || (self.playing && begun),
             running,
             playing: self.playing,
             counting: self.countoff.is_some(),
             record_floor: self.record_floor,
-            rolled: self.rolled,
+            rolled: self.rolled.saturating_sub(unplayed),
             begun,
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
-            pos: self.pos,
+            pos: self.pos.saturating_sub(unplayed),
             // A pass the transport stopped in goes on in the loop it was recording.
             looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
@@ -1027,9 +1055,10 @@ struct Pass {
     /// of the callback: a counted Play read in it belongs to the next pass.
     record_floor: Samples,
     /// Frames rendered since the transport started after the count-off
-    /// (`AudioState::rolled`), at the start of the callback.
+    /// (`AudioState::rolled`) and played, at the start of the callback.
     rolled: Samples,
-    /// The playhead at the start of the callback.
+    /// Where the player is at the start of the callback: the playhead less what the transport
+    /// rendered that the device has not played yet (`AudioState::unplayed`).
     pos: Samples,
     looped: Option<Range>,
     /// The first position heard since the transport started or moved, at the start of the
@@ -1056,7 +1085,7 @@ struct TakeWriter<'a> {
     /// none yet): an entry is never placed before it, so the take keeps the order things were
     /// played in.
     reach: Samples,
-    /// The playhead at the start of this callback.
+    /// The playhead at the start of this callback, less what is rendered and not played yet.
     pos: Samples,
     /// How far behind `pos` the heard playhead is (see [`AudioState::heard_lag`]).
     lag: i64,
@@ -1080,8 +1109,8 @@ struct TakeWriter<'a> {
     /// Where the transport starts after a count-off (`Samples::MIN`: none): what was played
     /// before it, during the count-off, is written down just before it.
     record_floor: Samples,
-    /// Frames rendered since the transport started after the count-off, at the start of this
-    /// callback.
+    /// Frames rendered and played since the transport started after the count-off, at the
+    /// start of this callback.
     rolled: Samples,
     /// The count-off is still running.
     counting: bool,

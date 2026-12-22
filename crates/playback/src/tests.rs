@@ -2581,19 +2581,19 @@ fn a_late_release_of_a_key_heard_after_the_count_off_does_not_come_before_its_ke
     tx.send(Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(CountOff::at(&s, 48_000, 1)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     (0..94).for_each(|_| st.fill(&mut out, 2));
-    // The count-off is over: the next callback starts with the playhead 512 frames in.
+    // The count-off is over: the next callback starts with the playhead 512 frames in, 256 of
+    // them not played yet.
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 48_512);
-    // The key went down 256 frames before that callback: heard 16 frames after the start.
-    feed.set_clock(100_000 - 5_334);
-    feed.receive(0, &[0x90, 60, 100]);
+    // The key went down as that callback starts: heard 16 frames after the start.
     feed.set_clock(100_000);
+    feed.receive(0, &[0x90, 60, 100]);
     st.fill(&mut out, 2);
-    // Its release comes 0.1 ms after the key. The next callback, with the playhead 1 536 frames
-    // in, runs about 1.7 ms late, so the release seems 1 356 frames old: heard 60 frames before
-    // the start.
-    feed.set_clock(100_000 - 5_234);
+    // Its release comes 0.1 ms after the key. The next callback, with 1 280 frames played since
+    // the start, runs about 1.7 ms late, so the release seems 1 100 frames old: heard 60 frames
+    // before the start.
+    feed.set_clock(100_100);
     feed.receive(0, &[0x80, 60, 0]);
-    feed.set_clock(100_000 - 5_234 + 28_250);
+    feed.set_clock(100_100 + 22_917);
     st.fill(&mut out, 2);
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
@@ -2609,8 +2609,8 @@ fn a_late_release_of_a_key_heard_after_the_count_off_does_not_come_before_its_ke
 #[test]
 fn a_late_key_after_a_counted_loop_record_went_round_is_in_the_take() {
     let (mut st, tx, feed, s, _) = keyboard_session();
-    // 500 session frames of output latency at 48 kHz.
-    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(10_417)));
+    // 300 session frames of output latency at 48 kHz.
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(6_250)));
     feed.set_clock(1);
     tx.send(Cmd::Recording(true, 0)).unwrap();
     feed.begin_pass();
@@ -2620,21 +2620,121 @@ fn a_late_key_after_a_counted_loop_record_went_round_is_in_the_take() {
     // The count-off, then three callbacks: the last one goes round the loop.
     (0..97).for_each(|_| st.fill(&mut out, 2));
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 48_512, "in the second round");
-    // This callback already hears the second round (the playhead 512 frames in, 500 of output
+    // This callback already hears the second round (328 frames of it played, 300 of output
     // latency): the round is written down.
     feed.set_clock(100_000);
     st.fill(&mut out, 2);
-    // A key played 0.1 ms later. The next callback, with the playhead 1 536 frames in, runs
-    // about 0.4 ms late, so the key seems 1 039 frames old: heard 3 frames before the loop start.
+    // A key played 0.1 ms later. The next callback, with 1 352 frames of the round played, runs
+    // about 0.75 ms late, so the key seems 1 055 frames old: heard 3 frames before the loop start.
     feed.set_clock(100_100);
     feed.receive(0, &[0x90, 60, 100]);
-    feed.set_clock(100_100 + 21_650);
+    feed.set_clock(100_100 + 21_979);
     st.fill(&mut out, 2);
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
     let key: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
     assert_eq!(key.len(), 1, "{rec:?}");
     assert!((48_000..48_100).contains(&key[0]), "at the start of the round, in the take: {rec:?}");
+}
+
+/// A key played as a callback starts is written just before the next frame the device plays,
+/// with or without a count-off and at any buffer. A count-off that ends inside a block is
+/// followed by a whole block of the transport, part of which the next callback plays: the
+/// playhead is that far ahead of what is heard, and the key is still written where it was heard.
+#[test]
+fn a_key_after_a_count_off_is_written_where_it_was_heard_at_any_buffer() {
+    let mut late = Vec::new();
+    for buffer in [64usize, 256, 448, 512, 1024] {
+        for bars in [0u32, 1] {
+            let (mut st, tx, feed, s, _) = keyboard_session();
+            feed.set_clock(1);
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            feed.begin_pass();
+            let countoff = (bars > 0).then(|| CountOff::at(&s, 48_000, bars));
+            let counted = countoff.map_or(0, |c| c.length());
+            tx.send(Cmd::Play { from: 48_000, end: None, looped: None, countoff }).unwrap();
+            let mut out = vec![0.0f32; 2 * buffer];
+            // Past the count-off and a little more, then the key, as the next callback starts.
+            let callbacks = (counted as usize + 3_000).div_ceil(buffer);
+            (0..callbacks).for_each(|_| st.fill(&mut out, 2));
+            feed.receive(0, &[0x90, 60, 100]);
+            st.fill(&mut out, 2);
+            let next_out = 48_000 + (callbacks * buffer) as i64 - counted;
+            let mut rec = Vec::new();
+            feed.take_recorded(&mut rec);
+            let key: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
+            if key != [next_out - 1] {
+                late.push((buffer, bars, key, next_out - 1));
+            }
+        }
+    }
+    assert!(late.is_empty(), "(buffer, bars of count-off, written at, heard at): {late:?}");
+}
+
+/// A pass the transport stopped in ends where the player was at the stop, not at the playhead,
+/// which is ahead by what the transport rendered and had not played yet: a key played just
+/// before the Stop but read after it goes there.
+#[test]
+fn a_key_read_after_a_stop_goes_where_the_player_was_at_the_stop() {
+    let (mut st, tx, feed, s, _) = keyboard_session();
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.begin_pass();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(CountOff::at(&s, 48_000, 1)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    // The count-off ends 768 frames into the 94th callback; two more follow.
+    (0..96).for_each(|_| st.fill(&mut out, 2));
+    // 2 304 frames played since the start, 256 more rendered.
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 50_560);
+    feed.set_clock(100_000);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    // Played just before the Stop, read by the next callback.
+    feed.set_clock(99_990);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(121_333);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let key: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
+    assert_eq!(key, [50_303], "{rec:?}");
+}
+
+/// The same after Loop Record goes round a loop whose length is not a whole number of blocks:
+/// the block that ends the round is cut short, and the next round's first block is then partly
+/// unplayed when the next callback starts.
+#[test]
+fn a_key_after_a_loop_went_round_is_written_where_it_was_heard_at_any_buffer() {
+    let mut late = Vec::new();
+    for buffer in [64usize, 256, 448, 512, 1024] {
+        for bars in [0u32, 1] {
+            let (mut st, tx, feed, s, _) = keyboard_session();
+            feed.set_clock(1);
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            feed.begin_pass();
+            let countoff = (bars > 0).then(|| CountOff::at(&s, 48_000, bars));
+            let counted = countoff.map_or(0, |c| c.length());
+            let looped = Range::new(48_000, 49_000);
+            tx.send(Cmd::Play { from: 48_000, end: None, looped: Some(looped), countoff }).unwrap();
+            let mut out = vec![0.0f32; 2 * buffer];
+            // Into the third round, clear of its start and end.
+            let mut callbacks = (counted as usize + 2_000).div_ceil(buffer);
+            while !(50..900).contains(&((callbacks * buffer) as i64 - counted).rem_euclid(1_000)) {
+                callbacks += 1;
+            }
+            (0..callbacks).for_each(|_| st.fill(&mut out, 2));
+            feed.receive(0, &[0x90, 60, 100]);
+            st.fill(&mut out, 2);
+            let next_out = 48_000 + ((callbacks * buffer) as i64 - counted).rem_euclid(1_000);
+            let mut rec = Vec::new();
+            feed.take_recorded(&mut rec);
+            let key: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
+            if key != [next_out - 1] {
+                late.push((buffer, bars, key, next_out - 1));
+            }
+        }
+    }
+    assert!(late.is_empty(), "(buffer, bars of count-off, written at, heard at): {late:?}");
 }
 
 /// Once the count-off is over its start bounds nothing: after a locate back past it while
