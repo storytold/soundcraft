@@ -1030,7 +1030,7 @@ fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new(crate::localization::text("Input offsets")).strong());
     ui.label(
         egui::RichText::new(crate::localization::text(
-            "Moves takes recorded from these inputs by this many samples, on top of the record offset: positive places them later. For inputs whose delay differs from the one the driver reports, such as digital inputs.",
+            "Moves takes recorded from these inputs by this many samples, on top of the record offset: positive places them later. For inputs whose delay differs from the one the driver reports, such as digital inputs. A track whose inputs fall in two ranges follows the range of its first input.",
         ))
         .small(),
     );
