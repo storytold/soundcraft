@@ -806,6 +806,12 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
+/// The commands that are kept beside the window they act on: a plugin's window, and the Video window. `None` for
+/// any other id.
+fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    crate::plugin_windows::command(app, id, p).or_else(|| crate::video_window::command(app, id, p))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -813,7 +819,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
     }
-    if let Some(r) = crate::plugin_windows::command(app, id, p) {
+    if let Some(r) = window_command(app, id, p) {
         return Some(r);
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
@@ -1026,33 +1032,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({})
         }
         "window.universe" => toggle(&mut app.ui.show_universe),
-        "window.video" => {
-            let mut on = app.ui.show_video;
-            let v = toggle(&mut on);
-            crate::video_window::set_shown(app, on);
-            v
-        }
-        "window.video_separate" => {
-            let mut on = app.ui.video_separate;
-            let v = toggle(&mut on);
-            if on && let Some(why) = crate::video_window::separate_unsupported(app) {
-                return Some(Err(format!("{id}: {why}")));
-            }
-            crate::video_window::set_separate(app, on);
-            v
-        }
-        "window.video_fullscreen" => {
-            let mut on = app.ui.video_fullscreen;
-            let v = toggle(&mut on);
-            if on && let Some(why) = crate::video_window::separate_unsupported(app) {
-                return Some(Err(format!("{id}: {why}")));
-            }
-            if on {
-                crate::video_window::set_separate(app, true);
-            }
-            app.ui.video_fullscreen = on;
-            v
-        }
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
             app.ui.show_transport = false;

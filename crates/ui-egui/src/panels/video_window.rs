@@ -214,6 +214,37 @@ pub fn set_shown(app: &mut SoundApp, on: bool) {
     }
 }
 
+/// The Video window's own commands: `window.video` opens or closes it, `window.video_separate` moves it into an OS
+/// window of its own or back, and `window.video_fullscreen` fills the screen with it (in its own window, which it
+/// opens). Each takes `{value?}` and answers `{value}`; without `value` it switches over. The last two are refused
+/// where the picture cannot have a window of its own. `None` for any other id.
+pub fn command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
+    let now = match id {
+        "window.video" => app.ui.show_video,
+        "window.video_separate" => app.ui.video_separate,
+        "window.video_fullscreen" => app.ui.video_fullscreen,
+        _ => return None,
+    };
+    let on = p.get("value").and_then(serde_json::Value::as_bool).unwrap_or(!now);
+    if on
+        && id != "window.video"
+        && let Some(why) = separate_unsupported(app)
+    {
+        return Some(Err(format!("{id}: {why}")));
+    }
+    match id {
+        "window.video" => set_shown(app, on),
+        "window.video_separate" => set_separate(app, on),
+        _ => {
+            if on {
+                set_separate(app, true);
+            }
+            app.ui.video_fullscreen = on;
+        }
+    }
+    Some(Ok(json!({"value": on})))
+}
+
 /// The separate Video window was closed: the Video window is closed, and opens there again next time.
 pub fn separate_closed(app: &mut SoundApp) {
     set_shown(app, false);
