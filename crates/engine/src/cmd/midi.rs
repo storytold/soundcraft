@@ -192,6 +192,11 @@ pub(crate) fn reference_kept_by_undo(from: &Session, to: &Session) -> Vec<(Strin
 
 fn reference_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.reference_tracks";
+    // `tracks_param` reads only a list, so a name or number there would fall through to the
+    // selected tracks and change the wrong ones.
+    if p.get("tracks").is_some_and(|v| !v.is_null() && !v.is_array()) {
+        return Err(bad(CMD, "`tracks` must be a list of track ids or names"));
+    }
     let tracks = tracks_required(e, CMD, p)?;
     let s = e.session();
     if let Some(t) = tracks.iter().find_map(|id| s.track(*id).filter(|t| !t.kind.is_midi())) {
@@ -664,6 +669,22 @@ mod tests {
         let before = e.session().edit.flags.clone();
         assert!(e.execute("midi.reference_tracks", &json!({"tracks": ["Pad", bass.0]})).is_err());
         assert_eq!(e.session().edit.flags, before);
+    }
+
+    #[test]
+    fn reference_tracks_refuse_a_tracks_value_that_is_not_a_list() {
+        let mut e = Engine::default();
+        let keys = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Keys"));
+        e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
+        e.execute("edit.select", &json!({"tracks": ["Keys"]})).unwrap();
+        let before = e.session().edit.flags.clone();
+        for tracks in [json!("Pad"), json!(keys.0), json!({"a": 1}), json!(true)] {
+            assert!(e.execute("midi.reference_tracks", &json!({"tracks": tracks})).is_err(), "{tracks}");
+            assert_eq!(e.session().edit.flags, before, "{tracks} changed the selected tracks");
+        }
+        // A null means the same as leaving it out: the selected tracks.
+        e.execute("midi.reference_tracks", &json!({"tracks": null})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [keys]);
     }
 
     #[test]
