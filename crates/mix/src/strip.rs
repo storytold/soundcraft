@@ -491,12 +491,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         if contain_failure(inst, &mut strip.buf, frames) {
             strip.failures.record(INSTRUMENT_SLOT);
         }
-        // After an audition's tail, a stopped track goes on rendering while its instrument is
-        // still heard, so a long release rings out instead of freezing where it was cut and
-        // sounding again with the next audition. When that ends, this block is faded out and
-        // the instrument reset.
+        // After an audition's tail, a stopped track goes on rendering while its instrument, or the
+        // inserts and auxes after it, are still heard, so a long release rings out instead of
+        // freezing where it was cut and sounding again with the next audition. When that ends,
+        // this block is faded out and the instrument reset.
         if strip.live.auditioning() {
-            let peak = strip.buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()));
+            let peak = loudest(&strip.buf, frames);
             let sr = s.sample_rate.as_f64();
             let limits = ((sr * AUDITION_QUIET_SECS) as usize, (sr * AUDITION_RING_CAP_SECS) as usize);
             if strip.live.audition_rendered(!live.monitor_only, peak, frames, limits) {
@@ -519,6 +519,11 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             }
         }
     }
+}
+
+/// The loudest sample of the first `frames` of `buf`.
+pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
+    buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()))
 }
 
 /// Run the active inserts in order; records their latency and the first gain reduction.
@@ -696,6 +701,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     run_inserts(t, strip, blk, &transport, input_age);
+    if strip.live.auditioning() {
+        strip.live.hear(loudest(&strip.buf, frames));
+    }
     let soloed_out = solo_muted(s, t, any_solo);
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {

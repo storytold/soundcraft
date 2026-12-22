@@ -64,10 +64,11 @@
 //! not either. Only the audition's own release does, or the instrument being silenced (a stop, a
 //! seek). While stopped, the instrument keeps rendering for [`AUDITION_TAIL_SECS`] after the last
 //! audition, so a released note rings out, and after that until it has been silent for
-//! [`AUDITION_QUIET_SECS`], so a long release is not cut off. Whenever an audition's sound stops
-//! being rendered while stopped (silent long enough, or still heard [`AUDITION_RING_CAP_SECS`]
-//! after the tail), its last block is faded out and the instrument gets `all_notes_off` and a
-//! reset, so no voice is left frozen in it for the next audition to resume
+//! [`AUDITION_QUIET_SECS`], so a long release is not cut off, nor the reverb it feeds: what the
+//! track's inserts and the main output still sound counts too ([`LiveNotes::hear`]). Whenever an
+//! audition's sound stops being rendered while stopped (silent long enough, or still heard
+//! [`AUDITION_RING_CAP_SECS`] after the tail), its last block is faded out and the instrument gets
+//! `all_notes_off` and a reset, so no voice is left frozen in it for the next audition to resume
 //! ([`LiveNotes::audition_rendered`]). Record-enabled and monitored tracks are watched the same
 //! way: whether a device keeps them rendering is not known here.
 
@@ -375,6 +376,9 @@ pub(crate) struct LiveNotes {
     audition_rung: usize,
     /// Frames rendered silent in a row while ringing, against [`AUDITION_QUIET_SECS`].
     audition_quiet: usize,
+    /// The loudest sample of the last block after the instrument: out of the track's inserts and
+    /// at the main output ([`Self::hear`]).
+    audition_heard: f32,
 }
 
 impl Default for LiveNotes {
@@ -396,6 +400,7 @@ impl Default for LiveNotes {
             audition_ringing: false,
             audition_rung: 0,
             audition_quiet: 0,
+            audition_heard: 0.0,
         }
     }
 }
@@ -608,7 +613,15 @@ impl LiveNotes {
         self.owners.iter().any(|o| o.used && !(o.down.is_empty() && o.sustained.is_empty()))
     }
 
-    /// The instrument rendered a block after an audition's tail, `peak` its loudest sample.
+    /// A block of an auditioned track came out of its inserts, or the main mix (with the auxes it
+    /// sends to) out of the masters, `peak` its loudest sample. The next block's
+    /// [`Self::audition_rendered`] counts it, as the instrument is rendered before them.
+    pub(crate) fn hear(&mut self, peak: f32) {
+        self.audition_heard = self.audition_heard.max(peak);
+    }
+
+    /// The instrument rendered a block after an audition's tail, `peak` its loudest sample; what
+    /// was heard after it in the block before ([`Self::hear`]) counts too.
     /// While the transport plays (`playing`, which renders every block) or a live key holds a
     /// note, the watch waits: playback that reaches its end stops without a reset, so the watch
     /// has to go on after it. Otherwise it ends after `quiet` silent frames in a row, or `cap`
@@ -616,6 +629,7 @@ impl LiveNotes {
     /// `all_notes_off` and resets the instrument, so nothing of the audition is left to sound
     /// again later.
     pub(crate) fn audition_rendered(&mut self, playing: bool, peak: f32, frames: usize, (quiet, cap): (usize, usize)) -> bool {
+        let peak = peak.max(std::mem::take(&mut self.audition_heard));
         if !self.audition_ringing {
             return false;
         }

@@ -2599,6 +2599,48 @@ fn a_long_release_rings_out_past_the_audition_tail_then_the_instrument_is_reset(
     }
 }
 
+/// A reverb fed by an auditioned note is heard long after the instrument is silent, on the track
+/// itself or on the aux it sends to. It must not be frozen there and go on with the next audition.
+#[test]
+fn a_reverb_after_the_instrument_rings_out_and_is_not_resumed_by_the_next_audition() {
+    for on_aux in [false, true] {
+        let mut s = synth_session(-6.0);
+        let t = s.tracks[0].id;
+        let mut plate = Insert::new("plate_reverb");
+        plate.params.insert("decay".into(), 10.0);
+        plate.params.insert("mix".into(), 100.0);
+        if on_aux {
+            let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            let aux = s.track_mut(aux).unwrap();
+            aux.mixer.input = Route::Bus(bus);
+            aux.mixer.inserts[0] = Some(plate);
+            let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            send.level_db = 0.0;
+            s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        } else {
+            s.track_mut(t).unwrap().mixer.inserts[0] = Some(plate);
+        }
+        let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+        let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let blocks = |secs: f64| (secs * 48_000.0 / 512.0) as usize;
+        audition_peak(&mut eng, &s, &[on], 40);
+        let past_tail = audition_peak(&mut eng, &s, &[off], blocks(AUDITION_TAIL_SECS + AUDITION_QUIET_SECS * 4.0));
+        assert!(past_tail > AUDITION_SILENT * 10.0, "aux {on_aux}: the reverb is still heard: {past_tail}");
+        assert!(eng.auditioning(), "aux {on_aux}: so the host keeps rendering it");
+        let mut rendered = 0;
+        while eng.auditioning() {
+            audition_peak(&mut eng, &s, &[], 1);
+            rendered += 1;
+            assert!(rendered < blocks(AUDITION_RING_CAP_SECS + 1.0), "aux {on_aux}: the reverb ends");
+        }
+        // What the next audition's first block would resume: an event that strikes nothing.
+        let next = audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::AllOff }], 1);
+        assert!(next <= AUDITION_SILENT * 2.0, "aux {on_aux}: the old reverb plays on with the next audition ({next})");
+    }
+}
+
 /// An instrument whose released note rings for four seconds, whatever its controllers; it logs
 /// the MIDI it is sent, and a reset as `[0xFF, 0, 0]`.
 struct Ringer {
