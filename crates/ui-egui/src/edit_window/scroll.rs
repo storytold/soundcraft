@@ -34,7 +34,75 @@ pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     }
 }
 
+/// Middle-button navigation owns the press until release, even outside the timeline.
+/// Keep the last position rather than the original scroll offset so reversing at a
+/// clamp responds immediately.
+fn middle_pan(app: &mut SoundApp, ui: &Ui, tl: Rect) {
+    let (focused, primary, events) = ui.input(|i| {
+        let events = i
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { button: egui::PointerButton::Middle, .. }
+                        | egui::Event::PointerGone
+                        | egui::Event::WindowFocused(_)
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        (i.focused, i.pointer.primary_down() || i.pointer.primary_pressed(), events)
+    });
+    app.edit_layout.middle_pan_frame = app.edit_layout.middle_pan.is_some();
+    if !focused {
+        app.edit_layout.middle_pan = None;
+        return;
+    }
+    let mut window_focused = focused;
+    for event in events {
+        match event {
+            egui::Event::WindowFocused(value) => {
+                window_focused = value;
+                if !value {
+                    app.edit_layout.middle_pan = None;
+                }
+            }
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed: true, .. } => {
+                // Check the press itself, even if motion is queued in this frame.
+                let start = window_focused
+                    && app.gesture.is_none()
+                    && !primary
+                    && tl.contains(pos)
+                    && ui.clip_rect().contains(pos)
+                    && ui.ctx().layer_id_at(pos).is_none_or(|layer| layer == ui.layer_id());
+                if start {
+                    app.edit_layout.middle_pan = Some(pos);
+                    app.edit_layout.middle_pan_frame = true;
+                }
+            }
+            egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed: false, .. } => {
+                if let Some(last) = app.edit_layout.middle_pan {
+                    let delta = pos - last;
+                    if delta.x != 0.0 {
+                        pan(app, -f64::from(delta.x));
+                    }
+                    app.edit_layout.scroll_by(-delta.y, tl.height());
+                    app.edit_layout.middle_pan = Some(pos);
+                }
+                if matches!(event, egui::Event::PointerButton { .. }) {
+                    app.edit_layout.middle_pan = None;
+                }
+            }
+            egui::Event::PointerGone => app.edit_layout.middle_pan = None,
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
+    middle_pan(app, ui, tl);
     let (delta, zoom, pointer, scrolling) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling()));
     let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if swipe.max_elem() < 6.0 {
