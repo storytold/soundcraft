@@ -1551,8 +1551,8 @@ mod merge_tests {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
-        // Refused after it has begun to edit: only then does it learn that there is no such bus.
-        assert!(e.execute("mix.send", &json!({"track": t.0, "bus": "no such bus"})).is_err());
+        // Refused after it has edited: the first row's track is made before the second row is read.
+        assert!(e.execute("track.new", &json!({"rows": [{"kind": "audio"}, {"kind": "no such kind"}]})).is_err());
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 1, "the drag has become two steps");
         assert!(e.cancel_merge("fader"), "the drag can no longer be cancelled");
