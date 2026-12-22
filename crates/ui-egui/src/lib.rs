@@ -47,6 +47,7 @@ pub mod theme;
 pub mod toolbar;
 pub mod updates_ui;
 pub mod video_track;
+mod wave_editor;
 pub mod waveform;
 pub mod widgets;
 
@@ -521,6 +522,7 @@ pub struct SoundApp {
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
+    live_rack: Option<(serde_json::Value, soundcraft_model::Session)>,
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
@@ -560,6 +562,19 @@ pub struct SoundApp {
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
     pub extra: extra_windows::ExtraState,
+    wave_transport: u64,
+    wave_generation: u64,
+    wave_picker: bool,
+    wave_origin: Option<i64>,
+    wave_was_running: bool,
+    pub(crate) wave_editor: Option<wave_editor::Editor>,
+    #[cfg(any(unix, windows))]
+    pending_paste: Option<soundcraft_engine::cmd::waveform::PendingPasteReceiver>,
+    #[cfg(any(unix, windows))]
+    pending_warp: Option<app::WarpCheck>,
+    rack_audition: bool,
+    batch_deliveries: Vec<wave_editor::Delivery>,
+    local_batch_status: String,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
@@ -735,3 +750,21 @@ type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<sound
 
 #[cfg(test)]
 mod tests;
+
+impl SoundApp {
+    /// Ownership token for asynchronous browser file pickers.
+    pub fn take_wave_picker(&mut self) -> bool {
+        let picked = std::mem::take(&mut self.wave_picker);
+        if picked {
+            self.wave_generation = self.wave_generation.wrapping_add(1);
+        }
+        picked
+    }
+    pub fn open_imported_wave(&mut self, id: u64) -> Result<(), String> {
+        crate::wave_editor::open(self, &serde_json::json!({"clip":id})).map(|_| ())
+    }
+    pub fn file_picker_owner(&self) -> (u64, u64) {
+        let invalid = self.wave_editor.as_ref().is_some_and(|ed| !ed.valid_for_picker(self));
+        (self.doc_epoch, self.wave_generation.wrapping_add(u64::from(invalid)))
+    }
+}

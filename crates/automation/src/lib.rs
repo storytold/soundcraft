@@ -57,6 +57,19 @@ const NO_WINDOW: &str = "needs the open SoundCraft window, and this session has 
 in (without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; \
 with it, the ArtCraft Launcher's Settings › AI agents switch), then restart the MCP session, or start `soundcraft-cli mcp --when-closed launch`";
 
+/// Bound direct CLI and headless automation equally, including sessions
+/// with unrestricted local file access. The engine validates item details.
+pub fn check_wave_batch(engine: &Engine, params: &Value) -> Result<(), &'static str> {
+    let ids = params["clips"].as_array().filter(|v| (1..=128).contains(&v.len())).ok_or("Select 1 to 128 clips")?;
+    if ids.len() > 1 && params.get("dir").is_some() {
+        return Err("Submit one batch clip at a time through automation");
+    }
+    if soundcraft_engine::cmd::waveform::batch::exceeds_budget(engine.session(), ids) {
+        return Err("Submit smaller groups of clips for analysis");
+    }
+    Ok(())
+}
+
 impl Headless {
     pub fn new(engine: Engine) -> Self {
         Headless { engine, roots: None, no_window: false }
@@ -83,6 +96,16 @@ impl Headless {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
                 }
                 let p = params.get("params").cloned().unwrap_or(json!({}));
+                // A headless agent's file scope never grants permission to
+                // start an external audio processor, including live fallback.
+                if matches!(id, "clip.wave_process" | "clip.wave_analyze")
+                    || (id == "clip.wave_stems" && matches!(p["backend"].as_str(), Some("demucs" | "extended")))
+                {
+                    return Err("Start audio processors in the local editor".into());
+                }
+                if id == "file.wave_batch" {
+                    check_wave_batch(&self.engine, &p)?;
+                }
                 let r = self.engine.execute(id, &p).map_err(|e| e.to_string());
                 // Headless has no audio engine: drop transport requests but keep the playhead.
                 self.engine.transport_requests.clear();
@@ -210,7 +233,7 @@ pub struct Remote {
     addr: String,
     conn: Option<Connection>,
     next_id: u64,
-    /// How long a request waits for its reply.
+    /// Longest silence while waiting for a reply.
     read_timeout: Duration,
     /// The token the connection signs in with: the agents channel's, or a `--control` run's
     /// ([`control_token`]).
@@ -229,9 +252,31 @@ pub struct Remote {
     last_reply: Option<std::time::Instant>,
 }
 
-/// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
-/// means the reply is lost or late.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Ordinary waveform writes may take two 90-second reply intervals.
+const READ_TIMEOUT: Duration = Duration::from_secs(210);
+
+/// Personal desktop commands that can continue offline after admission.
+/// Match the same method aliases and command precedence as the UI.
+pub fn offline_request(method: &str, params: &Value) -> bool {
+    matches!(method, "engine.execute" | "command")
+        && matches!(
+            params.get("command").or_else(|| params.get("id")).and_then(Value::as_str),
+            Some("clip.wave_stems" | "clip.wave_process" | "clip.wave_analyze")
+        )
+}
+#[test]
+fn offline_aliases_share_the_long_server_deadline() {
+    for method in ["command", "engine.execute"] {
+        for key in ["id", "command"] {
+            for name in ["clip.wave_stems", "clip.wave_process", "clip.wave_analyze"] {
+                assert!(offline_request(method, &json!({(key):name})));
+            }
+            assert!(!offline_request(method, &json!({(key):"edit.copy"})));
+        }
+    }
+    assert!(!offline_request("command", &json!({"command":"edit.copy","id":"clip.wave_stems"})));
+    assert!(!offline_request("status", &json!({"command":"clip.wave_stems"})));
+}
 
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
@@ -328,7 +373,14 @@ impl Remote {
         if let Some(max) = self.max_request.filter(|max| line.len() > *max) {
             return Err((RemoteError::TooLarge { max }, false));
         }
+        // A read timeout limits silence, not total runtime. Current desktop
+        // servers send leading JSON spaces while admitted processors run.
+        // Older signed-in desktop servers could stay silent for an hour.
+        let timeout = self.read_timeout;
+        #[cfg(not(target_arch = "wasm32"))]
+        let timeout = if self.control_port.is_some() && offline_request(method, params) { Duration::from_secs(3610) } else { timeout };
         let (w, r) = self.connection().map_err(|e| (e, false))?;
+        r.get_ref().set_read_timeout(Some(timeout)).map_err(|e| (e.into(), false))?;
         writeln!(w, "{line}").map_err(|e| (e.into(), false))?;
         let mut buf = String::new();
         r.read_line(&mut buf).map_err(|e| (e.into(), true))?;
@@ -336,7 +388,7 @@ impl Remote {
         {
             self.last_reply = Some(std::time::Instant::now());
         }
-        if buf.is_empty() {
+        if buf.trim().is_empty() {
             return Err((RemoteError::Closed, true));
         }
         let v: Value = serde_json::from_str(&buf).map_err(|e| (e.into(), true))?;
@@ -544,6 +596,19 @@ mod tests {
         let conn = connect(&addr, timeout).unwrap();
         let e = sign_in_with_any(conn, &addr, timeout, &[stale], "where").map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("where"), "{e}");
+    }
+
+    #[test]
+    fn headless_keeps_external_audio_processors_local() {
+        let mut h = Headless::new(Engine::default());
+        for (command, backend) in
+            [("clip.wave_process", ""), ("clip.wave_analyze", ""), ("clip.wave_stems", "demucs"), ("clip.wave_stems", "extended")]
+        {
+            for (method, key) in [("engine.execute", "command"), ("command", "id")] {
+                let result = h.call(method, json!({(key):command, "params":{"backend":backend}}));
+                assert!(matches!(result, Err(ref why) if why.contains("local editor")), "{result:?}");
+            }
+        }
     }
 
     #[test]
@@ -830,6 +895,31 @@ mod tests {
         let (mut remote, seen) = app_silent_on(1);
         let error = remote.call("engine.execute", json!({"command": "track.new"})).unwrap_err();
         assert!(error.contains("may or may not have been executed"), "{error}");
+        assert!(remote.conn.is_none());
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offline_keepalives_share_one_reply_line_and_do_not_consume_the_next_answer() {
+        let (listener, mut remote) = listener_and_client();
+        let server = std::thread::spawn(move || {
+            let (mut sock, mut reader) = accept(&listener).unwrap();
+            let request = next_request(&mut reader).unwrap();
+            sock.write_all(b"   ").unwrap();
+            answer(&mut sock, &request, json!({"tracks":[4,5]}));
+            let inspect = next_request(&mut reader).unwrap();
+            answer(&mut sock, &inspect, json!({"revision":2}));
+        });
+        assert_eq!(remote.call("command", json!({"id":"clip.wave_stems"})), Ok(json!({"tracks":[4,5]})));
+        assert_eq!(remote.call("session.inspect", json!({})), Ok(json!({"revision":2})));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_peer_cannot_hold_an_offline_request_or_force_a_retry() {
+        let (mut remote, seen) = app_silent_on(1);
+        let err = remote.request("engine.execute", json!({"command":"clip.wave_stems"})).unwrap_err();
+        assert!(matches!(err, RemoteError::Unconfirmed { .. }));
         assert!(remote.conn.is_none());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }

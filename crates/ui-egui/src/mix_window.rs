@@ -41,6 +41,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
     // strips stay in view, and all of it is on hover.
     if !app.ui.status.is_empty() {
+        crate::control::status_pixels(app, ui.ctx());
         let t = Tokens::current();
         let wrap = (ui.available_width() - 20.0).max(40.0);
         let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);

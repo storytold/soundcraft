@@ -1,0 +1,37 @@
+# Offline waveform tools
+
+Start with the [local Python environment and base weights](neural-stems.md).
+Use Python 3.12. Install the extra packages in that environment, once, from PowerShell.
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'SoundCraft\demucs\Scripts\python.exe'
+& $python -m pip install scipy==1.15.3
+```
+
+On Unix, run `~/.local/share/soundcraft/demucs/bin/python -m pip install scipy==1.15.3` in the base environment.
+
+Open Clip > Waveform Editor > Audio tools. These offline tools work on both channels
+of the current selection. Preview runs in isolation. Apply creates private media
+and can be undone. Keep the selection unchanged until the background job completes.
+Use Cancel processing to discard a job. Audio does not leave the machine.
+
+Studio Voice combines optional pretrained Hybrid Demucs vocal isolation with
+high pass filtering, late-energy suppression, sibilance and breath attenuation,
+presence EQ and envelope compression. Wet mix controls the blend. It is an estimate,
+especially for singing, overlapping voices, quiet speech and strong room reflections.
+
+Use `clip.wave_process` with clip, page, start, end and tool. The non-editing
+`clip.wave_analyze` returns the report. Studio Voice accepts tool `studio_voice`,
+ai (boolean), amount, room, wind and breaths (0 to 1).
+
+From the repository root run `& $python tests/audio_tools.py -v` for the optional integration tests.
+
+## Transcript editor
+
+Install openai-whisper==20250625 with the same interpreter. Put [Whisper tiny](https://openaipublic.azureedge.net/main/whisper/models/65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9/tiny.pt) in the environment root as tiny.pt. The worker verifies its digest. Select speech and transcribe. Speaker estimates cluster utterances by spectral shape and may confuse similar voices. Review timed word checkboxes, preview cuts, then save captions to a new path before applying. Captions are relative to the selection, with one cue per word. Transcripts are temporary. The word_cuts tool also accepts timed words with text, start and end in seconds and an optional cut flag.
+
+## Music arranger
+
+Tool arrange uses the detected beat grid, defaulting to groups of four if meter is uncertain. The automatic path preserves the first and last bars, estimates repeated high-energy sections and minimizes jumps in pitch class, tempo and energy. These section labels are hints. Set seconds, choose variant 0 to 9, optionally protect vocals using the model, preview and adjust bar numbers. Time stretching fits the final duration. Manual order overrides automatic choices.
+
+When fitting an arrangement to duration, stretching applies to the complete arrangement, including any pickup and tail. The boundary material stays in sequence, but its timing can change.
