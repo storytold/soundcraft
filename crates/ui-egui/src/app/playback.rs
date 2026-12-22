@@ -392,6 +392,8 @@ impl SoundApp {
         };
         if let Some(finishing) = self.finishing.take() {
             self.place_pass(finishing.ended, published);
+            // It comes some time after Stop, away from whatever has the focus by then.
+            self.ui.announce_status();
         }
     }
 
@@ -890,6 +892,7 @@ mod tests {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
+                    assert_eq!(app.ui.announcement, "Recorded 1 clip(s)", "screen readers hear that the take is there");
                 }
             }
             assert!(app.finishing.is_none() && app.take_plan.is_none());
