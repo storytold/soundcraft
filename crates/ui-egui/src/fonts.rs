@@ -71,23 +71,28 @@ const HANGUL: &[(&str, u32)] = &[
 /// first resolvable CJK face is often Noto Sans CJK's Korean face, whose Han glyphs are
 /// Korean-styled; the first face with a glyph wins, so Han must come first. Face 2 of the Noto Sans
 /// CJK collection is its Simplified Chinese face (face 0 is Japanese, 1 Korean), and `Source Han
-/// Sans SC` / `Noto Sans CJK SC` ship as single-face files. `PingFang.ttc` is region-major: face 0
-/// is PingFang HK and face 2 is PingFang SC, so face 2 is the Simplified Chinese face.
+/// Sans SC` / `Noto Sans CJK SC` ship as single-face files. The macOS collections list Traditional
+/// faces first and PingFang may be an on-demand asset, so the unambiguously Simplified Hiragino
+/// Sans GB leads and STHeiti is read at its Heiti SC face, index 1 (face 0 is Heiti TC).
 #[cfg(not(target_arch = "wasm32"))]
 const HAN: &[(&str, u32)] = &[
-    ("/System/Library/Fonts/PingFang.ttc", 2),
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+    ("/System/Library/Fonts/PingFang.ttc", 0),
+    ("/System/Library/Fonts/STHeiti Light.ttc", 1),
     ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
-    ("/System/Library/Fonts/STHeiti Light.ttc", 0),
     ("C:\\Windows\\Fonts\\msyh.ttc", 0),
     ("C:\\Windows\\Fonts\\msyh.ttf", 0),
+    ("C:\\Windows\\Fonts\\simsun.ttc", 0),
     ("C:\\Windows\\Fonts\\simhei.ttf", 0),
     ("/usr/share/fonts/opentype/source-han-cjk/SourceHanSansSC-Regular.otf", 0),
     ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf", 0),
     ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", 0),
+    ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
 /// Font files larger than this are skipped: egui keeps the whole file in memory.
@@ -273,6 +278,26 @@ mod tests {
         assert!(HANGUL.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 1));
     }
 
+    #[test]
+    fn han_candidates_cover_every_desktop_platform() {
+        for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
+            assert!(HAN.iter().any(|(p, _)| p.starts_with(prefix)), "no Han candidate under {prefix}");
+        }
+        // Face 0 of the Noto Sans CJK collection is Japanese; the Simplified-Chinese face is 2.
+        assert!(HAN.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 2));
+    }
+
+    /// The macOS collections list Traditional faces first and PingFang may be an on-demand asset,
+    /// so the unambiguously Simplified Hiragino Sans GB must lead and STHeiti must be read at its
+    /// Heiti SC face, index 1 (face 0 is Heiti TC).
+    #[test]
+    fn han_candidates_pick_simplified_chinese_faces_on_macos() {
+        let index = |suffix: &str| HAN.iter().position(|(p, _)| p.ends_with(suffix)).unwrap();
+        let hiragino = index("Hiragino Sans GB.ttc");
+        assert!(hiragino < index("PingFang.ttc") && hiragino < index("STHeiti Light.ttc"));
+        assert!(HAN.iter().filter(|(p, _)| p.ends_with("STHeiti Light.ttc")).all(|(_, i)| *i == 1));
+    }
+
     /// Every literal glyph the UI fixtures paint is covered by the bundled faces in every family,
     /// without relying on an installed system font. This is the 0.37 font-feature regression test.
     #[test]
@@ -343,10 +368,8 @@ mod tests {
         for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
             assert!(JAPANESE.iter().any(|(p, _)| p.starts_with(prefix)), "no Japanese candidate under {prefix}");
         }
-        // Face 0 of the Noto Sans CJK collection is Japanese, and `PingFang.ttc`'s face 2 is its
-        // Simplified Chinese face (face 0 is Hong Kong).
+        // Face 0 of the Noto Sans CJK collection is its Japanese face.
         assert!(JAPANESE.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 0));
-        assert!(HAN.iter().filter(|(p, _)| p.ends_with("PingFang.ttc")).all(|(_, i)| *i == 2));
     }
 
     /// The interface language orders the three CJK fallbacks: a Chinese interface draws Han glyphs

@@ -148,7 +148,8 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
-    win(ctx, &mut open, "System Usage", vec2(320.0, 140.0), |ui| {
+    win(ctx, &mut open, "System Usage", vec2(320.0, 240.0), |ui| {
+        let t = Tokens::current();
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.label(crate::localized_format!(
             "Audio: {}",
@@ -157,12 +158,49 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
                 |p| crate::localized_format!("{} @ {} Hz", p.device_name, p.device_rate)
             )
         ));
+        let load = app.player.as_ref().map(|p| p.audio_load()).unwrap_or_default();
+        if load.measured {
+            ui.label(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
+            let overload = load.peak > 1.0 || load.late > 0;
+            let peak = if load.peak.is_finite() { load.peak.clamp(0.0, 1.0) } else { 0.0 };
+            let mut bar = egui::ProgressBar::new(peak).text(crate::localized_format!("peak {}", load_pct(load.peak)));
+            if overload {
+                bar = bar.fill(t.meter_red);
+            }
+            ui.add(bar);
+            let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
+            ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
+            if ui.small_button(crate::localization::text("Reset")).clicked() {
+                let _ = app.run("ui.audio_load", json!({"reset": true}));
+            }
+        } else {
+            let why = unmeasured_why(app.player.as_ref().map(|p| p.silent), cfg!(target_arch = "wasm32"));
+            ui.label(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why)));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
         let plugins: usize = app.engine.session().tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count()).sum();
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
     });
     app.ui.show_system_usage = open;
+}
+
+/// Why System Usage has no audio load to show. `player` is the running player's silent flag, if
+/// any. On the web the callback is never timed, so waiting for one would never end.
+fn unmeasured_why(player: Option<bool>, web: bool) -> &'static str {
+    match player {
+        None => "no playback engine running",
+        Some(true) => "no audio device",
+        Some(false) if web => "not measured in the browser",
+        Some(false) => "waiting for the first device callback",
+    }
+}
+
+/// One decimal place below 10%, so a healthy 0.4% load is not rounded to 0%.
+fn load_pct(load: f32) -> String {
+    let pct = if load.is_finite() { load * 100.0 } else { 0.0 };
+    if pct.abs() < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") }
 }
 
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
@@ -761,6 +799,22 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_playback_engine = open;
 }
 
+/// `ui.audio_load`: `{reset?: bool}` → the audio callback's load (`soundcraft_playback::AudioLoad`):
+/// render time over buffer duration, averaged (`average`) and at its heaviest (`peak`) over the
+/// last half second, the heaviest (`worst`) and the callbacks that ran past their buffer (`late`,
+/// dropouts) since the stream opened. `reset: true` returns the current values, then clears them.
+/// Without an audio device `measured` is false.
+pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let Some(player) = &app.player else {
+        return serde_json::to_value(soundcraft_playback::AudioLoad::default()).map_err(|e| e.to_string());
+    };
+    let load = player.audio_load();
+    if p.get("reset").and_then(serde_json::Value::as_bool) == Some(true) {
+        player.reset_audio_load();
+    }
+    serde_json::to_value(load).map_err(|e| e.to_string())
+}
+
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices. Always returns the choice, the open device (with the
@@ -926,11 +980,44 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             format.response.labelled_by(main_label.id);
             ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
         });
+        lfe_lowpass_row(app, ui, main);
         for o in app.engine.session().outputs.clone() {
             ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
         }
     });
     app.ui.show_io_setup = open;
+}
+
+/// A low-pass corner as the list names it: whole corners without decimals, and one a command
+/// set between them with its own, so it does not read as the preset beside it.
+fn lfe_corner_label(hz: f32) -> String {
+    format!("{hz} Hz")
+}
+
+/// The session's LFE low-pass (`mix.lfe_lowpass`): what surround panners send to the LFE passes
+/// it first. Shown when the main output has an LFE channel, or while the setting is on.
+fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model::ChannelFormat) {
+    let now = soundcraft_mix::lfe_lowpass_hz(app.engine.session());
+    if now == 0.0 && !main.speakers().contains(&soundcraft_model::Speaker::Lfe) {
+        return;
+    }
+    let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
+    ui.horizontal(|ui| {
+        let label = ui.label(crate::localization::text("LFE low-pass"));
+        let choice = egui::ComboBox::from_id_salt("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {
+            // The usual corners, and the session's own if a command set another.
+            let mut corners = vec![0.0, 80.0, 120.0];
+            if !corners.contains(&now) {
+                corners.push(now);
+            }
+            for hz in corners {
+                if ui.selectable_label(hz == now, name(hz)).clicked() && hz != now {
+                    let _ = app.run("mix.lfe_lowpass", json!({"hz": hz}));
+                }
+            }
+        });
+        choice.response.labelled_by(label.id).on_hover_text(crate::localization::text("Low-passes what surround panners send to the LFE"));
+    });
 }
 
 /// Setup › Keyboard Shortcuts.
@@ -1039,6 +1126,22 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
         });
     });
     app.ui.show_clip_effects = open;
+}
+
+#[cfg(test)]
+mod audio_load_tests {
+    use super::unmeasured_why;
+
+    #[test]
+    fn an_unmeasured_load_says_why_on_desktop_and_web() {
+        for web in [false, true] {
+            assert_eq!(unmeasured_why(None, web), "no playback engine running");
+            assert_eq!(unmeasured_why(Some(true), web), "no audio device");
+        }
+        assert_eq!(unmeasured_why(Some(false), false), "waiting for the first device callback");
+        // The web never times a callback: a device-backed player there must not wait forever.
+        assert_eq!(unmeasured_why(Some(false), true), "not measured in the browser");
+    }
 }
 
 #[cfg(test)]

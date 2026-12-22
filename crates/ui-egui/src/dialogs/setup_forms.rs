@@ -598,7 +598,7 @@ pub(crate) fn finish(app: &mut SoundApp) {
         return;
     }
     if let Err(e) = super::run_then(app, &cmd, params) {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
 }
 
@@ -663,7 +663,7 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     if let Some((cmd, params)) = command
         && let Err(e) = super::run_then(app, &cmd, params)
     {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
 }
 

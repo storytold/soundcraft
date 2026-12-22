@@ -561,9 +561,10 @@ mod tests {
         let mut e = Engine::default();
         let mic = new_track(&mut e, "Mic", "audio");
         let synth = new_track(&mut e, "Synth", "instrument");
-        e.execute("track.input", &json!({"tracks": [mic, synth], "input": "In 1"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [mic], "input": "In 1"})).unwrap();
+        // `track.input` refuses an audio input here, but a session saved before it did can hold one.
+        e.session_mut().track_mut(TrackId(synth)).unwrap().mixer.input = Route::Hardware("In 1".into());
         e.execute("track.output", &json!({"tracks": [mic, synth], "output": "main"})).unwrap();
-        assert_eq!(e.session().track(TrackId(synth)).unwrap().mixer.input, Route::Hardware("In 1".into()));
         assert_eq!(users(&mut e, json!({"kind": "input", "name": "In 1"})), [mic]);
         assert_eq!(users(&mut e, json!({"kind": "main"})), [mic, synth]);
     }

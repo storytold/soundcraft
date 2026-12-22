@@ -92,6 +92,8 @@ pub(crate) struct Strip {
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
     pub(crate) listening: bool,
     pub(crate) outbuf: Vec<Vec<f32>>,
+    /// The low-passes of this strip's LFE sends, when the session filters them.
+    pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
 }
 
@@ -201,6 +203,7 @@ impl Strip {
             out_extra: DelayLine::default(),
             listening: false,
             outbuf: Vec::new(),
+            lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
         }
     }
@@ -566,18 +569,26 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
 
+/// Whether the track's mute automation mutes it at `at`. `None` when the lane is not read or
+/// has no points.
+pub(crate) fn mute_automation_at(t: &Track) -> Option<impl Fn(Samples) -> bool + '_> {
+    if !t.mixer.automation_mode.reads() {
+        return None;
+    }
+    let lane = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())?;
+    Some(move |at| lane.value_at(at, 0.0) >= 0.5)
+}
+
 /// Track mute automation gates the audio after the fader without splitting processor blocks. The
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy, and render-position
 /// clock. Processor/bus age and Master/VCA automation policy are separate concerns.
 fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
-    if t.mixer.automation_mode.reads()
-        && let Some(lane) = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())
-    {
+    if let Some(muted) = mute_automation_at(t) {
         for i in 0..frames {
             let at = pos.saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
-            if lane.value_at(at, 0.0) >= 0.5 {
+            if muted(at) {
                 for channel in strip.buf.iter_mut() {
                     if let Some(sample) = channel.get_mut(i) {
                         *sample = 0.0;

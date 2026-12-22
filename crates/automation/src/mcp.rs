@@ -132,6 +132,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "start": {},
                 "end": {},
                 "normalize": {"type": "boolean"},
+                "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 768000, "description": "Delivery rate in Hz; defaults to the session rate."},
                 "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
@@ -446,6 +447,7 @@ mod tests {
         assert!(source_description.contains("reserved \"main\" alias"));
         assert!(source_description.contains("case-insensitive"));
         assert!(source_description.contains("even if a bus has that name"));
+        assert_eq!(properties["sample_rate"]["type"], "integer");
         assert_eq!(properties["dither"]["type"], "boolean");
         assert_eq!(properties["fold_down"]["type"], "string");
     }
