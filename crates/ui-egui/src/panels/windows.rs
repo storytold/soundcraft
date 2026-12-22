@@ -279,12 +279,15 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(soundcraft_midi::note_name(n.pitch));
                     let mut v = i64::from(n.velocity);
                     let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                    let step = || format!("event_velocity:{}:{i}", cid.0);
                     if velocity.changed() {
                         let params = json!({"clip": cid.0, "index": i, "velocity": v});
-                        let _ = app.engine.execute_merged("midi.note_edit", &params, &format!("event_velocity:{}:{i}", cid.0));
+                        let _ = app.engine.execute_merged("midi.note_edit", &params, &step());
                     }
-                    // Selecting typed text with the mouse is a drag too, but not the end of the edit.
-                    if velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus()) {
+                    // Selecting typed text with the mouse is a drag too, but not the end of the edit. The step of
+                    // something else, such as an automation pass, goes on.
+                    let ended = velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus());
+                    if ended && app.engine.merge_key() == Some(step().as_str()) {
                         app.engine.end_merge();
                     }
                     ui.label(n.length.to_string());

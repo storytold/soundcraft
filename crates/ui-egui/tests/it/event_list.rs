@@ -116,3 +116,20 @@ fn text_selected_with_the_mouse_does_not_split_the_undo_step_of_a_typed_velocity
     undo(&mut h);
     assert_eq!(velocities(&h), [100, 100]);
 }
+
+/// An automation pass and what is dragged during it are one undo step.
+#[test]
+fn a_velocity_dragged_in_the_event_list_during_an_automation_pass_joins_its_undo_step() {
+    let mut h = event_list();
+    h.state_mut().run("mix.automation_mode", json!({"tracks": ["Keys"], "mode": "write"})).unwrap();
+    let steps = h.state().engine.undo_history().len();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(5);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "the pass writes automation");
+    press(&mut h, 0, 10);
+    assert!(velocities(&h)[0] < 95, "{:?}", velocities(&h));
+    h.run_steps(5);
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+}
