@@ -357,9 +357,12 @@ impl MidiFeed {
         self.lost.swap(0, Ordering::AcqRel)
     }
 
-    /// Mark `lost` again, as [`Self::take_lost`] returned it: for tests that play out a loss
-    /// the audio thread learns of one callback late.
-    #[cfg(test)]
+    /// Validate a queue bound after taking the preceding loss flags.
+    pub(crate) fn loss_pending(&self) -> bool {
+        self.lost.load(Ordering::Acquire) != 0
+    }
+
+    /// Restore the flags when capture was deferred, retaining any intervening losses.
     pub(crate) fn put_back_lost(&self, lost: u64) {
         self.lost.fetch_or(lost, Ordering::Release);
     }
@@ -397,6 +400,11 @@ impl MidiFeed {
     /// is stamped with ([`Self::lost_at`] as it was when the mark was written).
     pub(crate) fn next(&self) -> Option<(i64, LiveMidi)> {
         self.incoming.pop().map(|(stamp, e)| (stamp, unpack(e)))
+    }
+
+    pub(crate) fn queued_input(&self) -> usize {
+        let q = &self.incoming;
+        q.write.load(Ordering::Acquire).wrapping_sub(q.read.load(Ordering::Relaxed)).min(q.events.len())
     }
 
     pub(crate) fn clock(&self) -> i64 {
