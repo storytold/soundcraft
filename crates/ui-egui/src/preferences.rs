@@ -1145,8 +1145,8 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         }
         Control::UndoLevels => {
             ui.horizontal(|ui| {
-                ui.label(label("Levels of Undo"));
-                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64));
+                let caption = ui.label(label("Levels of Undo"));
+                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
             });
         }
         Control::SendsDefault => {

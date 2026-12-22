@@ -335,13 +335,14 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let mut categories: Vec<&str> = plugins.iter().filter(|p| !p.hidden && !p.instrument()).map(|p| p.category.as_str()).collect();
         categories.sort_unstable();
         categories.dedup();
-        egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
+        let category = egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
             ui.visuals_mut().selection.stroke.color = t.on_selection;
             ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
             for c in categories {
                 ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
             }
         });
+        category.response.accessible_name(crate::localization::text("Category"));
     });
     let (group, view) = (s.group, s.view);
     ui.horizontal(|ui| {

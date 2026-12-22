@@ -30,6 +30,7 @@ mod hide_floating;
 mod idle;
 mod import_browse;
 mod impulse_window;
+mod input_names;
 mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_on_many_tracks;

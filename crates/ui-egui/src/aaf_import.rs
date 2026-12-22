@@ -169,9 +169,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         let mut open = true;
         egui::Window::new("Import Session Data — AAF").id(egui::Id::unique("import_aaf")).open(&mut open).default_size([1080.0,690.0]).min_size([850.0,560.0]).show(ctx,|ui| {
             ui.horizontal(|ui| {
-                ui.label("AAF file");
+                let label=ui.label("AAF file");
                 let before=state.path.clone();
-                let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).changed();
+                let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).labelled_by(label.id).changed();
                 if edited { state.path_edited(&before); }
                 if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked()
                     && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf"])) {
@@ -182,7 +182,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if state.busy.is_some() { ui.horizontal(|ui|{ui.spinner();ui.label("Reading source properties and locating media…");}); }
             if !state.compositions.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label("Composition");
+                    let label=ui.label("Composition");
                     let current=state.compositions.iter().find(|(_,id)|*id==state.composition).map_or("Choose one…".to_string(),|(n,_)|n.clone());
                     // Locked while analyzing, so a finished analysis always matches the selection.
                     ui.add_enabled_ui(state.busy.is_none(),|ui|{
@@ -190,7 +190,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             for (name,id) in &state.compositions {
                                 if ui.selectable_label(state.composition==*id,format!("{name}  ({id})")).clicked() { state.composition=id.clone(); state.preview=None; }
                             }
-                        });
+                        }).response.labelled_by(label.id);
                     });
                 });
             }
@@ -217,8 +217,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.group(|ui| {
                         ui.label(RichText::new("Media Options").strong());
                         if !embedded {
-                        ui.label(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
-                        if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).changed(){state.preview=None;}
+                        let label=ui.label(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
+                        if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
                         if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
@@ -234,7 +234,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Timecode Mapping").strong());
                         ui.radio_value(&mut state.absolute,true,"Maintain absolute timecode");
                         ui.radio_value(&mut state.absolute,false,"Relative to session start");
-                        ui.horizontal(|ui|{ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0));});
+                        ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
                         ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");
                     });
@@ -246,7 +246,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.vertical(|ui| {
                     ui.set_min_width(450.0);
                     ui.horizontal(|ui|{
-                        ui.label("Tracks");ui.text_edit_singleline(&mut state.filter);
+                        let label=ui.label("Tracks");ui.text_edit_singleline(&mut state.filter).labelled_by(label.id);
                         if ui.button("All").clicked() && let Some(p)=&state.preview {state.selected=importable(p);}
                         if ui.button("Clear").clicked(){state.selected.fill(false);}
                     });
@@ -396,6 +396,19 @@ mod tests {
         state.path = "/c/third.aaf".into();
         state.path_edited("/b/second.aaf");
         assert_eq!(state.media_dir, "/media/elsewhere");
+    }
+    /// The list of compositions shows only for a file with several, and has its name as the window's other inputs do.
+    #[test]
+    fn every_input_of_the_window_has_a_name_with_several_compositions_too() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.aaf_import.open = true;
+        app.aaf_import.compositions = ["Reel 1", "Alt cut"].map(|name| (name.to_string(), format!("urn:smpte:umid:{name}"))).to_vec();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        h.run_steps(2);
+        assert!(h.unnamed_widgets().is_empty(), "{}", h.unnamed_widgets().join("\n"));
     }
     /// A track the preview flags is listed but not selected after analysis, and a selection that
     /// names it anyway is dropped when the list is drawn, so Import never sends it.
