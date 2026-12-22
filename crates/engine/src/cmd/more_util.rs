@@ -21,6 +21,16 @@ pub fn toggle_flag(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     Ok(json!({"flag": id, "value": on}))
 }
 
+/// The reply of a command whose setting no code reads yet: stored with the session, and said to be
+/// all that happens.
+pub fn unused(mut reply: Value) -> Value {
+    if let Some(fields) = reply.as_object_mut() {
+        fields.insert("implemented".into(), json!(false));
+        fields.insert("note".into(), json!("nothing uses this setting yet: it is only saved with the session"));
+    }
+    reply
+}
+
 /// Turn `id` on and every other flag of `group` off (radio-style menu items).
 pub fn exclusive_flag(e: &mut Engine, id: &str, group: &[&str]) -> Result<Value> {
     let s = e.session_mut();

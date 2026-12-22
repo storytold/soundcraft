@@ -446,8 +446,11 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
-    let response =
-        if says_not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+    let response = if says_not_available_yet(&n.path, id.as_deref()) {
+        response.on_disabled_hover_text(crate::localization::text("Not available yet."))
+    } else {
+        response
+    };
     if response.clicked()
         && let Some(id) = id
     {
@@ -457,18 +460,65 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
 }
 
 /// Engine commands that only store state for a feature that isn't implemented yet, with what is
-/// missing. The GUI offers none of them (no menu, control or Search row) and `ui.menu.invoke`
-/// refuses them, so nothing claims an effect it doesn't have (AGENTS.md rule 15); engine callers
-/// still reach them and are told so in the result. Remove one when its feature lands.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing isn't implemented")];
+/// missing. The GUI offers none of them (no control or Search row; a menu leaf keeps its place,
+/// disabled) and `ui.menu.invoke` refuses them, so nothing claims an effect it doesn't have
+/// (AGENTS.md rule 15); engine callers still reach them and are told so in the result. Remove one
+/// when its feature lands.
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
+    ("track.object", "object routing isn't implemented"),
+    ("view.edit_mic_preamps", UNUSED),
+    ("view.edit_object", UNUSED),
+    ("view.edit_realtime_properties", UNUSED),
+    ("view.edit_track_color", UNUSED),
+    ("view.edit_marker_controls", UNUSED),
+    ("view.edit_pinned_tracks", UNUSED),
+    ("view.ruler_key_staff", UNUSED),
+    ("view.midi_input_display", UNUSED),
+    ("view.midi_editor_clip_effects", UNUSED),
+    ("view.clip_processing_state", UNUSED),
+    ("view.clip_channel_name", UNUSED),
+    ("view.clip_scene_take", UNUSED),
+    ("view.clip_overwrite_indicator", UNUSED),
+    ("view.clip_copy_move_indicators", UNUSED),
+    ("view.clip_ara_note_overlay", UNUSED),
+    ("view.clip_all_channels", UNUSED),
+    ("view.automation_trim_playlist", UNUSED),
+    ("view.automation_composite_playlist", UNUSED),
+    ("view.expanded_sends_all", UNUSED),
+    ("view.expanded_sends_none", UNUSED),
+    ("view.expanded_send_a", UNUSED),
+    ("view.expanded_send_b", UNUSED),
+    ("view.expanded_send_c", UNUSED),
+    ("view.expanded_send_d", UNUSED),
+    ("view.expanded_send_e", UNUSED),
+    ("view.expanded_send_f", UNUSED),
+    ("view.expanded_send_g", UNUSED),
+    ("view.expanded_send_h", UNUSED),
+    ("view.expanded_send_i", UNUSED),
+    ("view.expanded_send_j", UNUSED),
+    ("view.track_transcription_lane", UNUSED),
+    ("view.dropped_video_frame_indicator", UNUSED),
+    ("view.transport_synchronization", UNUSED),
+    ("options.dynamic_transport", UNUSED),
+    ("options.marker_target_follows_selection", UNUSED),
+    ("options.auto_spot_clips", UNUSED),
+    ("options.calibration_mode", UNUSED),
+    ("options.midi_live_mode", UNUSED),
+];
 
-/// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
-/// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
+/// What is missing for a switch whose setting no code reads (an `unused` one in the engine's
+/// `view_more.rs` and `setup_more.rs`).
+const UNUSED: &str = "nothing uses this setting yet";
+
+/// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
+/// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
+/// `ui.menu.invoke` refuses them.
 const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
 
-/// Whether a disabled menu leaf says "Not available yet." on hover.
-fn says_not_available_yet(path: &str) -> bool {
-    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+/// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
+/// available yet." on hover.
+fn says_not_available_yet(path: &str, id: Option<&str>) -> bool {
+    catalog::is_placeholder(path) || unavailable_parts(id.unwrap_or_default(), path).is_some()
 }
 
 /// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
@@ -490,7 +540,7 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
-    let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) {
+    let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
         false
     } else {
         match id {
@@ -1583,8 +1633,52 @@ mod tests {
         let before = app.ui.mix_views.clone();
         assert!(run_ui_command(&mut app, "view.mix_section", &json!({"section": "object"})).is_some_and(|r| r.is_err()));
         assert_eq!(app.ui.mix_views, before);
-        assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
-        assert!(!says_not_available_yet(comments));
+        assert!(says_not_available_yet(path, None), "the disabled Object item says why on hover");
+        assert!(!says_not_available_yet(comments, None));
+    }
+
+    /// A View or Options switch whose setting no code reads keeps its place in the menu, disabled,
+    /// and says on hover that it isn't available yet, instead of taking a click that changes nothing.
+    #[test]
+    fn a_switch_that_nothing_uses_is_disabled_in_the_menu() {
+        fn leaves(nodes: &[MenuNode], out: &mut Vec<String>) {
+            for n in nodes {
+                if n.children.is_empty() {
+                    out.push(n.path.clone());
+                }
+                leaves(&n.children, out);
+            }
+        }
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut paths = Vec::new();
+        leaves(&tree(), &mut paths);
+        let command = |path: &str| command_for_path(path, &ui_aliases());
+        for (id, _) in NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED) {
+            let path = paths.iter().find(|p| command(p).as_deref() == Some(id)).unwrap_or_else(|| panic!("{id} has lost its menu item"));
+            assert!(!item_state(&app, path, Some(id)).0, "{path} can be chosen");
+            assert!(says_not_available_yet(path, Some(id)), "{path} doesn't say why it is disabled");
+        }
+        // Named here, not only read from the list (#1895, #1896, #1917, #1918).
+        for path in [
+            "View > Other Displays > MIDI Input Display",
+            "Options > MIDI Live Mode",
+            "Options > Dynamic Transport",
+            "View > Transport > Synchronization",
+        ] {
+            assert!(paths.iter().any(|p| p == path), "{path}");
+            assert!(!item_state(&app, path, command(path).as_deref()).0, "{path} can be chosen");
+        }
+        assert!(item_state(&app, "View > Transport > Counters", Some("view.transport_counters")).0, "a switch that works stays available");
+    }
+
+    /// The window's list and the engine's help name the same switches, so an agent that reads the
+    /// help and a person who opens the menu are told the same.
+    #[test]
+    fn the_switches_the_window_disables_are_those_whose_help_says_nothing_uses_them() {
+        use std::collections::BTreeSet;
+        let listed: BTreeSet<&str> = NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED).map(|(id, _)| *id).collect();
+        let said: BTreeSet<&str> = soundcraft_engine::command_specs().iter().filter(|c| c.params.contains(UNUSED)).map(|c| c.id).collect();
+        assert_eq!(listed, said);
     }
 
     /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and

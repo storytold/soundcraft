@@ -69,6 +69,7 @@ fn menu_commands() -> HashSet<String> {
 fn every_command_has_a_ui_path() {
     let src = ui_source();
     let in_menus = menu_commands();
+    let app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
     let mut unreached = Vec::new();
     let mut stale = Vec::new();
     for c in command_specs() {
@@ -76,10 +77,10 @@ fn every_command_has_a_ui_path() {
         if !c.journal || c.view {
             continue;
         }
-        // The UI source names these ids in its own `NOT_IMPLEMENTED` list, so only the menus and
-        // shortcuts are checked here; Search is checked in `palette`.
+        // The UI source names these ids in its own `NOT_IMPLEMENTED` list, so only the menus, where
+        // they are disabled, and shortcuts are checked here; Search is checked in `palette`.
         if NOT_IMPLEMENTED.iter().any(|(id, _)| *id == c.id) {
-            assert!(!in_menus.contains(c.id) && c.shortcut.is_none(), "{} isn't implemented, but the GUI offers it", c.id);
+            assert!(!menus::item_state(&app, "", Some(c.id)).0 && c.shortcut.is_none(), "{} isn't implemented, but the GUI offers it", c.id);
             continue;
         }
         let reached = in_menus.contains(c.id) || c.shortcut.is_some() || src.contains(&format!("\"{}\"", c.id));

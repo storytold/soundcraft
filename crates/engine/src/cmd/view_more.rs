@@ -3,12 +3,17 @@
 //! Every setting is saved with the session in `edit.flags` (or `edit.rulers` for rulers).
 use super::{CommandSpec, always, str_param};
 
-use super::more_util::{exclusive_flag, set_flags, toggle_flag};
+use super::more_util::{exclusive_flag, set_flags, toggle_flag, unused};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 
-/// A view toggle: `{value?: bool}` sets it, otherwise it flips.
+/// A view toggle: `{value?: bool}` sets it, otherwise it flips. No code reads an `unused` one yet:
+/// its help and its reply say so, and the window keeps its menu item disabled (`NOT_IMPLEMENTED`
+/// in `crates/ui-egui/src/menus.rs`). Take the word away when its feature lands.
 macro_rules! flag {
+    (unused $id:literal, $label:literal, [$($m:literal),*], $flag:literal) => {
+        cmd!(noundo $id, $label, [$($m),*], None, "{value?: bool} (toggles when omitted) — nothing uses this setting yet: it is only saved with the session", always, |e, p| toggle_flag(e, p, $flag).map(unused))
+    };
     ($id:literal, $label:literal, [$($m:literal),*], $flag:literal) => {
         cmd!(noundo $id, $label, [$($m),*], None, "{value?: bool} (toggles when omitted)", always, |e, p| toggle_flag(e, p, $flag))
     };
@@ -78,18 +83,18 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         // Edit Window Views.
         flag!("view.edit_comments", "Comments", ["View", "Edit Window Views"], "edit_view.comments"),
-        flag!("view.edit_mic_preamps", "Mic Preamps", ["View", "Edit Window Views"], "edit_view.mic_preamps"),
+        flag!(unused "view.edit_mic_preamps", "Mic Preamps", ["View", "Edit Window Views"], "edit_view.mic_preamps"),
         flag!("view.edit_instruments", "Instruments", ["View", "Edit Window Views"], "edit_view.instruments"),
         flag!("view.edit_inserts_ae", "Inserts A-E", ["View", "Edit Window Views"], "edit_view.inserts_ae"),
         flag!("view.edit_inserts_fj", "Inserts F-J", ["View", "Edit Window Views"], "edit_view.inserts_fj"),
         flag!("view.edit_sends_ae", "Sends A-E", ["View", "Edit Window Views"], "edit_view.sends_ae"),
         flag!("view.edit_sends_fj", "Sends F-J", ["View", "Edit Window Views"], "edit_view.sends_fj"),
         flag!("view.edit_io", "I/O", ["View", "Edit Window Views"], "edit_view.io"),
-        flag!("view.edit_object", "Object", ["View", "Edit Window Views"], "edit_view.object"),
-        flag!("view.edit_realtime_properties", "Real-Time Properties", ["View", "Edit Window Views"], "edit_view.realtime_properties"),
-        flag!("view.edit_track_color", "Track Color", ["View", "Edit Window Views"], "edit_view.track_color"),
-        flag!("view.edit_marker_controls", "Marker Controls", ["View", "Edit Window Views"], "edit_view.marker_controls"),
-        flag!("view.edit_pinned_tracks", "Pinned Tracks", ["View", "Edit Window Views"], "edit_view.pinned_tracks"),
+        flag!(unused "view.edit_object", "Object", ["View", "Edit Window Views"], "edit_view.object"),
+        flag!(unused "view.edit_realtime_properties", "Real-Time Properties", ["View", "Edit Window Views"], "edit_view.realtime_properties"),
+        flag!(unused "view.edit_track_color", "Track Color", ["View", "Edit Window Views"], "edit_view.track_color"),
+        flag!(unused "view.edit_marker_controls", "Marker Controls", ["View", "Edit Window Views"], "edit_view.marker_controls"),
+        flag!(unused "view.edit_pinned_tracks", "Pinned Tracks", ["View", "Edit Window Views"], "edit_view.pinned_tracks"),
         cmd!(noundo "view.edit_all", "All", ["View", "Edit Window Views"], None, "{} — shows every Edit window column", always, |e, _| Ok(set_flags(e, &EDIT_VIEWS, true))),
         cmd!(noundo "view.edit_minimal", "Minimal", ["View", "Edit Window Views"], None, "{} — hides every optional Edit window column", always, |e, _| Ok(set_flags(e, &EDIT_VIEWS, false))),
         // Rulers.
@@ -119,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"rulers": s.edit.rulers}))
         }),
         flag!("view.ruler_tempo_editor", "Tempo Editor", ["View", "Rulers", "Tempo"], "view.ruler.tempo_editor"),
-        flag!("view.ruler_key_staff", "Key Signature Staff", ["View", "Rulers", "Key Signature"], "view.ruler.key_staff"),
+        flag!(unused "view.ruler_key_staff", "Key Signature Staff", ["View", "Rulers", "Key Signature"], "view.ruler.key_staff"),
         // Marker displays.
         flag!("view.marker_track_lane", "Track Lane", ["View", "Marker Displays"], "view.marker.track_lane"),
         flag!("view.marker_ruler_lines", "Ruler Lines", ["View", "Marker Displays"], "view.marker.ruler_lines"),
@@ -127,33 +132,33 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!("view.marker_ruler_lane_color", "Ruler Lane Color", ["View", "Marker Displays"], "view.marker.ruler_lane_color"),
         flag!("view.marker_track_lane_color", "Track Lane Color", ["View", "Marker Displays"], "view.marker.track_lane_color"),
         // Other displays.
-        flag!("view.midi_input_display", "MIDI Input Display", ["View", "Other Displays"], "view.midi_input_display"),
+        flag!(unused "view.midi_input_display", "MIDI Input Display", ["View", "Other Displays"], "view.midi_input_display"),
         flag!(
-            "view.midi_editor_clip_effects",
+            unused "view.midi_editor_clip_effects",
             "Clip Effects",
             ["View", "Other Displays", "Lower Dock", "MIDI Editor"],
             "view.lower_dock.midi_editor.clip_effects"
         ),
         // Clip display.
         flag!("view.clip_sync_point", "Sync Point", ["View", "Clip"], "view.clip.sync_point"),
-        flag!("view.clip_processing_state", "Processing State", ["View", "Clip"], "view.clip.processing_state"),
+        flag!(unused "view.clip_processing_state", "Processing State", ["View", "Clip"], "view.clip.processing_state"),
         flag!("view.clip_name", "Name", ["View", "Clip"], "view.clip.name"),
-        flag!("view.clip_channel_name", "Channel Name", ["View", "Clip"], "view.clip.channel_name"),
-        flag!("view.clip_scene_take", "Scene And Take", ["View", "Clip"], "view.clip.scene_take"),
+        flag!(unused "view.clip_channel_name", "Channel Name", ["View", "Clip"], "view.clip.channel_name"),
+        flag!(unused "view.clip_scene_take", "Scene And Take", ["View", "Clip"], "view.clip.scene_take"),
         flag!("view.clip_rating", "Rating", ["View", "Clip"], "view.clip.rating"),
         flag!("view.clip_overlap_shadows", "Overlap Shadows", ["View", "Clip"], "view.clip.overlap_shadows"),
         flag!("view.clip_transparency", "Transparency", ["View", "Clip"], "view.clip.transparency"),
-        flag!("view.clip_overwrite_indicator", "Overwrite Indicator", ["View", "Clip"], "view.clip.overwrite_indicator"),
-        flag!("view.clip_copy_move_indicators", "Copy/Move Indicators", ["View", "Clip"], "view.clip.copy_move_indicators"),
+        flag!(unused "view.clip_overwrite_indicator", "Overwrite Indicator", ["View", "Clip"], "view.clip.overwrite_indicator"),
+        flag!(unused "view.clip_copy_move_indicators", "Copy/Move Indicators", ["View", "Clip"], "view.clip.copy_move_indicators"),
         flag!("view.clip_gain_line", "Clip Gain Line", ["View", "Clip"], "view.clip.gain_line"),
         flag!("view.clip_gain_info", "Clip Gain Info", ["View", "Clip"], "view.clip.gain_info"),
         flag!("view.clip_effects_status", "Clip Effects Status", ["View", "Clip"], "view.clip.effects_status"),
-        flag!("view.clip_ara_note_overlay", "ARA Note Overlay", ["View", "Clip"], "view.clip.ara_note_overlay"),
+        flag!(unused "view.clip_ara_note_overlay", "ARA Note Overlay", ["View", "Clip"], "view.clip.ara_note_overlay"),
         radio!("view.clip_time_current", "Current Time", ["View", "Clip"], "view.clip.time.current", CLIP_TIME),
         radio!("view.clip_time_original", "Original Time Stamp", ["View", "Clip"], "view.clip.time.original", CLIP_TIME),
         radio!("view.clip_time_user", "User Time Stamp", ["View", "Clip"], "view.clip.time.user", CLIP_TIME),
         radio!("view.clip_time_none", "No Time", ["View", "Clip"], "view.clip.time.none", CLIP_TIME),
-        flag!("view.clip_all_channels", "Display on All Channels", ["View", "Clip"], "view.clip.all_channels"),
+        flag!(unused "view.clip_all_channels", "Display on All Channels", ["View", "Clip"], "view.clip.all_channels"),
         // Waveforms.
         radio!("view.waveform_peak", "Peak", ["View", "Waveforms"], "waveform.peak", WAVEFORM_STYLE),
         radio!("view.waveform_power", "Power", ["View", "Waveforms"], "waveform.power", WAVEFORM_STYLE),
@@ -161,29 +166,29 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!("view.waveform_outlines", "Outlines", ["View", "Waveforms"], "waveform.outlines"),
         flag!("view.waveform_overlapped_crossfades", "Overlapped Crossfades", ["View", "Waveforms"], "waveform.overlapped_crossfades"),
         // Automation playlists.
-        flag!("view.automation_trim_playlist", "Trim Playlist", ["View", "Automation"], "view.automation.trim_playlist"),
-        flag!("view.automation_composite_playlist", "Composite Playlist", ["View", "Automation"], "view.automation.composite_playlist"),
+        flag!(unused "view.automation_trim_playlist", "Trim Playlist", ["View", "Automation"], "view.automation.trim_playlist"),
+        flag!(unused "view.automation_composite_playlist", "Composite Playlist", ["View", "Automation"], "view.automation.composite_playlist"),
         // Expanded sends.
-        cmd!(noundo "view.expanded_sends_all", "All", ["View", "Expanded Sends"], None, "{} — expands every send in the sends view", always, |e, _| Ok(set_flags(e, &SENDS, true))),
-        cmd!(noundo "view.expanded_sends_none", "None", ["View", "Expanded Sends"], None, "{}", always, |e, _| Ok(set_flags(e, &SENDS, false))),
-        flag!("view.expanded_send_a", "Send A", ["View", "Expanded Sends"], "expanded_send.a"),
-        flag!("view.expanded_send_b", "Send B", ["View", "Expanded Sends"], "expanded_send.b"),
-        flag!("view.expanded_send_c", "Send C", ["View", "Expanded Sends"], "expanded_send.c"),
-        flag!("view.expanded_send_d", "Send D", ["View", "Expanded Sends"], "expanded_send.d"),
-        flag!("view.expanded_send_e", "Send E", ["View", "Expanded Sends"], "expanded_send.e"),
-        flag!("view.expanded_send_f", "Send F", ["View", "Expanded Sends"], "expanded_send.f"),
-        flag!("view.expanded_send_g", "Send G", ["View", "Expanded Sends"], "expanded_send.g"),
-        flag!("view.expanded_send_h", "Send H", ["View", "Expanded Sends"], "expanded_send.h"),
-        flag!("view.expanded_send_i", "Send I", ["View", "Expanded Sends"], "expanded_send.i"),
-        flag!("view.expanded_send_j", "Send J", ["View", "Expanded Sends"], "expanded_send.j"),
+        cmd!(noundo "view.expanded_sends_all", "All", ["View", "Expanded Sends"], None, "{} — nothing uses this setting yet: it is only saved with the session", always, |e, _| Ok(unused(set_flags(e, &SENDS, true)))),
+        cmd!(noundo "view.expanded_sends_none", "None", ["View", "Expanded Sends"], None, "{} — nothing uses this setting yet: it is only saved with the session", always, |e, _| Ok(unused(set_flags(e, &SENDS, false)))),
+        flag!(unused "view.expanded_send_a", "Send A", ["View", "Expanded Sends"], "expanded_send.a"),
+        flag!(unused "view.expanded_send_b", "Send B", ["View", "Expanded Sends"], "expanded_send.b"),
+        flag!(unused "view.expanded_send_c", "Send C", ["View", "Expanded Sends"], "expanded_send.c"),
+        flag!(unused "view.expanded_send_d", "Send D", ["View", "Expanded Sends"], "expanded_send.d"),
+        flag!(unused "view.expanded_send_e", "Send E", ["View", "Expanded Sends"], "expanded_send.e"),
+        flag!(unused "view.expanded_send_f", "Send F", ["View", "Expanded Sends"], "expanded_send.f"),
+        flag!(unused "view.expanded_send_g", "Send G", ["View", "Expanded Sends"], "expanded_send.g"),
+        flag!(unused "view.expanded_send_h", "Send H", ["View", "Expanded Sends"], "expanded_send.h"),
+        flag!(unused "view.expanded_send_i", "Send I", ["View", "Expanded Sends"], "expanded_send.i"),
+        flag!(unused "view.expanded_send_j", "Send J", ["View", "Expanded Sends"], "expanded_send.j"),
         // Misc.
         flag!("view.track_number", "Track Number", ["View"], "edit_view.track_number"),
-        flag!("view.track_transcription_lane", "Track Transcription Lane", ["View"], "view.track_transcription_lane"),
-        flag!("view.dropped_video_frame_indicator", "Dropped Video Frame Indicator", ["View"], "view.dropped_video_frame_indicator"),
+        flag!(unused "view.track_transcription_lane", "Track Transcription Lane", ["View"], "view.track_transcription_lane"),
+        flag!(unused "view.dropped_video_frame_indicator", "Dropped Video Frame Indicator", ["View"], "view.dropped_video_frame_indicator"),
         // Transport window views.
         flag!("view.transport_counters", "Counters", ["View", "Transport"], "view.transport.counters"),
         flag!("view.transport_midi_controls", "MIDI Controls", ["View", "Transport"], "view.transport.midi_controls"),
-        flag!("view.transport_synchronization", "Synchronization", ["View", "Transport"], "view.transport.synchronization"),
+        flag!(unused "view.transport_synchronization", "Synchronization", ["View", "Transport"], "view.transport.synchronization"),
         flag!("view.transport_ableton_link", "Tempo Sync", ["View", "Transport"], "view.transport.ableton_link"),
         flag!("view.transport_output_meters", "Output Meters", ["View", "Transport"], "view.transport.output_meters"),
         flag!("view.transport_expanded", "Expanded", ["View", "Transport"], "view.transport.expanded"),
@@ -232,6 +237,22 @@ mod tests {
         let back = soundcraft_model::Session::from_json(&text).unwrap();
         assert!(back.edit.flag("edit_view.inserts_ae"));
         assert!(!e.can_undo(), "view toggles are not undo steps");
+    }
+
+    /// A script or an agent that sets a switch no code reads is told that nothing changes, in the
+    /// command's help and in its reply. The setting is kept, for when the feature lands.
+    #[test]
+    fn a_switch_that_nothing_uses_says_so_in_its_help_and_its_reply() {
+        let mut e = Engine::default();
+        let unused: Vec<&CommandSpec> = crate::command_specs().iter().filter(|c| c.params.contains("nothing uses this setting yet")).collect();
+        assert!(unused.iter().any(|c| c.id == "view.midi_input_display") && unused.iter().any(|c| c.id == "options.midi_live_mode"));
+        for c in unused {
+            let r = e.execute(c.id, &json!({})).unwrap();
+            assert_eq!(r["implemented"], false, "{}: {r}", c.id);
+            assert!(r["note"].as_str().is_some_and(|n| n.starts_with("nothing uses this setting yet")), "{}: {r}", c.id);
+        }
+        assert!(e.session().edit.flag("view.midi_input_display"));
+        assert!(e.execute("view.clip_rating", &json!({})).unwrap().get("implemented").is_none(), "a switch that works says nothing of the kind");
     }
 
     #[test]
