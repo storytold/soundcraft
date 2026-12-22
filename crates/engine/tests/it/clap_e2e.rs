@@ -5,7 +5,7 @@
 use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::path::Path;
 use std::process::Command;
@@ -67,6 +67,60 @@ fn clap_insert_renders_through_the_mix() {
     let half = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
     assert!((half - 0.5 * dry).abs() < 1e-4, "dry {dry} half {half}");
     assert!(e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "Gain", "value": 1.0})).is_err());
+}
+
+#[test]
+fn non_automatable_clap_params_are_not_automation_targets() {
+    install_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": gain})).unwrap();
+
+    e.execute("track.view", &json!({"track": t.0, "view": "plugin:a:7"})).unwrap();
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:7", "at": 0, "value": 1.5})).unwrap();
+    assert_eq!(e.session().track(t).unwrap().view, "plugin:a:7");
+    assert!(e.session().track(t).unwrap().lane(&AutoParam::Plugin { slot: 0, param: "7".into() }).is_some());
+
+    let err = e.execute("track.view", &json!({"track": t.0, "view": "plugin:a:3"})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    let err = e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:3", "at": 0, "value": 1.0})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    let err = e.execute("automation.write_range", &json!({"track": t.0, "param": "plugin:a:3", "start": 0, "end": 100, "value": 1.0})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+
+    let tr = e.session().track(t).unwrap();
+    assert_eq!(tr.view, "plugin:a:7");
+    assert!(tr.lane(&AutoParam::Plugin { slot: 0, param: "3".into() }).is_none());
+}
+
+#[test]
+fn non_automatable_clap_params_are_not_written_by_the_other_lane_commands() {
+    install_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": gain})).unwrap();
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 100, "value": -6.0})).unwrap();
+    e.execute("edit.copy_all_automation", &json!({"tracks": [t.0], "start": 0, "end": 1000})).unwrap();
+    let mode = AutoParam::Plugin { slot: 0, param: "3".into() };
+
+    // A forced parameter the plugin doesn't allow automating is refused; an automatable one is not.
+    let err = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 2000, "param": "plugin:a:3"})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    assert!(e.session().track(t).unwrap().lane(&mode).is_none());
+    e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 2000, "param": "plugin:a:7"})).unwrap();
+    assert!(!e.session().track(t).unwrap().lane(&AutoParam::Plugin { slot: 0, param: "7".into() }).unwrap().points.is_empty());
+
+    // The track's own view (here left on a parameter by an earlier state) is checked the same way.
+    e.session_mut().track_mut(t).unwrap().view = "plugin:a:3".into();
+    let err = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 2000})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    e.execute("edit.select", &json!({"tracks": [t.0], "start": 0, "end": 500})).unwrap();
+    let err = e.execute("automation.write_to_current", &json!({"tracks": [t.0]})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    assert!(e.session().track(t).unwrap().lane(&mode).is_none());
 }
 
 #[test]

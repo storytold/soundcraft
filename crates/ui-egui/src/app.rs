@@ -126,6 +126,7 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            pending_editors: Vec::new(),
             drag_origin: None,
             last_rev: 0,
             last_gen_count: 0,
@@ -145,6 +146,7 @@ impl SoundApp {
             touched: std::collections::HashSet::new(),
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
+            write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
@@ -274,7 +276,7 @@ impl SoundApp {
                 self.gesture = None;
             }
             if !self.wants_keyboard {
-                self.end_undo_step();
+                self.end_idle_merge();
             }
         }
         self.watch_output();
@@ -316,18 +318,6 @@ impl SoundApp {
         }
         if self.synthetic_batch.is_some() || !self.synthetic.is_empty() {
             ctx.request_repaint();
-        }
-    }
-
-    /// Ends the running undo step, unless what runs is an automation pass, which stays merged until playback stops.
-    fn end_undo_step(&mut self) {
-        if self.touched.is_empty()
-            && self.touched_sends.is_empty()
-            // A gesture in the separate Mix window has a pointer of its own; once that window
-            // is gone, nothing else will end its merge.
-            && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
-        {
-            self.engine.end_merge();
         }
     }
 
@@ -425,7 +415,7 @@ impl SoundApp {
         // drag. A drag of anything else leaves the field open, but is a step of its own.
         let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
         if ctx.drag_started_id().is_some_and(|id| Some(id) != typed_in) {
-            self.end_undo_step();
+            self.end_idle_merge();
         }
         if ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in) {
             self.wants_keyboard = false;
