@@ -1606,10 +1606,14 @@ fn a_bypass_across_tracks_and_slots_is_one_undo_step() {
 fn bypass_refuses_bad_targets_and_reaching_no_plugin() {
     let (mut e, t) = bypass_session([&[0], &[], &[]]);
     let one = t[0].0;
+    // A slot past the last one is refused for its range, not as an empty slot.
+    let range = slot_range(INSERT_SLOTS);
+    for p in [json!({"track": one, "slot": "z"}), json!({"track": one, "slots": ["a", INSERT_SLOTS]})] {
+        let err = e.execute("mix.insert_bypass", &p).unwrap_err().to_string();
+        assert!(err.contains(&range), "{p}: {err}");
+    }
     for p in [
-        json!({"track": one, "slot": "z"}),
         json!({"track": one, "slots": []}),
-        json!({"track": one, "slots": ["a", INSERT_SLOTS]}),
         json!({"track": one, "slot": "a", "slots": ["a"]}),
         json!({"track": one}),
         json!({"tracks": "some", "slot": "a"}),
