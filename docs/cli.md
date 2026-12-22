@@ -33,6 +33,27 @@ soundcraft-cli commands --json --compact
 soundcraft-cli describe file.bounce_mix
 ```
 
+## Render a MIDI file to WAV
+
+Next to `song.mid`, save this line in a UTF-8 file named `render-midi.txt`.
+
+```text
+file.import_midi {"path":"song.mid"}
+```
+
+Run this command from that folder.
+
+```sh
+soundcraft-cli script render-midi.txt --bounce song.wav
+```
+
+This imports the MIDI file into a new session and uses its tempo map when present. SoundCraft
+assigns its built-in Drum Synth to percussion-only tracks on MIDI channel 10 and its Subtractive
+Synth to other tracks. The WAV contains the resulting session mix. With neither `--start` nor `--end`,
+`--bounce` renders from the start through the end of the session content. To leave time for synth
+release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
+that extends far enough past the last note.
+
 ## Output and exit codes
 
 Results go to standard output, as JSON where a program is meant to read them. `info` (on an audio
@@ -88,16 +109,43 @@ link stays. An existing file that is not an input is replaced without asking.
 - The automation roots (`--automation-read-root`, `--automation-write-root`) are flags only. No
   variable grants file access.
 
-`SOUNDCRAFT_CONFIG_DIR`, `SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND`
-(Linux) and `RUST_LOG` configure the desktop app (see the [README](../README.md#logs) and
-[the control protocol](control-protocol.md)), not the CLI. `soundcraft --help` lists them.
-An empty variable counts as unset (RFC-0012 rule 1.7), except `SOUNDCRAFT_CONFIG_DIR`: empty means
-no settings folder.
+`run` and `script` use the same settings folder for plugin preferences and the CLI's own
+`cli-plugin-scan` cache. When a command requests VST3 or CLAP discovery, the CLI reuses
+scan results when the bundle path and the binary's size and modification time match.
+The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CLI cache.
+
+With persistence enabled, listing plugins can use the cache. Before creating the first
+instance of a plugin ID, the CLI runs one extra helper on the selected bundle to confirm
+that it provides that ID, even after a fresh scan. This includes creating an instance
+to read its parameters. Later instances of the same ID in that process reuse the check.
+
+A plugin that crashes the scanner or times out stays skipped across runs until one of
+those values changes or you force a rescan. If the helper reports a load error or
+cannot start, the next run that requests discovery retries the plugin. If you fixed a
+dependency or replaced a binary without changing its size or modification time,
+refresh that format's results with
+`soundcraft-cli run --cmd 'engine.vst3_plugins={"rescan":true}'` or
+`soundcraft-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
+The rescan returns the fresh results for that call. If another scan finishes writing
+later or the cache cannot be saved, the next call may still see older results.
+Wait for other scans to finish, check that the settings folder is writable and
+repeat the rescan. A separate limitation affects plugin paths that are not valid
+Unicode. One such path can prevent saving the entire cache for that format,
+even after a successful rescan.
+
+`SOUNDCRAFT_CONFIG_DIR` selects the settings folder. An empty value or `SOUNDCRAFT_NO_PREFS=1`
+disables persistence. Without an override, Stable uses the user profile or a writable
+`SoundCraftData` beside the executable in portable mode. Nightly needs an explicit
+`SOUNDCRAFT_CONFIG_DIR` to persist these settings.
+
+The desktop app also reads `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND` (Linux) and
+`RUST_LOG` (see the [README](../README.md#logs) and [the control protocol](control-protocol.md)).
+`soundcraft --help` lists them.
 
 `SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS` and `SOUNDCRAFT_WAYLAND` are on/off switches with
 one rule: `1/on/true/yes` is on, `0/off/false/no` is off (any case, spaces ignored), and unset or
-blank is the default (off). A value that isn't one of these spellings is ignored (the default applies) and logs a warning that
-names the variable.
+blank is the default (off). A value that isn't one of these spellings is ignored (the default applies).
+The desktop app logs a warning that names the variable.
 
 ## Desktop app launch flags
 
@@ -112,6 +160,19 @@ names the variable.
 | `--control <PORT>` | Start the control server on this port (`0` picks a free port and prints it); falls back to `SOUNDCRAFT_CONTROL_PORT` |
 | `--version`, `-V` | Print the version |
 | `--help`, `-h` | Print the flags and the environment variables |
+
+## Linux AppImage
+
+For stable Linux AppImages built with this launcher, pass `--cli` as the first
+argument to run the bundled command-line program. For example:
+
+```sh
+./SoundCraft.AppImage --cli --version
+./SoundCraft.AppImage --cli commands bounce
+```
+
+The second command lists bounce commands without opening a window. Relative paths remain relative
+to the directory from which you launched the AppImage.
 
 ## Man pages and completions
 

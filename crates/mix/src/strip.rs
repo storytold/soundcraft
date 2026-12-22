@@ -1,6 +1,6 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
+use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
@@ -36,12 +36,15 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
+    /// response).
+    pub(crate) impulse: Option<Arc<SourceAudio>>,
 }
 
 #[cfg(test)]
 impl PluginSlot {
     pub(crate) fn test_instance(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
-        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }
+        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, impulse: None }
     }
 }
 
@@ -89,6 +92,8 @@ pub(crate) struct Strip {
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
     pub(crate) listening: bool,
     pub(crate) outbuf: Vec<Vec<f32>>,
+    /// The low-passes of this strip's LFE sends, when the session filters them.
+    pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
 }
 
@@ -198,6 +203,7 @@ impl Strip {
             out_extra: DelayLine::default(),
             listening: false,
             outbuf: Vec::new(),
+            lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
         }
     }
@@ -211,6 +217,8 @@ pub(crate) struct SlotCtx<'a> {
     /// The engine renders offline: plugins it creates are told so.
     pub(crate) offline: bool,
     pub(crate) adopt: &'a mut HashMap<(TrackId, usize), PreparedInstance>,
+    /// Slots whose new instance the host could not make (see [`crate::MixEngine::unload`]).
+    pub(crate) unload: &'a [(TrackId, usize)],
     pub(crate) retired: &'a mut Vec<Box<dyn Plugin>>,
 }
 
@@ -224,14 +232,17 @@ impl SlotCtx<'_> {
     /// True when the host handed over an instance for this slot. It replaces whatever the slot
     /// holds, even an instance of the same plugin: the host made it because it no longer tracks
     /// the old one (it was removed and re-added between two renders), and drives its editor.
+    /// A slot the host could not make a new instance for counts too: it is emptied.
     pub(crate) fn waiting(&self, t: TrackId, idx: usize) -> bool {
-        self.external && self.adopt.contains_key(&(t, idx))
+        self.external && (self.adopt.contains_key(&(t, idx)) || self.unload.contains(&(t, idx)))
     }
 
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.
     pub(crate) fn make(&mut self, t: TrackId, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
         let third = is_third_party(&ins.plugin);
-        let plugin = if third && self.external {
+        // The instrument slot's sample is handed over without work (`sync_sample`).
+        let outside = third || (idx != INSTRUMENT_SLOT && made_outside(ins));
+        let plugin = if outside && self.external {
             match self.adopt.remove(&(t, idx)) {
                 Some(p) if p.id == ins.plugin && p.ch == ch => Some(p.plugin),
                 Some(p) => {
@@ -244,7 +255,7 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false })
+        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, impulse: None })
     }
 }
 
@@ -558,18 +569,26 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
 
+/// Whether the track's mute automation mutes it at `at`. `None` when the lane is not read or
+/// has no points.
+pub(crate) fn mute_automation_at(t: &Track) -> Option<impl Fn(Samples) -> bool + '_> {
+    if !t.mixer.automation_mode.reads() {
+        return None;
+    }
+    let lane = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())?;
+    Some(move |at| lane.value_at(at, 0.0) >= 0.5)
+}
+
 /// Track mute automation gates the audio after the fader without splitting processor blocks. The
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy, and render-position
 /// clock. Processor/bus age and Master/VCA automation policy are separate concerns.
 fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
-    if t.mixer.automation_mode.reads()
-        && let Some(lane) = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())
-    {
+    if let Some(muted) = mute_automation_at(t) {
         for i in 0..frames {
             let at = pos.saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
-            if lane.value_at(at, 0.0) >= 0.5 {
+            if muted(at) {
                 for channel in strip.buf.iter_mut() {
                     if let Some(sample) = channel.get_mut(i) {
                         *sample = 0.0;
@@ -795,7 +814,7 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
+        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, impulse: None }, sets)
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {

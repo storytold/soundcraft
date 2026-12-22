@@ -36,9 +36,11 @@ Detail: [target-app-parity.md](docs/target-app-parity.md#readiness-by-audience).
 **Why pre-alpha:** the core-workflow gate in [docs/roadmap.md](docs/roadmap.md#alpha-gate) fails.
 Editing, mixing, bouncing, and saving and reopening work end to end. But a Pro Tools user can't
 record from a chosen audio interface at a chosen buffer size (only the default devices, a fixed
-512-sample block). Recording MIDI from a keyboard is built but checked on
-Linux only: macOS and Windows are type-checked and have not been tried with a device, and there
-is no MIDI input on FreeBSD or the web. Session interchange is still incomplete: a strict
+512-sample block). MIDI input is built. Linux hardware live play and virtual recording have
+been checked; macOS virtual recording and saved-clip playback passed on main, and earlier
+Windows virtual recording was measured. Current physical checks and a Windows record-and-playback
+check are still needed; see [MIDI input verification](docs/midi-input.md#midi-input-verification).
+There is no MIDI input on FreeBSD or the web. Session interchange is still incomplete: a strict
 external-WAV AAF import subset works, but AAF export, OMF and `.ptx` do not.
 Readiness (~40 %) sits right at the alpha bar, but a gate failure keeps the app pre-alpha. The
 2026-10-07 estimate ("~65 % overall, 110–150 h to 100 %") counted feature presence. This one
@@ -105,7 +107,7 @@ Other languages shipped: Spanish complete (fixed UI strings and engine errors, n
 Ranked; the alpha gate, the alpha checklist and the beta plan are in [docs/roadmap.md](docs/roadmap.md).
 
 1. **Alpha blocker:** audio interfaces: device and buffer-size choice, duplex stream, ASIO (G-01). 35–55 h.
-2. **Alpha blocker:** MIDI devices: keyboard input, live play and recording are in (checked on Linux only; macOS and Windows type-checked, none on FreeBSD or the web); output, clock and loop/merge recording remain (G-02). 12–22 h.
+2. **Alpha blocker:** MIDI devices: input and recording are in (see [verification](docs/midi-input.md#midi-input-verification)); current physical checks, Windows record-and-playback verification, output, clock and loop/merge recording remain (G-02). 12–22 h.
 3. **Alpha blocker:** complete AAF/OMF interchange (G-03): strict external-WAV AAF import works; AAF export and OMF import/export remain. 50–90 h.
 4. macOS plugin entitlement (#153), then AU editors and embedded CLAP editors on macOS (G-05). 1 h for the entitlement (needed for the mix row), then 10–15 h.
 5. Land the open bug-fix PRs and clear the correctness backlog (G-04). 15–25 h.

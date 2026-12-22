@@ -20,10 +20,73 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             new_track
         ),
-        cmd!("track.group", "Group...", ["Track"], Some("Cmd+G"), "{name?, tracks?, edit?: true, mix?: true}", has_selection, group),
+        cmd!(
+            "track.group",
+            "Group...",
+            ["Track"],
+            Some("Cmd+G"),
+            "{name?, tracks?, edit?: true, mix?: true, attributes?: [volume|mute|pan|insert_<a..j>_controls|insert_<a..j>_bypass|send_<a..j>_level|send_<a..j>_mute|send_<a..j>_pan|record|input_monitor|solo|automation_mode], default volume, mute, solo, record}",
+            has_selection,
+            group
+        ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
-        cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b]}", always, modify_group),
+        cmd!(
+            "track.group_modify",
+            "Modify Group",
+            [],
+            None,
+            "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b], attributes?: [names] (replaces the linked controls)}",
+            always,
+            modify_group
+        ),
+        cmd!(
+            noundo "track.group_attributes_save_preset",
+            "Save Group Attribute Preset",
+            [],
+            None,
+            "{path, name?, attributes?: [names] | group?: id|name, replace?} — writes the attributes (or the group's) as a preset file; a file holding another preset is kept unless replace is true",
+            always,
+            save_attribute_preset
+        ),
+        cmd!(
+            query "track.group_attributes_load_preset",
+            "Load Group Attribute Preset",
+            [],
+            None,
+            "{path} — reads a preset file and replies with its name and attributes; apply them with track.group or track.group_modify",
+            always,
+            load_attribute_preset
+        ),
+        cmd!(
+            "track.group_duplicate",
+            "Duplicate Group",
+            [],
+            None,
+            "{group: id|name, name?, tracks?, edit?, mix?, attributes?: [names]} — a new group with the same tracks and settings (or those given) and the next free letter",
+            has_free_group_letter,
+            duplicate_group
+        ),
+        cmd!("track.group_hide", "Hide Tracks in Group", [], None, "{group: id|name, hidden?: true}", has_groups, hide_group_tracks),
+        cmd!(
+            "track.group_show_only",
+            "Show Only Tracks in Group",
+            [],
+            None,
+            "{group: id|name} — shows the group's tracks, opening the folders that hold them, and hides every other track",
+            has_groups,
+            show_only_group
+        ),
+        cmd!(
+            "track.reveal",
+            "Reveal Track",
+            [],
+            None,
+            "{track} — un-hides the track and un-hides and opens the folders it is in",
+            has_tracks,
+            reveal_track
+        ),
+        cmd!("track.show_all", "Show All Tracks", [], None, "{} — shows every hidden track", always, show_all_tracks),
         cmd!(
             "track.duplicate",
             "Duplicate...",
@@ -195,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Promote to Main Playlist",
             [],
             None,
-            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one)",
+            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one; gaps between its clips clear the active one)",
             has_tracks,
             |e, p| {
                 let t = track_param(e, "track.playlist_promote", p, "track")?.ok_or_else(|| bad("track.playlist_promote", "`track` required"))?;
@@ -205,14 +268,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 if r.is_empty() {
                     return Err(bad("track.playlist_promote", "give `start` and `end`"));
                 }
-                let s = e.session_mut();
-                let (src, active) = {
-                    let tr = s.track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
-                    (tr.playlists.get(idx).cloned().ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?, tr.active_playlist)
+                let (has_clips, active) = {
+                    let tr = e.session().track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
+                    let src = tr.playlists.get(idx).ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?;
+                    (src.clips.iter().any(|c| c.range().overlaps(&r)), tr.active_playlist)
                 };
                 if idx == active {
                     return Err(bad("track.playlist_promote", "that playlist is already active"));
                 }
+                // Empty space on its own copies nothing and changes nothing.
+                if !has_clips {
+                    return Ok(json!({"clips": []}));
+                }
+                let s = e.session_mut();
                 // Copy the clips of the source playlist inside the range (via a temporary active switch).
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = idx;
@@ -221,7 +289,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
-                let _ = src;
+                // From the first clip copied to the last, the main playlist takes what the source holds,
+                // its gaps included. The empty edges of the range, before the first clip and after the
+                // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 Ok(json!({"clips": ids}))
             }
@@ -231,7 +304,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks)}",
+            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -291,6 +364,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         new_track_row(e, p, &mut inputs)?
     };
+    place_after_selection(e.session_mut(), &ids);
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
@@ -347,6 +421,8 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             if kind == TrackKind::Instrument {
                 t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
             }
+            // A new Aux is usually an effect return or a submix: a solo elsewhere keeps it audible.
+            t.mixer.solo_safe = kind == TrackKind::Aux;
         }
         if kind == TrackKind::Folder {
             let folder_name = s.track(id).map(|track| track.name.clone()).unwrap_or_else(|| "Folder".into());
@@ -363,9 +439,11 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
 
 fn group(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.group", p)?;
+    let attributes = super::mix::attributes_param(p, "track.group")?
+        .unwrap_or_else(|| super::mix::DEFAULT_GROUP_ATTRIBUTES.iter().map(|a| a.to_string()).collect());
     let s = e.session_mut();
     let id = GroupId(s.alloc());
-    let letter = (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c)).unwrap_or('z');
+    let letter = free_group_letter(s).unwrap_or('z');
     let name = str_param(p, "name").map_or_else(|| format!("Group {}", s.groups.len() + 1), str::to_string);
     let color = s.next_track_color();
     s.groups.push(Group {
@@ -377,9 +455,9 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         mix: bool_or(p, "mix", true),
         active: true,
         color,
-        attributes: vec!["volume".into(), "mute".into(), "solo".into(), "record".into()],
+        attributes: attributes.clone(),
     });
-    Ok(json!({"group": id}))
+    Ok(json!({"group": id, "attributes": attributes}))
 }
 
 fn find_group(e: &Engine, p: &Value, cmd: &str) -> Result<GroupId> {
@@ -413,6 +491,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.group_modify";
     let g = find_group(e, p, CMD)?;
+    let attributes = super::mix::attributes_param(p, CMD)?;
     // Absent `tracks` leaves membership alone; present, it replaces it. Only an array counts, so a
     // mistyped param can't silently swap the members for whatever happens to be selected.
     let members = match p.get("tracks") {
@@ -469,7 +548,353 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     gr.edit = bool_or(p, "edit", gr.edit);
     gr.mix = bool_or(p, "mix", gr.mix);
-    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color}))
+    // Omitted, a group keeps its saved attributes, also any this build does not know.
+    if let Some(a) = attributes {
+        gr.attributes = a;
+    }
+    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes}))
+}
+
+/// The `format` of a group attribute preset file.
+const ATTRIBUTE_PRESET_FORMAT: &str = "soundcraft-group-attributes";
+/// The preset file version this build writes and reads.
+const ATTRIBUTE_PRESET_VERSION: u64 = 1;
+
+/// Save a group attribute preset: the `attributes` given, or the `group`'s.
+fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_attributes_save_preset";
+    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(CMD, "`path` required"))?.to_string();
+    let attributes = match super::mix::attributes_param(p, CMD)? {
+        Some(a) => a,
+        None if p.get("group").is_some() => {
+            let g = find_group(e, p, CMD)?;
+            let held = e.session().group(g).map(|g| g.attributes.clone()).unwrap_or_default();
+            // A group saved by a newer build can hold names this one can't link; a preset of them
+            // couldn't be loaded again, so refuse them as `attributes` would be refused.
+            super::mix::attributes_param(&json!({"attributes": held}), CMD)?.unwrap_or_default()
+        }
+        None => return Err(bad(CMD, "give `attributes` or `group`")),
+    };
+    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(
+        || std::path::Path::new(&path).file_stem().map_or_else(|| "Preset".to_string(), |s| s.to_string_lossy().into_owned()),
+        str::to_string,
+    );
+    // Two names can make one file name ("Vox/Lead", "Vox_Lead"): never write over another preset,
+    // a preset of a version this build doesn't write, or a file that is no preset (or can't be
+    // read), unless asked to.
+    // Any file the command could write over counts, even one the read root hides: the check then
+    // can't read it, and it is kept.
+    if !p.get("replace").and_then(Value::as_bool).unwrap_or(false) && crate::io::writable_entry_found(&path) {
+        // A save that stopped partway is put back first, so the preset checked is whole.
+        crate::io::recover_interrupted_save(&path)?;
+        let held = crate::io::read_text(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(|v| v.get("format").and_then(Value::as_str) == Some(ATTRIBUTE_PRESET_FORMAT));
+        let held_name = held.as_ref().and_then(|v| v.get("name").and_then(Value::as_str));
+        let held_version = held.as_ref().and_then(|v| v.get("version").and_then(Value::as_u64));
+        if held_name != Some(name.as_str()) || held_version != Some(ATTRIBUTE_PRESET_VERSION) {
+            let what = match (held_name, held_version) {
+                (Some(n), Some(ATTRIBUTE_PRESET_VERSION)) => format!("the preset `{n}`"),
+                (Some(n), _) => format!("the preset `{n}` in a version this SoundCraft doesn't write"),
+                _ => "a file that is not a preset this SoundCraft reads".to_string(),
+            };
+            return Err(bad(CMD, format!("`{path}` already holds {what}: pass `replace: true` to write over it")));
+        }
+    }
+    let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
+    let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
+    crate::io::write_file_replacing(&path, text.as_bytes())?;
+    Ok(json!({"path": path, "name": name, "attributes": attributes}))
+}
+
+/// Read a group attribute preset. Names this build can't link are an error that names them, as
+/// they are for `track.group`.
+fn load_attribute_preset(_: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_attributes_load_preset";
+    let path = str_param(p, "path").ok_or_else(|| bad(CMD, "`path` required"))?.to_string();
+    // A save that stopped partway, as when the app quit mid-write, left the old preset beside it.
+    crate::io::recover_interrupted_save(&path)?;
+    let text = crate::io::read_text(&path)?;
+    let v: Value = serde_json::from_str(&text).map_err(|err| crate::EngineError::Io(format!("{path}: {err}")))?;
+    if v.get("format").and_then(Value::as_str) != Some(ATTRIBUTE_PRESET_FORMAT) {
+        return Err(crate::EngineError::Io(format!("{path}: not a group attribute preset")));
+    }
+    match v.get("version").and_then(Value::as_u64) {
+        Some(ATTRIBUTE_PRESET_VERSION) => {}
+        Some(n) if n > ATTRIBUTE_PRESET_VERSION => {
+            return Err(crate::EngineError::Io(format!("{path}: preset version {n} is newer than this SoundCraft reads")));
+        }
+        _ => return Err(crate::EngineError::Io(format!("{path}: the preset has no version this SoundCraft reads"))),
+    }
+    let attributes = super::mix::attributes_param(&json!({"attributes": v.get("attributes").cloned().unwrap_or(Value::Null)}), CMD)?
+        .ok_or_else(|| crate::EngineError::Io(format!("{path}: the preset lists no attributes")))?;
+    let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+    Ok(json!({"path": path, "name": name, "attributes": attributes}))
+}
+
+fn has_groups(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().groups.is_empty() { Err("the session has no groups".into()) } else { Ok(()) }
+}
+
+fn has_free_group_letter(e: &Engine) -> std::result::Result<(), String> {
+    has_groups(e)?;
+    if free_group_letter(e.session()).is_some() { Ok(()) } else { Err("every group letter is in use".into()) }
+}
+
+/// The first letter, a to z, no group has yet.
+fn free_group_letter(s: &Session) -> Option<char> {
+    (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
+}
+
+/// The name a copy of the group named `source` gets: "<source> copy", then "<source> copy 2" and
+/// so on, the first no group has. The source part is shortened so the suffix always fits within
+/// `MAX_NAME_CHARS`, so the name is never cut back into one that is taken.
+pub fn duplicate_group_name(s: &Session, source: &str) -> String {
+    let max = soundcraft_model::MAX_NAME_CHARS;
+    // The command trims a name it is given, so the suggestion is trimmed too, and checked as it will be stored.
+    let source = match source.trim() {
+        "" => "Group",
+        trimmed => trimmed,
+    };
+    let taken = |n: &str| s.groups.iter().any(|x| x.name == n);
+    let mut first = None;
+    for i in 1..=s.groups.len() + 1 {
+        let suffix = if i == 1 { " copy".to_string() } else { format!(" copy {i}") };
+        let mut base = source.to_string();
+        soundcraft_model::truncate_chars(&mut base, max.saturating_sub(suffix.chars().count()));
+        base.truncate(base.trim_end().len());
+        let name = format!("{base}{suffix}");
+        if !taken(&name) {
+            return name;
+        }
+        first.get_or_insert(name);
+    }
+    // More names are taken than there are groups only if names repeat; any of the candidates will do.
+    first.unwrap_or_default()
+}
+
+/// A copy of a group: its tracks, linking, attributes and active state, under the next free letter
+/// and a name no other group has, so `find_group` can still tell them apart. `name`, `tracks`,
+/// `edit`, `mix` and `attributes` replace the copied values, as the Create Group dialog submits them.
+fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_duplicate";
+    let g = find_group(e, p, CMD)?;
+    let s = e.session();
+    let Some(letter) = free_group_letter(s) else { return Err(bad(CMD, "every group letter is in use")) };
+    let Some(mut copy) = s.groups.iter().find(|x| x.id == g).cloned() else { return Err(bad(CMD, "unknown `group`")) };
+    // Cut to length first, then check: two names that differ only past the limit are the same name.
+    let name = match str_param(p, "name") {
+        Some(n) => {
+            let mut n = n.trim().to_string();
+            soundcraft_model::truncate_chars(&mut n, soundcraft_model::MAX_NAME_CHARS);
+            if n.is_empty() {
+                return Err(bad(CMD, "`name` must not be empty"));
+            }
+            if s.groups.iter().any(|x| x.name == n) {
+                return Err(bad(CMD, format!("a group named `{n}` already exists")));
+            }
+            n
+        }
+        None => duplicate_group_name(s, &copy.name),
+    };
+    match p.get("tracks") {
+        None => {}
+        Some(Value::Array(_)) => {
+            let mut t = tracks_param(e, CMD, p)?;
+            let mut seen = std::collections::HashSet::new();
+            t.retain(|id| seen.insert(*id));
+            if t.is_empty() {
+                return Err(bad(CMD, "a group needs at least one track"));
+            }
+            copy.members = t;
+        }
+        Some(_) => return Err(bad(CMD, "`tracks` must be an array of track ids or names")),
+    }
+    copy.edit = bool_or(p, "edit", copy.edit);
+    copy.mix = bool_or(p, "mix", copy.mix);
+    // Omitted, the copy keeps the source's attributes, also any this build does not know.
+    if let Some(a) = super::mix::attributes_param(p, CMD)? {
+        copy.attributes = a;
+    }
+    let s = e.session_mut();
+    let id = GroupId(s.alloc());
+    let color = s.next_track_color();
+    s.groups.push(Group { id, name: name.clone(), letter, color, ..copy });
+    Ok(json!({"group": id, "name": name, "letter": letter.to_string()}))
+}
+
+/// Show a track where the Edit and Mix windows can reach it: un-hide it, and open every folder it
+/// sits in. A folder's own row stays as it is: a hidden folder row (Show Only Tracks in Group hides
+/// the rows of the folders holding the group) doesn't stop its members showing. A track already
+/// shown is left alone, so the call adds no undo step.
+/// Refused, changing nothing, whenever the model still wouldn't show the track
+/// (`Session::track_shown`), as when it sits deeper than the model shows a track.
+fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.reveal";
+    let t = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
+    // The track and the folders above it, nearest first; 65 covers the deepest a shown track can sit, and stops a cycle.
+    let mut chain = Vec::new();
+    let mut next = Some(t);
+    while let Some(id) = next {
+        if chain.len() > 65 || chain.contains(&id) {
+            break;
+        }
+        let Some(track) = e.session().track(id) else { break };
+        chain.push(id);
+        next = track.folder;
+    }
+    let too_deep = || bad(CMD, "the track is in folders nested too deeply to show");
+    let s = e.session();
+    let changes = chain.iter().enumerate().any(|(i, id)| s.track(*id).is_some_and(|tr| if i == 0 { tr.hidden } else { !tr.folder_open }));
+    if !changes {
+        // No flag stands in the way, but the model may still not show the track (past its depth
+        // limit): that is no reveal to report.
+        if !s.track(t).is_some_and(|tr| s.track_shown(tr)) {
+            return Err(too_deep());
+        }
+        return Ok(json!({"track": t, "changed": false}));
+    }
+    let s = e.session_mut();
+    for (i, id) in chain.iter().enumerate() {
+        if let Some(tr) = s.track_mut(*id) {
+            if i == 0 {
+                tr.hidden = false;
+            } else {
+                tr.folder_open = true;
+            }
+        }
+    }
+    if !s.track(t).is_some_and(|tr| s.track_shown(tr)) {
+        // `execute` puts the session back when a command fails.
+        return Err(too_deep());
+    }
+    Ok(json!({"track": t, "changed": true}))
+}
+
+/// The group's tracks, in session order.
+fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
+    let g = find_group(e, p, cmd)?;
+    let s = e.session();
+    let members = s.groups.iter().find(|x| x.id == g).map(|x| x.members.clone()).unwrap_or_default();
+    Ok(s.tracks.iter().filter(|t| members.contains(&t.id)).map(|t| t.id).collect())
+}
+
+fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = group_tracks(e, "track.group_hide", p)?;
+    let hidden = bool_or(p, "hidden", true);
+    if tracks.iter().all(|t| e.session().track(*t).is_none_or(|tr| tr.hidden == hidden)) {
+        return Ok(json!({"tracks": tracks, "hidden": hidden, "changed": false}));
+    }
+    let s = e.session_mut();
+    for t in &tracks {
+        if let Some(tr) = s.track_mut(*t) {
+            tr.hidden = hidden;
+        }
+    }
+    Ok(json!({"tracks": tracks, "hidden": hidden}))
+}
+
+/// Every folder holding one of `tracks`, at any level up to the depth the model shows.
+fn folders_holding(s: &Session, tracks: &[TrackId]) -> Vec<TrackId> {
+    let mut folders = Vec::new();
+    for t in tracks {
+        // Each track walks its own whole chain: another walk may have stopped at the depth limit part way up a chain
+        // this one shares, so a folder already recorded doesn't mean the rest of the chain is.
+        let mut walked = Vec::new();
+        let mut folder = s.track(*t).and_then(|t| t.folder);
+        for _ in 0..64 {
+            let Some(parent) = folder.and_then(|id| s.track(id)) else { break };
+            if walked.contains(&parent.id) {
+                break;
+            }
+            walked.push(parent.id);
+            if !folders.contains(&parent.id) {
+                folders.push(parent.id);
+            }
+            folder = parent.folder;
+        }
+    }
+    folders
+}
+
+/// The `(hidden, folder_open)` Show Only Tracks in Group leaves each track with: the group's tracks shown and
+/// the folders holding them open; every other track hidden, those folders' own rows too (an open folder shows
+/// its tracks even when its own row is hidden).
+fn show_only_targets(s: &Session, group: GroupId) -> Vec<(TrackId, bool, bool)> {
+    let members = s.groups.iter().find(|g| g.id == group).map(|g| g.members.clone()).unwrap_or_default();
+    let folders = folders_holding(s, &members);
+    s.tracks.iter().map(|t| (t.id, !members.contains(&t.id), t.folder_open || folders.contains(&t.id))).collect()
+}
+
+/// Whether Show Only Tracks in Group would change anything.
+pub fn group_show_only_changes(s: &Session, group: GroupId) -> bool {
+    show_only_targets(s, group).iter().zip(&s.tracks).any(|(&(_, hidden, open), t)| (hidden, open) != (t.hidden, t.folder_open))
+}
+
+/// Whether the view Show Only Tracks in Group would leave shows at least one of the group's tracks,
+/// by the rule `Session::track_shown` applies: the track not hidden and every folder above it open,
+/// reaching the top within 64 folders. A view without one would only hide every row.
+fn group_show_only_shows_a_member(s: &Session, group: GroupId) -> bool {
+    let targets: std::collections::HashMap<TrackId, (bool, bool)> =
+        show_only_targets(s, group).into_iter().map(|(id, hidden, open)| (id, (hidden, open))).collect();
+    let members = s.groups.iter().find(|g| g.id == group).map(|g| g.members.clone()).unwrap_or_default();
+    members.iter().any(|m| {
+        let Some(track) = s.track(*m) else { return false };
+        if targets.get(m).is_none_or(|&(hidden, _)| hidden) {
+            return false;
+        }
+        let mut folder = track.folder;
+        for _ in 0..64 {
+            let Some(parent) = folder.and_then(|id| s.track(id)) else { return true };
+            if !targets.get(&parent.id).is_some_and(|&(_, open)| open) {
+                return false;
+            }
+            folder = parent.folder;
+        }
+        false
+    })
+}
+
+/// Whether a menu should offer Show Only Tracks in Group: it would change something, and the view
+/// it leaves shows at least one of the group's tracks.
+pub fn group_show_only_available(s: &Session, group: GroupId) -> bool {
+    group_show_only_changes(s, group) && group_show_only_shows_a_member(s, group)
+}
+
+fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
+    let group = find_group(e, p, "track.group_show_only")?;
+    let tracks = group_tracks(e, "track.group_show_only", p)?;
+    // Checked before anything changes: a view with none of the group's tracks in it would hide every row.
+    if !group_show_only_shows_a_member(e.session(), group) {
+        return Err(bad("track.group_show_only", "none of the group's tracks can be shown: they are in folders nested too deeply"));
+    }
+    if !group_show_only_changes(e.session(), group) {
+        return Ok(json!({"tracks": tracks, "changed": false}));
+    }
+    let targets = show_only_targets(e.session(), group);
+    let mut opened = Vec::new();
+    for (t, &(_, hidden, open)) in e.session_mut().tracks.iter_mut().zip(&targets) {
+        if open && !t.folder_open {
+            opened.push(t.id);
+        }
+        (t.hidden, t.folder_open) = (hidden, open);
+    }
+    Ok(json!({"tracks": tracks, "opened": opened}))
+}
+
+fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
+    let mut shown = Vec::new();
+    if !e.session().tracks.iter().any(|t| t.hidden) {
+        return Ok(json!({"tracks": shown, "changed": false}));
+    }
+    for t in &mut e.session_mut().tracks {
+        if t.hidden {
+            t.hidden = false;
+            shown.push(t.id);
+        }
+    }
+    Ok(json!({"tracks": shown}))
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -727,6 +1152,35 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
     for (offset, track) in moved.into_iter().enumerate() {
         s.tracks.insert((insert_at + offset).min(s.tracks.len()), track);
+    }
+}
+
+/// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last. The
+/// engine then keeps each folder's block whole (see [`crate::folders`]).
+fn place_after_selection(s: &mut Session, created: &[TrackId]) {
+    let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
+        return;
+    };
+    let parent = s.track(anchor).and_then(|t| t.folder);
+    let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
+    s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
+    // Below the anchor's block, or above the master faders beside a selected master.
+    let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
+        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+    } else {
+        crate::folders::track_block(s, anchor).map(|block| block.end)
+    };
+    let at = at.unwrap_or(s.tracks.len());
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    for (offset, mut track) in moved.into_iter().enumerate() {
+        track.folder = parent;
+        if let Some(bus) = &bus
+            && track.mixer.output == Route::Main
+        {
+            track.mixer.output = bus.clone();
+        }
+        s.tracks.insert(at + offset, track);
     }
 }
 
@@ -1277,13 +1731,33 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
 }
 
+/// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
+/// instrument track. The input route of such a track is its choice of MIDI device and channel
+/// ([`soundcraft_model::MidiInput`]) and any other route there means every device and channel, so
+/// the choice would be lost and no audio would come in.
+fn midi_tracks_take_midi_inputs(s: &soundcraft_model::Session, tracks: &[TrackId], r: &Route) -> Result<()> {
+    if *r == Route::None || matches!(r, Route::Hardware(name) if name.starts_with("MIDI:")) {
+        return Ok(());
+    }
+    match tracks.iter().filter_map(|t| s.track(*t)).find(|t| t.kind.is_midi()) {
+        Some(t) => Err(bad(
+            "track.input",
+            format!("{}: the input of a MIDI or instrument track is a MIDI device and channel (MIDI:<channel>:<device>)", t.name),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
+    let mut r = parse_route(e.session(), &v);
+    if input {
+        midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
+    }
     let s = e.session_mut();
-    let mut r = parse_route(s, &v);
     if let Route::Hardware(name) = &r
         && create_bus
         && !name.to_ascii_lowercase().starts_with("in ")
@@ -1355,6 +1829,50 @@ mod tests {
     }
 
     #[test]
+    fn an_audio_input_or_bus_is_refused_on_a_midi_track_and_changes_nothing() {
+        let mut e = Engine::default();
+        for bus in ["Return", "MIDI:2:Pad"] {
+            e.execute("setup.io", &json!({"action": "create_bus", "name": bus})).unwrap();
+        }
+        let mut new = |kind: &str| e.execute("track.new", &json!({"name": kind, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
+        let (audio, midi, instrument) = (new("audio"), new("midi"), new("instrument"));
+        for t in [midi, instrument] {
+            e.execute("track.input", &json!({"tracks": [t], "input": "MIDI:1:Keys"})).unwrap();
+        }
+        let before = e.session_arc();
+        // A hardware input, a name `create_bus` would make a bus of, busses that exist, the main output.
+        for input in ["In 7", "Synth Return", "Return", "MIDI:2:Pad", "main"] {
+            for tracks in [vec![midi], vec![instrument], vec![audio, instrument]] {
+                let refused = e.execute("track.input", &json!({"tracks": tracks, "input": input}));
+                assert!(refused.is_err(), "{input} on {tracks:?}");
+                assert_eq!(e.session().tracks, before.tracks, "{input} on {tracks:?}: every track keeps its input");
+                assert_eq!(e.session().busses, before.busses, "{input} on {tracks:?}: no bus is made");
+            }
+        }
+        // The audio track alone still takes it.
+        e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
+        assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
+    }
+
+    /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.
+    /// Other kinds, the Folder included, do not.
+    #[test]
+    fn new_aux_tracks_start_solo_safe() {
+        let mut e = Engine::default();
+        let safe = |e: &Engine, id: u64| e.session().track(TrackId(id)).unwrap().mixer.solo_safe;
+        for (kind, expected) in [("aux", true), ("audio", false), ("instrument", false), ("midi", false), ("folder", false)] {
+            let ids = e.execute("track.new", &json!({"kind": kind, "count": 2})).unwrap()["tracks"].clone();
+            for id in ids.as_array().unwrap() {
+                assert_eq!(safe(&e, id.as_u64().unwrap()), expected, "{kind}");
+            }
+        }
+        // Still a plain setting: Solo Safe can be turned off.
+        let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.solo_safe", &json!({"tracks": [aux], "value": false})).unwrap();
+        assert!(!safe(&e, aux));
+    }
+
+    #[test]
     fn comp_from_alternate_playlist() {
         let mut e = crate::demo::demo_engine();
         let kick = e.session().track_by_name("Kick").map(|t| t.id.0).unwrap();
@@ -1368,6 +1886,61 @@ mod tests {
         e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 0, "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
         assert!(!gap(&e));
         assert!(e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 1, "start": 0, "end": 10})).is_err());
+    }
+
+    /// Copying a range of an alternate playlist to the main one: between the first and the last clip
+    /// copied, the main playlist takes exactly what the alternate holds, its gaps included; the empty
+    /// space at the range's edges, before the first clip and after the last, leaves the main playlist
+    /// as it was. A range with no clip changes nothing and makes no undo step.
+    #[test]
+    fn promote_clears_the_gaps_between_copied_clips_but_not_the_empty_edges() {
+        use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+        let at = |secs: f64| (secs * 48_000.0) as i64;
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A1"));
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "main", SourceId(1), 0, 0, at(10.0)));
+        let mut e = Engine::new(s);
+        e.execute("track.playlist_new", &json!({"track": t.0})).unwrap();
+        for start in [2.0, 5.0] {
+            let s = e.session_mut();
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "alt", SourceId(2), 0, at(start), at(1.0)));
+        }
+        e.execute("track.playlist_select", &json!({"track": t.0, "index": 0})).unwrap();
+        let main = |e: &Engine| {
+            e.session()
+                .track(t)
+                .unwrap()
+                .clips()
+                .iter()
+                .map(|c| {
+                    (
+                        c.start,
+                        c.end(),
+                        match c.content {
+                            soundcraft_model::ClipContent::Audio { source, .. } => Some(source.0),
+                            _ => None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = main(&e);
+        let history = e.undo_history();
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(3.2), "end": at(4.8)})).unwrap();
+        assert_eq!(main(&e), before, "a range of empty space changes nothing");
+        assert_eq!(e.undo_history(), history, "and makes no undo step");
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(1.5), "end": at(6.5)})).unwrap();
+        assert_eq!(
+            main(&e),
+            [(0, at(2.0), Some(1)), (at(2.0), at(3.0), Some(2)), (at(5.0), at(6.0), Some(2)), (at(6.0), at(10.0), Some(1))],
+            "1.5-2 and 6-6.5 keep the main audio; 3-5 is cleared"
+        );
+        assert!(e.undo());
+        assert_eq!(main(&e), before, "one undo restores the main playlist");
     }
 
     #[test]
@@ -1397,6 +1970,287 @@ mod tests {
         assert_eq!(e.session().groups.iter().find(|x| x.id.0 == g).unwrap().members.len(), 1, "a repeated track is listed once");
         assert!(e.execute("track.group_modify", &json!({"group": 9999, "name": "x"})).is_err());
         assert_eq!(e.session().groups.iter().find(|x| x.id.0 == g).unwrap().name, "Rhythm Section", "a rejected call changes nothing");
+    }
+
+    #[test]
+    fn group_duplicate_copies_tracks_and_settings_under_a_free_letter() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Snare", "Kick"], "name": "Drums", "mix": false})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group_toggle", &json!({"group": g})).unwrap();
+        let r = e.execute("track.group_duplicate", &json!({"group": "Drums"})).unwrap();
+        let groups = &e.session().groups;
+        let (a, b) = (groups.iter().find(|x| x.id.0 == g).unwrap(), groups.iter().find(|x| Some(x.id.0) == r["group"].as_u64()).unwrap());
+        assert_eq!((&b.members, b.edit, b.mix, b.active, &b.attributes), (&a.members, a.edit, a.mix, a.active, &a.attributes));
+        assert_ne!(a.letter, b.letter);
+        assert_ne!(a.name, b.name, "names stay unique, so either group can be found by name");
+        // A second copy also gets a name of its own.
+        let r2 = e.execute("track.group_duplicate", &json!({"group": g})).unwrap();
+        assert_ne!(r2["name"], r["name"]);
+        assert!(e.execute("track.group_duplicate", &json!({"group": g, "name": "Drums"})).is_err());
+        assert!(e.execute("track.group_duplicate", &json!({"group": 9999})).is_err());
+        // With every letter taken there is no copy to make.
+        while e.session().groups.len() < 26 {
+            e.execute("track.group", &json!({"tracks": ["Pad"]})).unwrap();
+        }
+        let before = e.session().groups.len();
+        assert!(e.execute("track.group_duplicate", &json!({"group": g})).is_err());
+        assert_eq!(e.session().groups.len(), before);
+    }
+
+    #[test]
+    fn duplicated_group_names_stay_unique_after_cutting_to_length() {
+        let max = soundcraft_model::MAX_NAME_CHARS;
+        for ch in ['A', 'é', '鼓'] {
+            let mut e = crate::demo::demo_engine();
+            let long: String = std::iter::repeat_n(ch, max).collect();
+            let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": long})).unwrap()["group"].as_u64().unwrap();
+            let a = e.execute("track.group_duplicate", &json!({"group": g})).unwrap()["name"].as_str().unwrap().to_string();
+            let b = e.execute("track.group_duplicate", &json!({"group": g})).unwrap()["name"].as_str().unwrap().to_string();
+            let names: Vec<&str> = e.session().groups.iter().map(|x| x.name.as_str()).collect();
+            assert!(names.iter().all(|n| n.chars().count() <= max), "{ch}: every name fits: {names:?}");
+            let unique: std::collections::HashSet<&&str> = names.iter().collect();
+            assert_eq!(unique.len(), names.len(), "{ch}: every name is its own: {names:?}");
+            assert!(a.ends_with(" copy") && b.ends_with(" copy 2"), "{ch}: the copies say what they are: {a:?}, {b:?}");
+            // A given name that differs from a taken one only past the limit is that name.
+            let past = format!("{long}zz");
+            assert!(e.execute("track.group_duplicate", &json!({"group": g, "name": past})).is_err(), "{ch}");
+            assert_eq!(e.session().groups.len(), 3, "{ch}: a refused copy adds nothing");
+        }
+    }
+
+    #[test]
+    fn group_duplicate_takes_the_first_free_letter_and_keeps_every_setting() {
+        let mut e = crate::demo::demo_engine();
+        let mut ids = Vec::new();
+        for n in ["A", "B", "C"] {
+            ids.push(e.execute("track.group", &json!({"tracks": ["Kick"], "name": n})).unwrap()["group"].as_u64().unwrap());
+        }
+        e.execute("track.ungroup", &json!({"group": ids[1]})).unwrap();
+        let attributes: Vec<String> = vec!["mute".into(), "pan".into()];
+        if let Some(gr) = e.session_mut().groups.iter_mut().find(|x| x.id.0 == ids[2]) {
+            gr.attributes = attributes.clone();
+        }
+        let r = e.execute("track.group_duplicate", &json!({"group": ids[2]})).unwrap();
+        assert_eq!(r["letter"], "b", "the letter b's deleted group left free");
+        let copy = e.session().groups.iter().find(|x| Some(x.id.0) == r["group"].as_u64()).unwrap();
+        assert_eq!(copy.attributes, attributes, "the linked controls are copied too");
+        // The dialog's values replace the copied ones.
+        let r = e.execute("track.group_duplicate", &json!({"group": ids[2], "name": "D", "tracks": ["Snare"], "edit": false})).unwrap();
+        let copy = e.session().groups.iter().find(|x| Some(x.id.0) == r["group"].as_u64()).unwrap();
+        assert_eq!(
+            (copy.name.as_str(), copy.members.clone(), copy.edit, copy.mix),
+            ("D", vec![e.session().track_by_name("Snare").unwrap().id], false, true)
+        );
+    }
+
+    #[test]
+    fn reveal_shows_a_hidden_track_and_opens_its_folders() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F"})).unwrap();
+        e.execute("track.folder_toggle", &json!({"track": "F", "open": false})).unwrap();
+        e.execute("track.hide", &json!({"tracks": ["Kick", "F"], "hidden": true})).unwrap();
+        let shown = |e: &Engine| e.session().track_shown(e.session().track_by_name("Kick").unwrap());
+        assert!(!shown(&e));
+        e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert!(shown(&e), "the track and its folder are shown, and the folder is open");
+        assert!(e.execute("track.reveal", &json!({"track": "Nope"})).is_err());
+    }
+
+    /// Show Only Tracks in Group hides the row of a folder holding the group's track and leaves the folder open, so
+    /// the track is still shown: revealing it changes nothing, keeps the folder row hidden and adds no undo step.
+    #[test]
+    fn reveal_leaves_a_hidden_folder_row_above_a_shown_track_alone() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F"})).unwrap();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group_show_only", &json!({"group": g})).unwrap();
+        let folder_hidden = |e: &Engine| e.session().track_by_name("F").unwrap().hidden;
+        assert!(folder_hidden(&e), "Show Only hides the folder's row");
+        assert!(e.session().track_shown(e.session().track_by_name("Kick").unwrap()), "and still shows Kick");
+        let before = e.undo_label().map(str::to_string);
+        let r = e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert_eq!(r["changed"], json!(false), "Kick was already shown");
+        assert!(folder_hidden(&e), "the folder row stays hidden");
+        assert_eq!(e.undo_label().map(str::to_string), before, "the reveal added no undo step");
+    }
+
+    #[test]
+    fn the_suggested_copy_name_is_accepted_as_it_will_be_stored() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": " Lead"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group", &json!({"tracks": ["Kick"], "name": "Lead copy"})).unwrap();
+        let suggested = duplicate_group_name(e.session(), " Lead");
+        let r = e.execute("track.group_duplicate", &json!({"group": g, "name": suggested}));
+        assert!(r.is_ok(), "the dialog's OK with the suggested name {suggested:?} makes the copy: {r:?}");
+        let names: Vec<&str> = e.session().groups.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "{names:?}");
+    }
+
+    #[test]
+    fn showing_what_is_already_shown_adds_no_undo_step() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.rename", &json!({"track": "Bass", "name": "Bass 2"})).unwrap();
+        e.mark_clean();
+        // Kick is shown, and so are all the group's tracks: neither call finds anything to change.
+        e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        e.execute("track.group_hide", &json!({"group": g, "hidden": false})).unwrap();
+        assert_eq!(e.undo_label(), Some("Rename Track"), "the first Undo still undoes the rename");
+        assert!(!e.is_dirty(), "and the session stays clean");
+        // A repeated Show Only or Hide changes nothing, so one Undo takes back the call that did.
+        let hidden = |e: &Engine| e.session().tracks.iter().filter(|t| t.hidden).count();
+        for (cmd, after_undo) in [("track.group_show_only", 0), ("track.group_hide", 0)] {
+            e.execute(cmd, &json!({"group": g})).unwrap();
+            e.execute(cmd, &json!({"group": g})).unwrap();
+            e.undo();
+            assert_eq!(hidden(&e), after_undo, "{cmd}: one Undo shows every track again");
+        }
+    }
+
+    #[test]
+    fn reveal_opens_every_folder_up_the_chain_and_refuses_one_nested_too_deep() {
+        let mut e = crate::demo::demo_engine();
+        // Kick in F1 in F2 in F3, every folder closed and hidden.
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F1"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["F1"], "name": "F2"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["F2"], "name": "F3"})).unwrap();
+        for f in ["F1", "F2", "F3"] {
+            e.execute("track.folder_toggle", &json!({"track": f, "open": false})).unwrap();
+        }
+        e.execute("track.hide", &json!({"tracks": ["Kick", "F1", "F2", "F3"], "hidden": true})).unwrap();
+        e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert!(e.session().track_shown(e.session().track_by_name("Kick").unwrap()), "every folder above it opened");
+        // Snare in 64 folders: past what the model shows, so revealing it is refused and changes nothing.
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        e.execute("track.hide", &json!({"tracks": ["Snare"], "hidden": true})).unwrap();
+        let before = e.undo_label().map(str::to_string);
+        assert!(e.execute("track.reveal", &json!({"track": "Snare"})).is_err());
+        assert!(e.session().track_by_name("Snare").unwrap().hidden, "a refused reveal changes nothing");
+        assert_eq!(e.undo_label().map(str::to_string), before);
+    }
+
+    /// A reveal that finds no flag to change still checks the track is shown: a track already in
+    /// view is a success with no undo step, but one nested deeper than the model shows, with every
+    /// folder above it open and shown, is refused rather than reported as revealed.
+    #[test]
+    fn reveal_with_nothing_to_change_succeeds_only_when_the_track_is_shown() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        let snare = e.session().track_by_name("Snare").unwrap().id;
+        let open_and_shown = |e: &Engine| e.session().tracks.iter().all(|t| !t.hidden && (t.kind != TrackKind::Folder || t.folder_open));
+        assert!(open_and_shown(&e), "no flag stands in the way");
+        assert!(!e.session().track_shown(e.session().track(snare).unwrap()), "the model still can't show a track this deep");
+        e.mark_clean();
+        let before = e.undo_label().map(str::to_string);
+
+        let r = e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert_eq!(r["changed"], json!(false), "Kick is already in view");
+        let err = e.execute("track.reveal", &json!({"track": "Snare"}));
+        assert!(err.is_err(), "a track the model can't show is not reported as revealed: {err:?}");
+        assert!(open_and_shown(&e), "the refused reveal changed nothing");
+        assert_eq!(e.undo_label().map(str::to_string), before, "neither call added an undo step");
+        assert!(!e.is_dirty());
+    }
+
+    #[test]
+    fn group_hide_show_only_and_show_all_change_track_visibility() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        let hidden = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().hidden;
+        e.execute("track.group_hide", &json!({"group": g})).unwrap();
+        assert!(hidden(&e, "Kick") && hidden(&e, "Snare") && !hidden(&e, "Bass"));
+        e.execute("track.group_show_only", &json!({"group": "Drums"})).unwrap();
+        assert!(!hidden(&e, "Kick") && !hidden(&e, "Snare"), "the group's tracks come back");
+        assert!(e.session().tracks.iter().filter(|t| t.name != "Kick" && t.name != "Snare").all(|t| t.hidden), "every other track is hidden");
+        e.execute("track.show_all", &json!({})).unwrap();
+        assert!(e.session().tracks.iter().all(|t| !t.hidden));
+        // With nothing hidden it changes nothing, like the other group commands: no error and no undo step.
+        let before = e.undo_label().map(str::to_string);
+        let r = e.execute("track.show_all", &json!({})).expect("nothing to show is not an error");
+        assert_eq!(r["changed"], json!(false));
+        assert_eq!(e.undo_label().map(str::to_string), before);
+        assert!(e.execute("track.group_hide", &json!({"group": 9999})).is_err());
+    }
+
+    #[test]
+    fn group_show_only_opens_a_shallow_members_folders_whatever_the_member_order() {
+        // Kick in F1 in … in F65, so a walk up from Kick stops at the depth the model shows. F63 sits in
+        // F64 in F65, well within it: Show Only must open both, whichever member is walked first.
+        for kick_first in [true, false] {
+            let mut e = crate::demo::demo_engine();
+            e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F1"})).unwrap();
+            for i in 2..=65 {
+                e.execute("track.move_to_new_folder", &json!({"tracks": [format!("F{}", i - 1)], "name": format!("F{i}")})).unwrap();
+            }
+            e.execute("track.folder_toggle", &json!({"track": "F65", "open": false})).unwrap();
+            let members = if kick_first { ["Kick", "F63"] } else { ["F63", "Kick"] };
+            let g = e.execute("track.group", &json!({"tracks": members, "name": "Deep"})).unwrap()["group"].as_u64().unwrap();
+            e.execute("track.group_show_only", &json!({"group": g})).unwrap();
+            let s = e.session();
+            assert!(s.track_shown(s.track_by_name("F63").unwrap()), "kick first {kick_first}: F63 is shown, F64 and F65 open");
+        }
+    }
+
+    /// Show Only of a group none of whose tracks the model can show (here its one track sits under
+    /// 64 open folders) is refused before it hides anything: every row that was shown stays shown,
+    /// and Undo and Redo still step through the history as before.
+    #[test]
+    fn group_show_only_is_refused_when_no_member_can_be_shown() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        let g = e.execute("track.group", &json!({"tracks": ["Snare"], "name": "Deep"})).unwrap()["group"].as_u64().unwrap();
+        let shown = |e: &Engine| e.session().tracks.iter().filter(|t| e.session().track_shown(t)).map(|t| t.id).collect::<Vec<_>>();
+        let before = shown(&e);
+        assert!(before.contains(&e.session().track_by_name("Kick").unwrap().id), "Kick is in view");
+        let label = e.undo_label().map(str::to_string);
+        assert!(!group_show_only_available(e.session(), GroupId(g)), "the menu doesn't offer it");
+
+        let err = e.execute("track.group_show_only", &json!({"group": g}));
+        assert!(err.is_err(), "a view with no track of the group in it is refused: {err:?}");
+        assert_eq!(shown(&e), before, "nothing was hidden; Kick is still in view");
+        assert_eq!(e.undo_label().map(str::to_string), label, "the refusal added no undo step");
+        e.undo();
+        assert!(e.session().groups.iter().all(|x| x.id.0 != g), "Undo takes back the group's creation");
+        e.redo();
+        assert!(e.session().groups.iter().any(|x| x.id.0 == g), "and Redo makes it again");
+        assert_eq!(shown(&e), before);
+    }
+
+    #[test]
+    fn group_show_only_opens_the_closed_folders_holding_its_tracks() {
+        let mut e = crate::demo::demo_engine();
+        // Kick in Inner in Outer, both closed; Snare loose. The group is Kick and Snare.
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "Inner"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Inner"], "name": "Outer"})).unwrap();
+        for f in ["Inner", "Outer"] {
+            e.execute("track.folder_toggle", &json!({"track": f, "open": false})).unwrap();
+        }
+        let g = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        // Hide everything else by hand, so only the closed folders keep Kick out of sight.
+        let others: Vec<u64> = e.session().tracks.iter().filter(|t| t.name != "Kick" && t.name != "Snare").map(|t| t.id.0).collect();
+        e.execute("track.hide", &json!({"tracks": others, "hidden": true})).unwrap();
+        let shown = |e: &Engine, n: &str| e.session().track_shown(e.session().track_by_name(n).unwrap());
+        assert!(!shown(&e, "Kick"));
+        assert!(group_show_only_changes(e.session(), GroupId(g)), "the menu offers it while Kick is out of sight");
+        e.execute("track.group_show_only", &json!({"group": g})).unwrap();
+        assert!(shown(&e, "Kick") && shown(&e, "Snare"), "both of the group's tracks are shown");
+        let s = e.session();
+        assert!(
+            s.tracks.iter().filter(|t| t.name != "Kick" && t.name != "Snare").all(|t| t.hidden),
+            "every other track is hidden, the folders' own rows too"
+        );
+        assert!(!group_show_only_changes(s, GroupId(g)), "and then there is nothing left to do");
+        e.undo();
+        assert!(!shown(&e, "Kick"), "undo closes the folders again");
     }
 
     #[test]

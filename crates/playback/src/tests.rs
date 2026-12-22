@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "../../clap-host/tests/common/mod.rs"]
+mod clap_fixture;
+
 /// A stream that builds; `starts` says whether the device lets it play (it can refuse after a
 /// reconnect).
 struct Fake {
@@ -191,6 +194,158 @@ fn a_spike_rendered_while_the_ui_holds_the_meters_arrives_later() {
     let mut ui = MeterSnapshot::default();
     take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
     assert!(ui.tracks[&t].peak[0] > 0.85, "{:?}", ui.tracks[&t]);
+}
+
+/// A second of a 1 kHz tone at -20 dBFS on a mono track panned to the centre, and an audio thread
+/// ready to play it.
+fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
+    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let x: Vec<f32> = (0..96_000).map(|i| 0.1 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin()).collect();
+    s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(6), 0, 0, 96_000));
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    (shared, st, tx)
+}
+
+#[test]
+fn loudness_of_the_main_mix_reaches_the_ui_and_outlives_takes_and_stops() {
+    let (shared, mut st, tx) = tone_session();
+    assert_eq!(shared.meters.lock().unwrap().loudness, Loudness::default(), "nothing measured before the first block");
+    let mut out = vec![0.0f32; 2 * 512];
+    // One second.
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    let mut ui = MeterSnapshot::default();
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    let l = ui.loudness;
+    assert!(l.momentary_lufs > -40.0 && l.momentary_lufs < -10.0, "{l:?}");
+    assert!((l.integrated_lufs - l.momentary_lufs).abs() < 0.5 && (l.short_term_lufs - l.momentary_lufs).abs() < 0.5, "a steady tone: {l:?}");
+    assert!(l.true_peak_db > -30.0 && l.true_peak_db < -15.0 && l.max_momentary_lufs >= l.momentary_lufs, "{l:?}");
+    // A take starts the peaks again, not the loudness.
+    assert_eq!(shared.meters.lock().unwrap().loudness, l);
+    // Stopping zeroes the peaks; the programme's loudness stays to be read.
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert_eq!(ui.main.peak, [0.0; 2]);
+    assert_eq!((ui.loudness.integrated_lufs, ui.loudness.true_peak_db), (l.integrated_lufs, l.true_peak_db));
+    assert_eq!((ui.loudness.max_momentary_lufs, ui.loudness.measured_secs), (l.max_momentary_lufs, l.measured_secs));
+    // Momentary and short-term say how loud it is now: with nothing playing, nothing is measured.
+    assert_eq!((ui.loudness.momentary_lufs, ui.loudness.short_term_lufs), (soundcraft_dsp::MIN_DB, soundcraft_dsp::MIN_DB));
+    // 94 blocks of 512 frames at 48 kHz.
+    assert!((l.measured_secs - 94.0 * 512.0 / 48_000.0).abs() < 1e-9, "{l:?}");
+    // Playing on adds to the same measurement.
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    let more = shared.meters.lock().unwrap().loudness;
+    assert!((more.integrated_lufs - l.integrated_lufs).abs() < 0.2 && more.true_peak_db >= l.true_peak_db, "{more:?} after {l:?}");
+}
+
+/// A session at another sample rate is another programme on a new mix engine: the old reading does not stay on
+/// screen while stopped.
+#[test]
+fn a_session_at_another_rate_clears_the_loudness_shown_while_stopped() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert!(shared.meters.lock().unwrap().loudness.integrated_lufs > -40.0);
+    let other = soundcraft_model::Session { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), ..Default::default() };
+    tx.send(Cmd::Session(Arc::new(other), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(shared.meters.lock().unwrap().loudness, Loudness::default());
+}
+
+#[test]
+fn resetting_the_loudness_shows_at_once_even_while_stopped() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    let mut ui = MeterSnapshot::default();
+    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(ui.loudness.integrated_lufs > -40.0);
+    tx.send(Cmd::ResetLoudness).unwrap();
+    st.fill(&mut out, 2);
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui), "the UI is told");
+    assert_eq!(ui.loudness, Loudness::default());
+    // The next pass starts from nothing: half a second is one momentary window and no more.
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    let l = shared.meters.lock().unwrap().loudness;
+    assert!(l.momentary_lufs > -40.0 && l.integrated_lufs > -40.0, "{l:?}");
+}
+
+/// A reading taken after a reset was asked for is never the old programme's, also when the audio
+/// callback has not got to the request yet (what `Player::reset_loudness` and `Player::loudness`
+/// do, without a device).
+#[test]
+fn a_loudness_read_right_after_a_reset_is_not_the_old_reading() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    assert!(shared.meters.lock().unwrap().shown_loudness().integrated_lufs > -40.0);
+    // Asked for; the callback has not run since.
+    shared.meters.lock().unwrap().loudness_resets_asked += 1;
+    tx.send(Cmd::ResetLoudness).unwrap();
+    assert!(shared.meters.lock().unwrap().loudness.integrated_lufs > -40.0, "the callback's last word is still the old reading");
+    assert_eq!(shared.meters.lock().unwrap().shown_loudness(), Loudness::default());
+    let mut ui = MeterSnapshot::default();
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert_eq!(ui.loudness, Loudness::default(), "nor does the window get it");
+    // The callback answers, and what it measures from then on is shown again.
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    let shown = shared.meters.lock().unwrap().shown_loudness();
+    assert!(shown.momentary_lufs > -40.0, "{shown:?}");
+    assert_eq!(shown, shared.meters.lock().unwrap().loudness);
+}
+
+#[test]
+fn the_metronome_is_not_part_of_the_measured_loudness() {
+    let measure = |click: bool| {
+        let (shared, mut st, tx) = tone_session();
+        let mut s = (*st.session).clone();
+        s.edit.click = click;
+        tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+        let mut out = vec![0.0f32; 2 * 512];
+        let mut peak = 0.0f32;
+        for _ in 0..94 {
+            st.fill(&mut out, 2);
+            peak = out.iter().fold(peak, |a, b| a.max(b.abs()));
+        }
+        (shared.meters.lock().unwrap().loudness, peak)
+    };
+    let (quiet, tone_peak) = measure(false);
+    let (clicked, click_peak) = measure(true);
+    assert!(click_peak > tone_peak + 0.1, "the click is heard: {click_peak} over {tone_peak}");
+    assert_eq!(clicked, quiet);
 }
 
 #[test]
@@ -564,6 +719,44 @@ impl PluginEditor for Window {
     }
 }
 
+/// An editor that records the values it is shown, and says whether it can show them.
+struct Shown(Arc<Mutex<Vec<(String, f32)>>>, bool);
+
+impl PluginEditor for Shown {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn set_param(&mut self, id: &str, value: f32) {
+        self.0.lock().unwrap().push((id.to_string(), value));
+    }
+    fn shows_host_values(&self) -> bool {
+        self.1
+    }
+}
+
+/// #2230: a linked value the UI sends back reaches the editor, and the reply says whether that
+/// editor can show it, so the UI knows to take an uncorrectable report as an edit instead.
+#[test]
+fn a_value_set_in_an_editor_reaches_it_and_says_whether_it_shows() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let (vst, clap) = ((TrackId(1), 0), (TrackId(2), 0));
+    let (got_vst, got_clap) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    side.editors.insert(vst, Box::new(Shown(got_vst.clone(), true)));
+    side.editors.insert(clap, Box::new(Shown(got_clap.clone(), false)));
+    assert!(side.editor_set_param(vst, "gain", -6.0), "an editor that shows host values took it");
+    assert!(!side.editor_set_param(clap, "gain", -6.0), "one that can't is reported");
+    assert!(!side.editor_set_param((TrackId(3), 0), "gain", -6.0), "no editor, nothing taken");
+    assert_eq!(*got_vst.lock().unwrap(), [("gain".to_string(), -6.0)]);
+    assert_eq!(*got_clap.lock().unwrap(), [("gain".to_string(), -6.0)]);
+}
+
 #[test]
 fn a_refused_state_is_kept_until_the_editor_opens() {
     let mut side = Side::new(48_000.0, channel().1);
@@ -633,12 +826,122 @@ fn side_creates_each_missing_instance_once() {
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
     s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
-    assert!(side.prepare(&s).is_empty(), "the plugin is not installed; built-ins stay with the engine");
+    assert!(side.prepare(&s, &StateGenerations::new()).is_empty(), "the plugin is not installed; built-ins stay with the engine");
     assert_eq!(side.shadow.get(&(t, 0)), Some(&("clap:does.not.exist".to_string(), 1, false)));
-    assert!(side.prepare(&s).is_empty());
+    assert!(side.prepare(&s, &StateGenerations::new()).is_empty());
     assert_eq!(side.shadow.len(), 1, "failures are remembered, not retried every update");
     s.track_mut(t).unwrap().mixer.inserts[0] = None;
-    side.prepare(&s);
+    side.prepare(&s, &StateGenerations::new());
+    assert!(side.shadow.is_empty());
+}
+
+/// The test CLAP gain's state: its gain, then its mode, as little-endian f64s.
+fn gain_state(gain: f64) -> Vec<u8> {
+    [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect()
+}
+
+/// What a live instance does to a steady 1.0 on both channels.
+fn gain_of(plugin: &mut dyn soundcraft_dsp::Plugin) -> f32 {
+    let mut io = vec![vec![1.0_f32; 64]; 2];
+    plugin.process(&mut io, 64);
+    io[0][32]
+}
+
+/// FredApps' case on #659: a slot's instance held state A, was edited to B (read back and stored),
+/// and then another insert's state A is copied onto the slot. The copy must win: the slot gets an
+/// instance playing A, and the next read stores A, not B, though A is a state it held before.
+#[test]
+fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_bytes_before() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (a, b) = (gain_state(0.5), gain_state(1.5));
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let store = |s: &mut soundcraft_model::Session, state: &[u8]| {
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(state);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    };
+    let mut gens = StateGenerations::from([((t, 0), 1)]);
+    store(&mut s, &a);
+    let mut live = side.prepare(&s, &gens).pop().expect("the test plugin loads").plugin;
+    let at_a = gain_of(live.as_mut());
+
+    // Edited in its editor to B; B is read back and stored on the insert under the same generation.
+    assert!(live.set_param("7", 1.5));
+    let at_b = gain_of(live.as_mut());
+    assert!(at_b > at_a);
+    assert_eq!(side.capture_states(), vec![(t, 0, b.clone())]);
+    store(&mut s, &b);
+    assert!(side.prepare(&s, &gens).is_empty(), "its own state read back keeps the live instance");
+
+    // Another insert's A copied onto the slot: a new generation, with bytes this instance once had.
+    store(&mut s, &a);
+    gens.insert((t, 0), 2);
+    let mut copy = side.prepare(&s, &gens).pop().expect("the copy gets its own instance").plugin;
+    assert!((gain_of(copy.as_mut()) - at_a).abs() < 1e-6, "the slot plays the copied settings");
+    assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
+}
+
+/// A slot given a new state whose new instance can't be made: the audio thread, which still runs
+/// an instance of the same plugin there, is told to stop playing it.
+#[test]
+fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let id = "clap:org.soundcraft.test.not-installed";
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new(id));
+    // An instance of this plugin is live there (as one would be before it went missing).
+    side.shadow.insert((t, 0), (id.to_string(), 2, true));
+    side.prepare(&s, &StateGenerations::from([((t, 0), 1)]));
+    assert_eq!(side.take_failed(), vec![(t, 0)]);
+    // Never made, nothing to unload.
+    side.prepare(&s, &StateGenerations::from([((t, 0), 2)]));
+    assert!(side.take_failed().is_empty());
+}
+
+#[test]
+fn side_makes_a_reverb_again_for_each_response_it_is_given() {
+    use soundcraft_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = || std::sync::Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; 8]] }));
+    s.pool.insert(SourceId(1), audio());
+    s.pool.insert(SourceId(2), audio());
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("ir_reverb"));
+    let made = side.prepare(&s, &Default::default());
+    assert_eq!(
+        made.iter().map(|p| (p.track, p.slot, p.id.as_str())).collect::<Vec<_>>(),
+        vec![(t, 0, "ir_reverb")],
+        "made here even without a response"
+    );
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    let respond = |s: &mut soundcraft_model::Session, id| s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = id;
+    respond(&mut s, Some(SourceId(1)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty(), "the same response is not worked out twice");
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    // Other audio under the same source id (another session opened): made again.
+    s.pool.insert(SourceId(2), audio());
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    // A response whose audio is not there: a reverb with none, which passes the track.
+    respond(&mut s, Some(SourceId(3)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1, "given a response again, it is made again");
+    // Cleared: a reverb without a response is made here too, so the one that goes is freed here.
+    respond(&mut s, None);
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    s.track_mut(t).unwrap().mixer.inserts[0] = None;
+    side.prepare(&s, &Default::default());
     assert!(side.shadow.is_empty());
 }
 

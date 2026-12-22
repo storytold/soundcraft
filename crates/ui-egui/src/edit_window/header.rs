@@ -16,7 +16,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if bg.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
-    bg.context_menu(|ui| track_context_menu(app, ui, id));
+    bg.context_menu(|ui| track_context_menu(app, ui, id, bg.id));
     // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
     let strip = strip_rect(app.engine.session(), track, head);
     color_strip(app, ui, id, strip);
@@ -45,6 +45,8 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if crate::widgets::clip_light(ui, meter, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
+    // Last, so a slot inside the header takes a drop on it first.
+    crate::plugin_browser::drop_target(app, ui, &bg, crate::plugin_browser::DropTarget::Track(id));
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color
@@ -65,7 +67,7 @@ fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
     } else if resp.clicked() && !(selected && mods.is_none()) {
         click_track(app, id, mods, in_edit_window);
     }
-    resp.context_menu(|ui| track_context_menu(app, ui, id));
+    resp.context_menu(|ui| track_context_menu(app, ui, id, resp.id));
 }
 
 /// Drag the bottom edge of the header to resize the track (snaps to the height presets).
@@ -122,7 +124,8 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     // It opens a menu, and reports whether the menu is open: the popup closes itself on Escape,
     // an outside click or a choice, and the next frame reads it shut.
     let rresp = rresp.on_hover_text(options);
-    let open = egui::Popup::menu(&rresp).show(|ui| track_context_menu(app, ui, id)).is_some();
+    let opener = rresp.id;
+    let open = egui::Popup::menu(&rresp).show(|ui| track_context_menu(app, ui, id, opener)).is_some();
     rresp.ctx.accesskit_node_builder(rresp.id, |node| {
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
@@ -198,7 +201,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     } else if nresp.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
-    nresp.context_menu(|ui| track_context_menu(app, ui, id));
+    nresp.context_menu(|ui| track_context_menu(app, ui, id, nresp.id));
     crate::track_reorder::begin(app, &nresp, id, crate::track_reorder::View::Edit);
 }
 
@@ -427,6 +430,14 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
             let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
             ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
+            // The field takes the pointer from the header beneath it, so it takes a dropped plugin too: on an instrument
+            // track's Instrument field as its instrument, elsewhere as a drop on the track.
+            let target = if track.kind == TrackKind::Instrument {
+                crate::plugin_browser::DropTarget::Instrument(id)
+            } else {
+                crate::plugin_browser::DropTarget::Track(id)
+            };
+            crate::plugin_browser::drop_target(app, ui, &resp, target);
             if track.kind == TrackKind::Instrument {
                 let name = track
                     .instrument
