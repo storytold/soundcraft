@@ -18,8 +18,10 @@ impl SoundApp {
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
         self.pending_open = None;
-        self.dialogs.session_replaced();
+        self.dialogs.session_replaced(self.doc_epoch);
         self.ops.clear_beat_analysis_range();
+        // A plan kept from a Stop that couldn't read a take is the old session's.
+        self.take_plan = None;
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
@@ -57,7 +59,8 @@ impl SoundApp {
             return;
         }
         self.autosaved_rev = self.engine.revision;
-        if !self.engine.is_dirty() {
+        // (a plan kept from a Stop that couldn't read a take is autosaved even with nothing else)
+        if !self.engine.is_dirty() && self.take_plan.is_none() {
             self.release_autosave(false);
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -87,8 +90,45 @@ impl SoundApp {
         self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
     }
 
+    /// With no autosave folder nothing can keep the plan of a take waiting to be placed, and no
+    /// later launch could recover it: drop it, so a switch, Recover and Record aren't refused for
+    /// good. Returns the note for the status when it dropped a plan.
+    pub(crate) fn drop_plan_without_autosave(&mut self) -> Option<String> {
+        if self.take_plan.is_none() || self.autosave_dir.is_some() {
+            return None;
+        }
+        self.take_plan = None;
+        Some(
+            crate::localization::text(
+                "There is no autosave folder to keep the unplaced recording in, so it won't be placed in the session. The audio stays where it was recorded.",
+            )
+            .to_owned(),
+        )
+    }
+
+    /// Persist an unplaced take before the session holding its track IDs can be replaced.
+    /// A failed write leaves the old session and plan in place; the caller must not switch.
+    /// With no autosave folder nothing can keep the plan: it is dropped, with a status saying
+    /// so, instead of refusing every switch.
+    pub(crate) fn preserve_unplaced_take(&mut self) -> Result<bool, String> {
+        if self.take_plan.is_none() || self.engine.transport.recording {
+            return Ok(false);
+        }
+        if let Some(note) = self.drop_plan_without_autosave() {
+            self.ui.status = note;
+            return Ok(false);
+        }
+        self.capture_plugin_states();
+        if self.write_autosave() {
+            return Ok(true);
+        }
+        let message = crate::localization::text("Could not preserve the unplaced recording. The session was not changed.").to_owned();
+        self.ui.status = message.clone();
+        Err(message)
+    }
+
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
-    pub(super) fn release_autosave(&mut self, keep: bool) {
+    pub(crate) fn release_autosave(&mut self, keep: bool) {
         if let Some(w) = &self.autosaver {
             w.close(keep);
         }
@@ -96,13 +136,15 @@ impl SoundApp {
 
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
     /// launch, unless the user quit with SoundCraft's Quit; a take still recording is finished
-    /// and always stays.
+    /// and always stays. The plan of a take Stop couldn't read always stays too, Quit or not:
+    /// without it nothing knows where to place the take. (With no autosave folder nothing stays:
+    /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording;
         if recording {
             self.stop_play();
         }
-        let keep = self.has_unsaved_changes() && (recording || !self.quit_requested);
+        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {
             self.capture_plugin_states();
             self.write_autosave();
@@ -137,14 +179,21 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
-        self.close_autosave();
-        match soundcraft_engine::autosave::recover(&mut self.engine, left) {
-            Ok(missing) => {
+        let Ok(keep_current_take) = self.preserve_unplaced_take() else { return };
+        if !keep_current_take {
+            self.close_autosave();
+        }
+        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
+            Ok((missing, keep_plan)) => {
+                if keep_current_take {
+                    self.release_autosave(true);
+                }
                 self.document_replaced();
-                if self.write_autosave() {
+                // One with a take on a drive that isn't connected is kept to be recovered again.
+                if self.write_autosave() && keep_plan.is_none() {
                     soundcraft_engine::autosave::discard(left);
                 }
-                self.ui.status = match missing.len() {
+                let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
                         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes.",
@@ -152,6 +201,31 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if let Some(why) = keep_plan {
+                    use soundcraft_engine::autosave::PlanKept;
+                    let kept = match why {
+                        PlanKept::CatalogOff => crate::localized_format!(
+                            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
+                        PlanKept::NotListed => crate::localized_format!(
+                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Preferences, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
+                        PlanKept::Away => crate::localized_format!(
+                            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
+                    };
+                    status = format!("{status} {kept}");
+                }
+                // The session file may have been saved since this autosave, so the recovery has no
+                // file of its own and saving it can't replace that newer work.
+                if left.origin.is_some() && self.engine.path.is_none() {
+                    let elsewhere = crate::localization::text("Its session file may have changed since, so save this recovery as a new session.");
+                    status = format!("{status} {elsewhere}");
+                }
+                self.ui.status = status;
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
         }
