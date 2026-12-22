@@ -9,7 +9,7 @@ pub(crate) fn render_track_checked(
     track: TrackId,
     range: Range,
     label: &str,
-    render: fn(&Session, TrackId, Range) -> Vec<Vec<f32>>,
+    render: impl FnOnce(&Session, TrackId, Range) -> Vec<Vec<f32>>,
 ) -> Result<Vec<Vec<f32>>> {
     let before = soundcraft_mix::track_read_failures(s, track, range);
     let audio = render(s, track, range);
