@@ -575,7 +575,7 @@ impl Drop for Instance {
 
 /// Splits a state blob into (component, controller) parts. A blob without SoundCraft's container
 /// header is taken as a bare component state.
-pub(super) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
     if data.len() > MAX_STATE_BYTES.saturating_mul(2) {
         return None;
     }

@@ -127,6 +127,12 @@ pub(crate) fn create_instance_for(
     Some(NewInstance { plugin, refused_state })
 }
 
+/// Whether two saved states of a hosted plugin hold the same settings. A VST3 plugin's state also has a part for what
+/// its editor shows, which is not compared.
+pub fn same_settings(a: &[u8], b: &[u8]) -> bool {
+    soundcraft_vst3_host::component_state(a) == soundcraft_vst3_host::component_state(b)
+}
+
 /// How often a strip's plugins were taken out of the signal path for putting out NaN or infinity.
 /// Each stays out until the engine is next reset (playback starts or stops).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

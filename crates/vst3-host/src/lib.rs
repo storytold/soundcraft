@@ -185,6 +185,9 @@ mod api {
     pub fn shutdown() {
         ffi::exit_modules();
     }
+    pub fn component_state(state: &[u8]) -> &[u8] {
+        ffi::split_state(state).map_or(state, |(component, _)| component)
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -240,6 +243,9 @@ mod api {
         None
     }
     pub fn shutdown() {}
+    pub fn component_state(state: &[u8]) -> &[u8] {
+        state
+    }
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -376,6 +382,12 @@ pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, Vst3Error> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
     registry::instantiate_plugin(id)
+}
+
+/// The component's part of a state from [`Plugin::save_state`]: all that the plugin sounds by. The edit controller's
+/// part holds what its editor shows. Bytes that are not such a state come back whole.
+pub fn component_state(state: &[u8]) -> &[u8] {
+    api::component_state(state)
 }
 
 /// Creates a plugin by `vst3:<class id>`; `None` if unknown or it fails to load.

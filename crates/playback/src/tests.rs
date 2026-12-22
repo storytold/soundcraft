@@ -794,6 +794,42 @@ fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     }
 }
 
+/// A VST3 state has two parts: the settings, and what the editor shows.
+#[test]
+fn a_refused_state_is_kept_while_only_the_view_of_the_editor_changes() {
+    let part = |bytes: &[u8]| [&u32::try_from(bytes.len()).unwrap().to_le_bytes(), bytes].concat();
+    let vst3 = move |settings: &[u8], view: &[u8]| [b"SCV3".to_vec(), part(settings), part(view)].concat();
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    let state = Arc::new(Mutex::new(vst3(b"defaults", b"page 1")));
+    let live = Arc::clone(&state);
+    side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
+    side.editors.insert(k, Box::new(Window));
+    side.refused.insert(k, None);
+    side.open_editor(k).unwrap();
+    *state.lock().unwrap() = vst3(b"defaults", b"page 2");
+    assert!(side.capture_states().is_empty(), "only looked at");
+    let made = vst3(b"the user's", b"page 2");
+    *state.lock().unwrap() = made.clone();
+    assert_eq!(side.capture_states(), vec![(TrackId(1), 0, made)]);
+}
+
+/// Nothing is there to compare later states with, so the user's work must not be left out of saves as unchanged.
+#[test]
+fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    let state = Arc::new(Mutex::new(None));
+    let live = Arc::clone(&state);
+    side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
+    side.editors.insert(k, Box::new(Window));
+    side.refused.insert(k, None);
+    side.open_editor(k).unwrap();
+    assert_eq!(side.capture_states_checked(), (Vec::new(), vec![k]), "a save says that it could not be read");
+    *state.lock().unwrap() = Some(b"the user's".to_vec());
+    assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
+}
+
 /// An editor whose plugin said its state changed (CLAP `state.mark_dirty`).
 struct Dirty(bool);
 

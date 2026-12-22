@@ -1216,8 +1216,8 @@ pub(crate) struct Side {
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     /// Instances that refused their stored state, each with the state it had when its editor first
-    /// opened (`None` until then). Saves keep the stored state until the instance has another than
-    /// that one: from then on, what it holds is the user's work.
+    /// opened (`None` until then). Saves keep the stored state until the instance has other
+    /// settings than in that one: from then on, what it holds is the user's work.
     pub(crate) refused: HashMap<(TrackId, usize), Option<Vec<u8>>>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<Receiver<Arc<Session>>>,
@@ -1329,7 +1329,8 @@ impl Side {
     fn leave_out_refused(&mut self, read: &mut PluginStates) {
         read.retain(|(t, slot, state)| {
             let key = (*t, *slot);
-            let unchanged = self.refused.get(&key).is_some_and(|opened| opened.as_ref() == Some(state));
+            let opened = self.refused.get(&key).and_then(Option::as_ref);
+            let unchanged = opened.is_some_and(|opened| soundcraft_mix::same_settings(opened, state));
             if !unchanged {
                 self.refused.remove(&key);
             }
@@ -1372,6 +1373,10 @@ impl Side {
         // Not every plugin says when its state changes, so a later state is compared with this one.
         if let Some(opened @ None) = self.refused.get_mut(&key) {
             *opened = self.states.get_mut(&key).and_then(|r| r.save_state());
+            if opened.is_none() {
+                // Without it, what the user does can't be told from the plugin's defaults: saves read it from now on.
+                self.refused.remove(&key);
+            }
         }
         Ok(())
     }
