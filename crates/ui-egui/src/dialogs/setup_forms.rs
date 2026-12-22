@@ -98,30 +98,36 @@ pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog, id
 
 /// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one), a
 /// rename form is the one for its track or clips as they were when it opened (`ids_epoch`, which counts the session's
-/// replacements and Undo/Redo steps: either can reuse the ids), and a setup form is the one of its command.
+/// replacements and Undo/Redo steps: either can reuse the ids). Reopening MIDI Input Filter after a policy change
+/// must not pair the old host's draft with the new selection. Unrelated Undo/Redo keeps the same form.
 fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
+    fn identity(value: impl std::hash::Hash) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::hash::DefaultHasher::new();
+        value.hash(&mut h);
+        h.finish()
+    }
     match d {
         Dialog::MemoryLocation(l) => l.serial(),
-        d if rename_forms::handles(d) => {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            (rename_forms::instance(d), ids_epoch).hash(&mut h);
-            h.finish()
-        }
+        Dialog::MidiInputFilter { document_epoch, opened, .. } => identity((document_epoch, opened)),
+        d if rename_forms::handles(d) => identity((rename_forms::instance(d), ids_epoch)),
         _ => 0,
     }
 }
 
 /// Whether `d` is shown here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::Session { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_))
-        || rename_forms::handles(d)
+    matches!(
+        d,
+        Dialog::Session { .. } | Dialog::MidiInputFilter { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_)
+    ) || rename_forms::handles(d)
 }
 
 /// The command a form answers for: the key of its shared dialog.
 fn command(d: &Dialog) -> &'static str {
     match d {
         Dialog::Session { .. } => "setup.session",
+        Dialog::MidiInputFilter { .. } => "setup.midi_input_filter",
         Dialog::ScoreSetup { .. } => "file.score_setup",
         Dialog::MemoryLocation(l) => l.key(),
         d if rename_forms::handles(d) => rename_forms::command(d),
@@ -146,6 +152,17 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
                 Param::new("frame_rate", text("Timecode Rate"), ParamKind::choice(rates, Some(frame_rate.clone()))),
                 Param::new("bit_depth", text("Bit Depth"), ParamKind::choice(depths, Some(bit_depth.clone()))),
             ]
+        }
+        Dialog::MidiInputFilter { mode, kinds, .. } => {
+            let modes = [("all", "All"), ("only", "Only"), ("all_except", "All Except")]
+                .iter()
+                .map(|(id, label)| ((*id).to_owned(), text(label).into()))
+                .collect();
+            let mut rows = vec![Param::new("mode", text("Mode"), ParamKind::radio(modes, Some(mode.clone())))];
+            for (i, (key, label)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
+                rows.push(Param::new(*key, text(label), ParamKind::bool(kinds[i])));
+            }
+            rows
         }
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => vec![
             Param::new("title", text("Title"), ParamKind::text(title.clone())),
@@ -202,6 +219,13 @@ fn fields(d: &Dialog) -> DialogFields {
         Dialog::Session { frame_rate, bit_depth } => {
             DialogFields::from_pairs([("frame_rate", FieldValue::Text(frame_rate.clone())), ("bit_depth", FieldValue::Text(bit_depth.clone()))])
         }
+        Dialog::MidiInputFilter { mode, kinds, .. } => {
+            let mut pairs = vec![("mode", FieldValue::Text(mode.clone()))];
+            for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
+                pairs.push((*key, FieldValue::Bool(kinds[i])));
+            }
+            DialogFields::from_pairs(pairs)
+        }
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => DialogFields::from_pairs([
             ("title", FieldValue::Text(title.clone())),
             ("composer", FieldValue::Text(composer.clone())),
@@ -237,6 +261,12 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
             store_text(frame_rate, fields, "frame_rate");
             store_text(bit_depth, fields, "bit_depth");
         }
+        Dialog::MidiInputFilter { mode, kinds, .. } => {
+            store_text(mode, fields, "mode");
+            for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
+                kinds[i] = fields.bool(key).unwrap_or(kinds[i]);
+            }
+        }
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => {
             store_text(title, fields, "title");
             store_text(composer, fields, "composer");
@@ -263,6 +293,11 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::Session { frame_rate, bit_depth } => Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth}))),
+        Dialog::MidiInputFilter { mode, kinds, .. } => Some(("setup.midi_input_filter".into(), {
+            let selected: Vec<&str> =
+                super::MIDI_FILTER_CHOICES.iter().zip(kinds).filter_map(|((name, _), enabled)| enabled.then_some(*name)).collect();
+            json!({"mode": mode, "kinds": selected})
+        })),
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => Some((
             "file.score_setup".into(),
             json!({"title": title, "composer": composer, "bars_per_system": bars_per_system, "show_track_names": show_track_names}),
@@ -323,13 +358,14 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
     });
     // The memory-location dialog's OK files its values for `finish` to check, so a refused number or position keeps it
     // open with the reason, whichever pass or client pressed OK.
-    // Each memory-location dialog, and each rename form's track or clips, is its own instance on the host, so one set in
-    // the place of another opens anew.
+    // Location and rename forms use distinct instances. MIDI Input Filter uses the current document's instance so a
+    // close or confirmation addressed to the outgoing document cannot reach the replacement form.
     let form = form.on_close_values(move |_, _, _| closed.store(true, std::sync::atomic::Ordering::Relaxed));
     // New Session holds its Create too, so a template that can't be used keeps the form open ([`held_create`]).
     match d {
         Dialog::MemoryLocation(_) => form.held_ok().instance(n),
         Dialog::NewSession { .. } => form.held_ok(),
+        Dialog::MidiInputFilter { .. } => form.instance(n),
         d if rename_forms::handles(d) => form.instance(n),
         _ => form,
     }
@@ -549,6 +585,13 @@ pub(crate) fn finish(app: &mut SoundApp) {
     }
     let Some(mut d) = app.dialogs.open.take_if(|d| answered(d)) else { return };
     let Some(DialogResult::Ok(result)) = answer else { return };
+    if let Dialog::MidiInputFilter { opened, .. } = &d
+        && *opened != super::midi_filter_selection(app.engine.session())
+    {
+        app.ui.status = crate::localization::text("MIDI Input Filter changed. Reopen it to edit the current settings.").to_owned();
+        app.ui.announce_status();
+        return;
+    }
     store(&mut d, &result.fields);
     let Some((cmd, params)) = action(&d) else { return };
     if super::ask_to_save(app, &cmd, &params) {
