@@ -1865,6 +1865,42 @@ fn an_unstored_plugin_param_anchors_a_write_at_its_reported_default() {
     assert!((before - stored).abs() < 1e-3 && (after - stored).abs() < 1e-3, "stored anchors {before} {after}, stored {stored}, reported {reported}");
 }
 
+/// Write, Trim and Glide to Current leave a lane on a plugin parameter the insert doesn't store
+/// alone: its current value is the plugin's own setting, not the default the plugin reports
+/// (#2917). A stored value is still written.
+#[test]
+fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
+    let reported = soundcraft_dsp::plugin_info("signal_generator").unwrap().params.iter().find(|p| p.id == "level").unwrap().default;
+    let stored = reported * 0.5;
+    let mut s = Session::default();
+    let open = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let held = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(open).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let mut with = Insert::new("signal_generator");
+    with.params.insert("level".into(), stored);
+    s.track_mut(held).unwrap().mixer.inserts[0] = Some(with);
+    for t in [open, held] {
+        s.track_mut(t).unwrap().view = "plugin:a:level".into();
+    }
+    s.edit.selection = Range::new(100, 200);
+    let mut e = Engine::new(s);
+    let param = AutoParam::parse("plugin:a:level").unwrap();
+    let lane = |e: &Engine, t: TrackId| e.session().track(t).unwrap().lane(&param).map(|l| l.points.clone()).unwrap_or_default();
+
+    e.execute("automation.write_to_current", &json!({"tracks": [open.0, held.0]})).unwrap();
+    assert!(lane(&e, open).is_empty(), "nothing written for the unstored key: {:?}", lane(&e, open));
+    assert!(lane(&e, held).iter().any(|p| (p.value - stored).abs() < 1e-3), "the stored value is written: {:?}", lane(&e, held));
+
+    // A lane the user drew on the unstored key stays as drawn through Trim and Glide to Current.
+    e.execute("automation.write_range", &json!({"track": open.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": stored})).unwrap();
+    let drawn = lane(&e, open);
+    for id in ["edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+        let r = e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
+        assert_eq!(r["lanes"], 0, "{id} counts no lane");
+        assert_eq!(lane(&e, open), drawn, "{id} leaves the lane alone");
+    }
+}
+
 /// A plugin inserted on many tracks at once is a new instance on each, as on one track.
 #[test]
 fn inserting_on_many_tracks_gives_each_slot_a_new_state_generation() {

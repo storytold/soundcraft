@@ -1282,6 +1282,19 @@ pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> 
     }
 }
 
+/// The value Write, Trim and Glide to Current take for `param` on `tr`, or `None` for a plugin
+/// parameter the insert doesn't store. Its current value is the plugin's own setting, which the
+/// session doesn't hold, and the default the plugin reports needn't be it, so those commands leave
+/// such a lane alone rather than fill it with a value the user never had (#2917).
+pub(crate) fn stored_current(tr: &soundcraft_model::Track, param: &AutoParam) -> Option<f32> {
+    if let AutoParam::Plugin { slot, param: key } = param
+        && tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref).is_some_and(|ins| !ins.params.contains_key(key))
+    {
+        return None;
+    }
+    Some(current_value(tr, param))
+}
+
 fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.clear", p)?;
     let param = if str_param(p, "param").is_some() { Some(lane_param(p, "automation.clear")?) } else { None };
@@ -1332,7 +1345,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
                 vec![AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume)]
             };
             for param in params {
-                let v = current_value(tr, &param);
+                let Some(v) = stored_current(tr, &param) else { continue };
                 tr.lane_mut(&param).write_range(r.start, r.end, v, v);
             }
         }

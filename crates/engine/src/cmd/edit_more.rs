@@ -884,8 +884,10 @@ fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
 }
 
 /// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
-fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) {
-    let cur = super::mix::current_value(tr, param);
+/// False, leaving it alone, for a plugin parameter the insert doesn't store: there's no current
+/// value to trim or glide to (see `stored_current`).
+fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) -> bool {
+    let Some(cur) = super::mix::stored_current(tr, param) else { return false };
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
@@ -912,6 +914,7 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
             pt.value = (pt.value + delta).clamp(lo, hi);
         }
     }
+    true
 }
 
 fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
@@ -922,8 +925,9 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
         for param in trim_params(tr, pan_only) {
-            trim_lane(tr, &param, r, glide);
-            lanes += 1;
+            if trim_lane(tr, &param, r, glide) {
+                lanes += 1;
+            }
         }
     }
     Ok(json!({"lanes": lanes}))
