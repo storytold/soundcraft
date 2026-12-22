@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null, with a note saying so when one was given; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -245,7 +245,7 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         let n = v as u64;
         (v.is_finite() && (n as f64) == v).then_some(n)
     });
-    Ok(json!({
+    let mut r = json!({
         "applied": false,
         "device": text(&s.edit, "engine.device"),
         "buffer_size": buffer_size,
@@ -253,7 +253,12 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
         "record_offset": Value::Null,
-    }))
+    });
+    // A record offset that was asked for and is in range: say in so many words that it was not kept.
+    if p.get("record_offset").is_some() {
+        r["note"] = json!("record_offset is not stored headless: only the desktop app records, so it is the only one that places takes with it");
+    }
+    Ok(r)
 }
 
 fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -969,6 +974,10 @@ mod tests {
             let r = e.execute(id, &json!({"record_offset": -crate::RECORD_OFFSET_LIMIT})).unwrap();
             assert_eq!(r["applied"], false, "{id}");
             assert!(r.get("record_offset").is_some_and(Value::is_null), "{id}: reported as not set headless: {r}");
+            let r = e.execute(id, &json!({"record_offset": 100})).unwrap();
+            assert!(r["note"].as_str().is_some_and(|n| n.contains("record_offset is not stored")), "{id}: the result says it wasn't kept: {r}");
+            let r = Engine::default().execute(id, &json!({"buffer_size": 256})).unwrap();
+            assert!(r.get("note").is_none(), "{id}: no note without a record offset: {r}");
         }
     }
 
