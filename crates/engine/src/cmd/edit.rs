@@ -572,7 +572,13 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     if ed.link_timeline_edit {
         ed.timeline_selection = ed.selection;
     }
-    let out = json!({"selection": ed.selection, "tracks": ed.selected_tracks, "clips": ed.selected_clips, "sources": ed.selected_sources});
+    let out = json!({
+        "selection": ed.selection,
+        "timeline_selection": ed.timeline_selection,
+        "tracks": ed.selected_tracks,
+        "clips": ed.selected_clips,
+        "sources": ed.selected_sources,
+    });
     if ed != s.edit {
         e.session_mut().edit = ed;
     }
@@ -1373,6 +1379,24 @@ mod tests {
             check(&e, expected, 27_000);
             assert_eq!(e.execute("edit.undo", &json!({})).unwrap(), json!({"undone": true}));
             check(&e, original, 30_000);
+        }
+    }
+
+    /// With `timeline`, `edit.select` sets the timeline selection, and the edit selection only while the two are linked. Its
+    /// reply says how both are now (#1925).
+    #[test]
+    fn select_with_timeline_sets_and_reports_the_timeline_selection() {
+        for linked in [true, false] {
+            let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0)]);
+            e.execute("edit.select", &json!({"clips": ids})).unwrap();
+            e.execute("options.link_timeline_edit", &json!({"value": linked})).unwrap();
+            let reply = e.execute("edit.select", &json!({"start": 1_000, "end": 2_000, "timeline": true})).unwrap();
+            let edit = &e.session().edit;
+            let set = soundcraft_time::Range::new(1_000, 2_000);
+            let (selection, clips) = if linked { (set, vec![]) } else { (soundcraft_time::Range::new(20_000, 30_000), ids) };
+            assert_eq!((edit.timeline_selection, edit.selection, &edit.selected_clips), (set, selection, &clips), "linked: {linked}");
+            let expected = json!({"selection": selection, "timeline_selection": set, "tracks": [t], "clips": clips, "sources": []});
+            assert_eq!(reply, expected, "linked: {linked}");
         }
     }
 
