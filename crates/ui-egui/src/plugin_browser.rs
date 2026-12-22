@@ -338,9 +338,9 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         return;
     }
     if let DropTarget::Insert(t, slot) = target
-        && crate::mix_window::keep_held(app, t, slot, &drag.plugin)
+        && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &drag.plugin)
     {
-        let note = already_there(&drag.name, &name(app, t), slot);
+        let note = kept_note(&kept, &drag.name, &name(app, t), slot);
         app.ui.status.clone_from(&note);
         app.plugin_browser.note = note;
         return;
@@ -383,13 +383,30 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
 
 /// The note for a plugin picked for, or dropped on, the slot that already holds it: nothing is inserted, because a
 /// new insert would put its settings back to their defaults (#2563).
-fn already_there(plugin: &str, track: &str, slot: usize) -> String {
-    crate::localized_format!(
-        "{plugin} is already in insert {slot} on {track}: its settings are kept",
-        plugin = plugin,
-        slot = slot_letter(slot),
-        track = track
-    )
+fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
+    use crate::mix_window::Kept;
+    let slot = slot_letter(slot);
+    match kept {
+        Kept::Running => crate::localized_format!(
+            "{plugin} is already in insert {slot} on {track}: its settings are kept",
+            plugin = plugin,
+            slot = slot,
+            track = track
+        ),
+        Kept::Reloading => crate::localized_format!(
+            "{plugin} in insert {slot} on {track} wasn't running: loading it again from its saved settings",
+            plugin = plugin,
+            slot = slot,
+            track = track
+        ),
+        Kept::Failed(e) => crate::localized_format!(
+            "{plugin} in insert {slot} on {track} couldn't be loaded again: {e}",
+            plugin = plugin,
+            slot = slot,
+            track = track,
+            e = crate::localization::error_text(e)
+        ),
+    }
 }
 
 /// The dragged plugin's name beside the pointer, so it is clear what a drop will insert.
@@ -567,10 +584,10 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     }
     // With a preset the pick asks for other settings, so that one goes on.
     if let (Some(Target::Insert(t, slot)), false, None) = (app.plugin_browser.target, instrument, preset)
-        && crate::mix_window::keep_held(app, t, slot, &plugin.id)
+        && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &plugin.id)
     {
         let track = app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
-        app.plugin_browser.note = already_there(&plugin.name, &track, slot);
+        app.plugin_browser.note = kept_note(&kept, &plugin.name, &track, slot);
         app.ui.status.clone_from(&app.plugin_browser.note);
         app.plugin_browser.target = None;
         app.plugin_browser.empty_only = false;

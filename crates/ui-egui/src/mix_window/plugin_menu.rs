@@ -359,7 +359,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         }
     };
     match tracks {
-        None if keep_held(app, id, slot, plugin) => app.defer_open((id, slot), true, false),
+        None if pick_held(app, id, slot, plugin) => {}
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = e,
@@ -376,20 +376,47 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     ui.close();
 }
 
-/// Whether insert `slot` on track `id` already holds `plugin`, so a pick of it keeps the insert and
-/// its settings. A hosted plugin with no live instance (missing when the session opened, installed
-/// since) is made again from its stored state, as picking it again always did.
-pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
-    let Some(held) = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()).filter(|i| i.plugin == plugin) else {
-        return false;
-    };
+/// What a pick of the plugin a slot already holds did, instead of inserting it again.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// Nothing: the plugin runs with its settings.
+    Running,
+    /// A hosted plugin with no live instance is being made again from its stored state. Whether it
+    /// loads, and takes that state, is only known once the audio engine has tried.
+    Reloading,
+    /// It has no live instance, and its stored state couldn't be handed over.
+    Failed(String),
+}
+
+/// Keeps insert `slot` on track `id`, and its settings, when it already holds `plugin`; `None` when
+/// it doesn't. A hosted plugin with no live instance (missing when the session opened, installed
+/// since) is made again, as picking it again always did.
+pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> Option<Kept> {
+    let held = app.engine.session().track(id)?.mixer.inserts.get(slot)?.as_ref().filter(|i| i.plugin == plugin)?;
     let dead = soundcraft_mix::is_third_party(plugin) && app.player.as_ref().is_some_and(|p| p.state_generation(id, slot).is_none());
-    if dead {
-        let state = held.state.clone();
-        // The slot's own state, given on purpose: the player loads it into a new instance.
-        if let Err(e) = app.run("mix.insert_state", json!({"track": id.0, "slot": slot, "state": state})) {
-            log::warn!("reloading {plugin}: {e}");
+    if !dead {
+        return Some(Kept::Running);
+    }
+    let state = held.state.clone();
+    // The slot's own state, given on purpose: the player loads it into a new instance.
+    Some(match app.run("mix.insert_state", json!({"track": id.0, "slot": slot, "state": state})) {
+        Ok(_) => Kept::Reloading,
+        Err(e) => Kept::Failed(e),
+    })
+}
+
+/// [`keep_held`] for a pick from the slot's own menu, which opens the plugin. False when the slot
+/// doesn't hold it.
+pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
+    match keep_held(app, id, slot, plugin) {
+        None => return false,
+        Some(Kept::Running) => app.defer_open((id, slot), true, false),
+        // Not its own editor: opening that lets a save replace a stored state the plugin refused
+        // (`Player::open_editor`), so it waits until the user opens it.
+        Some(Kept::Reloading) => {
+            app.show_plugin_window((id, slot), false);
         }
+        Some(Kept::Failed(e)) => app.ui.status = e,
     }
     true
 }
@@ -758,5 +785,38 @@ mod tests {
         let s = insert_summary(&r);
         assert!(s.contains("slot in use (1)") && s.contains("no inserts on this kind of track (1)"), "{s}");
         assert!(!insert_summary(&json!({"plugin": "no.such", "inserted": [{}], "skipped": []})).contains("skipped"));
+    }
+
+    /// #2563: picking the plugin a slot holds keeps the insert. A hosted one that never loaded is made again, and its
+    /// own editor isn't opened for it: that would let a save replace a stored state the plugin refused.
+    #[test]
+    fn a_held_plugin_picked_again_is_reloaded_only_when_it_has_no_instance() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
+        let track = engine.session().tracks[0].id;
+        for slot in [0, 1, 2] {
+            engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": "gain", "params": {"gain": -14.0}})).unwrap();
+        }
+        let missing = "clap:no.such.plugin";
+        for (slot, state) in [(1, "c3RhdGU="), (2, "not base64!")] {
+            let ins = engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap();
+            (ins.plugin, ins.state) = (missing.into(), Some(state.into()));
+        }
+        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        let before = app.engine.session().tracks[0].mixer.inserts.clone();
+        let generation = |app: &crate::SoundApp, slot| app.engine.state_generation(track, slot);
+
+        let was = [0, 1].map(|slot| generation(&app, slot));
+        assert!(pick_held(&mut app, track, 0, "gain"));
+        assert_eq!(generation(&app, 0), was[0], "a running plugin is left alone");
+        assert!(app.pending_open.take().is_some(), "and opens, editor included");
+        assert!(pick_held(&mut app, track, 1, missing));
+        assert_ne!(generation(&app, 1), was[1], "one with no instance is made again");
+        assert!(app.pending_open.is_none(), "without opening its editor");
+        assert_eq!(app.ui.plugin_windows, vec![(track, 1)], "only its window");
+        assert!(matches!(keep_held(&mut app, track, 2, missing), Some(Kept::Failed(_))), "a state that can't be read is said");
+        assert!(!pick_held(&mut app, track, 0, "compressor"), "another plugin replaces it");
+        assert_eq!(app.engine.session().tracks[0].mixer.inserts, before, "every insert keeps its settings and state");
     }
 }

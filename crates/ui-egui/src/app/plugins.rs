@@ -367,27 +367,4 @@ mod tests {
         app.open_inserted();
         assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
     }
-
-    /// #2563: picking the plugin a slot holds keeps the insert, but a hosted one that never loaded is made again.
-    #[test]
-    fn a_held_plugin_picked_again_is_reloaded_only_when_it_has_no_instance() {
-        let mut engine = soundcraft_engine::Engine::default();
-        engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
-        let track = engine.session().tracks[0].id;
-        for slot in [0, 1] {
-            engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": "gain", "params": {"gain": -14.0}})).unwrap();
-        }
-        let missing = "clap:no.such.plugin";
-        engine.session_mut().tracks[0].mixer.inserts[1].as_mut().unwrap().plugin = missing.into();
-        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
-        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
-        for (slot, plugin, reloads) in [(0, "gain", false), (1, missing, true)] {
-            let before = app.engine.state_generation(track, slot);
-            assert!(crate::mix_window::keep_held(&mut app, track, slot, plugin));
-            assert_eq!(app.engine.state_generation(track, slot) != before, reloads, "{plugin}");
-            let ins = app.engine.session().tracks[0].mixer.inserts[slot].clone().unwrap();
-            assert_eq!((ins.plugin.as_str(), ins.params["gain"]), (plugin, -14.0));
-        }
-        assert!(!crate::mix_window::keep_held(&mut app, track, 0, "compressor"), "another plugin replaces it");
-    }
 }
