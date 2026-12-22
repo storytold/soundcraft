@@ -1,8 +1,9 @@
 //! Video track: the movie pool (opened from `Session::videos` paths, decoded off the UI thread)
 //! and thumbnails drawn along video clips in the Edit window.
 //!
-//! Decoding runs on one background thread on native targets: the playhead frame request always
-//! replaces the previous one (latest wins), thumbnails queue behind it. On the web there are no
+//! Decoding runs on one background thread on native targets: a playhead frame request replaces the
+//! previous one of its own read scope (latest wins; another scope's request stays queued),
+//! thumbnails queue behind it. On the web there are no
 //! threads, so the same worker runs inline on the UI thread with a per-frame budget.
 
 use crate::SoundApp;
@@ -12,7 +13,7 @@ use egui::{Color32, Painter, Rect, pos2};
 use soundcraft_model::{Clip, ClipContent, Session, SourceId};
 use soundcraft_time::Samples;
 use soundcraft_video::{Frame, Movie, MovieInfo};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
@@ -20,6 +21,9 @@ use std::sync::{Arc, Weak};
 pub const OFFLINE_FLAG: &str = "video.offline";
 /// Most thumbnail textures kept; beyond that the cache is cleared and refilled on demand.
 const MAX_THUMBS: usize = 600;
+/// Most read scopes that keep a queued playhead frame job, a frame request memo and a presented
+/// playhead picture at once.
+const MAX_FRAME_SCOPES: usize = 8;
 
 /// Identity of a movie: session source id plus a hash of its path (ids repeat across sessions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,11 +103,26 @@ impl Job {
         }
     }
 
+    fn scope(&self) -> ReadScope {
+        read_scope(self.roots())
+    }
+
     fn access_denial(&self, scope: ReadScope, error: String) -> AccessDenial {
         match self {
             Job::Frame { key, .. } => AccessDenial::Frame { key: *key, scope, error },
             Job::Thumb { tk, request_id, .. } => AccessDenial::Thumb { key: *tk, request_id: *request_id, scope, error },
         }
+    }
+}
+
+/// Queue a playhead frame job: it replaces the queued job of its own read scope only, so a request
+/// under another scope (even one that will be refused) never displaces it.
+fn submit_frame(frames: &mut VecDeque<Job>, job: Job) {
+    let scope = job.scope();
+    frames.retain(|queued| queued.scope() != scope);
+    frames.push_back(job);
+    while frames.len() > MAX_FRAME_SCOPES {
+        frames.pop_front();
     }
 }
 
@@ -212,7 +231,8 @@ mod backend {
 
     #[derive(Default)]
     struct Queue {
-        frame: Option<Job>,
+        /// At most one queued frame job per read scope, oldest first.
+        frames: VecDeque<Job>,
         thumbs: VecDeque<Job>,
         running_thumb: Option<(super::ThumbKey, u64)>,
         quit: bool,
@@ -246,7 +266,7 @@ mod backend {
             let (lock, cv) = &*self.shared;
             if let Ok(mut q) = lock.lock() {
                 match job {
-                    Job::Frame { .. } => q.frame = Some(job),
+                    Job::Frame { .. } => super::submit_frame(&mut q.frames, job),
                     Job::Thumb { .. } => {
                         q.thumbs.push_back(job);
                         // Stale requests (scrolled away) are dropped; their slots are freed so
@@ -288,7 +308,7 @@ mod backend {
             let job = {
                 let (lock, cv) = shared;
                 let Ok(mut q) = lock.lock() else { return };
-                while q.frame.is_none() && q.thumbs.is_empty() && !q.quit {
+                while q.frames.is_empty() && q.thumbs.is_empty() && !q.quit {
                     q = match cv.wait(q) {
                         Ok(q) => q,
                         Err(_) => return,
@@ -297,7 +317,7 @@ mod backend {
                 if q.quit {
                     return;
                 }
-                let job = match q.frame.take() {
+                let job = match q.frames.pop_front() {
                     Some(j) => j,
                     None => match q.thumbs.pop_back() {
                         // Newest first: what is on screen now.
@@ -349,7 +369,7 @@ mod backend {
             let queued = ((super::super::MovieKey::new(super::super::SourceId(3), "queued.mp4"), 200, 16), 42);
             let dropped = ((super::super::MovieKey::new(super::super::SourceId(4), "dropped.mp4"), 300, 16), 43);
             let queue = Queue {
-                frame: None,
+                frames: VecDeque::new(),
                 thumbs: VecDeque::from([Job::Thumb {
                     key: queued.0.0,
                     path: "queued.mp4".into(),
@@ -379,18 +399,19 @@ mod backend {
     /// Inline decoding with a per-frame budget (no threads on the web).
     pub struct Backend {
         worker: Worker,
-        frame: Option<Job>,
+        /// At most one queued frame job per read scope, oldest first.
+        frames: VecDeque<Job>,
         thumbs: VecDeque<Job>,
         ctx: egui::Context,
     }
 
     impl Backend {
         pub fn new(ctx: egui::Context) -> Option<Backend> {
-            Some(Backend { worker: Worker::default(), frame: None, thumbs: VecDeque::new(), ctx })
+            Some(Backend { worker: Worker::default(), frames: VecDeque::new(), thumbs: VecDeque::new(), ctx })
         }
         pub fn submit(&mut self, job: Job) {
             match job {
-                Job::Frame { .. } => self.frame = Some(job),
+                Job::Frame { .. } => super::submit_frame(&mut self.frames, job),
                 Job::Thumb { .. } => {
                     self.thumbs.push_back(job);
                     while self.thumbs.len() > 96 {
@@ -402,7 +423,7 @@ mod backend {
         /// Run at most one frame and two thumbnails per UI frame.
         pub fn poll(&mut self) -> Vec<Done> {
             let mut out = Vec::new();
-            if let Some(j) = self.frame.take() {
+            if let Some(j) = self.frames.pop_front() {
                 out.extend(self.worker.run(j));
             }
             for _ in 0..2 {
@@ -436,10 +457,10 @@ enum ThumbAdmission {
     Submit(u64),
 }
 
+/// The playhead picture a read scope decoded; it is kept under that scope's key in
+/// `VideoPool::current`, and only that scope may retrieve the texture.
 struct PresentedFrame {
     movie: MovieKey,
-    /// Only the scope that authorized decoding may retrieve this cached texture.
-    scope: ReadScope,
     /// Identity of the uploaded frame without keeping its decoded pixels alive.
     frame: Weak<Frame>,
     texture: egui::TextureHandle,
@@ -454,10 +475,12 @@ pub struct VideoPool {
     thumbs: HashMap<ThumbKey, ThumbSlots>,
     /// Cached textures are returned only to their captured scope.
     thumb_denials: HashSet<(ThumbKey, ReadScope)>,
-    current: Option<PresentedFrame>,
+    /// Presented playhead picture of each read scope (at most `MAX_FRAME_SCOPES`).
+    current: HashMap<ReadScope, PresentedFrame>,
     current_err: Option<(MovieKey, String)>,
-    /// Last frame request (to avoid re-sending identical requests).
-    last_req: Option<(MovieKey, i64, ReadScope)>,
+    /// Last frame request of each read scope (to avoid re-sending identical requests; at most
+    /// `MAX_FRAME_SCOPES`).
+    last_req: HashMap<ReadScope, (MovieKey, i64)>,
     /// Current-scope authorization denial, separate from persistent decode/open failures.
     /// Bounded request-scoped errors, separate from persistent movie metadata.
     access_denials: HashMap<(MovieKey, ReadScope), String>,
@@ -516,34 +539,32 @@ impl VideoPool {
         self.current_err = None;
         self.frames_shown += 1;
 
-        match &mut self.current {
-            Some(current) if current.scope == *scope && current.movie == movie && std::ptr::eq(current.frame.as_ptr(), Arc::as_ptr(&frame)) => {
-                current.scope = scope.clone();
-            }
-            Some(current) if current.scope != *scope => {
-                // UI paint commands can already reference the old ID when a later poll
-                // completes under another authority. Keep the old pixels attached to
-                // that recorded ID and present the newly authorized frame under a new one.
-                current.texture = ctx.load_texture("video-frame", color_image(&frame), egui::TextureOptions::LINEAR);
-                current.movie = movie;
-                current.scope = scope.clone();
-                current.frame = Arc::downgrade(&frame);
-            }
-            Some(current) => {
+        // Each read scope keeps its own presented picture (and texture), so a decode under
+        // another scope never replaces it, and pixels already recorded in paint commands under
+        // one ID are never rewritten for another authority.
+        if let Some(current) = self.current.get_mut(scope) {
+            if current.movie != movie || !std::ptr::eq(current.frame.as_ptr(), Arc::as_ptr(&frame)) {
                 current.texture.set(color_image(&frame), egui::TextureOptions::LINEAR);
                 current.movie = movie;
-                current.scope = scope.clone();
                 current.frame = Arc::downgrade(&frame);
             }
-            None => {
-                self.current = Some(PresentedFrame {
-                    movie,
-                    scope: scope.clone(),
-                    frame: Arc::downgrade(&frame),
-                    texture: ctx.load_texture("video-frame", color_image(&frame), egui::TextureOptions::LINEAR),
-                });
-            }
+            return;
         }
+        if self.current.len() >= MAX_FRAME_SCOPES
+            && let Some(evicted) = self.current.keys().next().cloned()
+        {
+            self.current.remove(&evicted);
+            // Its next request must decode again instead of being taken as already presented.
+            self.last_req.remove(&evicted);
+        }
+        self.current.insert(
+            scope.clone(),
+            PresentedFrame {
+                movie,
+                frame: Arc::downgrade(&frame),
+                texture: ctx.load_texture("video-frame", color_image(&frame), egui::TextureOptions::LINEAR),
+            },
+        );
     }
 
     fn complete_thumb(&mut self, ctx: &egui::Context, key: ThumbKey, scope: &ReadScope, request_id: u64, result: Result<Arc<Frame>, String>) {
@@ -582,7 +603,7 @@ impl VideoPool {
         if self.frame_request_is_cached(key, q, &scope) {
             return;
         }
-        self.last_req = Some((key, q, scope));
+        self.remember_frame_request(key, q, scope);
         let path = path.to_string();
         if let Some(b) = self.backend(ctx) {
             b.submit(Job::Frame { key, path, secs, roots });
@@ -592,7 +613,7 @@ impl VideoPool {
     /// The current playhead picture for `key`, if one has been decoded.
     pub fn current(&self, key: MovieKey) -> Option<&egui::TextureHandle> {
         let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
-        self.current.as_ref().filter(|c| c.movie == key && c.scope == scope).map(|c| &c.texture)
+        self.current.get(&scope).filter(|c| c.movie == key).map(|c| &c.texture)
     }
 
     pub fn current_error(&self, key: MovieKey) -> Option<&str> {
@@ -617,8 +638,8 @@ impl VideoPool {
             AccessDenial::Frame { key, scope, error } => {
                 // A refusal in the scope that presented this picture withdraws it, so the window
                 // shows the refusal instead of a picture that is no longer authorized.
-                if self.current.as_ref().is_some_and(|current| current.movie == key && current.scope == scope) {
-                    self.current = None;
+                if self.current.get(&scope).is_some_and(|current| current.movie == key) {
+                    self.current.remove(&scope);
                 }
                 self.store_access_denial(key, scope, error);
             }
@@ -675,7 +696,17 @@ impl VideoPool {
     }
 
     fn frame_request_is_cached(&self, key: MovieKey, q: i64, scope: &ReadScope) -> bool {
-        self.last_req.as_ref().is_some_and(|cached| cached.0 == key && cached.1 == q && cached.2 == *scope)
+        self.last_req.get(scope).is_some_and(|cached| cached.0 == key && cached.1 == q)
+    }
+
+    fn remember_frame_request(&mut self, key: MovieKey, q: i64, scope: ReadScope) {
+        if !self.last_req.contains_key(&scope)
+            && self.last_req.len() >= MAX_FRAME_SCOPES
+            && let Some(evicted) = self.last_req.keys().next().cloned()
+        {
+            self.last_req.remove(&evicted);
+        }
+        self.last_req.insert(scope, (key, q));
     }
 
     fn admit_thumb(&mut self, key: ThumbKey, scope: &ReadScope, now: f64) -> ThumbAdmission {
@@ -883,7 +914,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 mod tests {
     use super::{
         AccessDenial, Arc, Color32, Done, Frame, Job, MovieKey, ReadScope, SourceId, ThumbAdmission, ThumbSlots, VideoPool, Worker, open_movie,
-        read_scope, thumb_cleanup_due,
+        read_scope, submit_frame, thumb_cleanup_due,
     };
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
@@ -1039,7 +1070,7 @@ mod tests {
             scope: denied_scope.clone(),
             error: "other movie read authority is absent".into(),
         });
-        video.last_req = Some((key, 0, denied_scope.clone()));
+        video.remember_frame_request(key, 0, denied_scope.clone());
         assert!(!video.infos.contains_key(&key), "access denial is not a cached media failure");
         assert!(video.current_err.is_none(), "access denial is not a decode failure");
         assert!(video.frame_request_is_cached(key, 0, &denied_scope));
@@ -1211,7 +1242,7 @@ mod tests {
             assert!(video.current(key).is_some(), "a successful request in the active scope may present the frame");
             assert!(video.current_error(key).is_none());
         });
-        soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_none()));
+        soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_some(), "another scope's decode keeps this scope's picture"));
     }
 
     #[test]
@@ -1243,19 +1274,62 @@ mod tests {
         let mut video = VideoPool::default();
 
         video.complete_frame(&ctx, key, &person_scope, Ok(frame.clone()));
-        let person_texture = video.current.as_ref().map(|current| current.texture.id());
+        let person_texture = video.current.get(&person_scope).map(|current| current.texture.id());
         assert!(person_texture.is_some());
 
         // Re-presenting the same frame in the same authority keeps its texture ID.
         video.complete_frame(&ctx, key, &person_scope, Ok(frame.clone()));
-        assert_eq!(video.current.as_ref().map(|current| current.texture.id()), person_texture);
+        assert_eq!(video.current.get(&person_scope).map(|current| current.texture.id()), person_texture);
 
         // Even an identical decoded frame must get a separate ID for another authority.
         // Shapes already recorded with the previous ID therefore retain its pixels.
         video.complete_frame(&ctx, key, &agent_scope, Ok(frame));
-        let agent_texture = video.current.as_ref().map(|current| current.texture.id());
+        let agent_texture = video.current.get(&agent_scope).map(|current| current.texture.id());
         assert!(agent_texture.is_some());
         assert_ne!(agent_texture, person_texture);
+        assert_eq!(video.current.get(&person_scope).map(|current| current.texture.id()), person_texture, "the other scope's decode leaves it alone");
+    }
+
+    #[test]
+    fn queued_frames_are_replaced_only_within_their_read_scope() {
+        let key = MovieKey::new(SourceId(2), "movie.mp4");
+        let person_scope = ReadScope(None);
+        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
+        let agent_scope = ReadScope(Some(agent_roots.clone()));
+        let job = |roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>, secs: f64| Job::Frame {
+            key,
+            path: "movie.mp4".into(),
+            secs,
+            roots,
+        };
+
+        // A request under another scope leaves the queued job in place; the same scope replaces it.
+        let mut frames = std::collections::VecDeque::new();
+        submit_frame(&mut frames, job(None, 1.0));
+        submit_frame(&mut frames, job(Some(agent_roots), 1.0));
+        assert!(frames.iter().any(|queued| queued.scope() == person_scope));
+        assert!(frames.iter().any(|queued| queued.scope() == agent_scope));
+        submit_frame(&mut frames, job(None, 2.0));
+        assert_eq!(frames.iter().filter(|queued| queued.scope() == person_scope).count(), 1);
+        assert!(frames.iter().any(|queued| queued.scope() == agent_scope));
+        assert!(frames.iter().any(|queued| matches!(queued, Job::Frame { secs, roots: None, .. } if *secs > 1.5)));
+    }
+
+    #[test]
+    fn frame_request_memo_is_kept_per_read_scope() {
+        let key = MovieKey::new(SourceId(2), "movie.mp4");
+        let person_scope = ReadScope(None);
+        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+
+        // The other scope's request does not forget this one.
+        let mut video = VideoPool::default();
+        video.remember_frame_request(key, 3, person_scope.clone());
+        video.remember_frame_request(key, 3, agent_scope.clone());
+        assert!(video.frame_request_is_cached(key, 3, &person_scope));
+        assert!(video.frame_request_is_cached(key, 3, &agent_scope));
+        video.remember_frame_request(key, 4, person_scope.clone());
+        assert!(!video.frame_request_is_cached(key, 3, &person_scope));
+        assert!(video.frame_request_is_cached(key, 3, &agent_scope));
     }
 
     #[test]
