@@ -14,7 +14,7 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 
 /// From this many bytes on, the files of takes in Media Folders are finished off the UI thread.
 /// Fewer are read in a moment.
-const FINISH_IN_BACKGROUND: u64 = 32 << 20;
+pub(crate) const FINISH_IN_BACKGROUND: u64 = 32 << 20;
 
 /// A record pass that ended, and what placing it needs of how the transport stood then.
 struct EndedPass {

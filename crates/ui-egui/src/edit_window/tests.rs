@@ -1125,6 +1125,66 @@ fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release
     assert!(announced(&h, &status), "and the live region speaks it");
 }
 
+/// A long take that is still being finished isn't drawn yet, so a clip dropped where it goes would
+/// cover it unseen: that drop is cancelled. A drop beside it goes ahead.
+#[test]
+fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
+    use soundcraft_engine::io::{Recording, Take};
+    let dir = std::env::temp_dir().join(format!("soundcraft-drop-on-finishing-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (dx, moves) in [(160.0, false), (30.0, true)] {
+        let media = dir.join(format!("Stage {dx}"));
+        std::fs::create_dir_all(&media).unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap();
+        let mut h = harness_with(engine);
+        let track = row_ids(&h)[0];
+        let app = h.state_mut();
+        app.autosave_dir = Some(media.join("Autosave"));
+        app.run("session.save_as", json!({"path": media.join("Song.scraft")})).unwrap();
+        app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        app.run("edit.mode", json!({"mode": "slip"})).unwrap();
+        app.run("view.zoom_set", json!({"samples_per_px": 200})).unwrap();
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        // Record a take of `frames` at `start`, and Stop.
+        let record = |app: &mut SoundApp, name: &str, start: Samples, frames: u64| {
+            let path = soundcraft_engine::io::take_into(&media, std::path::Path::new(name));
+            let header = soundcraft_engine::io::take_header(&path, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&path, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+            app.take_plan = Some(Recording { start, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
+            app.engine.transport.recording = true;
+            app.stop_play();
+        };
+        let clips =
+            |h: &Harness<SoundApp>| h.state().engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+        record(app, "Vox_01.wav", 40_000, 32_000);
+        h.run_steps(3);
+        assert_eq!(clips(&h), [(40_000, 32_000)]);
+
+        let lane = row(&h, 0);
+        let grab = pos2(x_of(h.state().engine.session(), timeline(&h), 56_000), lane.min.y + lane.height() * 0.75);
+        let to = grab + vec2(dx, 0.0);
+        h.hover_at(grab);
+        h.drag_at(grab);
+        h.hover_at(grab + vec2(25.0, 0.0));
+        h.hover_at(to);
+        h.step();
+        let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("expected a held clip drag") };
+        let delta = drag.delta;
+        let frames = crate::app::playback::FINISH_IN_BACKGROUND / 4;
+        record(h.state_mut(), "Vox_02.wav", 80_000, frames);
+        assert!(h.state().finishing.is_some(), "the take is still being finished as the clip drops");
+        h.drop_at(to);
+        h.step();
+        let clip = 40_000 + if moves { delta } else { 0 };
+        assert_eq!(clips(&h), [(clip, 32_000), (80_000, frames as i64)], "the take is whole");
+        assert_eq!(h.state().ui.status.contains("cancelled"), !moves, "{}", h.state().ui.status);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grouped_grabber_cross_track_move_still_leaves_the_companion() {
     let (mut h, clips, _) = grouped_grabber();
