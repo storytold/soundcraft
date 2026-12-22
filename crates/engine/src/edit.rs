@@ -121,7 +121,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
         return 0;
     };
     let mut out = Vec::with_capacity(pl.clips.len() + ids.len());
-    let mut count = 0;
+    let mut pieces = Vec::with_capacity(ids.len());
     for c in pl.clips.drain(..) {
         if at > c.start
             && at < c.end()
@@ -132,9 +132,9 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
             if auto_name(&r) {
                 take_auto_name(&mut schemes, &mut r);
             }
+            pieces.push((l.id, r.id));
             out.push(l);
             out.push(r);
-            count += 1;
             continue;
         }
         out.push(c);
@@ -142,6 +142,8 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.clips = out;
     pl.sort();
     s.auto_names = schemes;
+    let count = pieces.len();
+    crate::clip_effects::share(s, pieces);
     count
 }
 
@@ -165,12 +167,14 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
     let mut ids: Vec<ClipId> = (0..n_split).map(|_| s.new_clip_id()).collect();
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
     let mut out = Vec::with_capacity(pl.clips.len() + n_split);
+    let mut pieces = Vec::with_capacity(n_split);
     for c in pl.clips.drain(..) {
         let mut rest = c;
         for p in &pts[within(&rest)] {
             let Some(id) = ids.pop() else { break };
             match split_clip(&rest, *p, id, t) {
                 Some((l, r)) => {
+                    pieces.push((l.id, r.id));
                     out.push(l);
                     rest = r;
                 }
@@ -181,6 +185,7 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
     }
     pl.clips = out;
     pl.sort();
+    crate::clip_effects::share(s, pieces);
     n_split
 }
 
@@ -346,6 +351,8 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
 
 /// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
 /// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
+/// Returns the ids of the new clips, in the order of `clips`: what `clips` have by their ids, such
+/// as Clip Effects, is for the caller to give them.
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
@@ -772,7 +779,8 @@ fn heal_pair(
     if a.loop_id.is_some() || b.loop_id.is_some() {
         return Err("looped");
     }
-    if has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
+    // Pieces of one clip have the same Clip Effects, and so does the clip they are joined to.
+    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id) || has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
         return Err("clip_metadata");
     }
     Ok((length, parent))
@@ -780,9 +788,7 @@ fn heal_pair(
 
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
-    has_prefix(format!("clip_fx.{}.", id.0))
-        || has_prefix(format!("elastic.{}.", id.0))
-        || s.edit.flag(&format!("clip_fx.bypass.{}", id.0))
+    has_prefix(format!("elastic.{}.", id.0))
         || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
         || s.midi_originals.contains_key(&id.0)
 }
@@ -885,7 +891,7 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     let points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
     let mut out = Vec::with_capacity(placed.len());
     for (_, _, c) in &mut placed {
-        c.id = s.new_clip_id();
+        c.id = crate::clip_effects::id_for_copy(s, c.id);
         c.start = c.start.saturating_add(delta);
         out.push(c.id);
     }
@@ -944,7 +950,7 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
         let mut placed = Vec::with_capacity(block.len());
         for (_, _, c, points) in block {
             let mut c = c.clone();
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             c.start = at.saturating_add(c.start.saturating_sub(first));
             put_automation(s, d, c.start, points);
             out.push(c.id);
