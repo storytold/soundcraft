@@ -210,7 +210,10 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
     // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
     // Sequencer cell does the same, so Space plays and stops while a pattern is programmed and Enter toggles the step.
-    let transport_only = wants_keys && (crate::panels::plugin_window_has_keyboard(app, ctx) || crate::panels::step_grid_has_keyboard(ctx));
+    let canvas = app.wave_editor.is_some()
+        && ctx.memory(|m| m.focused()).is_some_and(|id| ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("wave_canvas_focus"))) == Some(id));
+    let transport_only =
+        canvas || (wants_keys && (crate::panels::plugin_window_has_keyboard(app, ctx) || crate::panels::step_grid_has_keyboard(ctx)));
     if wants_keys && !transport_only {
         return;
     }
@@ -240,7 +243,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // button doesn't also take it as a press. Any other Space chord, such as Alt+Space, stays the control's.
         ctx.input_mut(|i| {
             i.events
-                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
+                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if (!canvas || !(modifiers.alt || (modifiers.command && modifiers.shift) || (mac && modifiers.ctrl && !modifiers.mac_cmd))) && space_runs_a_command(*modifiers, mac)))
         });
     }
     let focused = floating && crate::framework::widget_has_keyboard(ctx);
@@ -252,7 +255,23 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && key != Key::Space {
+        let close_canvas = canvas && key == Key::W && !mods.shift && !mods.alt && if mac { mods.mac_cmd && !mods.ctrl } else { mods.ctrl };
+        if close_canvas {
+            if repeat {
+                continue;
+            }
+            if !repeat && let Err(msg) = crate::wave_editor::open(app, &serde_json::json!({"value":false})) {
+                app.ui.status = msg;
+            }
+            break;
+        }
+        if canvas && key == Key::Space && (mods.alt || (mods.command && mods.shift) || !space_runs_a_command(mods, mac)) {
+            continue;
+        }
+        if canvas && mac && mods.ctrl && !mods.mac_cmd && key == Key::Space {
+            continue;
+        }
+        if transport_only && key != Key::Space && !(canvas && mac && key == Key::W && mods.mac_cmd && mods.ctrl) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do

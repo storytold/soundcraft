@@ -945,31 +945,38 @@ impl SilenceScan {
 /// Runs a plugin over whole buffers in blocks, compensating its latency so the output lines up
 /// with the input. The buffer length is unchanged (any tail past the end is dropped; see
 /// [`apply_plugin_with_tail`]).
-pub fn apply_plugin(ch: &mut [Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) {
+pub fn apply_plugin(ch: &mut [Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) -> Result<(), &'static str> {
     let len = max_len(ch);
-    let out = render(ch, plugin, sample_rate, len);
+    let out = render(ch, plugin, sample_rate, len)?;
     for (c, o) in ch.iter_mut().zip(out) {
         for (d, s) in c.iter_mut().zip(o) {
             *d = s;
         }
     }
+    Ok(())
 }
 
 /// Like [`apply_plugin`] but returns new buffers extended by the plugin's tail (capped at 60 s).
-pub fn apply_plugin_with_tail(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) -> Vec<Vec<f32>> {
+pub fn apply_plugin_with_tail(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) -> Result<Vec<Vec<f32>>, &'static str> {
     let len = max_len(ch);
     plugin.prepare(sane_sr(sample_rate), 1024, ch.len());
     let tail = plugin.tail_samples().min((sane_sr(sample_rate) * 60.0) as usize);
     render(ch, plugin, sample_rate, (len + tail).min(MAX_OFFLINE_SAMPLES))
 }
 
-fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize) -> Vec<Vec<f32>> {
+fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize) -> Result<Vec<Vec<f32>>, &'static str> {
     const BLOCK: usize = 1024;
     let sr = sane_sr(sample_rate);
     let channels = ch.len();
     plugin.prepare(sr, BLOCK, channels);
+    if !plugin.offline_ready() {
+        return Err("Plugin failed to prepare for offline processing");
+    }
     plugin.reset();
-    let lat = plugin.latency().min(MAX_OFFLINE_SAMPLES);
+    let lat = plugin.latency();
+    if lat > MAX_OFFLINE_SAMPLES {
+        return Err("Plugin latency exceeds the offline limit");
+    }
     let mut out: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0; out_len]).collect();
     let mut scratch: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0; BLOCK]).collect();
     let total = out_len + lat;
@@ -982,6 +989,17 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
             }
         }
         plugin.process(&mut scratch, n);
+        // The last block needs host service and valid alignment as well.
+        // A restart alone cannot invalidate already completed output.
+        let processed = plugin.offline_ready();
+        let block_latency = plugin.latency();
+        let continuous = plugin.offline_idle();
+        if !processed {
+            return Err("Plugin failed to process an offline block");
+        }
+        if block_latency != lat || plugin.latency() != lat || (!continuous && done + n < total) {
+            return Err("Plugin restarted or changed latency during offline processing");
+        }
         for (s, o) in scratch.iter().zip(out.iter_mut()) {
             for (i, v) in s.iter().take(n).enumerate() {
                 let idx = done + i;
@@ -994,7 +1012,7 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
         }
         done += n;
     }
-    out
+    Ok(out)
 }
 
 /// Peak level of the buffers in dBFS (-144 for silence).
@@ -1120,5 +1138,72 @@ mod tests {
         let mut all_bad = vec![vec![f32::NAN, f32::INFINITY]];
         remove_dc(&mut all_bad);
         assert!(all_bad[0][0].is_nan() && all_bad[0][1].is_infinite());
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+    #[derive(Default)]
+    struct Restart {
+        inactive: bool,
+        fail_process: bool,
+        discover_latency: bool,
+        processed: bool,
+        serviced: bool,
+    }
+    impl Plugin for Restart {
+        fn info(&self) -> &'static crate::PluginInfo {
+            crate::plugins()[0]
+        }
+        fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, _: &str, _: f32) -> bool {
+            false
+        }
+        fn param(&self, _: &str) -> Option<f32> {
+            None
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], n: usize) {
+            self.processed = true;
+            io[0][..n].fill(0.5);
+        }
+        fn latency(&self) -> usize {
+            usize::from(self.serviced && self.discover_latency)
+        }
+        fn offline_ready(&self) -> bool {
+            !(self.inactive || self.fail_process && self.processed)
+        }
+        fn offline_idle(&mut self) -> bool {
+            self.serviced = true;
+            false
+        }
+    }
+    #[test]
+    fn same_latency_restart_aborts_without_partial_output() {
+        let mut audio = vec![vec![0.1; 1025]];
+        let before = audio.clone();
+        assert!(apply_plugin(&mut audio, &mut Restart::default(), 48000.).is_err());
+        assert_eq!(audio, before);
+        assert!(apply_plugin_with_tail(&audio, &mut Restart::default(), 48000.).is_err());
+        audio[0].truncate(1024);
+        let mut plugin = Restart::default();
+        assert!(apply_plugin(&mut audio, &mut plugin, 48000.).is_ok());
+        assert!(plugin.serviced);
+        assert_eq!(audio[0], vec![0.5; 1024]);
+    }
+
+    #[test]
+    fn rejects_dry_passthrough_and_late_latency_even_in_one_block() {
+        let before = vec![vec![0.1; 1024]];
+        let mut audio = before.clone();
+        let mut inactive = Restart { inactive: true, ..Restart::default() };
+        assert!(apply_plugin(&mut audio, &mut inactive, 48000.).is_err());
+        assert!(!inactive.processed);
+        for mut plugin in [Restart { fail_process: true, ..Restart::default() }, Restart { discover_latency: true, ..Restart::default() }] {
+            assert!(apply_plugin(&mut audio, &mut plugin, 48000.).is_err());
+            assert!(plugin.serviced);
+            assert_eq!(audio, before);
+        }
     }
 }
