@@ -6,9 +6,12 @@
 //! So a key equivalent goes back to egui as the input its key-down would have been
 //! ([`NativeMenu::raw_input`]), and only a click runs the item like an in-window menu click.
 //!
-//! AppKit also takes the key equivalent of a disabled item, so while a text field has the keyboard
-//! the Edit items a text field handles ([`TEXT_EDIT`]) stay enabled, and choosing one, by key or by
-//! click, gives the field its input rather than running the session's command.
+//! AppKit also takes the key equivalent of a disabled item, and then nobody sees the key. So the
+//! items are refreshed right after a frame that had a key press or a click
+//! ([`NativeMenu::after_ui`]): ⌘V straight after ⌘C finds Paste enabled. And while a text field
+//! has the keyboard the Edit items a text field handles ([`TEXT_EDIT`]) stay enabled, and choosing
+//! one, by key or by click, gives the field its input rather than running the session's command.
+//! Selected label text does the same for Copy.
 //!
 //! Its unit tests are in `native_menu_tests.rs`: `tests/native_menu_appkit.rs` builds this file
 //! without libtest's harness, where test helpers here would be dead code.
@@ -19,6 +22,7 @@ use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSPasteboa
 use objc2_foundation::NSString;
 use soundcraft_ui_egui::menus::dynamic::{self, Action, Contents, Entry};
 use soundcraft_ui_egui::{SoundApp, menus, shortcuts};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,6 +68,10 @@ pub struct NativeMenu {
     last_sync: Option<std::time::Instant>,
     /// Whether a text field had the keyboard at the last `sync`.
     text_focused: bool,
+    /// Whether label text was selected at the last `sync`: Copy copies it.
+    label_selected: bool,
+    /// Whether the main window's input for this frame can change what the menu shows ([`acts`]).
+    acted: bool,
     ctx: egui::Context,
     /// Key equivalents for a window other than the main one; see [`OtherViewports`].
     others: Arc<OtherViewports>,
@@ -78,11 +86,13 @@ pub struct OtherViewports {
     pub(crate) waiting: Mutex<Vec<(Instant, egui::Key, egui::Modifiers)>>,
     /// The text a paste inserts: the general pasteboard's.
     pub(crate) paste_text: fn() -> Option<String>,
+    /// Whether one of these windows had input that can change what the menu shows ([`acts`]).
+    pub(crate) acted: AtomicBool,
 }
 
 impl Default for OtherViewports {
     fn default() -> Self {
-        Self { waiting: Mutex::default(), paste_text: pasteboard_text }
+        Self { waiting: Mutex::default(), paste_text: pasteboard_text, acted: AtomicBool::new(false) }
     }
 }
 
@@ -92,12 +102,19 @@ pub(crate) const KEY_WAIT: Duration = Duration::from_millis(500);
 
 impl eframe::ViewportHooks for OtherViewports {
     fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if raw.viewport_id == egui::ViewportId::ROOT || !raw.focused {
+        if raw.viewport_id == egui::ViewportId::ROOT {
+            return;
+        }
+        if acts(raw) {
+            self.acted.store(true, Ordering::Relaxed);
+        }
+        if !raw.focused {
             return;
         }
         let now = Instant::now();
         let keys = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (_, key, modifiers) in keys.into_iter().filter(|(at, ..)| now.duration_since(*at) <= KEY_WAIT) {
+            self.acted.store(true, Ordering::Relaxed);
             // The bare ⌘V. egui's `command_only` lets Control through.
             if key == egui::Key::V && modifiers.command_only() && !modifiers.ctrl {
                 // As a key it would become a paste request (`shortcuts::clipboard_keys`), which eframe
@@ -110,6 +127,12 @@ impl eframe::ViewportHooks for OtherViewports {
             }
         }
     }
+}
+
+/// Whether `raw` has a key press, a click or a paste, which can change what the menu shows.
+fn acts(raw: &egui::RawInput) -> bool {
+    use egui::Event;
+    raw.events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::PointerButton { .. } | Event::Paste(_)))
 }
 
 /// Gives `keys` to the main window when it has the keyboard, otherwise leaves them in `others`
@@ -133,7 +156,7 @@ fn pasteboard_text() -> Option<String> {
 }
 
 /// `sync` walks every menu leaf (~500), so it runs a few times a second rather than every frame,
-/// and right after a menu click or a change of keyboard focus.
+/// and right after a key press, a click or a change of keyboard focus.
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The Edit commands a focused text field handles itself: undo and redo of its text, the clipboard
@@ -156,6 +179,8 @@ impl NativeMenu {
             keys: Vec::new(),
             last_sync: None,
             text_focused: false,
+            label_selected: false,
+            acted: false,
             ctx: ctx.clone(),
             others,
         };
@@ -241,17 +266,16 @@ impl NativeMenu {
             self.last_sync = None;
             let entry = self.entries.iter().find(|e| e.item.id() == &chosen.id);
             let key = entry.and_then(|e| e.key);
+            let command = entry.and_then(|e| e.command.as_deref());
+            let for_text = command.is_some_and(|c| self.is_for_text(c));
             // A click on one of a focused text field's Edit items is its key for the field.
-            let text_key = entry
-                .and_then(|e| e.command.as_deref())
-                .filter(|c| TEXT_EDIT.contains(c) && self.ctx.text_edit_focused())
-                .and_then(menus::shortcut_for)
-                .and_then(shortcuts::menu_key_equivalent);
+            let text_key = command.filter(|_| for_text).and_then(menus::shortcut_for).and_then(shortcuts::menu_key_equivalent);
             match (chosen.key_down, key, text_key) {
                 // Every key equivalent has ⌘ or ⌃; a key-down without them is Return or Space in
-                // the open menu, which is a click. `shortcuts::handle` ignores auto-repeats.
+                // the open menu, which is a click. An auto-repeat goes on only to text, as
+                // without the menu bar: `shortcuts::handle` repeats only zooms, which have no item.
                 (Some((modifiers, repeat)), Some(key), _) if modifiers.command || modifiers.ctrl => {
-                    if !repeat {
+                    if !repeat || for_text {
                         self.keys.push((key, modifiers));
                     }
                 }
@@ -261,6 +285,11 @@ impl NativeMenu {
         }
     }
 
+    /// Whether choosing `command` now is for text: a focused text field's, or the selected label's.
+    fn is_for_text(&self, command: &str) -> bool {
+        (self.text_focused && TEXT_EDIT.contains(&command)) || (self.label_selected && command == "edit.copy")
+    }
+
     /// Before egui sees the main window's input for this frame: each key equivalent becomes the
     /// input its key-down would have been without the menu bar, in the main window when it has
     /// the keyboard, otherwise in the window that has it ([`OtherViewports`]).
@@ -268,6 +297,7 @@ impl NativeMenu {
         self.drain();
         let keys = std::mem::take(&mut self.keys);
         route_keys(&self.others, raw, keys);
+        self.acted |= acts(raw);
     }
 
     /// Run the items chosen by a click, like in-window menu clicks.
@@ -299,6 +329,19 @@ impl NativeMenu {
         }
     }
 
+    /// After a frame's `ui`: when a key press or a click in this frame may have changed what is
+    /// enabled, refresh now and once more in the next frame, for what it set off there. AppKit
+    /// drops the key equivalent of an item still shown disabled, so ⌘V soon after ⌘C, or ⌘C soon
+    /// after a selection, would otherwise be lost.
+    pub fn after_ui(&mut self, app: &mut SoundApp) {
+        let elsewhere = self.others.acted.swap(false, Ordering::Relaxed);
+        if std::mem::take(&mut self.acted) || elsewhere {
+            self.last_sync = None;
+            self.sync(app);
+            self.last_sync = None;
+        }
+    }
+
     /// Refresh after engine/control changes; avoid touching Cocoa items with unchanged state.
     pub fn sync(&mut self, app: &mut SoundApp) {
         let now = std::time::Instant::now();
@@ -306,17 +349,24 @@ impl NativeMenu {
         // (egui keeps focus per window, and a field keeps it while its window is in the back).
         let text_focused =
             (self.ctx.input(|i| i.focused) && self.ctx.text_edit_focused()) || (app.ui.mix_separate && app.text_focused_in_other_window);
-        if text_focused == self.text_focused && self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY) {
+        let label_selected = self.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+        if (text_focused, label_selected) == (self.text_focused, self.label_selected)
+            && self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY)
+        {
             return;
         }
         self.last_sync = Some(now);
         self.text_focused = text_focused;
+        self.label_selected = label_selected;
         // `logic` has left its frame's language by now; the labels need it too.
         let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
-        for entry in &mut self.entries {
+        for i in 0..self.entries.len() {
+            let for_text = self.entries[i].command.as_deref().is_some_and(|c| self.is_for_text(c));
+            let entry = &mut self.entries[i];
             let (mut enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
-            // A focused text field undoes, cuts, copies, pastes and selects its own text.
-            enabled |= text_focused && entry.command.as_deref().is_some_and(|c| TEXT_EDIT.contains(&c));
+            // A focused text field undoes, cuts, copies, pastes and selects its own text, and
+            // selected label text can be copied.
+            enabled |= for_text;
             // A focused text field's Undo and Redo are its own, not the session's last edit.
             let label = match entry.command.as_deref() {
                 Some("edit.undo") if text_focused => Some(soundcraft_ui_egui::localization::text("Undo").to_owned()),

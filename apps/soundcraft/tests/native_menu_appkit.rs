@@ -191,8 +191,7 @@ fn main() {
         // Whether a text field has the keyboard in the separate Mix window, as that window records
         // it when it draws.
         let other_window_field = std::cell::Cell::new(false);
-        // One frame much as `main.rs` runs it, with a focused text field over the app. Here `sync`
-        // runs after `ui`, so it sees this frame's state; `main.rs` runs it in `logic`.
+        // One frame in `main.rs`'s order, with a focused text field over the app.
         let typing = |app: &mut SoundApp, menu: &mut NativeMenu, text: &mut String| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
             let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
@@ -201,12 +200,13 @@ fn main() {
             let mut out = ctx.run_ui(raw, |ui| {
                 menu.process(app);
                 app.logic(ui.ctx());
+                menu.sync(app);
                 app.ui(ui);
                 app.text_focused_in_other_window |= other_window_field.get();
                 egui::Area::new(egui::Id::unique("native_menu_appkit text field area")).show(ui.ctx(), |ui| {
                     ui.add(egui::TextEdit::singleline(text).id(field));
                 });
-                menu.sync(app);
+                menu.after_ui(app);
             });
             out.textures_delta.clear();
             let commands = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
@@ -298,6 +298,11 @@ fn main() {
         assert_eq!(text, "hello world", "⌘Z undid the cut in the field");
         assert_eq!(app.engine.undo_label().map(str::to_owned), session_undo, "the session's Undo didn't run");
         assert_eq!(app.engine.session().tracks.len(), tracks, "the new track is still there");
+
+        // A held key repeats in a field, as it does without the menu bar.
+        assert!(bar.performKeyEquivalent(&dequeue(nsapp, &key_down("v", 9, NSEventModifierFlags::Command, true))));
+        let (_, commands) = typing(app, menu, &mut text);
+        assert!(commands.contains(&egui::ViewportCommand::RequestPaste), "a held ⌘V pastes again: {commands:?}");
 
         // A click (Return in the open menu) on Cut and then Undo edits the field too.
         let select_world = || {
@@ -402,8 +407,9 @@ fn main() {
         let mut out = ctx.run_ui(raw, |ui| {
             menu.process(app);
             app.logic(ui.ctx());
-            app.ui(ui);
             menu.sync(app);
+            app.ui(ui);
+            menu.after_ui(app);
         });
         out.textures_delta.clear();
         let commands = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
@@ -480,8 +486,10 @@ fn main() {
     assert!(!paste.isEnabled(), "no clips to paste yet");
     assert!(bar.performKeyEquivalent(&dequeue(&key_down("c", 8, NSEventModifierFlags::Command, false))), "⌘C is Edit › Copy's key equivalent");
     frame(&mut app, &mut menu);
-    // Edit › Paste is enabled only with clips on the clipboard: ⌘C put them there.
-    synced(&mut app, &mut menu, &paste);
+    // Edit › Paste is enabled only with clips on the clipboard: ⌘C put them there, and the menu shows
+    // it in the same frame. AppKit drops the key equivalent of an item still shown disabled, so a ⌘V
+    // soon after would otherwise be lost.
+    assert!(paste.isEnabled(), "Paste is enabled in the frame that copied");
     let last_edit = |app: &SoundApp| app.engine.undo_label().map(str::to_owned);
     assert_ne!(last_edit(&app).as_deref(), Some("Paste"));
     assert!(bar.performKeyEquivalent(&dequeue(&key_down("v", 9, NSEventModifierFlags::Command, false))), "⌘V is Edit › Paste's key equivalent");
@@ -493,6 +501,26 @@ fn main() {
     assert!(bar.performKeyEquivalent(&dequeue(&key_down("x", 7, NSEventModifierFlags::Command, false))), "⌘X is Edit › Cut's key equivalent");
     frame(&mut app, &mut menu);
     assert_eq!(last_edit(&app).as_deref(), Some("Cut"), "⌘X cut the selected clips");
+
+    // Keys in a hurry, a frame apart: AppKit drops the key equivalent of an item still shown
+    // disabled, so each frame must leave the menu showing what that frame changed. ⌘A selects,
+    // so ⌘C and ⌘X work at once.
+    let cmd = |chars: &str, code: u16| key_down(chars, code, NSEventModifierFlags::Command, false);
+    app.engine.execute("edit.undo", &json!({})).expect("the cut undone");
+    assert_ne!(last_edit(&app).as_deref(), Some("Cut"));
+    app.engine.execute("edit.select_none", &json!({})).expect("nothing selected");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cut.isEnabled() || copy.isEnabled() {
+        assert!(std::time::Instant::now() < until, "Cut and Copy never became disabled");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        frame(&mut app, &mut menu);
+    }
+    assert!(bar.performKeyEquivalent(&dequeue(&cmd("a", 0))), "⌘A is Edit › Select All's key equivalent");
+    frame(&mut app, &mut menu);
+    assert!(copy.isEnabled() && cut.isEnabled(), "Copy and Cut are enabled in the frame that selected");
+    bar.performKeyEquivalent(&dequeue(&cmd("x", 7)));
+    frame(&mut app, &mut menu);
+    assert_eq!(last_edit(&app).as_deref(), Some("Cut"), "⌘X right after ⌘A cut the selection");
 
     text_field_keys(&nsapp, &ctx, &mut app, &mut menu, &edit);
 

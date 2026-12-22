@@ -113,6 +113,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.3 {
+            menu.after_ui(&mut self.0);
+        }
     }
     fn on_exit(&mut self) {
         self.0.close_autosave();

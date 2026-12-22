@@ -4,7 +4,7 @@
 
 use crate::native_menu::{KEY_WAIT, OtherViewports, route_keys};
 use eframe::ViewportHooks as _;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 fn input(viewport_id: egui::ViewportId, focused: bool) -> egui::RawInput {
@@ -12,7 +12,7 @@ fn input(viewport_id: egui::ViewportId, focused: bool) -> egui::RawInput {
 }
 
 fn others() -> OtherViewports {
-    OtherViewports { waiting: Mutex::default(), paste_text: || Some("pasted".to_owned()) }
+    OtherViewports { paste_text: || Some("pasted".to_owned()), ..Default::default() }
 }
 
 fn mix() -> egui::ViewportId {
@@ -22,9 +22,33 @@ fn mix() -> egui::ViewportId {
 const COPY: (egui::Key, egui::Modifiers) = (egui::Key::C, egui::Modifiers::COMMAND);
 const PASTE: (egui::Key, egui::Modifiers) = (egui::Key::V, egui::Modifiers::COMMAND);
 
-/// What a window gets for a key equivalent: its key's press and release.
+/// What a window gets for a key equivalent: its key's press and release, ⌘C's too (a copy event
+/// would reach a text field but not the session's clips).
 fn pressed((key, modifiers): (egui::Key, egui::Modifiers)) -> Vec<egui::Event> {
-    soundcraft_ui_egui::shortcuts::key_equivalent_input(key, modifiers).to_vec()
+    let event = |pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+    vec![event(true), event(false)]
+}
+
+#[test]
+fn a_press_or_a_click_in_another_window_refreshes_the_menu() {
+    let others = others();
+    let mut idle = input(mix(), true);
+    idle.events.push(egui::Event::PointerMoved(egui::Pos2::ZERO));
+    others.raw_input(&egui::Context::default(), &mut idle);
+    assert!(!others.acted.load(Ordering::Relaxed), "moving the pointer changes nothing in the menu");
+    let mut click = input(mix(), true);
+    click.events.push(egui::Event::PointerButton {
+        pos: egui::Pos2::ZERO,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    others.raw_input(&egui::Context::default(), &mut click);
+    assert!(others.acted.swap(false, Ordering::Relaxed), "a click may");
+    // A menu key this window takes counts too.
+    route_keys(&others, &mut input(egui::ViewportId::ROOT, false), vec![COPY]);
+    others.raw_input(&egui::Context::default(), &mut input(mix(), true));
+    assert!(others.acted.load(Ordering::Relaxed), "and so may a key equivalent");
 }
 
 #[test]
@@ -61,7 +85,7 @@ fn paste_in_the_mix_window_inserts_the_pasteboard_text() {
 #[test]
 fn paste_in_the_mix_window_is_cleaned_like_the_main_windows() {
     let paste = |paste_text: fn() -> Option<String>| {
-        let others = OtherViewports { waiting: Mutex::default(), paste_text };
+        let others = OtherViewports { paste_text, ..Default::default() };
         route_keys(&others, &mut input(egui::ViewportId::ROOT, false), vec![PASTE]);
         let mut focused = input(mix(), true);
         others.raw_input(&egui::Context::default(), &mut focused);
