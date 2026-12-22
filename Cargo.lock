@@ -6717,6 +6717,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "libc",
  "log",
  "proptest",
  "rustix 1.1.6",

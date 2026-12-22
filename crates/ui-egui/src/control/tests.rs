@@ -462,6 +462,54 @@ fn a_very_long_screenshot_path_is_refused_before_it_is_retained() {
     assert_eq!(pending_shot_count(&a), 0);
 }
 
+#[test]
+fn scripted_single_click_completes_spot_on_the_release_pass() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.run("edit.mode", json!({"mode": "spot"})).unwrap();
+    a.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    warm(&mut a, &ctx);
+    let (track, clip) = a
+        .engine
+        .session()
+        .tracks
+        .iter()
+        .find_map(|track| track.clips().iter().find(|c| c.is_audio() && c.start == 0).map(|c| (track.id, c.id)))
+        .unwrap();
+    let (_, [_, top, _, bottom]) = *a.edit_layout.rows.iter().find(|(t, _)| *t == track.0).unwrap();
+    let pos = pos2(a.edit_layout.timeline[0] + 60.0, (top + bottom) / 2.0);
+    let (req, reply) = ControlRequest::new("ui.click", json!({"x":pos.x,"y":pos.y}));
+    run_request(&mut a, &ctx, &req);
+    for _ in 0..3 {
+        let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(a.engine.session().edit.selected_clips, [clip]);
+    assert!(matches!(a.dialogs.open, Some(crate::dialogs::Dialog::Spot(_))));
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+}
+
+#[test]
+fn spot_deadline_distinguishes_an_applied_click_from_undelivered_input() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    let (req, reply) = ControlRequest::new("ui.click", json!({"x":10.0,"y":10.0}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let delivered = a.synthetic.len();
+    a.synthetic.clear();
+    let key = egui::Id::unique("audio_spot");
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique("audio_spot_delivery"), delivered);
+        d.insert_temp(key, (1.0_f64, 1_u64, 0_u64));
+    });
+    a.advance_test_clock(Duration::from_secs(16));
+    expire_gestures(&mut a, &ctx);
+    let v = reply.try_recv().unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("click was delivered"));
+    assert!(ctx.data(|d| d.get_temp::<(f64, u64, u64)>(key)).is_none());
+    assert!(!gesture_pending(&a));
+}
+
 /// An expired undelivered gesture is canceled with one reply, drops its events and does not block the next
 /// request.
 #[test]
@@ -1155,4 +1203,120 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     a.dialogs.open = None;
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
+}
+
+#[test]
+fn scoped_close_reports_the_preserved_editor_after_hiding_other_windows() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let id = a.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
+    a.run("edit.select", json!({"clips":[id.0]})).unwrap();
+    let roots = AutomationRoots::none();
+    file_access::confine(Some(&roots), || crate::menus::invoke_menu(&mut a, "window.waveform_editor", "Clip > Waveform Editor"));
+    assert!(a.wave_editor.is_none());
+    a.run("window.waveform_editor", json!({"clip":id.0})).unwrap();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    for (method, params) in [
+        ("command", json!({"id":"window.close"})),
+        ("ui.menu.invoke", json!({"id":"window.hide_floating"})),
+        ("ui.menu.invoke", json!({"path":"Window > Close Window"})),
+    ] {
+        a.ui.show_transport = true;
+        a.ui.show_big_counter = true;
+        let (tx, rx) = channel();
+        let req = ControlRequest::for_agent(method.into(), params, tx, scope.clone());
+        run_request(&mut a, &ctx, &req);
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], a.ui.announcement);
+        assert!(a.wave_editor.is_some());
+        assert!(!a.ui.show_transport && !a.ui.show_big_counter);
+    }
+    let (req, rx) = ControlRequest::new("ui.menu.invoke", json!({"id":"window.hide_floating"}));
+    run_request(&mut a, &ctx, &req);
+    assert_eq!(rx.try_recv().unwrap()["ok"], true);
+    assert!(a.wave_editor.is_none());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn hidden_paste_requests_paint_until_completion_or_document_replacement() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(true);
+    let (tx, rx) = soundcraft_engine::cmd::waveform::PendingPasteReceiver::channel();
+    a.pending_paste = Some(rx);
+    for _ in 0..2 {
+        let output = ctx.run_logic(&raw, |ctx| a.logic(ctx));
+        assert!(output.viewport_commands.get(&ViewportId::ROOT).is_some_and(|v| v.contains(&ViewportCommand::RequestPaintWhileHidden)));
+    }
+    a.document_replaced();
+    assert!(a.pending_paste.is_none());
+    assert!(a.ui.status.contains("Paste canceled"));
+    assert_eq!(a.ui.status, a.ui.announcement);
+    drop(tx);
+}
+
+#[test]
+fn waveform_control_refuses_stale_and_expired_edits() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    for stale in [true, false] {
+        publish_revision(&a, &ctx);
+        let (mut req, rx) = ControlRequest::new("command", json!({"id":"clip.waveform_edit"}));
+        let queued = req.bind_waveform(&ctx).unwrap();
+        if stale {
+            a.engine.replace_session(Default::default());
+        } else {
+            assert!(queued.swap(false, std::sync::atomic::Ordering::AcqRel));
+        }
+        let before = a.engine.revision;
+        run_request(&mut a, &ctx, &req);
+        let result = rx.try_recv().unwrap();
+        assert!(result["error"].as_str().unwrap().contains("expired"));
+        assert_eq!(a.engine.revision, before);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn scoped_pastes_run_synchronously_while_local_verification_is_pending() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let keys = a.engine.session().track_by_name("Keys").unwrap();
+    let at = keys.clips()[0].start;
+    let track = keys.id.0;
+    a.run("edit.select", json!({"tracks":[track],"start":at,"end":at+48_000})).unwrap();
+    a.run("edit.copy", json!({})).unwrap();
+    let (_tx, rx) = soundcraft_engine::cmd::waveform::PendingPasteReceiver::channel();
+    a.pending_paste = Some(rx);
+    for (id, field) in [("edit.paste_merge_midi", "merged"), ("edit.paste", "pasted"), ("edit.paste_repeat_to_fill", "repeats")] {
+        let params = json!({"tracks":[track], "at":at+96_000, "start":at+96_000, "end":at+144_000});
+        assert!(a.run(id, params.clone()).is_err());
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command":id,"params":params}));
+        run_request(&mut a, &ctx, &req);
+        let result = reply.try_recv().unwrap();
+        assert!(result["result"][field].as_u64().is_some_and(|n| n > 0), "{result}");
+        assert!(a.pending_paste.is_some());
+    }
+}
+
+#[test]
+fn waveform_agent_requests_require_the_inspected_revision() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let inspect = ControlRequest::for_agent("session.inspect".into(), json!({}), tx, scope.clone());
+    run_request(&mut a, &ctx, &inspect);
+    let revision = rx.try_recv().unwrap()["result"]["waveform_revision"].as_u64().unwrap();
+    assert_eq!(revision, a.engine.revision);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let edit = ControlRequest::for_agent("command".into(), json!({"id":"clip.waveform_edit","params":{"waveform_revision":revision}}), tx, scope);
+    a.engine.replace_session(Default::default());
+    let before = a.engine.revision;
+    run_request(&mut a, &ctx, &edit);
+    assert!(rx.try_recv().unwrap()["error"].as_str().unwrap().contains("waveform_revision"));
+    assert_eq!(a.engine.revision, before);
 }

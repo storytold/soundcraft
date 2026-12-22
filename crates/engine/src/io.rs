@@ -11,8 +11,472 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Write a new waveform export, refusing to replace any existing file.
+pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<(PathBuf, Option<String>)> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+    if cfg!(target_arch = "wasm32") {
+        return write_file(&path.to_string_lossy(), &bytes).map(|_| (path.to_owned(), None));
+    }
+    publish_new(path, &bytes)
+}
+
+// Staging writes use the **directory** grant independently from the final
+// filename. Keep the file open through publication and verify its identity.
+pub(crate) fn preflight_wave(path: &Path) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
+    if !dir.is_dir() {
+        return Err(EngineError::Io("Choose an existing folder".into()));
+    }
+    Ok(())
+}
+fn check_export_slot(path: &Path, dir: &Path) -> Result<()> {
+    let literal = path.as_os_str();
+    if path.file_name().is_none_or(|name| !literal.as_encoded_bytes().ends_with(name.as_encoded_bytes())) {
+        return Err(EngineError::Io("Specify a file name, not a directory".into()));
+    }
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(EngineError::Io(err.to_string())),
+        Ok(_) => Err(EngineError::Io("An export already exists at this destination".into())),
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn checked_stream_path(path: &Path) -> Result<PathBuf> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let resolved = std::fs::canonicalize(path).map_err(|err| EngineError::Io(err.to_string()))?;
+    crate::file_access::check_read_canonical(&resolved).map_err(EngineError::Io)?;
+    Ok(resolved)
+}
+pub(crate) fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<bool> {
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    let entry = std::fs::symlink_metadata(candidate).map_err(err)?;
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let open = file.metadata().map_err(err)?;
+        Ok(entry.dev() == open.dev() && entry.ino() == open.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? == same_file::Handle::from_path(candidate).map_err(err)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(true)
+    }
+}
+// Keep the checked directory bound while creating the private file and
+// again while publishing it. The two steps may run on different threads.
+#[cfg(any(unix, windows))]
+struct ExportDirectory {
+    #[cfg(unix)]
+    handle: std::fs::File,
+    #[cfg(windows)]
+    _guards: Vec<std::fs::File>,
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android", target_os = "freebsd", target_vendor = "apple")))]
+#[test]
+fn waveform_scoped_export_traverses_a_search_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let ancestor = root.path().join("traverse");
+    let output = ancestor.join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[&output]).unwrap();
+    let path = output.join("selection.wav");
+    let permissions = ancestor.metadata().unwrap().permissions();
+    std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let result = crate::file_access::confine(roots.as_ref(), || publish_new(&path, b"selection"));
+    std::fs::set_permissions(&ancestor, permissions).unwrap();
+    result.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"selection");
+}
+
+#[cfg(any(unix, windows))]
+impl ExportDirectory {
+    fn bind(dir: &Path) -> Result<Option<Self>> {
+        if crate::file_access::current().is_none() {
+            return Ok(None);
+        }
+        crate::file_access::check_write_canonical(dir).map_err(EngineError::Io)?;
+        let opened = Self::open(dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        crate::file_access::check_write_canonical(dir).map_err(EngineError::Io)?;
+        Ok(Some(opened))
+    }
+
+    #[cfg(unix)]
+    fn open(dir: &Path) -> std::io::Result<Self> {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use rustix::io::Errno;
+        use std::os::fd::{AsFd, BorrowedFd};
+        use std::os::unix::fs::MetadataExt;
+        // Traversal needs search permission, including at the filesystem root.
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let required = flags;
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia", target_os = "emscripten"))]
+        let flags = flags | OFlags::PATH;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "aix"
+        ))]
+        let flags = flags | OFlags::from_bits_retain(libc::O_SEARCH as u32);
+        let open_dir = |parent: BorrowedFd<'_>, name: &std::ffi::OsStr| {
+            match openat(parent, name, flags, Mode::empty()) {
+                // Older kernels may reject the search flag. Keep the same
+                // component and link checks when retrying the old read mode.
+                Err(Errno::INVAL | Errno::NOTSUP) if flags != required => openat(parent, name, required, Mode::empty()),
+                result => result,
+            }
+        };
+        let mut handle = open_dir(CWD, std::ffi::OsStr::new("/"))?;
+        for name in dir.strip_prefix("/").map_err(std::io::Error::other)? {
+            handle = open_dir(handle.as_fd(), name)?;
+        }
+        let handle = std::fs::File::from(handle);
+        let open = handle.metadata()?;
+        let entry = std::fs::symlink_metadata(dir)?;
+        if !entry.is_dir() || (open.dev(), open.ino()) != (entry.dev(), entry.ino()) {
+            return Err(std::io::Error::other("Export folder changed"));
+        }
+        Ok(Self { handle })
+    }
+
+    #[cfg(windows)]
+    fn open(dir: &Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // Pin each canonical component without FILE_SHARE_DELETE. Open
+        // reparse points themselves so a newly introduced link is rejected.
+        let mut guards = Vec::new();
+        for component in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let handle = std::fs::OpenOptions::new().access_mode(0x80).share_mode(3).custom_flags(0x02000000 | 0x00200000).open(component)?;
+            let entry = handle.metadata()?;
+            if !entry.is_dir() || entry.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::other("Export folder changed"));
+            }
+            guards.push(handle);
+        }
+        Ok(Self { _guards: guards })
+    }
+
+    #[cfg(unix)]
+    fn create(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(openat(&self.handle, name, flags, Mode::RUSR | Mode::WUSR)?.into())
+    }
+
+    #[cfg(unix)]
+    fn publish(&self, file: &tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat};
+        use std::os::unix::fs::MetadataExt;
+        let from = file.path().file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let to = target.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let dir = &self.handle;
+        let matches_file = || -> std::io::Result<bool> {
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let entry = std::fs::File::from(openat(dir, from, flags, Mode::empty())?).metadata()?;
+            let open = file.as_file().metadata()?;
+            Ok(entry.is_file() && (entry.dev(), entry.ino()) == (open.dev(), open.ino()))
+        };
+        if !matches_file()? {
+            return Err(std::io::Error::other("Export file changed during publication"));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            use rustix::fs::{RenameFlags, renameat_with};
+            use rustix::io::Errno;
+            match renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
+                Ok(()) => return Ok(()),
+                Err(Errno::NOSYS | Errno::INVAL) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // A filesystem without either primitive cannot publish safely.
+        linkat(dir, from, dir, to, AtFlags::empty())?;
+        if matches_file().unwrap_or(false) {
+            let _ = unlinkat(dir, from, AtFlags::empty());
+        }
+        Ok(())
+    }
+}
+
+fn staging_error(path: &Path, err: EngineError) -> EngineError {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    EngineError::Io(format!("{err}. Check the export folder for a possible temporary file ({name})."))
+}
+
+fn stage_bytes(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    let dir = std::fs::canonicalize(dir).map_err(err)?;
+    crate::file_access::check_write_canonical(&dir).map_err(EngineError::Io)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".soundcraft-");
+    #[cfg(unix)]
+    let binding = ExportDirectory::bind(&dir)?;
+    #[cfg(unix)]
+    let file = match &binding {
+        Some(folder) => builder.make_in(&dir, |path| folder.create(path)),
+        None => builder.tempfile_in(&dir),
+    };
+    #[cfg(windows)]
+    let _binding = ExportDirectory::bind(&dir)?;
+    #[cfg(not(unix))]
+    let file = builder.tempfile_in(&dir);
+    prepare_staging(file.map_err(err)?, bytes)
+}
+
+fn prepare_staging(mut file: tempfile::NamedTempFile, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    file.disable_cleanup(true);
+    write_staged(&mut file, bytes).map_err(|err| staging_error(file.path(), err))?;
+    // A prepared job can still be cancelled before publication starts.
+    file.disable_cleanup(false);
+    Ok(file)
+}
+
+fn write_staged(file: &mut tempfile::NamedTempFile, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    crate::file_access::check_write_canonical(file.path()).map_err(EngineError::Io)?;
+    if !verify_export(file.as_file(), file.path())? {
+        return Err(EngineError::Io("Invalid staging file".into()));
+    }
+    #[cfg(target_os = "linux")]
+    if crate::file_access::current().is_some() {
+        use std::os::fd::AsRawFd;
+        let actual = std::fs::read_link(format!("/proc/self/fd/{}", file.as_file().as_raw_fd())).map_err(err)?;
+        crate::file_access::check_write(&actual).map_err(EngineError::Io)?;
+        if actual != file.path() {
+            return Err(EngineError::Io("Staging location changed".into()));
+        }
+    }
+    let written = file.write_all(bytes).and_then(|_| file.as_file().sync_all());
+    if !verify_export(file.as_file(), file.path())? {
+        return Err(EngineError::Io("Staging location changed".into()));
+    }
+    written.map_err(err)
+}
+
+fn publish_staged(file: tempfile::NamedTempFile, path: &Path) -> Result<(PathBuf, Option<String>)> {
+    let staging = file.path().to_owned();
+    publish_checked(file, path).map_err(|err| staging_error(&staging, err))
+}
+
+fn publication_error(err: std::io::Error) -> EngineError {
+    #[cfg(target_os = "freebsd")]
+    if err.raw_os_error() == Some(libc::EOPNOTSUPP) {
+        return EngineError::Io(format!("Cannot publish the export without hard links on this volume. Choose a different volume. {err}"));
+    }
+    EngineError::Io(err.to_string())
+}
+
+fn publish_checked(mut file: tempfile::NamedTempFile, path: &Path) -> Result<(PathBuf, Option<String>)> {
+    // A verified name can be reused before TempPath drops. Once publication
+    // starts, leave cleanup disabled on every error and report the staging name.
+    file.disable_cleanup(true);
+    #[cfg(any(unix, windows))]
+    let _binding = ExportDirectory::bind(file.path().parent().ok_or_else(|| EngineError::Io("Missing export folder".into()))?)?;
+    if !matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+        return Err(EngineError::Io("Export file changed during publication".into()));
+    }
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
+    let parent = std::fs::canonicalize(dir).map_err(|e| EngineError::Io(e.to_string()))?;
+    if file.path().parent() != Some(parent.as_path()) {
+        return Err(EngineError::Io("Export folder changed during staging".into()));
+    }
+    crate::file_access::check_write_canonical(file.path()).map_err(EngineError::Io)?;
+    if !verify_export(file.as_file(), file.path())? {
+        return Err(EngineError::Io("Export destination changed".into()));
+    }
+    let staging = file.path().to_owned();
+    // Publish beside the verified staging entry, even for an aliased parent.
+    let target = staging.with_file_name(path.file_name().ok_or_else(|| EngineError::Io("Invalid export name".into()))?);
+    crate::file_access::check_write_canonical(&target).map_err(EngineError::Io)?;
+    let persist = |file: tempfile::NamedTempFile| file.persist_noclobber(&target).map_err(|e| publication_error(e.error));
+    #[cfg(unix)]
+    let published = if let Some(dir) = &_binding {
+        dir.publish(&file, &target).map_err(publication_error)?;
+        file.into_file()
+    } else {
+        persist(file)?
+    };
+    #[cfg(not(unix))]
+    let published = persist(file)?;
+    // Publication cannot be rolled back safely. Never unlink the public path.
+    let mut warnings = Vec::<String>::new();
+    #[cfg(unix)]
+    if let Some(dir) = target.parent()
+        && let Err(err) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+    {
+        warnings.push(format!("Directory sync failed: {err}"));
+    }
+    match verify_export(&published, &target) {
+        Ok(false) => {
+            return Err(EngineError::Io(format!("Export destination changed after publication. Inspect {} before using it.", target.display())));
+        }
+        Err(err) => warnings.push(format!("Could not verify the published file. Check it before use. {err}")),
+        Ok(true) => {}
+    }
+    let result_path = match verify_export(&published, path) {
+        Ok(true) => path.to_owned(),
+        Ok(false) => {
+            warnings.push("The requested path no longer resolves to this recording.".into());
+            target.clone()
+        }
+        Err(err) => {
+            warnings.push(format!("Could not verify the requested path. {err}"));
+            target.clone()
+        }
+    };
+    if !matches!(std::fs::symlink_metadata(&staging),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        warnings.push(format!(
+            "Check the destination folder for a leftover staging file ({}).",
+            staging.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    Ok((result_path, (!warnings.is_empty()).then(|| format!("Export published at {}. {}", target.display(), warnings.join(" ")))))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_scoped_export_checks_the_folder_before_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let granted = root.path().join("granted");
+    std::fs::create_dir(&granted).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[&granted]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || {
+        assert!(stage_bytes(root.path(), b"private").is_err());
+        let output = granted.join("output.wav");
+        let staged = stage_bytes(&granted, b"later").unwrap();
+        let name = staged.path().to_owned();
+        publish_new(&output, b"first").unwrap();
+        let err = publish_staged(staged, &output).unwrap_err();
+        assert!(err.to_string().contains(&*name.file_name().unwrap().to_string_lossy()));
+        assert_eq!(std::fs::read(name).unwrap(), b"later");
+        assert_eq!(std::fs::read(output).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&granted).unwrap().count(), 2);
+    });
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_staging_keeps_the_directory_chosen_at_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let start = root.path().join("start");
+    let child = start.join("output");
+    let moved = root.path().join("moved");
+    std::fs::create_dir_all(&child).unwrap();
+    let folder = ExportDirectory::open(&child.canonicalize().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        assert!(std::fs::rename(&start, &moved).is_err());
+        drop(folder);
+    }
+    #[cfg(unix)]
+    {
+        std::fs::rename(&start, &moved).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        folder.create(&child.join("stage")).unwrap();
+        assert!(moved.join("output/stage").is_file());
+        assert!(!child.join("stage").exists());
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_preparation_identifies_an_unverified_staging_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let name = file.path().to_owned();
+    std::fs::rename(&name, dir.path().join("moved")).unwrap();
+    std::fs::write(&name, b"unrelated").unwrap();
+    let error = prepare_staging(file, b"audio").unwrap_err();
+    assert!(error.to_string().contains(&*name.file_name().unwrap().to_string_lossy()));
+    assert_eq!(std::fs::read(name).unwrap(), b"unrelated");
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_publish_checks_the_open_file_and_never_replaces_output() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output.wav");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    tmp.write_all(b"original").unwrap();
+    std::fs::rename(tmp.path(), dir.path().join("moved")).unwrap();
+    std::fs::write(tmp.path(), b"other").unwrap();
+    let replacement = tmp.path().to_owned();
+    let err = publish_staged(tmp, &path).unwrap_err();
+    assert!(err.to_string().contains(&*replacement.file_name().unwrap().to_string_lossy()));
+    assert_eq!(std::fs::read(replacement).unwrap(), b"other");
+    assert!(!path.exists());
+    publish_new(&path, b"first").unwrap();
+    assert!(publish_new(&path, b"second").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"first");
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_binding_failure_reports_the_staging_name_without_deleting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("export.wav");
+    let denied = crate::file_access::AutomationRoots::none();
+    for replaced in [false, true] {
+        let file = stage_bytes(dir.path(), b"private").unwrap();
+        let name = file.path().to_owned();
+        if replaced {
+            std::fs::rename(&name, dir.path().join("moved")).unwrap();
+            std::fs::write(&name, b"unrelated").unwrap();
+        }
+        let result = crate::file_access::confine(Some(&denied), || publish_staged(file, &output));
+        assert!(result.unwrap_err().to_string().contains(&*name.file_name().unwrap().to_string_lossy()));
+        assert!(!output.exists());
+        if replaced {
+            assert_eq!(std::fs::read(name).unwrap(), b"unrelated");
+        } else {
+            assert_eq!(std::fs::read(name).unwrap(), b"private");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "freebsd"))]
+#[test]
+fn waveform_unsupported_publication_suggests_another_volume_only_when_applicable() {
+    let message = |code| publication_error(std::io::Error::from_raw_os_error(code)).to_string();
+    assert!(message(libc::EOPNOTSUPP).contains("different volume"));
+    assert!(!message(libc::EEXIST).contains("different volume"));
+    assert!(!message(libc::EACCES).contains("different volume"));
+}
+
+// Keep failed writes private. Never unlink the public destination by name.
+fn publish_new(path: &Path, bytes: &[u8]) -> Result<(PathBuf, Option<String>)> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
+    let tmp = stage_bytes(dir, bytes)?;
+    publish_staged(tmp, path)
+}
+
 mod bundle;
 mod import;
+pub(crate) fn adopt_wave_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>) -> SourceId {
+    import::add_source_audio(s, name, audio, None, FileFormat::Wav)
+}
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
@@ -981,9 +1445,62 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
     Ok(path)
 }
 
+// Populated only for takes on the clipboard, never on a background autosave.
+#[derive(Default)]
+struct SavedSamples {
+    digest: Option<blake3::Hash>,
+}
+type CopyDigests = std::collections::HashMap<*const SourceAudio, SavedSamples>;
+
+#[cfg(any(unix, windows))]
+pub(crate) fn same_backing_file(a: &soundcraft_mix::StreamedAudio, b: &soundcraft_mix::StreamedAudio) -> bool {
+    let (Some(left), Some(right)) = (a.backing_file(), b.backing_file()) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((left.metadata(), right.metadata()), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(windows)]
+    {
+        let handle = |f: &std::fs::File| same_file::Handle::from_file(f.try_clone()?);
+        matches!((handle(left), handle(right)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
+/// Keep verified PCM independent of the original file while a paste waits for
+/// the window. An anonymous file bounds memory and disappears with the last
+/// document/undo reference. No filesystem path can reopen this private take.
+#[cfg(any(windows, unix))]
+pub(crate) fn paste_snapshot(
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    digest: blake3::Hash,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Arc<SourceAudio>> {
+    let storage =
+        |why: String| EngineError::Io(format!("Cannot make a verified copy for Paste. Check temporary storage for the full recording. {why}"));
+    let file = tempfile::tempfile().map_err(|e| storage(e.to_string()))?;
+    let mut copy = SavedSamples::default();
+    let writer = encode_streamed_until(std::io::BufWriter::new(file), st, rate, Some(&mut copy), cancelled).map_err(storage)?;
+    if copy.digest != Some(digest) {
+        return Err(EngineError::Io("Recording changed while preparing Paste".into()));
+    }
+    let file = Arc::new(writer.into_inner().map_err(|e| storage(e.to_string()))?);
+    let decoder =
+        craft_audio::Decoder::open(file.clone(), Some("wav"), &craft_audio::DecodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+    let audio = soundcraft_mix::open_streamed_audio_until(Path::new(""), rate, 0, file.clone(), Some("wav".into()), decoder, cancelled)
+        .map_err(EngineError::Io)?
+        .ok_or_else(|| EngineError::Io("Unable to stream the private clipboard take".into()))?;
+    if let Some(snapshot) = soundcraft_mix::streamed(&audio) {
+        snapshot.bind_snapshot_origin(st);
+        snapshot.bind_file(file);
+    }
+    Ok(audio)
+}
+
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+fn write_session(session: &Session, path: &str, overwrite: bool, _copies: &mut CopyDigests) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -1094,7 +1611,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             // A take played from disk (a long import, a long recording) can be larger than memory:
             // it is copied a block at a time instead of decoded whole.
             #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?,
+            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), _copies.get_mut(&Arc::as_ptr(audio)))?,
             _ => {
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
@@ -1428,7 +1945,13 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 /// free name, through the write roots' check and never over an existing one; a failure removes the
 /// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+fn store_streamed(
+    dir: &Path,
+    stem: &str,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    mut copied: Option<&mut SavedSamples>,
+) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
@@ -1453,7 +1976,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
                 })
                 .collect();
             found.sort_unstable();
-            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate)) {
+            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate, copied.as_deref_mut())) {
                 return Ok((file, false));
             }
         }
@@ -1469,7 +1992,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
                     continue;
                 }
                 let spelt = std::fs::canonicalize(&path).is_ok_and(|c| c.file_name() == Some(std::ffi::OsStr::new(&name(k))));
-                if spelt && holds_streamed(&path, st, rate) {
+                if spelt && holds_streamed(&path, st, rate, copied.as_deref_mut()) {
                     return Ok((name(k), false));
                 }
             }
@@ -1483,7 +2006,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
         let Some(f) = create_new_file(&path)? else { continue };
         #[cfg(test)]
         STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
-        if let Err(err) = write_streamed(f, st, rate) {
+        if let Err(err) = write_streamed(f, st, rate, copied) {
             remove_written(&path);
             return Err(EngineError::Io(format!("{}: {err}", path.display())));
         }
@@ -1610,7 +2133,7 @@ pub(crate) fn streamed_outputs() -> usize {
 /// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly
 /// the bytes [`write_streamed`] would write for `st`. The comparison stops at the first difference.
 #[cfg(not(target_arch = "wasm32"))]
-fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) -> bool {
+fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32, copied: Option<&mut SavedSamples>) -> bool {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
@@ -1618,7 +2141,7 @@ fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) ->
     let Ok(meta) = file.metadata() else { return false };
     let (len, modified) = (meta.len(), meta.modified().ok());
     let mut same = SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
-    encode_streamed(&mut same, st, rate).is_ok() && same.matches()
+    encode_streamed(&mut same, st, rate, copied).is_ok() && same.matches()
 }
 
 /// How much of the start of a file [`SameBytes`] holds back: the encoder writes its header there
@@ -1729,21 +2252,50 @@ impl std::io::Seek for SameBytes {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
-    let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
+fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32, copied: Option<&mut SavedSamples>) -> std::result::Result<(), String> {
+    let w = encode_streamed(std::io::BufWriter::new(f), st, rate, copied)?;
     w.get_ref().sync_all().map_err(|e| e.to_string())
 }
 
 /// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
 #[cfg(not(target_arch = "wasm32"))]
-fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
+fn encode_streamed<W: std::io::Write + std::io::Seek>(
+    out: W,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    copied: Option<&mut SavedSamples>,
+) -> std::result::Result<W, String> {
+    encode_streamed_until(out, st, rate, copied, &|| false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_streamed_until<W: std::io::Write + std::io::Seek>(
+    out: W,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    copied: Option<&mut SavedSamples>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<W, String> {
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
     let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
     let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
-    st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
-        0 => Ok(()),
-        n => enc.write(block, n).map_err(|e| e.to_string()),
+    let mut digest = copied.as_ref().map(|_| crate::cmd::waveform::SampleDigest::new(rate, st.channels()));
+    st.for_each_block(&mut |block| {
+        if cancelled() {
+            return Err("Paste cancelled".into());
+        }
+        let n = block.first().map_or(0, Vec::len);
+        if n > 0 {
+            if let Some(h) = &mut digest {
+                h.update(block).ok_or_else(|| "Invalid recording block".to_owned())?;
+            }
+            enc.write(block, n).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     })?;
+    if let (Some(copy), Some(h)) = (copied, digest) {
+        copy.digest = usize::try_from(st.frames()).ok().and_then(|n| h.finish(n));
+    }
     let mut w = enc.finish().map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())?;
     Ok(w)
