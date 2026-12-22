@@ -259,8 +259,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
-        if transport_only && !transport_key(ctx, key, mods, mac) && !history {
+        if transport_only && !transport_key(ctx, key, mods, mac) && !(note_grid && history_key(key, mods, mac)) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -410,6 +409,11 @@ fn transport_key(ctx: &egui::Context, key: Key, mods: Modifiers, mac: bool) -> b
         Some(id) => TRANSPORT.contains(&id) && (mods.command || mods.ctrl || mods.alt || !ctx.text_edit_focused()),
         None => key == Key::Space,
     }
+}
+
+/// Whether a press undoes or redoes, by the keys the two have now.
+fn history_key(key: Key, mods: Modifiers, mac: bool) -> bool {
+    matches!(rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)), Some("edit.undo" | "edit.redo"))
 }
 
 /// Run the command a shortcut the person set names for this press. Returns true when there is one.

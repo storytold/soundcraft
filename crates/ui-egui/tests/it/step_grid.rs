@@ -183,6 +183,22 @@ fn undo_and_redo_work_from_a_focused_cell() {
     assert!(focused_label(&h).is_some(), "the cell keeps the focus");
 }
 
+/// Undo moved to another key (#2080) works from the grid by that key, and its default keys no longer undo there.
+#[test]
+fn a_key_given_to_undo_works_from_a_focused_cell() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Cmd+Alt+Shift+U"})).unwrap();
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h).len(), 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(notes(&h).len(), 1, "the default keys were let go");
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::U);
+    h.run_steps(2);
+    assert!(notes(&h).is_empty(), "the new keys take the step back");
+    assert!(focused_label(&h).is_some(), "the cell keeps the focus");
+}
+
 /// The frame right after a click on another cell already gives Space to Play/Stop: it never toggles the clicked cell back.
 #[test]
 fn space_in_the_frame_after_a_click_on_another_cell_plays() {
