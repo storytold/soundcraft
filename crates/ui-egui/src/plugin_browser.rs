@@ -1685,23 +1685,32 @@ mod tests {
     fn a_held_plugin_that_cant_be_loaded_again_keeps_the_browsers_target() {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
-        let track = engine.session().tracks[0].id;
-        engine.execute("mix.insert", &serde_json::json!({"track": track.0, "slot": 2, "plugin": "gain"})).unwrap();
+        engine.execute("track.new", &serde_json::json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let [voice, keys] = [0, 1].map(|i| engine.session().tracks[i].id);
+        engine.execute("mix.insert", &serde_json::json!({"track": voice.0, "slot": 2, "plugin": "gain"})).unwrap();
+        engine.execute("mix.instrument", &serde_json::json!({"track": keys.0, "plugin": "sampler"})).unwrap();
         let missing = "clap:no.such.plugin";
-        let ins = engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap();
-        (ins.plugin, ins.state) = (missing.into(), Some("not base64!".into()));
+        let set_state = |engine: &mut soundcraft_engine::Engine, state: &str| {
+            let s = engine.session_mut();
+            let insert = s.track_mut(voice).unwrap().mixer.inserts[2].as_mut().unwrap();
+            (insert.plugin, insert.state) = (missing.into(), Some(state.into()));
+            let instrument = s.track_mut(keys).unwrap().instrument.as_mut().unwrap();
+            (instrument.plugin, instrument.state) = (missing.into(), Some(state.into()));
+        };
+        set_state(&mut engine, "not base64!");
         let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
         let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
         app.plugin_browser.stale = true;
         super::refresh(&mut app);
-        let effect = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
-        let held = super::Plugin { id: missing.into(), ..effect };
-        let aimed = Some(super::Target::Insert(track, 2));
-        for (state, inserted, target) in [("not base64!", false, aimed), ("c3RhdGU=", true, None)] {
-            app.engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap().state = Some(state.into());
-            app.plugin_browser.target = aimed;
-            assert_eq!(super::insert(&mut app, &held, None), inserted, "{state}: {}", app.plugin_browser.note);
-            assert_eq!(app.plugin_browser.target, target, "{state}");
+        for (instrument, aimed) in [(false, super::Target::Insert(voice, 2)), (true, super::Target::Instrument(keys))] {
+            let like = app.plugin_browser.plugins.iter().find(|p| p.instrument() == instrument).unwrap().clone();
+            let held = super::Plugin { id: missing.into(), ..like };
+            for (state, inserted, target) in [("not base64!", false, Some(aimed)), ("c3RhdGU=", true, None)] {
+                set_state(&mut app.engine, state);
+                app.plugin_browser.target = Some(aimed);
+                assert_eq!(super::insert(&mut app, &held, None), inserted, "{state}: {}", app.plugin_browser.note);
+                assert_eq!(app.plugin_browser.target, target, "{aimed:?}, {state}");
+            }
         }
     }
 
