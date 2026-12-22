@@ -652,8 +652,9 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut notes = 0;
     for t in &tracks {
         let r = rtp_of(s, *t);
-        let Some(pl) = s.track_mut(*t).and_then(Track::playlist_mut) else { continue };
-        for c in &mut pl.clips {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        // The settings are the track's: they go away for all its playlists, so all get them written.
+        for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
@@ -1126,6 +1127,22 @@ mod tests {
         assert_eq!(after.pitch, before.pitch + 12);
         assert_eq!(after.velocity, before.velocity - 10);
         assert!(!e.session().edit.values.keys().any(|k| k.starts_with(&format!("rtp.{}.", keys.0))));
+    }
+
+    /// Playback applies them to whichever playlist is shown.
+    #[test]
+    fn written_real_time_properties_leave_every_playlist_sounding_as_before() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        e.execute("edit.select", &json!({"tracks": [keys.0]})).unwrap();
+        e.execute("track.playlist_duplicate", &json!({})).unwrap();
+        e.execute("event.midi_rtp", &json!({"transpose": 7})).unwrap();
+        e.execute("track.write_midi_rtp", &json!({})).unwrap();
+        let written = |i: usize| match &e.session().track(keys).unwrap().playlists[i].clips[0].content {
+            ClipContent::Midi { sequence } => sequence.notes.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(written(0), written(1));
     }
 
     #[test]
