@@ -146,6 +146,7 @@ impl SoundApp {
             touched: std::collections::HashSet::new(),
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
+            write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
@@ -274,16 +275,7 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard
-                && self.touched.is_empty()
-                && self.touched_sends.is_empty()
-                // A gesture in the separate Mix window has a pointer of its own; once that window
-                // is gone, nothing else will end its merge.
-                && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
-            {
-                self.engine.end_merge();
-            }
+            self.end_idle_merge();
         }
         self.watch_output();
         self.watch_input();
