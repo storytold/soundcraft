@@ -322,7 +322,6 @@ impl SoundApp {
         // Where the pass ended: the audio engine's own position is the freshest.
         let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
-        let tracks = takes.len().max(1);
         let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
             pass: None,
@@ -334,6 +333,9 @@ impl SoundApp {
         // once the folder is back: the autosaves after this Stop still hold it.
         let (ids, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
         self.take_plan = kept;
+        // The tracks something was placed on, each once however many files its take has.
+        let tracks: std::collections::HashSet<TrackId> = ids.iter().filter_map(|id| Some(self.engine.session().find_clip(*id)?.0)).collect();
+        let tracks = tracks.len().max(1);
         let waiting = self.take_plan.is_some();
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
@@ -386,10 +388,11 @@ impl SoundApp {
                     )
                     .into()
                 } else {
-                    crate::localization::text(
+                    let why = std::mem::take(&mut self.ui.status);
+                    let fix = crate::localization::text(
                         "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.",
-                    )
-                    .into()
+                    );
+                    format!("{fix} {why}")
                 }
             });
             self.ui.status = format!("{recorded}. {unread} {next}");
@@ -797,6 +800,7 @@ mod tests {
             (None, None, false, true, "Nothing could be placed"),
             (Some(500), None, false, true, "Nothing could be placed"),
             (None, None, true, true, "Recorded 1 clip"),
+            (Some(500), None, true, true, "Loop-recorded 2 take(s)"),
             (None, punch, false, true, "Stopped before the punch-in point"),
             (None, None, false, false, "Nothing could be placed"),
         ]
@@ -832,7 +836,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             assert!(status.starts_with(placed), "{status}");
             assert_eq!(status.contains("open it again to recover the take"), autosaves, "quitting is only advised once the plan is saved: {status}");
-            assert_eq!(status.contains("before you quit"), !autosaves, "{status}");
+            assert_eq!(status.contains("before you quit") && status.contains("Autosave failed"), !autosaves, "{status}");
         }
     }
 
