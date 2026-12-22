@@ -12,6 +12,9 @@ fn session_with_clip() -> (Session, TrackId) {
         frames: 10_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
@@ -184,17 +187,17 @@ fn can_heal_agrees_with_heal() {
         for range in [Range::new(0, 10_000), heal_range(Range::point(3000)), heal_range(Range::point(2500)), Range::new(6000, 7000)] {
             let (mut s, t) = session_with_clip();
             setup(&mut s, t);
-            let predicted = can_heal(&s, t, range);
+            let predicted = can_heal(&s, &[t], range);
             assert_eq!(predicted, heal(&mut s, t, range) > 0, "case {i}, range {range:?}");
         }
     }
     // The check must not be vacuous: a split heals at its seam, another file never does.
     let (mut s, t) = session_with_clip();
     split(&mut s, t);
-    assert!(can_heal(&s, t, heal_range(Range::point(3000))));
+    assert!(can_heal(&s, &[t], heal_range(Range::point(3000))));
     let (mut s, t) = session_with_clip();
     other_file(&mut s, t);
-    assert!(!can_heal(&s, t, Range::new(0, 10_000)));
+    assert!(!can_heal(&s, &[t], Range::new(0, 10_000)));
 }
 
 #[test]
