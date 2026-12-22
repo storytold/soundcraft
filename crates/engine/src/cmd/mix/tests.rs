@@ -1460,6 +1460,48 @@ fn a_removed_send_takes_its_automation_along() {
     assert_eq!((send(&e, 0), view_of(&e, "Vox").as_str()), (3, "send_a_level"));
 }
 
+/// A deleted bus empties the sends that used it. The next send in such a slot plays as it is set.
+#[test]
+fn the_sends_to_a_deleted_bus_take_their_automation_along() {
+    let (mut e, vox, _, _) = send_session();
+    e.execute("mix.new_bus", &json!({"name": "Delay"})).unwrap();
+    e.execute("mix.send", &json!({"track": vox.0, "slot": "b", "bus": "Delay"})).unwrap();
+    for param in ["send_b_level", "volume"] {
+        e.execute("automation.set_point", &json!({"track": vox.0, "param": param, "at": 100, "value": -3.0})).unwrap();
+    }
+    let lanes = |e: &Engine| e.session().track(vox).unwrap().automation.iter().map(|l| l.param.clone()).collect::<Vec<_>>();
+    let before = (lanes(&e), view_of(&e, "Vox"));
+    e.execute("setup.io", &json!({"action": "delete_bus", "name": "Verb"})).unwrap();
+    assert_eq!(lanes(&e), [AutoParam::SendLevel(1), AutoParam::Volume], "the other send and the fader keep theirs");
+    assert_eq!(view_of(&e, "Vox"), "volume", "the emptied slot's lane is no longer shown");
+    assert!(e.undo());
+    assert_eq!((lanes(&e), view_of(&e, "Vox")), before);
+}
+
+/// The automation of the inserts or the sends stays with them when a track is copied without them.
+#[test]
+fn a_track_copied_without_its_inserts_or_sends_has_no_automation_for_them() {
+    let (mut e, vox, _, _) = send_session();
+    e.execute("mix.insert", &json!({"track": vox.0, "slot": "a", "plugin": "gain"})).unwrap();
+    // The track's trim is stored like a plugin's parameter, of no slot.
+    for param in ["plugin:a:gain", "volume", "plugin:255:trim"] {
+        e.execute("automation.set_point", &json!({"track": vox.0, "param": param, "at": 100, "value": 0.5})).unwrap();
+    }
+    let lanes = |t: &soundcraft_model::Track| t.automation.iter().map(|l| l.param.clone()).collect::<Vec<_>>();
+    let all = lanes(e.session().track(vox).unwrap());
+    let of_a_send = |a: &AutoParam| matches!(a, AutoParam::SendLevel(_));
+    let of_an_insert = |a: &AutoParam| matches!(a, AutoParam::Plugin { slot: 0, .. });
+    for (inserts, sends) in [(true, true), (false, true), (true, false), (false, false)] {
+        e.execute("track.duplicate", &json!({"tracks": [vox.0], "inserts": inserts, "sends": sends})).unwrap();
+        let copy = e.session().track(e.session().edit.selected_tracks[0]).unwrap();
+        let mut kept = all.clone();
+        kept.retain(|a| (inserts || !of_an_insert(a)) && (sends || !of_a_send(a)));
+        assert_eq!(lanes(copy), kept, "inserts: {inserts}, sends: {sends}");
+        assert_eq!(copy.view, if sends { "send_a_level" } else { "volume" });
+    }
+    assert_eq!(lanes(e.session().track(vox).unwrap()), all);
+}
+
 /// Vox sends to Reverb (bus "Verb", read by the Verb aux) at -6 dB, panned left, pre-fader, muted,
 /// with a level lane; Gtr has no sends.
 fn send_session() -> (Engine, TrackId, TrackId, TrackId) {

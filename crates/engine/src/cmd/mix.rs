@@ -155,11 +155,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mix.send_remove", "Remove Send", [], None, "{track?, slot}", has_selection, |e, p| {
             let (t, slot) = track_slot(e, p, "mix.send_remove", SEND_SLOTS)?;
-            if let Some(tr) = e.session_mut().track_mut(t)
-                && let Some(s) = tr.mixer.sends.get_mut(slot)
-            {
-                *s = None;
-                drop_lanes(tr, |a| send_transfer::send_of(a).map(usize::from) == Some(slot));
+            if let Some(tr) = e.session_mut().track_mut(t) {
+                empty_send_slot(tr, slot);
             }
             Ok(json!({}))
         }),
@@ -746,13 +743,26 @@ fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_slot(e, p, "mix.insert_remove", INSERT_SLOTS)?;
-    if let Some(tr) = e.session_mut().track_mut(t)
-        && let Some(s) = tr.mixer.inserts.get_mut(slot)
-    {
+    if let Some(tr) = e.session_mut().track_mut(t) {
+        empty_insert_slot(tr, slot);
+    }
+    Ok(json!({}))
+}
+
+/// Takes the plugin out of an insert slot, and its automation with it.
+pub(super) fn empty_insert_slot(tr: &mut soundcraft_model::Track, slot: usize) {
+    if let Some(s) = tr.mixer.inserts.get_mut(slot) {
         *s = None;
         drop_insert_lanes(tr, slot);
     }
-    Ok(json!({}))
+}
+
+/// Takes the send out of a send slot, and its automation with it.
+pub(super) fn empty_send_slot(tr: &mut soundcraft_model::Track, slot: usize) {
+    if let Some(s) = tr.mixer.sends.get_mut(slot) {
+        *s = None;
+        drop_lanes(tr, |a| send_transfer::send_of(a).map(usize::from) == Some(slot));
+    }
 }
 
 /// Takes a slot's automation away with what it drove, or whatever comes into the slot next would follow a curve that

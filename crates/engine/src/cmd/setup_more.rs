@@ -306,9 +306,9 @@ fn unroute_bus(s: &mut Session, bid: BusId) {
         if t.mixer.output == Route::Bus(bid) {
             t.mixer.output = Route::None;
         }
-        for slot in &mut t.mixer.sends {
-            if slot.as_ref().is_some_and(|x| x.target == Route::Bus(bid)) {
-                *slot = None;
+        for slot in 0..t.mixer.sends.len() {
+            if t.mixer.sends.get(slot).and_then(Option::as_ref).is_some_and(|x| x.target == Route::Bus(bid)) {
+                super::mix::empty_send_slot(t, slot);
             }
         }
     }
