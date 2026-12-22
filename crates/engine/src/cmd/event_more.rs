@@ -870,7 +870,7 @@ mod tests {
         let ClipContent::Midi { sequence } = &e.session().find_clip(ClipId(r["clip"].as_u64().unwrap())).unwrap().1.content else { panic!() };
         let start = sequence.notes[1].start;
         assert_ne!(start, played, "the note was moved");
-        assert_eq!(start % grid, 0, "{start} on a grid of {grid}");
+        assert_eq!((grid, start), (TICKS_PER_QUARTER * 16, TICKS_PER_QUARTER * 32), "to the nearest line of the longest grid");
     }
 
     #[test]
