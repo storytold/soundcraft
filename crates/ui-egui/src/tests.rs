@@ -61,6 +61,22 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
+/// The status line says how many of the tracks have no send for the volume's curve, and says nothing when all have one.
+#[test]
+fn copy_to_send_says_how_many_tracks_it_left_out() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    for (tracks, said) in [
+        (json!(["Snare"]), ""),
+        (json!(["Snare", "Kick"]), "1 track skipped: it has no Send A"),
+        (json!(["Snare", "Kick", "Bass"]), "2 tracks skipped: they have no Send A"),
+    ] {
+        app.ui.status.clear();
+        app.run("automation.copy_to_send", json!({"tracks": tracks})).unwrap();
+        assert_eq!(app.ui.status, said);
+        assert_eq!(app.ui.announcement, said);
+    }
+}
+
 #[test]
 fn the_status_names_a_plugin_the_engine_took_out() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

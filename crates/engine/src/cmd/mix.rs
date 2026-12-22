@@ -226,7 +226,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy to Send...",
             ["Edit", "Automation"],
             Some("Cmd+Alt+H"),
-            "{tracks?, send?: slot, a} — gives the level of that send the volume automation of its track, or a flat line at the volume without any",
+            "{tracks?, send?: 0..9|a..j (absent: Send A)} — gives the level of that send the volume automation of its track, or a flat line at the volume without any; tracks without that send are left alone → {tracks, slot, skipped}",
             has_selection,
             copy_to_send
         ),
@@ -1519,8 +1519,8 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             bad("automation.copy_to_send", format!("`send` must be 0..{} or a..{}", SEND_SLOTS - 1, (b'a' + SEND_SLOTS as u8 - 1) as char))
         })?,
     } as u8;
-    let has_send = |tr: &soundcraft_model::Track| tr.mixer.sends.get(usize::from(slot)).is_some_and(Option::is_some);
-    let tracks: Vec<TrackId> = tracks.into_iter().filter(|t| e.session().track(*t).is_some_and(has_send)).collect();
+    let has_send = |t: &TrackId| e.session().track(*t).is_some_and(|tr| tr.mixer.sends.get(usize::from(slot)).is_some_and(Option::is_some));
+    let (tracks, skipped): (Vec<TrackId>, Vec<TrackId>) = tracks.into_iter().partition(has_send);
     if tracks.is_empty() {
         return Err(bad("automation.copy_to_send", format!("none of the tracks has a send in slot {}", (b'A' + slot) as char)));
     }
@@ -1539,7 +1539,7 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"tracks": tracks}))
+    Ok(json!({"tracks": tracks, "slot": slot, "skipped": skipped}))
 }
 
 mod send_transfer;

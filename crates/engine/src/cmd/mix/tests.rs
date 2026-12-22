@@ -299,7 +299,8 @@ fn copy_to_send_replaces_the_curve_of_the_send() {
 fn copy_to_send_leaves_a_track_without_that_send_alone() {
     let mut e = crate::demo::demo_engine();
     let r = e.execute("automation.copy_to_send", &json!({"tracks": ["Kick", "Snare"]})).unwrap();
-    assert_eq!(r["tracks"], json!([e.session().track_by_name("Snare").unwrap().id]));
+    let id = |name: &str| e.session().track_by_name(name).unwrap().id;
+    assert_eq!(r, json!({"tracks": [id("Snare")], "slot": 0, "skipped": [id("Kick")]}));
     assert!(e.session().track_by_name("Kick").unwrap().lane(&AutoParam::SendLevel(0)).is_none());
 
     let (before, steps) = (e.session_arc(), e.undo_history().len());

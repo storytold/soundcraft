@@ -45,6 +45,17 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, how many of the tracks have no such send.
+    fn announce_copy_to_send(&mut self, result: &Value) {
+        let n = result["skipped"].as_array().map_or(0, Vec::len);
+        let which = char::from(b'A' + result["slot"].as_u64().unwrap_or(0) as u8);
+        match n {
+            0 => {}
+            1 => self.ui.say(crate::localized_format!("1 track skipped: it has no Send {which}", which = which)),
+            _ => self.ui.say(crate::localized_format!("{n} tracks skipped: they have no Send {which}", n = n, which = which)),
+        }
+    }
+
     /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
@@ -172,6 +183,7 @@ impl SoundApp {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
+                    "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
