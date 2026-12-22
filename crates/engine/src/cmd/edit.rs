@@ -786,9 +786,10 @@ fn file_span(c: &Clip, frames: Samples) -> (Samples, Samples) {
 /// How far a trim may extend an audio clip: its source length in frames, and the earliest
 /// start and latest end before it would run over the clip before or after it on the playlist
 /// (an extension never overwrites, like the trim tool). An overlap the clip already has with
-/// a neighbour (a crossfade) is kept rather than trimmed away.
+/// a neighbour (a crossfade) is kept rather than trimmed away. None for a time- or edit-locked clip,
+/// which keeps its extent.
 fn trim_limits(s: &Session, id: ClipId) -> Option<(Samples, Samples, Samples)> {
-    let (track, c) = s.find_clip(id)?;
+    let (track, c) = s.find_clip(id).filter(|(_, c)| !ops::locked(c))?;
     let frames = c.source().and_then(|src| s.source(src)).map(|src| i64::try_from(src.frames).unwrap_or(i64::MAX))?;
     let others = || s.track(track).into_iter().flat_map(|t| t.clips()).filter(|x| x.id != id);
     let lo = others().filter(|x| x.start < c.start).map(|x| x.end()).max().map_or(Samples::MIN, |end| end.min(c.start));
@@ -1426,6 +1427,22 @@ mod tests {
         let (mut e, t, ids) = trim_session(&[(0, 10_000, 0), (20_000, 10_000, 20_000), (40_000, 5_000, 0)]);
         e.execute("edit.trim_to_fill_selection", &json!({"clips": [ids[1].0], "start": 5_000, "end": 45_000})).unwrap();
         assert_eq!(bounds(&e, t), vec![(0, 10_000, 0), (10_000, 40_000, 10_000), (40_000, 45_000, 0)]);
+    }
+
+    /// As the other Trim commands: a time- or edit-locked clip keeps its extent, a clip beside it is trimmed.
+    #[test]
+    fn trims_to_the_file_and_to_a_selection_leave_locked_clips_whole() {
+        for id in ["edit.trim_to_file_boundaries", "edit.trim_to_fill_selection"] {
+            let (mut e, t, ids) = trim_session(&[(10_000, 5_000, 5_000), (30_000, 5_000, 5_000), (50_000, 5_000, 5_000)]);
+            e.session_mut().find_clip_mut(ids[0]).unwrap().edit_locked = true;
+            e.session_mut().find_clip_mut(ids[1]).unwrap().time_locked = true;
+            let before = bounds(&e, t);
+            let r = e.execute(id, &json!({"clips": ids, "start": 0, "end": 60_000})).unwrap();
+            let after = bounds(&e, t);
+            assert_eq!(after[..2], before[..2], "{id} trimmed a locked clip");
+            assert_ne!(after[2], before[2], "{id} left the free clip alone");
+            assert_eq!(r["trimmed"], 1, "{id}");
+        }
     }
 
     #[test]
