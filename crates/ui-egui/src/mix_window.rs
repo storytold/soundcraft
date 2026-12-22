@@ -1508,6 +1508,7 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
 mod tests {
     use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+    use egui_kittest::kittest::Queryable;
     use soundcraft_model::TrackKind;
 
     fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
@@ -1685,5 +1686,44 @@ mod tests {
         }
         frame(vec![], true);
         assert_eq!(frame(vec![], true), (true, None), "hidden, the field lost focus, so the readout is back");
+    }
+
+    /// The field opens with a value rounded for display, so leaving it must not set that one.
+    #[test]
+    fn a_readout_sets_only_what_is_typed() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 14.0));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 100.0)).build_ui_state(
+            |ui, set: &mut Vec<f32>| {
+                let readout = Readout { name: "Volume", display: "-5.4", edit_initial: "-5.4", parse: parse_db, reset: 0.0 };
+                set.extend(editable_readout(ui, r, egui::Id::unique("readout"), readout).1);
+            },
+            vec![],
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Vec<f32>>, pos| {
+            h.event(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            h.run_steps(4);
+        };
+        for typed in [Some("-3"), None, Some("-5.4")] {
+            for enter in [true, false] {
+                h.state_mut().clear();
+                click(&mut h, r.center());
+                assert!(h.query_by_label("Volume").is_some(), "the click opens the field");
+                if let Some(text) = typed {
+                    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+                    h.event(Event::Text(text.into()));
+                }
+                if enter {
+                    h.key_press(egui::Key::Enter);
+                    h.run_steps(4);
+                } else {
+                    click(&mut h, pos2(150.0, 80.0));
+                }
+                assert!(h.query_by_label("Volume").is_none(), "the field is closed");
+                assert_eq!(*h.state(), typed.iter().map(|text| text.parse().unwrap()).collect::<Vec<f32>>(), "typed {typed:?}, Enter {enter}");
+            }
+        }
     }
 }

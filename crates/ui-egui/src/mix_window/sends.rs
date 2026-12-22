@@ -319,13 +319,14 @@ pub(crate) struct Readout<'a> {
 }
 
 /// Paint a value until clicked, then replace it with a focused text field. Enter or clicking away
-/// commits a valid value; Escape cancels, and so does the field losing focus while hidden.
+/// commits a valid value that was typed; Escape cancels, and so does the field losing focus while hidden.
 /// Alt-click returns `reset`. The interaction response remains available for dragging.
 pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Readout<'_>) -> (Option<egui::Response>, Option<f32>) {
     let Readout { name, display, edit_initial, parse, reset } = readout;
     let t = Tokens::current();
     let active_id = id.with("active");
     let text_id = id.with("text");
+    let typed_id = id.with("typed");
     let mut active: bool = ui.data(|d| d.get_temp(active_id)).unwrap_or(false);
     let mut started = false;
     let mut response = None;
@@ -339,7 +340,10 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         if resp.clicked() && !alt && !resp.double_clicked() {
             active = true;
             started = true;
-            ui.data_mut(|d| d.insert_temp(text_id, edit_initial.to_string()));
+            ui.data_mut(|d| {
+                d.insert_temp(text_id, edit_initial.to_string());
+                d.insert_temp(typed_id, false);
+            });
         } else {
             ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, display, regular(9.0), t.counter_text);
         }
@@ -359,12 +363,14 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         if started {
             edit_resp.request_focus();
         }
+        let typed = edit_resp.changed() || ui.data(|d| d.get_temp(typed_id)).unwrap_or(false);
         let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if escape {
             active = false;
         } else if (enter && edit_resp.has_focus()) || edit_resp.lost_focus() {
             if let Some(parsed) = parse(&text) {
-                value = Some(parsed);
+                // The text that the field opens with is rounded: left as it is, it is no value to set.
+                value = typed.then_some(parsed);
                 active = false;
             } else if edit_resp.lost_focus() {
                 active = false;
@@ -372,7 +378,10 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         } else if !started && !edit_resp.has_focus() {
             active = false;
         }
-        ui.data_mut(|d| d.insert_temp(text_id, text));
+        ui.data_mut(|d| {
+            d.insert_temp(text_id, text);
+            d.insert_temp(typed_id, typed);
+        });
     }
     ui.data_mut(|d| d.insert_temp(active_id, active));
     (response, value)
