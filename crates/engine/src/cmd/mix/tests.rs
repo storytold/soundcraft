@@ -1399,6 +1399,67 @@ fn a_transfer_leaves_no_lane_on_show_for_a_parameter_the_new_plugin_lacks() {
     assert_ne!(view(&e), "plugin:b:ratio", "a chorus has none");
 }
 
+fn view_of(e: &Engine, track: &str) -> String {
+    e.session().track_by_name(track).unwrap().view.clone()
+}
+
+#[test]
+fn a_removed_insert_takes_its_automation_along() {
+    let (mut e, _, b) = two_compressors();
+    let (vox, gtr) = (lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1));
+    e.execute("track.view", &json!({"tracks": ["Vox"], "view": "plugin:a:threshold"})).unwrap();
+    e.execute("track.view", &json!({"tracks": ["Gtr"], "view": "plugin:b:threshold"})).unwrap();
+    e.execute("mix.insert_remove", &json!({"track": "Gtr", "slot": "b"})).unwrap();
+    assert!(lanes(&e, "Gtr", 1).is_empty(), "the next plugin in the slot would follow them");
+    assert_eq!(view_of(&e, "Gtr"), "volume", "the emptied slot's lane is no longer shown");
+    assert_eq!((lanes(&e, "Vox", 0), view_of(&e, "Vox").as_str()), (vox, "plugin:a:threshold"), "another track's insert keeps its own");
+    assert!(e.undo());
+    assert_eq!((insert_at(&e, "Gtr", 1), lanes(&e, "Gtr", 1)), (Some(b), gtr));
+}
+
+#[test]
+fn another_plugin_in_a_slot_does_not_follow_the_automation_of_the_one_it_replaces() {
+    let (mut e, _, _) = two_compressors();
+    let gtr = lanes(&e, "Gtr", 1);
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor"})).unwrap();
+    assert_eq!(lanes(&e, "Gtr", 1), gtr, "the same plugin again has the same parameters");
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "expander_gate"})).unwrap();
+    assert!(lanes(&e, "Gtr", 1).is_empty(), "a gate has a threshold too, but not this one");
+}
+
+#[test]
+fn inserts_that_change_places_keep_their_automation() {
+    let (mut e, _, b) = two_compressors();
+    let gtr = lanes(&e, "Gtr", 1);
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "e", "plugin": "expander_gate"})).unwrap();
+    let id = e.session().track_by_name("Gtr").unwrap().id;
+    e.session_mut().track_mut(id).unwrap().lane_mut(&AutoParam::Plugin { slot: 4, param: "threshold".into() }).set_point(400, -50.0);
+    let gate = lanes(&e, "Gtr", 4);
+    e.execute("track.view", &json!({"tracks": ["Gtr"], "view": "plugin:b:ratio"})).unwrap();
+    e.execute("mix.insert_move", &json!({"track": "Gtr", "from": "b", "to": "e"})).unwrap();
+    assert_eq!(insert_at(&e, "Gtr", 4), Some(b));
+    assert_eq!((lanes(&e, "Gtr", 4), lanes(&e, "Gtr", 1)), (gtr, gate));
+    assert_eq!(view_of(&e, "Gtr"), "plugin:e:ratio", "the shown lane follows its insert");
+}
+
+#[test]
+fn a_removed_send_takes_its_automation_along() {
+    let (mut e, vox, _, _) = send_session();
+    let send = |e: &Engine, k: u8| {
+        let of = |a: &AutoParam| matches!(a, AutoParam::SendLevel(i) | AutoParam::SendPan(i) | AutoParam::SendMute(i) if *i == k);
+        e.session().track(vox).unwrap().automation.iter().filter(|l| of(&l.param)).count()
+    };
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_slot": "b", "copy": true})).unwrap();
+    let tr = e.session_mut().track_mut(vox).unwrap();
+    tr.lane_mut(&AutoParam::SendPan(0)).set_point(100, 0.5);
+    tr.lane_mut(&AutoParam::SendMute(0)).set_point(100, 1.0);
+    e.execute("mix.send_remove", &json!({"track": vox.0, "slot": "a"})).unwrap();
+    assert_eq!((send(&e, 0), send(&e, 1)), (0, 1), "the send in the other slot keeps its own");
+    assert_eq!(view_of(&e, "Vox"), "volume", "the emptied slot's lane is no longer shown");
+    assert!(e.undo());
+    assert_eq!((send(&e, 0), view_of(&e, "Vox").as_str()), (3, "send_a_level"));
+}
+
 /// Vox sends to Reverb (bus "Verb", read by the Verb aux) at -6 dB, panned left, pre-fader, muted,
 /// with a level lane; Gtr has no sends.
 fn send_session() -> (Engine, TrackId, TrackId, TrackId) {

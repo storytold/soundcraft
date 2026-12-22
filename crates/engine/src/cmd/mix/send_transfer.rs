@@ -65,7 +65,7 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The send slot a send lane belongs to.
-fn send_of(a: &AutoParam) -> Option<u8> {
+pub(super) fn send_of(a: &AutoParam) -> Option<u8> {
     match a {
         AutoParam::SendLevel(i) | AutoParam::SendPan(i) | AutoParam::SendMute(i) => Some(*i),
         _ => None,

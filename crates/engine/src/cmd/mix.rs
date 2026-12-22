@@ -158,7 +158,8 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(tr) = e.session_mut().track_mut(t)
                 && let Some(s) = tr.mixer.sends.get_mut(slot)
             {
-                *s = None
+                *s = None;
+                drop_lanes(tr, |a| send_transfer::send_of(a).map(usize::from) == Some(slot));
             }
             Ok(json!({}))
         }),
@@ -684,7 +685,11 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
                 .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
+                let other = sl.as_ref().is_some_and(|old| old.plugin != ins.plugin);
                 *sl = Some(ins);
+                if other {
+                    drop_insert_lanes(tr, slot);
+                }
             }
             // A new insert is a new instance, even of the plugin the slot held.
             e.replace_plugin_state(t, slot);
@@ -745,8 +750,22 @@ fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
         && let Some(s) = tr.mixer.inserts.get_mut(slot)
     {
         *s = None;
+        drop_insert_lanes(tr, slot);
     }
     Ok(json!({}))
+}
+
+/// Takes a slot's automation away with what it drove, or whatever comes into the slot next would follow a curve that
+/// was drawn for something else. A lane on show gives way to the volume's, as in a transfer.
+fn drop_lanes(tr: &mut soundcraft_model::Track, of_slot: impl Fn(&AutoParam) -> bool) {
+    tr.automation.retain(|l| !of_slot(&l.param));
+    if AutoParam::parse(&tr.view).is_some_and(|a| of_slot(&a)) {
+        tr.view = "volume".into();
+    }
+}
+
+fn drop_insert_lanes(tr: &mut soundcraft_model::Track, slot: usize) {
+    drop_lanes(tr, |a| matches!(a, AutoParam::Plugin { slot: s, .. } if usize::from(*s) == slot));
 }
 
 const BYPASS: &str = "mix.insert_bypass";
@@ -1013,8 +1032,26 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     if from == to {
         return Ok(json!({}));
     }
+    let slot8 = |k: usize| u8::try_from(k).map_err(|_| bad("mix.insert_move", "slot"));
+    let (from8, to8) = (slot8(from)?, slot8(to)?);
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.mixer.inserts.swap(from, to);
+        // Automation is keyed by slot: each plugin's goes with it, the lane on show too.
+        let moved = |k: u8| match k {
+            k if k == from8 => to8,
+            k if k == to8 => from8,
+            k => k,
+        };
+        for l in &mut tr.automation {
+            if let AutoParam::Plugin { slot, .. } = &mut l.param {
+                *slot = moved(*slot);
+            }
+        }
+        if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&tr.view)
+            && moved(slot) != slot
+        {
+            tr.view = format!("plugin:{}:{param}", char::from(b'a' + moved(slot)));
+        }
     }
     // Two instances of one plugin swapped must swap their live settings too.
     e.replace_plugin_state(t, from);

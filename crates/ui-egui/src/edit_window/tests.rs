@@ -2060,20 +2060,20 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
 }
 
-/// A lane left behind by a replaced plug-in is still drawn. A drag the engine refuses must not
-/// delete the point it started from.
+/// A lane left behind by a replaced plug-in, as older versions saved it, is still drawn. A drag the engine
+/// refuses must not delete the point it started from.
 #[test]
 fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
     let mut engine = soundcraft_engine::demo::demo_engine();
     let kick = engine.session().track_by_name("Kick").unwrap().id;
     let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
-    engine.execute("track.view", &json!({"track": kick.0, "view": "plugin:a:input_gain"})).unwrap();
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("mix.insert", &json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    engine.execute("track.view", &json!({"track": kick.0, "view": "plugin:a:input_gain"})).unwrap();
     let mut h = harness_with(engine);
     let tl = timeline(&h);
     let at = sample_at(h.state().engine.session(), tl, tl.min.x + 200.0);
-    h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "plugin:a:input_gain", "at": at, "value": 0.5})).unwrap();
-    h.state_mut().engine.execute("mix.insert", &json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    h.state_mut().engine.session_mut().track_mut(kick).unwrap().lane_mut(&param).set_point(at, 0.5);
     h.run_steps(2);
     let points =
         |h: &Harness<SoundApp>| h.state().engine.session().track(kick).and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
