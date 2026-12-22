@@ -614,7 +614,14 @@ impl VideoPool {
 
     fn record_access_denial(&mut self, denial: AccessDenial) {
         match denial {
-            AccessDenial::Frame { key, scope, error } => self.store_access_denial(key, scope, error),
+            AccessDenial::Frame { key, scope, error } => {
+                // A refusal in the scope that presented this picture withdraws it, so the window
+                // shows the refusal instead of a picture that is no longer authorized.
+                if self.current.as_ref().is_some_and(|current| current.movie == key && current.scope == scope) {
+                    self.current = None;
+                }
+                self.store_access_denial(key, scope, error);
+            }
             AccessDenial::Thumb { key, request_id, scope, error } => {
                 if !self
                     .thumbs
@@ -1205,6 +1212,25 @@ mod tests {
             assert!(video.current_error(key).is_none());
         });
         soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_none()));
+    }
+
+    #[test]
+    fn a_refusal_in_the_presenting_scope_withdraws_its_playhead_texture() {
+        let key = MovieKey::new(SourceId(2), "synthetic-movie.mp4");
+        let person_scope = ReadScope(None);
+        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let ctx = egui::Context::default();
+        let mut video = VideoPool::default();
+
+        video.complete_frame(&ctx, key, &person_scope, Ok(picture(0, Color32::WHITE)));
+        video.record_access_denial(AccessDenial::Frame { key, scope: agent_scope, error: "read authority is absent".into() });
+        soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_some(), "another scope's refusal keeps the picture"));
+
+        video.record_access_denial(AccessDenial::Frame { key, scope: person_scope, error: "read authority is absent".into() });
+        soundcraft_engine::file_access::unconfined(|| {
+            assert!(video.current(key).is_none(), "the refusal replaces the older picture");
+            assert_eq!(video.current_error(key), Some("read authority is absent"));
+        });
     }
 
     #[test]
