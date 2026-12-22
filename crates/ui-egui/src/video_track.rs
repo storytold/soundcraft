@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 
 /// `edit.flags` key set while the Video track is offline (Options › Video Track Online).
 pub const OFFLINE_FLAG: &str = "video.offline";
-/// Most thumbnail textures kept; beyond that the cache is cleared and refilled on demand.
+/// Most thumbnail textures kept, of all read scopes together; beyond that the cache is cleared and refilled on demand.
 const MAX_THUMBS: usize = 600;
 /// Most read scopes that keep a queued playhead frame job, a frame request memo and a presented
 /// playhead picture at once.
@@ -146,32 +146,23 @@ enum AccessDenial {
 /// Owns the open movies; runs jobs (on the worker thread, or inline on wasm).
 #[derive(Default)]
 struct Worker {
-    movies: HashMap<MovieKey, ScopedMovie>,
-}
-
-struct ScopedMovie {
-    scope: ReadScope,
-    movie: Result<Movie, String>,
-}
-
-impl ScopedMovie {
-    fn scope_matches(&self, scope: &ReadScope) -> bool {
-        self.scope == *scope
-    }
+    /// Each read scope opens a movie for itself.
+    movies: HashMap<(MovieKey, ReadScope), Result<Movie, String>>,
 }
 
 impl Worker {
     fn open(&mut self, key: MovieKey, path: &str, scope: &ReadScope, out: &mut Vec<Done>) -> Option<&mut Movie> {
-        if !self.movies.get(&key).is_some_and(|cached| cached.scope_matches(scope)) {
+        let cached = (key, scope.clone());
+        if !self.movies.contains_key(&cached) {
             let m = open_movie(path);
             out.push(Done::Info(key, m.as_ref().map(|m| m.info().clone()).map_err(Clone::clone)));
             // Keep a handful of movies open.
-            if !self.movies.contains_key(&key) && self.movies.len() >= 8 {
+            if self.movies.len() >= 8 {
                 self.movies.clear();
             }
-            self.movies.insert(key, ScopedMovie { scope: scope.clone(), movie: m });
+            self.movies.insert(cached.clone(), m);
         }
-        self.movies.get_mut(&key).and_then(|cached| cached.movie.as_mut().ok())
+        self.movies.get_mut(&cached).and_then(|movie| movie.as_mut().ok())
     }
 
     fn run(&mut self, job: Job) -> Vec<Done> {
@@ -447,12 +438,11 @@ mod backend {
     }
 }
 
-#[derive(Default)]
-/// Successful textures remain available to their scope while another scope is pending.
-struct ThumbSlots {
-    ready: Option<(egui::TextureHandle, ReadScope)>,
-    pending: Option<(f64, ReadScope, u64)>,
-    failed: Option<ReadScope>,
+/// Where a thumbnail stands for one read scope.
+enum ThumbSlot {
+    Pending { since: f64, request_id: u64 },
+    Ready(egui::TextureHandle),
+    Failed,
 }
 
 enum ThumbAdmission {
@@ -485,8 +475,8 @@ pub struct VideoPool {
     backend: Option<backend::Backend>,
     backend_failed: bool,
     infos: HashMap<MovieKey, Result<MovieInfo, String>>,
-    thumbs: HashMap<ThumbKey, ThumbSlots>,
-    /// Cached textures are returned only to their captured scope.
+    /// Each read scope has its own, so what one asks for or gets leaves the others' alone.
+    thumbs: HashMap<(ThumbKey, ReadScope), ThumbSlot>,
     thumb_denials: HashSet<(ThumbKey, ReadScope)>,
     /// Presented playhead picture of each read scope (at most `MAX_FRAME_SCOPES`).
     current: HashMap<ReadScope, PresentedFrame>,
@@ -531,11 +521,8 @@ impl VideoPool {
         // Pending slots whose jobs were dropped from both the queue and active worker may be
         // asked for again after a short grace period.
         if let Some(queued) = queued {
-            self.thumbs.retain(|k, slots| {
-                if slots.pending.as_ref().is_some_and(|(since, _, request_id)| pending_thumb_expired(*k, *request_id, *since, now, &queued)) {
-                    slots.pending = None;
-                }
-                slots.ready.is_some() || slots.pending.is_some() || slots.failed.is_some()
+            self.thumbs.retain(|(k, _), slot| {
+                !matches!(slot, ThumbSlot::Pending { since, request_id } if pending_thumb_expired(*k, *request_id, *since, now, &queued))
             });
         }
     }
@@ -619,27 +606,22 @@ impl VideoPool {
     }
 
     fn complete_thumb(&mut self, ctx: &egui::Context, key: ThumbKey, scope: &ReadScope, request_id: u64, result: Result<Arc<Frame>, String>) {
-        if !self
-            .thumbs
-            .get(&key)
-            .and_then(|slots| slots.pending.as_ref())
-            .is_some_and(|(_, pending_scope, pending_id)| pending_scope == scope && *pending_id == request_id)
-        {
+        let thumb = (key, scope.clone());
+        if !self.awaits_thumb(&thumb, request_id) {
             return;
         }
-        if let Some(slots) = self.thumbs.get_mut(&key) {
-            slots.pending = None;
-            slots.failed = None;
-            match result {
-                Ok(frame) => {
-                    slots.ready =
-                        Some((ctx.load_texture(format!("video-thumb-{key:?}"), color_image(&frame), egui::TextureOptions::LINEAR), scope.clone()));
-                }
-                Err(_) => slots.failed = Some(scope.clone()),
-            }
-        }
+        self.thumb_denials.remove(&thumb);
+        let slot = match result {
+            Ok(frame) => ThumbSlot::Ready(ctx.load_texture(format!("video-thumb-{key:?}"), color_image(&frame), egui::TextureOptions::LINEAR)),
+            Err(_) => ThumbSlot::Failed,
+        };
+        self.thumbs.insert(thumb, slot);
         self.clear_access_denial(key.0, scope);
-        self.thumb_denials.remove(&(key, scope.clone()));
+    }
+
+    /// Whether `request_id` is the request that the scope's thumbnail waits for.
+    fn awaits_thumb(&self, thumb: &(ThumbKey, ReadScope), request_id: u64) -> bool {
+        matches!(self.thumbs.get(thumb), Some(ThumbSlot::Pending { request_id: pending, .. }) if *pending == request_id)
     }
 
     pub fn info(&self, key: MovieKey) -> Option<&Result<MovieInfo, String>> {
@@ -702,31 +684,19 @@ impl VideoPool {
                 self.store_access_denial(key, scope, error);
             }
             AccessDenial::Thumb { key, request_id, scope, error } => {
-                if !self
-                    .thumbs
-                    .get(&key)
-                    .and_then(|slots| slots.pending.as_ref())
-                    .is_some_and(|(_, pending_scope, pending_id)| pending_scope == &scope && *pending_id == request_id)
-                {
+                let thumb = (key, scope);
+                if !self.awaits_thumb(&thumb, request_id) {
                     return;
                 }
-                self.store_access_denial(key.0, scope.clone(), error);
-                let remove_entry = if let Some(slots) = self.thumbs.get_mut(&key) {
-                    slots.pending = None;
-                    slots.ready.is_none() && slots.failed.is_none()
-                } else {
-                    false
-                };
-                if remove_entry {
-                    self.thumbs.remove(&key);
-                }
-                if !self.thumb_denials.contains(&(key, scope.clone()))
+                self.store_access_denial(key.0, thumb.1.clone(), error);
+                self.thumbs.remove(&thumb);
+                if !self.thumb_denials.contains(&thumb)
                     && self.thumb_denials.len() >= MAX_THUMBS
                     && let Some(evicted) = self.thumb_denials.iter().next().cloned()
                 {
                     self.thumb_denials.remove(&evicted);
                 }
-                self.thumb_denials.insert((key, scope));
+                self.thumb_denials.insert(thumb);
             }
         }
     }
@@ -773,34 +743,28 @@ impl VideoPool {
     }
 
     fn admit_thumb(&mut self, key: ThumbKey, scope: &ReadScope, now: f64) -> ThumbAdmission {
-        if self.thumb_denials.contains(&(key, scope.clone())) {
+        let thumb = (key, scope.clone());
+        if self.thumb_denials.contains(&thumb) {
             return ThumbAdmission::Denied;
         }
-        if let Some(slots) = self.thumbs.get(&key) {
-            if let Some((texture, ready_scope)) = &slots.ready
-                && ready_scope == scope
-            {
-                return ThumbAdmission::Ready(texture.clone());
-            }
-            if slots.pending.as_ref().is_some_and(|(_, pending_scope, _)| pending_scope == scope) {
-                return ThumbAdmission::Pending;
-            }
-            if slots.failed.as_ref().is_some_and(|failed_scope| failed_scope == scope) {
-                return ThumbAdmission::Failed;
-            }
-        } else if self.thumbs.len() >= MAX_THUMBS {
-            self.thumbs.retain(|_, slots| slots.pending.is_some());
+        match self.thumbs.get(&thumb) {
+            Some(ThumbSlot::Ready(texture)) => return ThumbAdmission::Ready(texture.clone()),
+            Some(ThumbSlot::Pending { .. }) => return ThumbAdmission::Pending,
+            Some(ThumbSlot::Failed) => return ThumbAdmission::Failed,
+            None => {}
+        }
+        if self.thumbs.len() >= MAX_THUMBS {
+            self.thumbs.retain(|_, slot| matches!(slot, ThumbSlot::Pending { .. }));
             // Keep the cache bounded when every retained slot is pending.
             if self.thumbs.len() >= MAX_THUMBS
-                && let Some(evicted) = self.thumbs.keys().next().copied()
+                && let Some(evicted) = self.thumbs.keys().next().cloned()
             {
                 self.thumbs.remove(&evicted);
             }
         }
         let request_id = self.next_thumb_request_id;
         self.next_thumb_request_id = self.next_thumb_request_id.wrapping_add(1);
-        let slots = self.thumbs.entry(key).or_default();
-        slots.pending = Some((now, scope.clone(), request_id));
+        self.thumbs.insert(thumb, ThumbSlot::Pending { since: now, request_id });
         ThumbAdmission::Submit(request_id)
     }
 
@@ -822,8 +786,8 @@ impl VideoPool {
     }
 }
 
-fn thumb_cleanup_due(thumbs: &HashMap<ThumbKey, ThumbSlots>, now: f64) -> bool {
-    thumbs.values().any(|slots| slots.pending.as_ref().is_some_and(|(since, _, _)| thumb_expiry_due(*since, now)))
+fn thumb_cleanup_due(thumbs: &HashMap<(ThumbKey, ReadScope), ThumbSlot>, now: f64) -> bool {
+    thumbs.values().any(|slot| matches!(slot, ThumbSlot::Pending { since, .. } if thumb_expiry_due(*since, now)))
 }
 
 fn thumb_expiry_due(since: f64, now: f64) -> bool {
@@ -976,8 +940,8 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
-        AccessDenial, Arc, Color32, Done, Frame, FrameRequest, Job, MovieKey, PlayheadFrame, ReadScope, SourceId, ThumbAdmission, ThumbSlots,
-        VideoPool, Worker, open_movie, read_scope, submit_frame, thumb_cleanup_due,
+        AccessDenial, Arc, Color32, Done, Frame, FrameRequest, Job, MAX_THUMBS, MovieKey, PlayheadFrame, ReadScope, SourceId, ThumbAdmission,
+        ThumbSlot, VideoPool, Worker, open_movie, read_scope, submit_frame, thumb_cleanup_due,
     };
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
@@ -1279,7 +1243,7 @@ mod tests {
             scope: denied_scope.clone(),
             error: "read authority is absent".into(),
         });
-        assert!(!video.thumbs.contains_key(&thumb), "a denied request need not create a thumbnail slot");
+        assert!(video.thumbs.is_empty(), "a denied request need not create a thumbnail slot");
         assert!(video.thumb_denials.contains(&(thumb, denied_scope.clone())));
         assert!(matches!(video.admit_thumb(thumb, &denied_scope, 1.0), ThumbAdmission::Denied));
         assert!(matches!(video.admit_thumb(thumb, &allowed_scope, 1.0), ThumbAdmission::Submit(_)));
@@ -1299,30 +1263,19 @@ mod tests {
         let mut video = VideoPool::default();
         let ctx = egui::Context::default();
         let texture = ctx.load_texture("valid-thumb", egui::ColorImage::new([1, 1], vec![Color32::WHITE]), egui::TextureOptions::LINEAR);
-        video.thumbs.insert(ready_thumb, ThumbSlots { ready: Some((texture, allowed_scope.clone())), ..ThumbSlots::default() });
+        let (allowed, denied) = ((ready_thumb, allowed_scope.clone()), (ready_thumb, denied_scope.clone()));
+        video.thumbs.insert(allowed.clone(), ThumbSlot::Ready(texture));
 
         let request_id = submitted_request_id(video.admit_thumb(ready_thumb, &denied_scope, 2.0))?;
-        assert!(matches!(
-            video.thumbs.get(&ready_thumb).and_then(|slots| slots.pending.as_ref()),
-            Some((_, scope, pending_id)) if *scope == denied_scope && *pending_id == request_id
-        ));
-        assert!(matches!(
-            video.thumbs.get(&ready_thumb).and_then(|slots| slots.ready.as_ref()),
-            Some((_, scope)) if *scope == allowed_scope
-        ));
+        assert!(matches!(video.thumbs.get(&denied), Some(ThumbSlot::Pending { request_id: pending_id, .. }) if *pending_id == request_id));
+        assert!(matches!(video.thumbs.get(&allowed), Some(ThumbSlot::Ready(_))));
         video.record_access_denial(AccessDenial::Thumb {
             key: ready_thumb,
             request_id,
             scope: denied_scope.clone(),
             error: "read authority is absent".into(),
         });
-        assert!(
-            matches!(
-                video.thumbs.get(&ready_thumb).and_then(|slots| slots.ready.as_ref()),
-                Some((_, scope)) if *scope == allowed_scope
-            ),
-            "denial in another scope retains the ready texture"
-        );
+        assert!(matches!(video.thumbs.get(&allowed), Some(ThumbSlot::Ready(_))), "denial in another scope retains the ready texture");
         assert!(matches!(video.admit_thumb(ready_thumb, &denied_scope, 3.0), ThumbAdmission::Denied));
         assert!(matches!(video.admit_thumb(ready_thumb, &allowed_scope, 3.0), ThumbAdmission::Ready(_)));
         assert!(!video.infos.contains_key(&key), "thumbnail access denial must not populate movie info");
@@ -1346,44 +1299,75 @@ mod tests {
     fn stale_thumbnail_completions_cannot_replace_a_newer_pending_request() -> Result<(), &'static str> {
         let key = MovieKey::new(SourceId(2), "synthetic-movie.mp4");
         let thumb = (key, 0, 128);
-        let first_scope = ReadScope(None);
-        let intervening_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let scope = ReadScope(None);
+        let slot = (thumb, scope.clone());
         let mut video = VideoPool::default();
         let ctx = egui::Context::default();
 
-        let first_id = submitted_request_id(video.admit_thumb(thumb, &first_scope, 0.0))?;
-        let intervening_id = submitted_request_id(video.admit_thumb(thumb, &intervening_scope, 1.0))?;
-        let current_id = submitted_request_id(video.admit_thumb(thumb, &first_scope, 2.0))?;
-        assert!(matches!(
-            video.thumbs.get(&thumb).and_then(|slots| slots.pending.as_ref()),
-            Some((_, scope, request_id)) if *scope == first_scope && *request_id == current_id
-        ));
+        let first_id = submitted_request_id(video.admit_thumb(thumb, &scope, 0.0))?;
+        // The slot expired or made room for others, and the thumbnail is asked for again.
+        video.thumbs.clear();
+        let current_id = submitted_request_id(video.admit_thumb(thumb, &scope, 2.0))?;
+        let current_is_pending =
+            |video: &VideoPool| matches!(video.thumbs.get(&slot), Some(ThumbSlot::Pending { request_id, .. }) if *request_id == current_id);
+        assert!(current_is_pending(&video));
 
-        video.complete_thumb(&ctx, thumb, &first_scope, first_id, Err("stale failure".into()));
-        assert!(
-            matches!(
-                video.thumbs.get(&thumb).and_then(|slots| slots.pending.as_ref()),
-                Some((_, scope, request_id)) if *scope == first_scope && *request_id == current_id
-            ),
-            "an older same-scope completion cannot consume the current pending slot"
-        );
-        video.record_access_denial(AccessDenial::Thumb {
-            key: thumb,
-            request_id: intervening_id,
-            scope: intervening_scope.clone(),
-            error: "read authority is absent".into(),
-        });
-        assert!(!video.thumb_denials.contains(&(thumb, intervening_scope.clone())), "a replaced request cannot install a stale denial");
-
-        video.complete_thumb(&ctx, thumb, &first_scope, current_id, Ok(picture(0, Color32::WHITE)));
+        video.complete_thumb(&ctx, thumb, &scope, first_id, Err("stale failure".into()));
+        assert!(current_is_pending(&video), "an older same-scope completion cannot consume the current pending slot");
         video.record_access_denial(AccessDenial::Thumb {
             key: thumb,
             request_id: first_id,
-            scope: first_scope.clone(),
-            error: "stale denial".into(),
+            scope: scope.clone(),
+            error: "read authority is absent".into(),
         });
-        assert!(matches!(video.admit_thumb(thumb, &first_scope, 3.0), ThumbAdmission::Ready(_)));
-        assert!(!video.thumb_denials.contains(&(thumb, first_scope)));
+        assert!(current_is_pending(&video) && !video.thumb_denials.contains(&slot), "a replaced request cannot install a stale denial");
+
+        video.complete_thumb(&ctx, thumb, &scope, current_id, Ok(picture(0, Color32::WHITE)));
+        video.record_access_denial(AccessDenial::Thumb { key: thumb, request_id: first_id, scope: scope.clone(), error: "stale denial".into() });
+        assert!(matches!(video.admit_thumb(thumb, &scope, 3.0), ThumbAdmission::Ready(_)));
+        assert!(!video.thumb_denials.contains(&slot));
+        Ok(())
+    }
+
+    #[test]
+    fn each_read_scope_keeps_its_own_thumbnail_and_request() -> Result<(), &'static str> {
+        let thumb = (MovieKey::new(SourceId(2), "movie.mp4"), 0, 128);
+        let person = ReadScope(None);
+        let agent = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let ctx = egui::Context::default();
+        let mut video = VideoPool::default();
+
+        // The agent asks while the person's request is on its way, and both get their picture.
+        let person_id = submitted_request_id(video.admit_thumb(thumb, &person, 0.0))?;
+        let agent_id = submitted_request_id(video.admit_thumb(thumb, &agent, 0.1))?;
+        assert!(matches!(video.admit_thumb(thumb, &person, 0.2), ThumbAdmission::Pending), "the person's request still stands");
+        video.complete_thumb(&ctx, thumb, &person, person_id, Ok(picture(0, Color32::WHITE)));
+        video.complete_thumb(&ctx, thumb, &agent, agent_id, Ok(picture(0, Color32::WHITE)));
+
+        // From then on, switching between the two asks for nothing.
+        let mut texture = |scope: &ReadScope| match video.admit_thumb(thumb, scope, 1.0) {
+            ThumbAdmission::Ready(texture) => Ok(texture.id()),
+            _ => Err("the scope has lost its thumbnail"),
+        };
+        let first = (texture(&person)?, texture(&agent)?);
+        assert_ne!(first.0, first.1, "each scope draws the picture that it was allowed to read");
+        assert_eq!((texture(&person)?, texture(&agent)?), first);
+        Ok(())
+    }
+
+    #[test]
+    fn the_thumbnails_of_all_read_scopes_share_one_budget() -> Result<(), &'static str> {
+        let movie = MovieKey::new(SourceId(2), "movie.mp4");
+        let scopes = [ReadScope(None), ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()))];
+        let ctx = egui::Context::default();
+        let mut video = VideoPool::default();
+        for ms in 0..MAX_THUMBS as i64 {
+            for scope in &scopes {
+                let request_id = submitted_request_id(video.admit_thumb((movie, ms, 16), scope, 0.0))?;
+                video.complete_thumb(&ctx, (movie, ms, 16), scope, request_id, Ok(picture(0, Color32::WHITE)));
+                assert!(video.thumbs.len() <= MAX_THUMBS);
+            }
+        }
         Ok(())
     }
 
@@ -1503,12 +1487,21 @@ mod tests {
     }
 
     #[test]
-    fn worker_movie_cache_is_bound_to_its_opening_scope() {
-        let person_scope = ReadScope(None);
-        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
-        let cached = super::ScopedMovie { scope: person_scope.clone(), movie: Err("synthetic unopened movie".into()) };
-
-        assert!(cached.scope_matches(&person_scope));
-        assert!(!cached.scope_matches(&agent_scope));
+    fn the_worker_opens_a_movie_once_for_each_read_scope() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-video-scopes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("movie.mp4");
+        std::fs::write(&path, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        let key = MovieKey::new(SourceId(1), &path.to_string_lossy());
+        let agent = soundcraft_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+        let mut worker = Worker::default();
+        let mut opened = |roots: &Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| {
+            let done = worker.run(Job::Frame { key, path: path.to_string_lossy().into_owned(), secs: 0.0, roots: roots.clone() });
+            done.iter().filter(|done| matches!(done, Done::Info(_, Ok(_)))).count()
+        };
+        // Each scope opens the file under its own authority, and then keeps it.
+        assert_eq!([&None, &agent, &None, &agent].map(&mut opened), [1, 1, 0, 0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
