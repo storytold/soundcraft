@@ -507,6 +507,13 @@ impl Player {
         self.side().generation((track, slot))
     }
 
+    /// Whether this slot's live instance refused the state stored for it. Saves keep the stored state
+    /// until [`Player::open_editor`], after which the instance's own replaces it: open the editor of
+    /// such a slot only when the user asks for it.
+    pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
+        self.side().refused.contains(&(track, slot))
+    }
+
     /// Reads the state of every live third-party plugin, for saving the session.
     pub fn capture_states(&self) -> PluginStates {
         self.side().capture_states()
@@ -560,6 +567,12 @@ impl Player {
     #[doc(hidden)]
     pub fn set_state_reader(&self, track: TrackId, slot: usize, reader: Box<dyn PluginStateReader>) {
         self.side().states.insert((track, slot), reader);
+    }
+
+    /// Marks a slot's instance as having refused its stored state, for tests driving a fake one.
+    #[doc(hidden)]
+    pub fn set_state_refused(&self, track: TrackId, slot: usize) {
+        self.side().refused.insert((track, slot));
     }
 
     /// Opens the plugin's own editor window. Main thread only.

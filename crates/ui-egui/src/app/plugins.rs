@@ -96,7 +96,8 @@ impl SoundApp {
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
     /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
-    /// window moves on to another insert or closes.
+    /// window moves on to another insert or closes. The editor of a plugin that refused its stored
+    /// state waits for the user to open it: from then on a save replaces that state.
     pub(crate) fn open_inserted(&mut self) {
         let Some(d) = self.pending_open.take() else { return };
         if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
@@ -123,6 +124,7 @@ impl SoundApp {
         if soundcraft_mix::is_third_party(&plugin)
             && let Some(p) = &self.player
             && p.has_editor(track, slot)
+            && !p.state_refused(track, slot)
             && let Err(e) = p.open_editor(track, slot)
         {
             let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
@@ -366,5 +368,49 @@ mod tests {
         app.defer_open((track, 0), true, false);
         app.open_inserted();
         assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
+    }
+
+    /// A hosted plugin's own editor, faked: open or not.
+    struct Editor(bool);
+
+    impl soundcraft_dsp::PluginEditor for Editor {
+        fn open(&mut self) -> Result<(), String> {
+            self.0 = true;
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.0 = false;
+        }
+        fn is_open(&self) -> bool {
+            self.0
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    /// Opening the editor of a plugin that refused its stored state lets a save replace that state,
+    /// so a pick opens the plugin's window without it.
+    #[test]
+    fn a_pick_leaves_the_editor_of_a_plugin_that_refused_its_state_closed() {
+        for refused in [false, true] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
+            let track = engine.session().tracks[0].id;
+            engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+            engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().plugin = "clap:no.such.plugin".into();
+            let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+            player.set_editor(track, 0, Box::new(Editor(false)));
+            if refused {
+                player.set_state_refused(track, 0);
+            }
+            let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+            app.defer_open((track, 0), true, false);
+            app.open_inserted();
+            assert!(app.ui.plugin_windows.contains(&(track, 0)), "refused: {refused}");
+            let player = app.player.as_ref().unwrap();
+            assert_eq!(player.editor_open(track, 0), !refused, "refused: {refused}");
+            assert_eq!(player.state_refused(track, 0), refused, "the stored state stays protected");
+        }
     }
 }
