@@ -94,11 +94,10 @@ const PASTE_WAIT: f64 = 3.0;
 /// The native shell turns `clipboard_shortcuts` off, so Cmd/Ctrl+X/C/V arrive as ordinary key
 /// presses and [`handle`] runs Edit › Cut, Copy and Paste on clips (#1473): left on, the window
 /// layer swallowed them into clipboard events no shortcut reads, and dropped a paste whenever the
-/// system clipboard held no text. Text fields listen for those clipboard events, so while a widget
-/// other than the session view has the keyboard a chord becomes the event again (a paste asks the
-/// window for the clipboard's text, which arrives in the next pass). With nothing focused, or the
-/// session view focused, the chord stays a key for [`handle`], and a copy is also offered to
-/// selected label text. The browser sends its own clipboard events, so the web build does nothing.
+/// system clipboard held no text. Text fields listen for those clipboard events, so while one has the
+/// keyboard a chord becomes the event again (a paste asks the window for the clipboard's text, which
+/// arrives in the next pass). Otherwise the chord stays a key for [`handle`], and a copy is also
+/// offered to selected label text. The browser sends its own clipboard events, so the web build does nothing.
 ///
 /// The text a paste asks for is meant for the widget that had the keyboard when the chord came:
 /// if the keyboard has moved elsewhere by the time the text arrives (a click in the same pass, or
@@ -135,8 +134,8 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
             });
         }
     }
-    // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
-    let editing = crate::framework::widget_has_keyboard(ctx);
+    // Any other focused control, and the session view, leaves the chord to the clip commands (see `handle`).
+    let editing = text_has_keyboard(ctx);
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
     let injected = craft_ui::runtime::windows::WindowHost::of(ctx).injected_pass();
     let paste = ctx.input_mut(|i| {
@@ -175,6 +174,11 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 /// that anchors on the selection end repeats `view.zoom_by`, which is not listed.
 const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
 
+/// Whether a text field has the keyboard, one of egui's or of craft-ui's.
+fn text_has_keyboard(ctx: &egui::Context) -> bool {
+    ctx.text_edit_focused() || craft_ui::runtime::windows::WindowHost::of(ctx).typing()
+}
+
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
     app.dialogs.open.is_some() || app.ui.show_preferences
@@ -197,7 +201,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
     // A floating window leaves the shortcuts working while one of its controls has the focus, even
-    // a value box being typed in (below). Any other focused widget blocks them, with or without a
+    // a value box being typed in (below). Any other focused widget blocks all but the chords below, with or without a
     // window open: a click or arrow key would reach both the widget and its shortcut, a text field
     // takes letters as text, and Delete must not clear the selection behind a focused readout.
     let in_window = floating && focus_in_floating_window(app, ctx);
@@ -211,7 +215,10 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
     // Sequencer cell does the same, so Space plays and stops while a pattern is programmed and Enter toggles the step.
     let transport_only = wants_keys && (crate::panels::plugin_window_has_keyboard(app, ctx) || crate::panels::step_grid_has_keyboard(ctx));
-    if wants_keys && !transport_only {
+    // Any other focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
+    // key) to the session (#2975). A text field, a menu and anything over the window keep them all.
+    let chords_only = wants_keys && !transport_only && !text_has_keyboard(ctx) && !crate::framework::overlay_open(app, ctx);
+    if wants_keys && !transport_only && !chords_only {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -243,7 +250,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
                 .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
         });
     }
-    let focused = floating && crate::framework::widget_has_keyboard(ctx);
+    let focused = chords_only || floating && crate::framework::widget_has_keyboard(ctx);
     let typing = in_window && ctx.text_edit_focused();
     for (key, physical, mods, repeat) in events {
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
@@ -252,7 +259,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && key != Key::Space {
+        if transport_only && key != Key::Space || chords_only && !passes_focus(key, mods) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -281,7 +288,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // but the key is play/stop's, so they stay away from the control too: no space typed into
         // a value box, no repeated press of a focused button.
         let held_play = repeat && key == Key::Space && !mods.command && !mods.alt;
-        if (ran || held_play) && focused {
+        // Nor may the control act on the auto-repeats of a chord it was not given.
+        if (ran || held_play || chords_only && repeat) && focused {
             take_key(ctx, key, mods);
         }
     }
@@ -299,6 +307,30 @@ fn legacy_clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<
         Clip::Copy => "edit.copy",
         Clip::Paste => "edit.paste",
     })
+}
+
+/// Whether a focused control outside the floating windows leaves `key` to the shortcuts: a chord with Cmd,
+/// Ctrl or Alt, unless the key is one that moves the focus, presses a control or changes its value.
+fn passes_focus(key: Key, mods: Modifiers) -> bool {
+    let control = matches!(
+        key,
+        Key::Tab
+            | Key::Enter
+            | Key::Space
+            | Key::Escape
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Backspace
+            | Key::Delete
+            | Key::Insert
+    );
+    (mods.command || mods.ctrl || mods.alt) && !control
 }
 
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows

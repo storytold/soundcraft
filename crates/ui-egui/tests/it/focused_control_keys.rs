@@ -1,0 +1,122 @@
+//! #2975: a focused control outside a dialog leaves the session's chords to the shortcuts.
+use egui::accesskit::Role;
+use egui::{Key, Modifiers, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
+
+fn harness() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.window = MainWindow::Mix;
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+fn volume(h: &Harness<'_, SoundApp>) -> f32 {
+    h.state().engine.session().track_by_name("Kick").unwrap().mixer.volume_db
+}
+
+/// The controls of the Kick strip the issue names: a button, a slider and a combo box.
+const CONTROLS: [(Role, &str); 3] = [(Role::Button, "Solo for Kick"), (Role::Slider, "Kick level"), (Role::ComboBox, "Output for Kick")];
+
+#[test]
+fn undo_and_redo_work_while_a_control_has_the_focus() {
+    for (role, label) in CONTROLS {
+        let mut h = harness();
+        let before = volume(&h);
+        h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+        h.get_by_role_and_label(role, label).focus();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        assert_eq!(volume(&h), before, "{label}: undone");
+        assert!(h.get_by_role_and_label(role, label).is_focused(), "{label}: the focus stays");
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        h.run_steps(2);
+        assert_eq!(volume(&h), before - 7.0, "{label}: redone");
+    }
+}
+
+#[test]
+fn a_focused_button_keeps_space_and_the_keys_without_a_chord() {
+    let mut h = harness();
+    let soloed = |h: &Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Kick").unwrap().mixer.solo;
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    assert!(soloed(&h), "Space presses the button");
+    assert!(!h.state().engine.transport.playing, "and does not play");
+    let undo_len = h.state().engine.undo_history().len();
+    for key in [Key::Delete, Key::T, Key::ArrowDown] {
+        h.key_press(key);
+        h.run_steps(2);
+    }
+    assert_eq!(h.state().engine.undo_history().len(), undo_len, "a key alone runs no edit behind the control");
+}
+
+#[test]
+fn a_menu_open_over_the_window_keeps_every_chord() {
+    let mut h = harness();
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    h.get_by_role_and_label(Role::ComboBox, "Output for Kick").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx), "Enter opens the menu");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(volume(&h), before - 7.0);
+}
+
+/// Cut, Copy and Paste act on the clips, not on a control that holds no text.
+#[test]
+fn the_clipboard_chords_reach_the_clips_from_a_focused_control() {
+    let mut h = harness();
+    let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::X);
+    h.run_steps(2);
+    assert!(h.state().engine.session().find_clip(clip).is_none(), "cut");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert!(h.state().engine.session().find_clip(clip).is_some(), "undone");
+}
+
+/// A text field keeps its own chords: they edit the text, never the session.
+#[test]
+fn a_text_field_keeps_its_chords() {
+    let mut h = harness();
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(3);
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    let field = h.get_by_role_and_label(Role::TextInput, "Find clips");
+    field.focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Find clips").type_text("ki");
+    h.run_steps(2);
+    for key in [Key::A, Key::X, Key::Z] {
+        h.key_press_modifiers(Modifiers::COMMAND, key);
+        h.run_steps(2);
+    }
+    assert_eq!(volume(&h), before - 7.0, "Ctrl+Z is the field's");
+    assert!(h.state().engine.session().find_clip(clip).is_some(), "so is Ctrl+X");
+}
