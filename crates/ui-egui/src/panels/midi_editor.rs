@@ -242,6 +242,14 @@ fn drop_erase(app: &mut SoundApp) {
     }
 }
 
+/// [`drop_erase`], if the clip's notes are no longer what they were in `before`.
+pub(crate) fn drop_erase_if_changed(app: &mut SoundApp, before: &Session) {
+    let Some(id) = app.midi.clip else { return };
+    if clip_notes(before, id) != clip_notes(app.engine.session(), id) {
+        drop_erase(app);
+    }
+}
+
 /// Move the selection to where the command's `note_map` for clip `id` put its notes; a selected
 /// note the command deleted leaves the selection. `false`, changing nothing, when the reply has no
 /// map for the clip, or one that does not fit the clip's notes before (`old_len`) and after

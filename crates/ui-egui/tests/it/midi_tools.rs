@@ -213,6 +213,26 @@ fn an_erase_drag_ends_when_a_command_replaces_or_adds_a_note() {
     frame(&ctx, &mut app, vec![button(at(530.0), false)]);
     assert_eq!(notes(&app, clip), 4, "neither the crossed notes nor the new one are erased");
     assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
+
+    // The editor's own edit counts too: an arrow key nudges the selected last note, still ahead of
+    // the drag.
+    app.ui.status.clear();
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(270.0))]);
+    frame(&ctx, &mut app, vec![button(at(270.0), true)]);
+    for x in [290.0, 310.0, 330.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty()), "the drag crossed a note");
+    app.midi.selected = vec![3];
+    let last = |app: &mut SoundApp| app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"][3]["start"].as_i64().unwrap();
+    let before = last(&mut app);
+    let key = |pressed| Event::Key { key: Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    frame(&ctx, &mut app, vec![key(true), key(false)]);
+    assert!(last(&mut app) < before, "the arrow key moved the note");
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(530.0))]);
+    frame(&ctx, &mut app, vec![button(at(530.0), false)]);
+    assert_eq!(notes(&app, clip), 4, "nothing is erased after the nudge");
+    assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
 }
 
 #[test]
