@@ -630,7 +630,15 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
+        // An instance that the last document had in the same slot doesn't hold the state stored there now.
         self.state_gens = Arc::default();
+        let doc = Arc::clone(&self.doc);
+        for t in &doc.tracks {
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
+            for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
+                self.replace_plugin_state(t.id, slot);
+            }
+        }
         self.merge_start = None;
         self.last_selection = None;
         self.tap_times.clear();
@@ -687,10 +695,10 @@ impl Engine {
 
     /// Which plugin state each slot's live instance should hold. A captured state stored back on
     /// its insert keeps the slot's generation; a state given to a slot on purpose (a copied or
-    /// moved insert, a new plugin, a state stored by a caller) gets a new one, and Undo and Redo
-    /// bring back the generation that went with the document they restore. The player makes a
-    /// new instance from the stored state when its generation is not the one its instance was
-    /// made for, even if those bytes were seen before.
+    /// moved insert, a new plugin, a state stored by a caller, a session opened) gets a new one,
+    /// and Undo and Redo bring back the generation that went with the document they restore. The
+    /// player makes a new instance from the stored state when its generation is not the one its
+    /// instance was made for, even if those bytes were seen before.
     pub fn state_generations(&self) -> &StateGenerations {
         &self.state_gens
     }
