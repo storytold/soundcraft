@@ -1,6 +1,6 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
+use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
@@ -66,6 +66,9 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
+    /// response).
+    pub(crate) impulse: Option<Arc<SourceAudio>>,
 }
 
 impl PluginSlot {
@@ -84,6 +87,7 @@ impl PluginSlot {
             by_id: by_id.into_boxed_slice(),
             failed: false,
             retried: false,
+            impulse: None,
         }
     }
 }
@@ -139,6 +143,8 @@ pub(crate) struct Strip {
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
     pub(crate) listening: bool,
     pub(crate) outbuf: Vec<Vec<f32>>,
+    /// The low-passes of this strip's LFE sends, when the session filters them.
+    pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
 }
 
@@ -248,6 +254,7 @@ impl Strip {
             out_extra: DelayLine::default(),
             listening: false,
             outbuf: Vec::new(),
+            lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
         }
     }
@@ -284,7 +291,9 @@ impl SlotCtx<'_> {
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.
     pub(crate) fn make(&mut self, t: TrackId, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
         let third = is_third_party(&ins.plugin);
-        let plugin = if third && self.external {
+        // The instrument slot's sample is handed over without work (`sync_sample`).
+        let outside = third || (idx != INSTRUMENT_SLOT && made_outside(ins));
+        let plugin = if outside && self.external {
             match self.adopt.remove(&(t, idx)) {
                 Some(p) if p.id == ins.plugin && p.ch == ch => Some(p.plugin),
                 Some(p) => {
@@ -611,18 +620,26 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
 
+/// Whether the track's mute automation mutes it at `at`. `None` when the lane is not read or
+/// has no points.
+pub(crate) fn mute_automation_at(t: &Track) -> Option<impl Fn(Samples) -> bool + '_> {
+    if !t.mixer.automation_mode.reads() {
+        return None;
+    }
+    let lane = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())?;
+    Some(move |at| lane.value_at(at, 0.0) >= 0.5)
+}
+
 /// Track mute automation gates the audio after the fader without splitting processor blocks. The
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy, and render-position
 /// clock. Processor/bus age and Master/VCA automation policy are separate concerns.
 fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
-    if t.mixer.automation_mode.reads()
-        && let Some(lane) = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())
-    {
+    if let Some(muted) = mute_automation_at(t) {
         for i in 0..frames {
             let at = pos.saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
-            if lane.value_at(at, 0.0) >= 0.5 {
+            if muted(at) {
                 for channel in strip.buf.iter_mut() {
                     if let Some(sample) = channel.get_mut(i) {
                         *sample = 0.0;

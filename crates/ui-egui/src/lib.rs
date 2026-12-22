@@ -184,6 +184,12 @@ pub struct UiState {
     pub show_metadata: bool,
     pub show_event_list: bool,
     pub show_midi_keyboard: bool,
+    /// The Event menu asked for the Step Sequencer: its grid takes the keyboard focus on its next frame.
+    #[serde(skip)]
+    pub focus_step_grid: bool,
+    /// The MIDI Editor was asked for while it may be a tab behind another panel: brought to the front on the next layout sync.
+    #[serde(skip)]
+    pub reveal_midi_editor: bool,
     pub show_workspace: bool,
     pub show_configurations: bool,
     pub show_playback_engine: bool,
@@ -240,6 +246,13 @@ impl UiState {
         self.announcement.clone_from(&self.status);
         self.announcements += 1;
     }
+
+    /// Puts `message` on the status line and has screen readers hear it ([`Self::announce_status`]);
+    /// the same message again is heard again.
+    pub fn say(&mut self, message: String) {
+        self.status = message;
+        self.announce_status();
+    }
 }
 
 impl Default for UiState {
@@ -289,6 +302,8 @@ impl Default for UiState {
             show_metadata: false,
             show_event_list: false,
             show_midi_keyboard: false,
+            focus_step_grid: false,
+            reveal_midi_editor: false,
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
@@ -471,6 +486,21 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// One instrument parameter edited in the plugin's own editor, held until the gesture ends.
+///
+/// `session_at_queue` is the value in the instrument's `params` map when this parameter was
+/// first queued (`None` when the map did not hold it). [`SoundApp::logic`] drains control
+/// commands before it polls editor edits, so a command can change that stored value before the
+/// flush. The flush drops the entry when the stored value no longer matches: the command owns
+/// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedInstrumentParam {
+    pub(crate) track: TrackId,
+    pub(crate) param: String,
+    pub(crate) value: f32,
+    pub(crate) session_at_queue: Option<f32>,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -503,14 +533,14 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
-    /// The MIDI input each record-enabled track had when the current pass started: the pass
-    /// records from it even if the track is switched to another device meanwhile.
-    midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
+    /// Per-track routes and the recording filter captured when this pass started.
+    midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
+    /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
     pub audio_health_report: Option<Result<Value, String>>,
@@ -594,8 +624,14 @@ pub struct SoundApp {
     /// on the previous pass's stale input.
     pointer_down: bool,
     wants_keyboard: bool,
+    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
+    /// their order: of targets that overlap, the one in front takes a drop.
+    pub(crate) sample_drop_fronts: Vec<usize>,
+    pub(crate) impulse_drop_fronts: Vec<usize>,
     /// Files dropped on the window, captured at the start of the UI pass before the font gate.
     pending_drops: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)>,
     /// Dropped files the side panels did not claim, for the native/browser shell to open or import.
@@ -676,6 +712,8 @@ pub struct SoundApp {
     editor_states: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
+    /// Source controls updated by the panel since the last editor poll.
+    panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
@@ -684,8 +722,10 @@ pub struct SoundApp {
     editor_poll_fixture: Option<EditorPollFixture>,
     /// Instrument parameters changed in their editors that the session also holds (set by
     /// command): stored with the instrument's state (see `store_plugin_states`), or by
-    /// `mix.insert_params` when a due capture returns no state.
-    editor_instrument_params: Vec<(TrackId, String, f32)>,
+    /// `mix.insert_params` when a due capture returns no state. Each entry remembers the
+    /// session value at queue time so a later command is not overwritten (see
+    /// [`QueuedInstrumentParam`]).
+    editor_instrument_params: Vec<QueuedInstrumentParam>,
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,

@@ -1,4 +1,5 @@
 use super::{SoundApp, TrackId, Value, json, mix_window};
+use crate::QueuedInstrumentParam;
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -103,18 +104,18 @@ impl SoundApp {
             let mut params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
             let mut edited = Vec::new();
             if instrument {
-                let (taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.editor_instrument_params).into_iter().partition(|e| e.0 == t);
-                self.editor_instrument_params = rest;
-                if !taken.is_empty() {
+                edited = self.take_track_instrument_params(t);
+                // A later command owns a parameter whose session value moved since the queue.
+                edited.retain(|e| self.queued_param_matches_session(e));
+                if !edited.is_empty() {
                     // Same command as the state, so the gesture is one document revision. A value
                     // that moved is one undo step inside that command.
-                    let values: serde_json::Map<String, Value> = taken.iter().map(|(_, k, v)| (k.clone(), json!(*v))).collect();
+                    let values: serde_json::Map<String, Value> = edited.iter().map(|e| (e.param.clone(), json!(e.value))).collect();
                     params["params"] = json!(values);
                 }
-                edited = taken;
             }
             if !self.execute_in_gesture("mix.insert_state", &params) {
-                self.editor_instrument_params.extend(edited);
+                self.requeue_held_instrument_params(edited);
                 failed.push(key);
             }
         }
@@ -124,12 +125,47 @@ impl SoundApp {
     /// Tracks that still have held instrument parameters waiting to be stored.
     fn queued_instrument_tracks(&self) -> Vec<TrackId> {
         let mut tracks = Vec::new();
-        for (t, _, _) in &self.editor_instrument_params {
-            if !tracks.contains(t) {
-                tracks.push(*t);
+        for entry in &self.editor_instrument_params {
+            if !tracks.contains(&entry.track) {
+                tracks.push(entry.track);
             }
         }
         tracks
+    }
+
+    /// Takes every queued parameter for `track` out of the queue.
+    fn take_track_instrument_params(&mut self, track: TrackId) -> Vec<QueuedInstrumentParam> {
+        let (taken, rest) = std::mem::take(&mut self.editor_instrument_params).into_iter().partition(|e| e.track == track);
+        self.editor_instrument_params = rest;
+        taken
+    }
+
+    /// The value the session stores for this instrument parameter, if the map holds it.
+    fn session_instrument_param(&self, track: TrackId, param: &str) -> Option<f32> {
+        self.engine.session().track(track).and_then(|tr| tr.instrument.as_ref()).and_then(|i| i.params.get(param).copied())
+    }
+
+    /// The session still holds the value recorded when `entry` was queued. A mismatch means a
+    /// later command wrote the parameter; flushing the editor value would overwrite that command.
+    fn queued_param_matches_session(&self, entry: &QueuedInstrumentParam) -> bool {
+        self.session_instrument_param(entry.track, &entry.param) == entry.session_at_queue
+    }
+
+    /// Puts held editor values back after a store command failed. Drops any entry whose session
+    /// value moved since it was queued: a later command owns that parameter.
+    fn requeue_held_instrument_params(&mut self, entries: Vec<QueuedInstrumentParam>) {
+        let still: Vec<_> = entries.into_iter().filter(|e| self.queued_param_matches_session(e)).collect();
+        self.editor_instrument_params.extend(still);
+    }
+
+    /// Remember an editor edit for a parameter the session also holds. A second edit of the same
+    /// parameter replaces `value` and keeps the session value recorded the first time.
+    fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
+        let Some(current) = self.session_instrument_param(track, &param) else { return };
+        let session_at_queue =
+            self.editor_instrument_params.iter().find(|e| e.track == track && e.param == param).map_or(Some(current), |e| e.session_at_queue);
+        self.editor_instrument_params.retain(|e| e.track != track || e.param != param);
+        self.editor_instrument_params.push(QueuedInstrumentParam { track, param, value, session_at_queue });
     }
 
     /// Stores queued held parameters for `tracks` with `mix.insert_params` (slot `"instrument"`).
@@ -137,18 +173,22 @@ impl SoundApp {
     /// that would clear the blob the plugin already has.
     fn persist_queued_instrument_params(&mut self, tracks: &[TrackId]) {
         for &t in tracks {
-            let (edited, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.editor_instrument_params).into_iter().partition(|e| e.0 == t);
-            self.editor_instrument_params = rest;
+            let mut edited = self.take_track_instrument_params(t);
             if edited.is_empty() {
                 continue;
             }
+            // The instrument is gone: retrying cannot succeed, and the values belong to the old track.
             if !self.engine.session().track(t).is_some_and(|tr| tr.instrument.is_some()) {
                 continue;
             }
-            let values: serde_json::Map<String, Value> = edited.iter().map(|(_, k, v)| (k.clone(), json!(*v))).collect();
+            edited.retain(|e| self.queued_param_matches_session(e));
+            if edited.is_empty() {
+                continue;
+            }
+            let values: serde_json::Map<String, Value> = edited.iter().map(|e| (e.param.clone(), json!(e.value))).collect();
             let params = json!({"track": t.0, "slot": "instrument", "params": values});
             if !self.execute_in_gesture("mix.insert_params", &params) {
-                self.editor_instrument_params.extend(edited);
+                self.requeue_held_instrument_params(edited);
             }
         }
     }
@@ -234,6 +274,7 @@ impl SoundApp {
             let queued = self.queued_instrument_tracks();
             self.persist_queued_instrument_params(&queued);
             self.editor_states.clear();
+            self.panel_corrections.clear();
             return;
         };
         let (edits, states, missed) = editor_changes(
@@ -261,12 +302,9 @@ impl SoundApp {
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 // The instrument's state carries its edits. A value the session holds as well (set
                 // by command) follows the editor when the state is stored, or it would undo the edit
-                // on top of the state when the session is opened again.
-                let held = self.engine.session().track(t).and_then(|tr| tr.instrument.as_ref()).is_some_and(|i| i.params.contains_key(&param));
-                if held {
-                    self.editor_instrument_params.retain(|(pt, pp, _)| (*pt, pp) != (t, &param));
-                    self.editor_instrument_params.push((t, param, value));
-                }
+                // on top of the state when the session is opened again. A command that changes the
+                // stored value after the queue owns the parameter instead.
+                self.queue_editor_instrument_param(t, param, value);
                 continue;
             }
             // Made in the editor of an instance the slot has since been given a new one for (the
@@ -277,48 +315,90 @@ impl SoundApp {
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
             let echo_key = (t, slot, param);
+            let (_, _, param) = &echo_key;
             if self.linked_echoes.is_echo(&echo_key, value) {
                 // A report the guard takes for an echo but that the session no longer holds is a
                 // late echo, or an edit back to a value just linked, which no report can tell
                 // apart. Show the editor the held value again, so the plugin never keeps one the
                 // session dropped. An editor that can't be shown a value (CLAP) keeps what it
                 // reported, so take that as the edit: plugin and session must agree.
-                let (_, _, param) = &echo_key;
                 match insert_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
                     None => continue,
                     Some(held) if self.correct_editor(t, slot, param, held) => continue,
                     Some(_) => {}
                 }
             }
-            let (_, _, param) = echo_key;
             // A report of exactly the value the session holds changes nothing; linking it would
             // only bounce it between members' editors.
-            if insert_value(self.engine.session(), t, slot, &param) == Some(value) {
+            if insert_value(self.engine.session(), t, slot, param) == Some(value) {
                 continue;
             }
             let key = format!("param:{}:{slot}:{param}", t.0);
-            let Ok(r) = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key)
-            else {
-                continue;
-            };
-            let linked = r["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if let Some(v) = r["value"].as_f64() {
-                for id in linked.iter().filter_map(serde_json::Value::as_u64) {
-                    self.linked_echoes.record((TrackId(id), slot, param.clone()), v as f32, now);
-                    // A sibling's open editor shows the linked value too: setting the plugin's
-                    // value doesn't reach a VST3 editor's controls by itself. Its report of the
-                    // value is then the echo just recorded.
-                    self.correct_editor(TrackId(id), slot, &param, v as f32);
-                }
+            // A VST3 edit can already be queued when the panel sets the source controller.
+            // Show the accepted edit there too, but only on the poll that drains that queue.
+            if let Some((held, _)) = self.edit_insert_param(t, slot, param, value, &key, false)
+                && self.panel_corrections.contains(&echo_key)
+            {
+                self.correct_editor(t, slot, param, held);
             }
         }
+        self.panel_corrections.clear();
         let _ = self.store_plugin_states(states);
     }
 }
 
 impl SoundApp {
+    /// A panel edit also reaches the source editor. An edit from the editor itself only needs
+    /// to reach its siblings. The command decides both the value and which siblings took it.
+    pub(crate) fn edit_insert_param(
+        &mut self,
+        t: TrackId,
+        slot: usize,
+        param: &str,
+        value: f32,
+        key: &str,
+        from_panel: bool,
+    ) -> Option<(f32, Vec<TrackId>)> {
+        let args = json!({"track": t.0, "slot": slot, "param": param, "value": value});
+        let reply = self.engine.execute_merged("mix.insert_param", &args, key).ok()?;
+        let held = reply["value"].as_f64()? as f32;
+        let linked = reply["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
+        // Only a sibling received a link. Guarding the source would discard a fresh edit
+        // in its own editor back to a value the panel just passed through.
+        if from_panel && self.correct_editor(t, slot, param, held) {
+            self.panel_corrections.insert((t, slot, param.to_string()));
+        }
+        let mut shown = Vec::new();
+        for track in siblings {
+            self.show_linked_value(track, slot, param, held);
+            if from_panel {
+                shown.push(track);
+            }
+        }
+        Some((held, shown))
+    }
+
+    /// Cancelling a scrub can restore a different value on each member. Read them back without
+    /// issuing another command, which would link them again and change the undo history.
+    pub(crate) fn restore_linked_editors(&mut self, siblings: Vec<TrackId>, slot: usize, param: &soundcraft_dsp::ParamInfo) {
+        for track in siblings {
+            if let Some(i) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()) {
+                let held = i.params.get(param.id).copied().unwrap_or(param.default);
+                self.show_linked_value(track, slot, param.id, held);
+            }
+        }
+    }
+
+    /// Setting a plugin's value doesn't reach a VST3 editor's controls by itself. Its report of
+    /// the value we show it is an echo, including when Escape restores a scrubbed parameter.
+    fn show_linked_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
+        self.linked_echoes.record((t, slot, param.to_string()), held, self.clock_now());
+        self.correct_editor(t, slot, param, held);
+    }
+
     /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
-    fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
+    pub(crate) fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
         #[cfg(test)]
         if let Some(log) = self.editor_corrections.as_mut() {
             log.push((t, slot, param.to_string(), held));

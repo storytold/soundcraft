@@ -580,7 +580,7 @@ fn slot_error(cmd: &str, max: usize) -> EngineError {
     bad(cmd, format!("`slot` must be 0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char))
 }
 
-fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
+pub(super) fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
     let t = tracks_required(e, cmd, p)?.first().copied().ok_or_else(|| bad(cmd, "no track"))?;
     let slot = slot_of(p, "slot", max).ok_or_else(|| slot_error(cmd, max))?;
     Ok((t, slot))
@@ -1234,17 +1234,22 @@ fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
         .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
-/// An instrument lane (`plugin:instrument:<id>`) needs an instrument on every track, and a
-/// parameter of that id when the instrument's plugin is known here. Otherwise the lane would be
-/// written and silently drive nothing (rule 15). A plugin that is not installed here can still be
-/// automated: its parameters cannot be checked.
-fn check_instrument_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
-    let AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: name } = param else {
+/// Refuses a plug-in lane that would silently drive nothing (rule 15): one whose parameter the
+/// plug-in in that slot doesn't have, on any of `tracks`, or an instrument lane
+/// (`plugin:instrument:<id>`) on a track without an instrument. An empty insert slot, and a plug-in
+/// whose parameters aren't known here, can't be checked and pass.
+fn check_plugin_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
+    let AutoParam::Plugin { slot, param: name } = param else {
         return Ok(());
     };
     for t in tracks {
-        let ins = e.session().track(*t).and_then(|tr| tr.instrument.as_ref()).ok_or_else(|| bad(cmd, format!("track {} has no instrument", t.0)))?;
-        if let Some(info) = super::clap::plugin_info(&ins.plugin)
+        let track = e.session().track(*t);
+        let ins = if *slot == soundcraft_model::INSTRUMENT_AUTO_SLOT {
+            Some(track.and_then(|tr| tr.instrument.as_ref()).ok_or_else(|| bad(cmd, format!("track {} has no instrument", t.0)))?)
+        } else {
+            track.and_then(|tr| tr.mixer.inserts.get(usize::from(*slot))).and_then(Option::as_ref)
+        };
+        if let Some(info) = ins.and_then(|i| super::clap::plugin_info(&i.plugin))
             && info.param(name).is_none()
         {
             return Err(bad(cmd, format!("`{}` has no parameter `{name}`", info.id)));
@@ -1254,10 +1259,11 @@ fn check_instrument_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &Auto
 }
 
 /// With `from` (a write pass's previous point), the points between `from` and `at` are removed first.
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.set_point", p)?;
     let param = lane_param(p, "automation.set_point")?;
-    check_instrument_lane(e, "automation.set_point", &tracks, &param)?;
+    check_plugin_lane(e, "automation.set_point", &tracks, &param)?;
     let at = position_param(e, "automation.set_point", p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let from = position_param(e, "automation.set_point", p, "from")?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.set_point", "`value` required"))? as f32;
@@ -1274,10 +1280,11 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"at": at, "value": v}))
 }
 
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_range", p)?;
     let param = lane_param(p, "automation.write_range")?;
-    check_instrument_lane(e, "automation.write_range", &tracks, &param)?;
+    check_plugin_lane(e, "automation.write_range", &tracks, &param)?;
     let r = range_param(e, "automation.write_range", p)?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.write_range", "`value` required"))? as f32;
     let s = e.session_mut();

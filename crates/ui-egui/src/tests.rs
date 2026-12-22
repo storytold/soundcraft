@@ -30,6 +30,38 @@ fn new_session_stops_playback_and_the_old_clock() {
 }
 
 #[test]
+fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut engine = soundcraft_engine::Engine::default();
+    let s = engine.session_mut();
+    let video = s.add_track(TrackKind::Video, ChannelFormat::Mono, Some("Picture"));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Aux"));
+    s.edit.selected_tracks = vec![video];
+    s.edit.selection = soundcraft_time::Range::new(0, 48_000);
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let before = app.engine.session_arc();
+    let undo_depth = app.engine.undo_history().len();
+
+    let result = app.run("edit.consolidate", json!({})).unwrap();
+    assert_eq!(result, json!({"consolidated": 0}));
+    assert_eq!(app.ui.status, "Video tracks cannot be consolidated.");
+    assert_eq!(app.ui.announcement, app.ui.status);
+    assert_eq!(app.engine.session(), before.as_ref());
+    assert_eq!(app.engine.undo_history().len(), undo_depth);
+
+    app.ui.status.clear();
+    let params = json!({"tracks": [video.0, aux.0]});
+    let mut headless = soundcraft_engine::Engine::new(before.as_ref().clone());
+    let mixed = app.run("edit.consolidate", params.clone()).unwrap();
+    assert_eq!(mixed, json!({"consolidated": 0}));
+    assert_eq!(mixed, headless.execute("edit.consolidate", &params).unwrap());
+    assert!(app.ui.status.is_empty());
+    assert_eq!(app.engine.session(), before.as_ref());
+    // The status handling must not add history beyond the existing engine command.
+    assert_eq!(app.engine.undo_history(), headless.undo_history());
+}
+
+#[test]
 fn the_status_names_a_plugin_the_engine_took_out() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut s = soundcraft_model::Session::default();
@@ -50,6 +82,48 @@ fn replacing_the_session_drops_the_midi_note_selection() {
         app.run(command, json!({})).unwrap();
         assert!(app.midi.selected.is_empty() && app.midi.clip.is_none(), "{command}");
     }
+}
+
+#[test]
+fn embedded_mix_does_not_request_paste_twice() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.set_embed_viewports(true);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("window.mix_separate", json!({"value": true})).unwrap();
+    let mut text = String::new();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+    let raw = || egui::RawInput { screen_rect: Some(screen_rect), ..Default::default() };
+
+    // Install fonts and establish ordinary text focus before the clipboard chord arrives.
+    for _ in 0..4 {
+        let mut warm = ctx.run_ui(raw(), |ui| {
+            app.logic(ui.ctx());
+            ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+            app.ui(ui);
+        });
+        warm.textures_delta.clear();
+    }
+    assert!(ctx.egui_wants_keyboard_input(), "the ordinary text field owns keyboard focus");
+
+    let modifiers = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+    let input = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        events: vec![egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers }],
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        app.logic(ui.ctx());
+        ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+        app.ui(ui);
+    });
+    let root = &output.viewport_output[&egui::ViewportId::ROOT];
+    assert_eq!(
+        root.commands.iter().filter(|command| **command == egui::ViewportCommand::RequestPaste).count(),
+        1,
+        "embedded Mix shares the root's single paste request",
+    );
+    output.textures_delta.clear();
 }
 
 #[test]
@@ -477,6 +551,17 @@ fn instrument_param(app: &SoundApp, t: TrackId, id: &str) -> Option<f32> {
     app.engine.session().track(t).and_then(|tr| tr.instrument.as_ref()).and_then(|i| i.params.get(id).copied())
 }
 
+/// What a test pushes when it fills the queue directly: the session value recorded now is the
+/// one the flush compares against.
+fn push_queued_param(app: &mut SoundApp, track: TrackId, param: &str, value: f32) {
+    app.editor_instrument_params.push(super::QueuedInstrumentParam {
+        track,
+        param: param.to_string(),
+        value,
+        session_at_queue: instrument_param(app, track, param),
+    });
+}
+
 #[test]
 fn an_instrument_parameter_the_session_holds_follows_its_editor_with_the_state() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -502,6 +587,33 @@ fn an_instrument_parameter_the_session_holds_follows_its_editor_with_the_state()
     editor_frame(&mut app, &[], &[], &[], 50);
     assert_eq!(instrument_param(&app, keys, "cutoff"), None);
     assert_eq!(instrument_state(&app, keys), Some(vec![50, 1]));
+}
+
+/// `SoundApp::logic` drains control commands before it polls editor edits. A command that
+/// changes a queued parameter before the gesture flushes owns that parameter.
+#[test]
+fn a_later_command_wins_over_a_queued_editor_value() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    // The gesture stays open, so the editor value is queued and not stored yet.
+    editor_frame(&mut app, &[keys], &[], &[], 44);
+    assert_eq!(app.editor_instrument_params.len(), 1);
+    assert_eq!(app.editor_instrument_params[0].value, 44.0);
+    assert_eq!(app.editor_instrument_params[0].session_at_queue, Some(1000.0));
+    assert_eq!(instrument_param(&app, keys, "cutoff"), Some(1000.0));
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 2000})).unwrap();
+    assert_eq!(instrument_param(&app, keys, "cutoff"), Some(2000.0));
+    // The same key again keeps the newest editor value and the first recorded session value.
+    editor_frame(&mut app, &[keys], &[], &[], 50);
+    assert_eq!(app.editor_instrument_params.len(), 1);
+    assert_eq!(app.editor_instrument_params[0].value, 50.0);
+    assert_eq!(app.editor_instrument_params[0].session_at_queue, Some(1000.0));
+    // Gesture flush through the state store. The queued 50 must not replace 2000.
+    app.store_plugin_states(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, vec![50, 1])]);
+    assert_eq!(instrument_param(&app, keys, "cutoff"), Some(2000.0), "a later command owns the parameter");
+    assert_eq!(instrument_state(&app, keys), Some(vec![50, 1]), "the plugin state is still stored");
+    assert!(app.editor_instrument_params.is_empty());
 }
 
 /// A hosted instrument whose `save_state` returns `None` (VST3 `getState` refused) still
@@ -550,8 +662,8 @@ fn held_instrument_params_persist_when_state_capture_returns_none() {
     assert_eq!(instrument_param(&app, keys, "cutoff"), Some(clamped(44.0)), "stored with mix.insert_params");
     assert_eq!(instrument_state(&app, keys), kept, "a missing state does not clear the stored bytes");
     assert_eq!(instrument_param(&app, lead, "cutoff"), Some(800.0), "a gesture still in progress stays queued");
-    assert!(app.editor_instrument_params.iter().any(|e| e.0 == lead));
-    assert!(!app.editor_instrument_params.iter().any(|e| e.0 == keys));
+    assert!(app.editor_instrument_params.iter().any(|e| e.track == lead));
+    assert!(!app.editor_instrument_params.iter().any(|e| e.track == keys));
 
     app.editor_poll_due = true;
     app.apply_editor_edits();
@@ -567,7 +679,7 @@ fn a_save_with_no_state_capture_keeps_queued_instrument_params() {
     app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
     app.engine.session_mut().track_mut(keys).and_then(|tr| tr.instrument.as_mut()).unwrap().set_state_bytes(b"keep");
     let kept = instrument_state(&app, keys);
-    app.editor_instrument_params.push((keys, "cutoff".to_string(), 44.0));
+    push_queued_param(&mut app, keys, "cutoff", 44.0);
     assert!(app.player.is_none(), "this capture has no hosted instrument to ask");
     app.capture_plugin_states();
     let cutoff = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
@@ -576,7 +688,7 @@ fn a_save_with_no_state_capture_keeps_queued_instrument_params() {
     assert!(app.editor_instrument_params.is_empty());
 
     // The player going away mid-gesture takes the same path through the editor poll.
-    app.editor_instrument_params.push((keys, "cutoff".to_string(), 70.0));
+    push_queued_param(&mut app, keys, "cutoff", 70.0);
     app.editor_states.push((keys, soundcraft_mix::INSTRUMENT_SLOT));
     app.editor_poll_due = true;
     app.apply_editor_edits();
@@ -586,18 +698,41 @@ fn a_save_with_no_state_capture_keeps_queued_instrument_params() {
     assert_eq!(instrument_state(&app, keys), kept);
 }
 
+/// A value queued for one instrument doesn't reach the one that replaces it, whether that has the
+/// parameter or not, and doesn't keep its state from being stored.
+#[test]
+fn a_queued_editor_value_does_not_follow_a_swapped_instrument() {
+    for (plugin, shares_id) in [("drum_synth", false), ("subtractive_synth", true)] {
+        assert_eq!(soundcraft_dsp::plugin_info(plugin).unwrap().param("cutoff").is_some(), shares_id, "{plugin}");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+        editor_frame(&mut app, &[keys], &[], &[], 44);
+        assert_eq!(app.editor_instrument_params.len(), 1);
+        app.engine.execute("mix.instrument", &json!({"track": keys.0, "plugin": plugin})).unwrap();
+        let before = instrument_param(&app, keys, "cutoff");
+        assert_ne!(before, Some(1000.0), "{plugin} starts with its own values");
+
+        let failed = app.store_plugin_states(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, vec![7, 1])]);
+        assert!(failed.is_empty(), "{plugin}: {failed:?}");
+        assert_eq!(instrument_state(&app, keys), Some(vec![7, 1]), "{plugin}: the new instrument's state is stored");
+        assert_eq!(instrument_param(&app, keys, "cutoff"), before, "{plugin}: the old instrument's value isn't");
+        assert!(app.editor_instrument_params.is_empty(), "{plugin}: nothing keeps the session unsaved");
+    }
+}
+
 #[test]
 fn queued_instrument_params_are_discarded_when_the_instrument_or_document_is_gone() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
-    app.editor_instrument_params.push((keys, "cutoff".to_string(), 44.0));
+    push_queued_param(&mut app, keys, "cutoff", 44.0);
     app.engine.execute("track.delete", &json!({"tracks": [keys.0]})).unwrap();
     app.capture_plugin_states();
     assert!(app.editor_instrument_params.is_empty(), "a missing instrument is not retried");
 
     let keys = app.engine.session().track_by_name("Lead").unwrap().id;
-    app.editor_instrument_params.push((keys, "cutoff".to_string(), 70.0));
+    push_queued_param(&mut app, keys, "cutoff", 70.0);
     app.document_replaced();
     assert!(app.editor_instrument_params.is_empty(), "a new document does not keep the old queue");
 }
@@ -2040,6 +2175,129 @@ fn a_linked_edit_is_shown_in_the_siblings_editors() {
     let revision = app.engine.revision;
     gain_report(&mut app, snare, -3.0);
     assert_eq!(app.engine.revision, revision);
+}
+
+#[test]
+fn panel_edits_show_only_the_value_the_command_accepted() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    assert!(app.edit_insert_param(kick, 1, "unknown", 1.0, "drag", true).is_none());
+    assert!(app.editor_corrections.as_ref().unwrap().is_empty());
+    let requested = 1000.0;
+    app.edit_insert_param(kick, 1, "gain", requested, "drag", true).unwrap();
+    let held = linked_gain(&app, kick);
+    assert!(held < requested);
+    for t in [kick, snare] {
+        assert!(app.editor_corrections.as_ref().unwrap().contains(&(t, 1, "gain".into(), held)));
+    }
+}
+
+#[test]
+fn a_source_editor_can_revisit_a_recent_panel_value() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    for value in [-3.0, -6.0] {
+        app.edit_insert_param(kick, 1, "gain", value, "drag", true).unwrap();
+    }
+    // The same report is a late link on Snare, but a new edit on Kick.
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-3.0, -3.0));
+    assert_eq!(app.editor_corrections.as_ref().unwrap().last(), Some(&(snare, 1, "gain".into(), -3.0)));
+}
+
+#[test]
+fn a_queued_edit_reaches_the_source_again_after_a_panel_change() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    let queued = (kick, 1, "gain".into(), -3.0);
+    app.edit_insert_param(kick, 1, "gain", -6.0, "drag", true).unwrap();
+    app.editor_corrections.as_mut().unwrap().clear();
+    app.store_editor_changes(vec![queued], Vec::new());
+    for track in [kick, snare] {
+        assert_eq!(linked_gain(&app, track), -3.0);
+        assert!(app.editor_corrections.as_ref().unwrap().contains(&(track, 1, "gain".into(), -3.0)));
+    }
+
+    // Even an empty poll drains the queue. Later edits only need to reach the sibling.
+    app.edit_insert_param(kick, 1, "gain", -6.0, "drag", true).unwrap();
+    app.store_editor_changes(Vec::new(), Vec::new());
+    app.editor_corrections.as_mut().unwrap().clear();
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -3.0)][..]));
+}
+
+#[test]
+fn a_panel_scrub_and_its_cancel_reach_each_linked_editor() {
+    check_panel_scrub_cancel(false);
+}
+
+#[test]
+fn cancelling_after_the_merge_ended_shows_what_the_engine_accepted() {
+    check_panel_scrub_cancel(true);
+}
+
+fn check_panel_scrub_cancel(end_merge: bool) {
+    use egui::{Event, Key, Modifiers, accesskit::Role, vec2};
+    use egui_kittest::kittest::Queryable;
+
+    let (mut app, kick, snare) = linked_gain_pair();
+    // The group links changes, but its members needn't start with the same gain.
+    app.engine.session_mut().track_mut(snare).unwrap().mixer.inserts[1].as_mut().unwrap().params.insert("gain".into(), -6.0);
+    let before = (linked_gain(&app, kick), linked_gain(&app, snare));
+    let steps = app.engine.undo_history().len();
+    app.ui.plugin_windows = vec![(kick, 1)];
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Gain").rect().center();
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    let moved = linked_gain(h.state(), kick);
+    assert_ne!(moved, before.0);
+    assert_eq!(linked_gain(h.state(), snare), moved);
+    let shown = h.state_mut().editor_corrections.as_mut().unwrap();
+    for t in [kick, snare] {
+        assert!(shown.contains(&(t, 1, "gain".into(), moved)));
+    }
+    shown.clear();
+    if end_merge {
+        // With no open step to roll back, the field sends a compensating edit instead.
+        h.state_mut().engine.end_merge();
+    }
+    for pressed in [true, false] {
+        h.event(Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(2);
+    let to = from + vec2(36.0, 0.0);
+    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    let app = h.state_mut();
+    let held = (linked_gain(app, kick), linked_gain(app, snare));
+    if end_merge {
+        assert_eq!(held.0, before.0);
+    } else {
+        assert_eq!(held, before);
+        assert_eq!(app.engine.undo_history().len(), steps);
+    }
+    let shown = app.editor_corrections.as_ref().unwrap();
+    assert!(shown.contains(&(kick, 1, "gain".into(), held.0)));
+    assert!(shown.contains(&(snare, 1, "gain".into(), held.1)));
+    // The scrub's last value arrives late, after Escape. It cannot relink the pair.
+    let revision = app.engine.revision;
+    gain_report(app, snare, moved);
+    assert_eq!(app.engine.revision, revision);
+    assert_eq!(app.editor_corrections.as_ref().unwrap().last(), Some(&(snare, 1, "gain".into(), held.1)));
 }
 
 /// An editor that can't be shown a value (CLAP) keeps what it reports, so a report the guard
