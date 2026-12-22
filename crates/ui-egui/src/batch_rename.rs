@@ -448,7 +448,7 @@ mod tests {
         assert!(crate::menus::tree().iter().find(|n| n.label == "Track").unwrap().children.iter().any(|n| n.path == "Track > Batch Rename Tracks"));
         assert_eq!(crate::menus::command_for_path("Track > Batch Rename Tracks", &[]), Some("track.batch_rename".into()));
         assert!(crate::menus::invoke_shortcut_dialog(&mut app, "track.batch_rename"));
-        let opener = egui::Id::new("batch-rename-opener");
+        let opener = egui::Id::unique("batch-rename-opener");
         app.dialogs.return_focus_to(opener);
         let before = app.engine.session_arc();
         let ctx = egui::Context::default();
