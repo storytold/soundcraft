@@ -1794,7 +1794,23 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// Without this, every export on the web failed with «operation not supported on this platform».
 /// A file already there is replaced as [`write_file_replacing`] replaces one, so an export that
 /// fails (a full disk, a drive that went away) leaves the old file whole (#2144). A file that
-/// can't be replaced that way is refused, never written where it is.
+/// can't be replaced that way is refused.
+///
+/// On Linux and Windows the new file is written beside the old one and takes its place, so the
+/// old file is never written where it is. On macOS and the BSDs it is written where it is
+/// ([`write_in_place`]) with its old contents kept beside it meanwhile: a write that fails puts
+/// them back at once, but if the app stops mid-export the file stays cut short, with the copy
+/// beside it, until the next export to that name puts the old contents back first. Nothing
+/// reopens an export the way a preset is reopened.
+///
+/// On Windows the swap needs the old file free to be renamed: a program that holds it open
+/// without sharing deletion blocks the export (the old file stays), where writing in place only
+/// needed write sharing. The old file is moved aside for the swap and then removed; if a program
+/// holds that copy open, the export has still succeeded and the copy stays beside it under a
+/// `.part` name.
+///
+/// Bounces and session templates do not come here: they have their own replacement
+/// ([`replace_with`]), which also leaves the old file whole when a write fails.
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         let deliver = DELIVER.get().ok_or_else(|| EngineError::Io("saving files is not available in this build".into()))?;
@@ -1883,6 +1899,10 @@ fn replace_resolved(
         Some(_) => Some(Held::open(file).map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?),
         None => None,
     };
+    // The new file is given what the old one had when it was opened here, which is also what the old
+    // one is compared with before the swap: a mode changed since the caller looked is not put back.
+    #[cfg(unix)]
+    let replaced = held.as_ref().map(|held| &held.0).or(replaced);
     // A copy an interrupted in-place save left beside a preset that is gone guards nothing now; it
     // goes before a new file could take the old one's place.
     if replaced.is_none() {
@@ -2277,9 +2297,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
 /// writes the file. It exists only while a save runs, or after one stopped partway.
 #[cfg(unix)]
 fn saving_backup(file: &Path) -> PathBuf {
-    let mut name = file.as_os_str().to_os_string();
-    name.push(".old-while-saving");
-    PathBuf::from(name)
+    name_beside(file, ".old-while-saving")
 }
 
 /// `path`, or the file it links to: a save writes through a link at the name it is given.
@@ -2439,11 +2457,34 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
 pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     let (file, pid) = (file.to_path_buf(), std::process::id());
-    (0..8).map(move |n| {
-        let mut name = file.clone().into_os_string();
-        name.push(format!(".{pid}-{n}.part"));
-        PathBuf::from(name)
-    })
+    (0..8).map(move |n| name_beside(&file, &format!(".{pid}-{n}.part")))
+}
+
+/// `file`'s name with `ending` added, for a file kept beside it. A name too long to take the
+/// ending is cut short and told apart by a number made from the whole name, so a file whose name
+/// is near the longest a file system allows can still be written. The number is the same in every
+/// run: a later run finds what an earlier one kept under such a name.
+fn name_beside(file: &Path, ending: &str) -> PathBuf {
+    // The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
+    // units, which a name never has more of than bytes.
+    const LONGEST_NAME: usize = 255;
+    let room = LONGEST_NAME.saturating_sub(ending.len());
+    let mut name = match file.file_name() {
+        Some(name) if name.len() > room => {
+            // FNV-1a over the name's bytes.
+            let number = name.as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+            let mark = format!("~{number:016x}");
+            let name = name.to_string_lossy();
+            let mut end = room.saturating_sub(mark.len()).min(name.len());
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            file.with_file_name(format!("{}{mark}", &name[..end])).into_os_string()
+        }
+        _ => file.as_os_str().to_os_string(),
+    };
+    name.push(ending);
+    PathBuf::from(name)
 }
 
 #[cfg(any(unix, windows))]
@@ -3399,6 +3440,25 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing else is left");
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// A name near the longest a file system takes leaves no room for the temporary file's ending,
+    /// in bytes: a new file and a replaced one are both written, through a shorter name.
+    #[test]
+    fn an_export_with_a_name_near_the_longest_allowed_is_written() {
+        let dir = scratch("long-name");
+        for stem in ["a".repeat(246), "音".repeat(82)] {
+            let path = dir.join(format!("{stem}.mid"));
+            // A file system here that takes shorter names than most has no such file to export to.
+            if std::fs::write(&path, b"probe").and_then(|()| std::fs::remove_file(&path)).is_err() {
+                continue;
+            }
+            write_file(path.to_str().unwrap(), b"first").unwrap();
+            write_file(path.to_str().unwrap(), b"second").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"second");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// Access taken away from the file while its export is being written is not given back by
     /// the new file, which was made with the mode the old one had: nothing is replaced. (Where a
     /// file is written in place it stays the same file, and there is nothing to undo.)
@@ -3418,6 +3478,22 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Access taken away after the caller looked at the file and before the export opened it is
+    /// not given back either: the new file takes the mode the old one has when it is opened.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_does_not_undo_a_mode_changed_before_it_started() {
+        let dir = scratch("mode-changed-before");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let found = std::fs::metadata(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        replace_resolved(&path, Some(&found), b"new", false, std::io::Write::write_all).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// A file replaced by another while its export is being written is not replaced again: the
@@ -3630,10 +3706,12 @@ mod export_replacement_tests {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        // The well-known SID of Anonymous Logon: an entry no folder hands down by default.
+        // The well-known SID of Anonymous Logon: an entry no folder hands down by default. Its
+        // name is printed in the system's language, so the entry is told by the list changing.
+        let inherited = icacls(&[]);
         icacls(&["/grant", "*S-1-5-7:(R)"]);
         let before = icacls(&[]);
-        assert!(before.contains("ANONYMOUS LOGON") || before.contains("S-1-5-7"), "{before}");
+        assert_ne!(before, inherited, "the grant added an entry of the file's own");
         write_file(path.to_str().unwrap(), b"new").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(icacls(&[]), before);
