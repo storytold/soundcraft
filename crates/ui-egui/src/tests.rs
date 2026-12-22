@@ -61,7 +61,8 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
-/// Opening a session, or going back to the saved one, says how many of its files are missing or cut off (#2920).
+/// Opening a session, or going back to the saved one, says how many of its files are missing or cut off, if any are
+/// (#2920).
 #[test]
 fn opening_a_session_that_lacks_audio_says_so() {
     let dir = std::env::temp_dir().join(format!("soundcraft-ui-lacks-audio-{}", std::process::id()));
@@ -70,8 +71,9 @@ fn opening_a_session_that_lacks_audio_says_so() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("session.save_as", json!({"path": path})).unwrap();
     app.run("session.open", json!({"path": path})).unwrap();
-    assert!(!app.ui.status.contains("missing"), "nothing is: {}", app.ui.status);
+    assert_eq!(app.ui.status, "Opened Song");
     let files: Vec<_> = app.engine.session().sources.iter().map(|src| dir.join(&src.path)).collect();
+    let whole = [0, 1].map(|i| std::fs::read(&files[i]).unwrap());
     std::fs::remove_file(&files[0]).unwrap();
     std::fs::File::options().write(true).open(&files[1]).unwrap().set_len(1_000).unwrap();
     for (command, params) in [("session.open", json!({"path": path})), ("session.revert", json!({}))] {
@@ -80,6 +82,11 @@ fn opening_a_session_that_lacks_audio_says_so() {
         assert_eq!(app.ui.status, "Opened Song (2 missing media)", "{command}");
         assert_eq!(app.ui.announcement, app.ui.status, "{command}: heard as well as seen");
     }
+    for (file, bytes) in files.iter().zip(whole) {
+        std::fs::write(file, bytes).unwrap();
+    }
+    app.run("session.revert", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Opened Song", "the files are back");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

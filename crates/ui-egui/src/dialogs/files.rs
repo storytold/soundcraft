@@ -104,14 +104,19 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
                 app.release_autosave(true);
             }
             app.document_replaced();
-            if missing.is_empty() {
-                crate::localized_format!("Opened {name}", name = name)
-            } else {
-                crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing.len())
-            }
+            opened(&name, missing.len())
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
+}
+
+/// What the status line says of an opened session, `missing` of whose files are missing or cut off.
+pub(crate) fn opened(name: &str, missing: usize) -> String {
+    if missing == 0 {
+        crate::localized_format!("Opened {name}", name = name)
+    } else {
+        crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing)
+    }
 }
 
 /// A path prompt for any command whose parameters start with a required `path` or `dir` (plus

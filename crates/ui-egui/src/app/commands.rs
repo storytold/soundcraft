@@ -141,10 +141,8 @@ impl SoundApp {
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
-                    let missing = v["missing"].as_array().map_or(0, Vec::len);
-                    if missing > 0 {
-                        let name = &self.engine.session().name;
-                        self.ui.say(crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing));
+                    if let Some(missing) = v["missing"].as_array() {
+                        self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len()));
                     }
                 }
                 if tool_before.is_some_and(|t| t != soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session())) {

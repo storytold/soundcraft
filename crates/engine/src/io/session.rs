@@ -106,10 +106,10 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
 /// What to report of `src` when its file held less audio than the session saved for it, as a file does that
 /// was cut off while it was copied. The audio there is plays; the rest of `src` is silent.
 pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
-    let (frames, from, to) = (soundcraft_mix::source_frames(audio), src.sample_rate, audio.buffer.sample_rate);
-    let expected = soundcraft_dsp::offline::resampled_len(usize::try_from(src.frames).unwrap_or(usize::MAX), from, to);
-    // Audio brought into a session at another rate: both lengths are rounded.
-    let rounding = if from == to { 0 } else { to.div_ceil(from.max(1)) as usize + 1 };
+    let (frames, from, to) = (soundcraft_mix::source_frames(audio) as u64, u64::from(src.sample_rate), u64::from(audio.buffer.sample_rate));
+    // Audio brought into a session at another rate has another length, rounded there and here. Not `resampled_len`,
+    // which ends at the longest audio a conversion in memory gives.
+    let (expected, rounding) = if from == to || from == 0 { (src.frames, 0) } else { (src.frames.saturating_mul(to) / from, to.div_ceil(from) + 1) };
     (frames.saturating_add(rounding) < expected)
         .then(|| format!("{}: its audio is shorter than the session expects ({frames} of {expected} frames)", src.path))
 }
@@ -394,6 +394,16 @@ mod save_tests {
             assert_eq!(missing, [format!("Audio Files/Audio 1_02.wav: its audio is shorter than the session expects ({left} of 4800 frames)")]);
             assert_eq!(e.execute("session.revert", &json!({})).unwrap()["missing"], json!(missing));
         }
+    }
+
+    /// Longer than a conversion in memory gives, too.
+    #[test]
+    fn a_file_at_another_rate_is_measured_by_the_length_the_session_has() {
+        let mut src = with_take(0.5).session().sources[0].clone();
+        src.frames = 1 << 30;
+        let audio = SourceAudio::new(AudioBuffer { sample_rate: 2 * src.sample_rate, channels: vec![vec![0.0; 10]] });
+        let named = cut_short(&src, &audio).unwrap();
+        assert!(named.ends_with(&format!("(10 of {} frames)", 1u64 << 31)), "{named}");
     }
 
     #[test]
