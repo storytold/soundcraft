@@ -338,12 +338,22 @@ impl<'a> MarkerRow<'a> {
         near.and_then(|(i, _)| self.on_band(i, p.y).or_else(|| on_stop(i)))
     }
 
-    /// The location painted at `p`: its flag or name, else the stored selection or band there.
+    /// The location painted at `p`: a stored selection's end tick, which is painted over everything,
+    /// else its flag or name, else the stored selection (with its ticks) or band there.
     fn painted_at(&self, p: egui::Pos2) -> Option<&'a MemoryLocation> {
-        self.label_at(p).or_else(|| self.ranges.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, m)| *m)).or_else(|| {
-            let i = self.bands.iter().position(|band| band.is_some_and(|r| r.x_range().contains(p.x)))?;
-            self.on_band(i, p.y)
-        })
+        let ticked = |r: &Rect| p.y >= r.min.y && p.y <= r.max.y && [r.min.x, r.max.x].iter().any(|x| (x - p.x).abs() <= TICK_W / 2.0);
+        let whole = |r: &Rect| r.expand2(vec2(TICK_W / 2.0, 0.0)).contains(p);
+        self.ranges
+            .iter()
+            .rev()
+            .find(|(r, _)| ticked(r))
+            .map(|(_, m)| *m)
+            .or_else(|| self.label_at(p))
+            .or_else(|| self.ranges.iter().rev().find(|(r, _)| whole(r)).map(|(_, m)| *m))
+            .or_else(|| {
+                let i = self.bands.iter().position(|band| band.is_some_and(|r| r.x_range().contains(p.x)))?;
+                self.on_band(i, p.y)
+            })
     }
 
     /// Where location `k` of stop `i` shows, for its keyboard focus and screen readers: its stripe
@@ -790,12 +800,13 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     marker_controls(app, ui, s, crate::localization::text(ruler_label(id)), &shown, row, &resp);
 }
 
-/// [`go_to`] from the keyboard, which leaves the focus where it was: say where the insertion point went.
+/// [`go_to`] from the keyboard, which leaves the focus where it was: say where the insertion point
+/// went, or, when the recall was refused (the marker is gone), the refusal the command put on the status line.
 fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation) {
     if go_to(app, m) {
         app.ui.status = super::track_markers::position_line(s, m);
-        app.ui.announce_status();
     }
+    app.ui.announce_status();
 }
 
 /// The markers `row` shows as controls for the keyboard and screen readers, in time order, in a
@@ -806,8 +817,13 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
     if !ui.is_visible() || !area.is_positive() {
         return;
     }
+    // The controls' ids carry the document's epoch, so an action queued for a marker of a replaced
+    // session cannot match a marker of the new one that has the same id.
     let group = ui.new_child(
-        egui::UiBuilder::new().id_salt(("marker_ruler_controls", ruler.id)).max_rect(area).accessibility_role(egui::accesskit::Role::Group),
+        egui::UiBuilder::new()
+            .id_salt(("marker_ruler_controls", ruler.id, app.doc_epoch))
+            .max_rect(area)
+            .accessibility_role(egui::accesskit::Role::Group),
     );
     let mut shown: Vec<(&MemoryLocation, Option<Rect>)> = Vec::new();
     for (i, stop) in row.stops.iter().enumerate() {
