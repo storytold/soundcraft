@@ -11,7 +11,8 @@ use soundcraft_time::{FrameRate, SampleRate, Timecode};
 /// Bits in one LTC frame.
 pub const BITS_PER_FRAME: usize = 80;
 /// The 16-bit sync word at the end of a forward frame, transmitted least significant bit first.
-pub const SYNC_WORD: u16 = 0x3FFD;
+/// SMPTE 12M bits 64..79 are `0011 1111 1111 1101`, which is `0xBFFC` in that bit order.
+pub const SYNC_WORD: u16 = 0xBFFC;
 /// The sync word as it appears at the start of a frame played backwards.
 pub const SYNC_WORD_REVERSE: u16 = SYNC_WORD.reverse_bits();
 
@@ -574,6 +575,12 @@ fn nearest_rate(measured: f64, hint: FrameRate, drop: bool) -> FrameRate {
     }
     if best_error > 0.002 {
         return hint;
+    }
+    // Pull-down siblings differ by only 0.1%; keep the hint unless the measurement clearly
+    // prefers another rate.
+    let hint_error = ((measured - fps_of(hint)) / fps_of(hint)).abs();
+    if hint_error <= best_error + 0.0005 {
+        best = hint;
     }
     if drop && matches!(best, FrameRate::Fps29_97 | FrameRate::Fps30) { FrameRate::Fps29_97Drop } else { best }
 }

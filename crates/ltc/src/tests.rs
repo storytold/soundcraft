@@ -330,6 +330,34 @@ fn invalid_bcd_is_refused() {
 }
 
 #[test]
+fn sync_word_matches_smpte() {
+    // SMPTE 12M bits 64..79, first bit first.
+    let standard = [false, false, true, true, true, true, true, true, true, true, true, true, true, true, false, true];
+    assert_eq!(bits_to_u16(&standard), SYNC_WORD);
+    assert_eq!(SYNC_WORD_REVERSE, 0x3FFD);
+}
+
+#[test]
+fn standard_frame_bits_decode_forward() {
+    let mut wire = [false; BITS_PER_FRAME];
+    // 01:02:03:04 at 30 fps, BCD fields least significant bit first, user bits and flags zero.
+    wire[2] = true; // frame units = 4 in bits 0..4
+    wire[16] = true; // seconds units = 3 in bits 16..20
+    wire[17] = true;
+    wire[33] = true; // minutes units = 2 in bits 32..36
+    wire[48] = true; // hours units = 1 in bits 48..52
+    let sync = [false, false, true, true, true, true, true, true, true, true, true, true, true, true, false, true];
+    wire[64..BITS_PER_FRAME].copy_from_slice(&sync);
+    let zeros = wire.iter().enumerate().filter(|(i, bit)| *i != 27 && !**bit).count();
+    wire[27] = zeros % 2 == 0;
+    assert!(parity_ok(&wire, FrameRate::Fps30));
+    let data: [bool; 64] = wire[..64].try_into().unwrap();
+    assert_eq!(decode_timecode(&data, FrameRate::Fps30), Some(Timecode::parse("01:02:03:04").unwrap()));
+    assert_eq!(bits_to_u16(&wire[64..BITS_PER_FRAME]), SYNC_WORD);
+    assert_ne!(bits_to_u16(&wire[64..BITS_PER_FRAME]), SYNC_WORD_REVERSE);
+}
+
+#[test]
 fn reverse_sync_is_the_bit_reverse_of_forward() {
-    assert_eq!(SYNC_WORD_REVERSE, 0xBFFC);
+    assert_eq!(SYNC_WORD_REVERSE, 0x3FFD);
 }
