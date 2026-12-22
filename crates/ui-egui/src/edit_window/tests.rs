@@ -5186,17 +5186,18 @@ fn a_press_on_the_band_beside_a_shared_pin_reaches_the_colour_painted_there() {
         h.run_steps(2);
         let row = marker_ruler(&h);
         let x = x_of(h.state().engine.session(), tl, at);
-        // Past the pin's edge but within a press's reach of its start, only the band shows.
-        for y in [row.min.y + 4.0, row.max.y - 4.0] {
+        // Past the pin's edge but within a press's reach of its start, the stop's name shows, in the
+        // colour of its band; it holds a stripe for each location of the stop, as the pin does.
+        for (i, y) in [row.min.y + 4.0, row.max.y - 4.0].into_iter().enumerate() {
             let p = pos2(x + 6.5, y);
             let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
-            assert_eq!(painted, Some(rgb([200, 40, 40])), "{kind:?}: the band shows beside the pin");
+            assert_eq!(painted, Some(rgb([200, 40, 40])), "{kind:?}: the name shows beside the pin");
             h.state_mut().dialogs.open = None;
             h.run_steps(30);
             double_click(&mut h, p);
             let s = h.state().engine.session();
             let reached = renaming(&h).and_then(|id| s.markers.iter().find(|m| m.id == id)).expect("a press beside the pin reaches its stop");
-            assert_eq!(reached.name, "Verse", "{kind:?} at y {y}: the press reaches the location whose colour is painted there");
+            assert_eq!(reached.name, ["Verse", "Other"][i], "{kind:?} at y {y}: the press reaches the stripe of the name it is on");
         }
     }
 }
@@ -5424,6 +5425,26 @@ fn a_name_shared_by_markers_at_one_position_acts_on_the_one_under_the_pointer() 
         assert!(!h.state().engine.session().markers.iter().any(|m| m.name == name), "at {y}: {name}'s stripe of the name is under the pointer");
         assert_eq!(h.state().engine.session().markers.len(), 4, "only {name} went");
         h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+    }
+}
+
+#[test]
+fn a_name_shared_with_view_only_locations_reaches_each_by_its_stripe() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let s = h.state_mut().engine.session_mut();
+    s.add_marker("Look", soundcraft_model::MarkerKind::None, verse, verse);
+    s.add_marker("Glance", soundcraft_model::MarkerKind::None, verse, verse);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
+    let x = name_extent(&h, "Verse / Look / Glance").expect("the stop's names read as one label").0.center().x;
+    for (k, name) in ["Verse", "Look", "Glance"].into_iter().enumerate() {
+        let y = top + (bottom - top) * (k as f32 + 0.5) / 3.0;
+        right_click(&mut h, pos2(x, y));
+        assert!(h.query_by_role_and_label(Role::Button, "Delete").is_some(), "the menu opens at {y}");
+        assert!(h.query_by_label(name).is_some(), "the menu of {name} opens at {y}");
+        h.key_press(egui::Key::Escape);
         h.run_steps(3);
     }
 }
