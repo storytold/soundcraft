@@ -134,7 +134,7 @@ fn exporting_a_clip_group_leaves_the_audio_of_another_alone() {
     export("Take.scgrp", false);
     let [wav] = audio().try_into().unwrap();
     export("Take.scgrp", true);
-    assert_eq!(audio(), [wav.clone()]);
+    assert_eq!(audio(), std::slice::from_ref(&wav));
     std::fs::write(&wav, "another group's audio").unwrap();
     export("Take.out", false);
     assert_eq!(std::fs::read(&wav).unwrap(), b"another group's audio");
