@@ -4,11 +4,7 @@ use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Str
 pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
     let t = Tokens::current();
     let range = lane_range(track, p);
-    let def = match p {
-        AutoParam::Volume => track.mixer.volume_db,
-        AutoParam::Pan(i) => track.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
-        _ => 0.0,
-    };
+    let def = set_value(track, p);
     let yv = |v: f32| auto_y(lane, range, v);
     let lanes = track.lane(p);
     let pts: Vec<(f32, f32)> = match lanes {
@@ -37,6 +33,26 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
         }
     }
     painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, p.label(), regular(10.0), t.text_dim);
+}
+
+/// What a control is set to: a lane without automation runs there.
+fn set_value(track: &Track, p: &AutoParam) -> f32 {
+    let m = &track.mixer;
+    let send = |i: u8| m.sends.get(usize::from(i)).and_then(Option::as_ref);
+    let switch = |on: bool| f32::from(u8::from(on));
+    match p {
+        AutoParam::Volume => m.volume_db,
+        AutoParam::Pan(i) => m.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
+        AutoParam::Mute => switch(m.mute),
+        AutoParam::SendLevel(i) => send(*i).map_or(-144.0, |s| s.level_db),
+        AutoParam::SendPan(i) => send(*i).map_or(0.0, |s| s.pan),
+        AutoParam::SendMute(i) => switch(send(*i).is_some_and(|s| s.mute)),
+        AutoParam::Plugin { slot, param } => {
+            let Some(ins) = m.inserts.get(usize::from(*slot)).and_then(Option::as_ref) else { return 0.0 };
+            let default = || soundcraft_dsp::plugin_info(&ins.plugin).and_then(|i| i.param(param)).map_or(0.0, |x| x.default);
+            ins.params.get(param).copied().unwrap_or_else(default)
+        }
+    }
 }
 
 /// The values an automation lane spans, bottom to top.
