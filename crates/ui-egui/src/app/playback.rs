@@ -468,7 +468,8 @@ impl SoundApp {
     }
 
     /// A punch-out or Stop inside the punch range ends the range there: the take is cut where
-    /// recording stopped, not at the end of the selection. What the input takes in after it (in
+    /// recording stopped, not at the end of the selection. One before the range (a Stop in the
+    /// pre-roll) ends it at the punch-in, so the pass keeps nothing, whatever the record offset. What the input takes in after it (in
     /// the tail, of a take placed later than the one the tail is sized for) would otherwise
     /// replace what the track holds after the punch-out. Recording stopped where the output was
     /// heard then: the take is placed by when its input was heard, and the output had rendered
