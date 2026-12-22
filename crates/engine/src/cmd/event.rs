@@ -19,11 +19,15 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"removed": s.tempo.remove_tempo(tick)}))
         }),
         cmd!("event.meter", "Change Meter...", ["Event", "Time Operations"], None, "{numerator, denominator, at?: position}", always, meter),
-        cmd!("event.tempo_scale", "Scale...", ["Event", "Tempo Operations"], None, "{factor}", always, |e, p| {
-            let f = f64_or(p, "factor", 1.0);
-            e.session_mut().tempo.scale_tempos(f).map_err(|err| bad("event.tempo_scale", err.to_string()))?;
-            Ok(json!({}))
-        }),
+        cmd!(
+            "event.tempo_scale",
+            "Scale...",
+            ["Event", "Tempo Operations"],
+            None,
+            "{factor, start?, end?} — multiplies the tempos inside the selection by `factor`; all of the session's when nothing is selected",
+            always,
+            super::event_more::tempo_scale
+        ),
         cmd!("event.tempo_constant", "Constant...", ["Event", "Tempo Operations"], None, "{bpm, start?, end?}", always, tempo_constant),
         cmd!("event.insert_time", "Insert Time...", ["Event", "Time Operations"], None, "{start?, length | end}", has_tracks, insert_time),
         cmd!("event.cut_time", "Cut Time...", ["Event", "Time Operations"], None, "{start?, end?}", has_tracks, cut_time),
@@ -724,6 +728,42 @@ mod tests {
         assert_eq!(tempo.tempo_at_tick(mid), 90.0, "the interior change is replaced");
         assert_eq!(tempo.tempo_at_tick(t1), after, "the old tempo resumes at the end");
         assert_eq!(after, 140.0);
+    }
+
+    /// The Tempo Operations window says that it works on the edit selection, and Scale changed every tempo of the session.
+    #[test]
+    fn tempo_scale_is_bounded_by_its_range() {
+        for given in [false, true] {
+            let mut e = crate::Engine::default();
+            for (bpm, at) in [(100.0, 0), (140.0, 48_000), (90.0, 480_000)] {
+                e.execute("event.tempo", &json!({"bpm": bpm, "at": at})).unwrap();
+            }
+            let old = e.session().tempo.clone();
+            let tick = |at: i64| old.samples_to_ticks(at, e.session().sample_rate);
+            let (start, change, end, last) = (tick(24_000), tick(48_000), tick(96_000), tick(480_000));
+            let mut range = json!({"factor": 0.5});
+            if given {
+                range["start"] = json!(24_000);
+                range["end"] = json!(96_000);
+            } else {
+                e.session_mut().edit.selection = soundcraft_time::Range::new(24_000, 96_000);
+            }
+            e.execute("event.tempo_scale", &range).unwrap();
+            let at = |tick: i64| e.session().tempo.tempo_at_tick(tick);
+            assert_eq!([at(0), at(start - 1)], [100.0, 100.0], "before the range");
+            assert_eq!([at(start), at(change - 1), at(change), at(end - 1)], [50.0, 50.0, 70.0, 70.0], "inside");
+            assert_eq!([at(end), at(last - 1), at(last)], [140.0, 140.0, 90.0], "behind it");
+        }
+    }
+
+    #[test]
+    fn tempo_scale_changes_every_tempo_when_nothing_is_selected() {
+        let mut e = crate::Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 100.0, "at": 0})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
+        e.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+        e.execute("event.tempo_scale", &json!({"factor": 0.5})).unwrap();
+        assert_eq!(e.session().tempo.tempos().iter().map(|t| t.bpm).collect::<Vec<_>>(), [50.0, 70.0]);
     }
 
     /// `markers.add`/`markers.edit` take a `track`: the marker belongs to that track, `null` moves it

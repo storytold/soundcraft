@@ -287,18 +287,37 @@ fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
     if !factor.is_finite() || !(0.05..=20.0).contains(&factor) {
         return Err(bad(id, "give `factor` (0.05..20) or a new `length`"));
     }
-    let s = e.session_mut();
+    let events = change_tempos(e.session_mut(), id, t0, t1, |bpm| bpm / factor)?;
+    Ok(json!({"factor": factor, "events": events}))
+}
+
+/// Multiplies the tempos inside the range by `factor`, or all of the session's when the range is empty.
+pub(super) fn tempo_scale(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.tempo_scale";
+    let factor = f64_or(p, "factor", 1.0);
+    if range_param(e, id, p)?.is_empty() {
+        e.session_mut().tempo.scale_tempos(factor).map_err(|err| bad(id, err.to_string()))?;
+    } else {
+        let (_, t0, t1) = selection_ticks(e, p, id)?;
+        change_tempos(e.session_mut(), id, t0, t1, |bpm| bpm * factor)?;
+    }
+    Ok(json!({}))
+}
+
+/// Sets each tempo from `t0` up to `t1` to what `new` makes of it, and returns how many there are. From `t1` on,
+/// the tempo stays as it was.
+fn change_tempos(s: &mut Session, id: &str, t0: i64, t1: i64, new: impl Fn(f64) -> f64) -> Result<usize> {
     let after = s.tempo.tempo_at_tick(t1);
     let had_end = s.tempo.tempos().iter().any(|x| x.tick == t1);
     let mut events: Vec<(i64, f64)> = s.tempo.tempos().iter().filter(|x| x.tick > t0 && x.tick < t1).map(|x| (x.tick, x.bpm)).collect();
     events.push((t0, s.tempo.tempo_at_tick(t0)));
     for (tick, bpm) in &events {
-        s.tempo.set_tempo(*tick, bpm / factor).map_err(|err| bad(id, err.to_string()))?;
+        s.tempo.set_tempo(*tick, new(*bpm)).map_err(|err| bad(id, err.to_string()))?;
     }
     if !had_end {
         s.tempo.set_tempo(t1, after).map_err(|err| bad(id, err.to_string()))?;
     }
-    Ok(json!({"factor": factor, "events": events.len()}))
+    Ok(events.len())
 }
 
 fn midi_clip_ids(e: &Engine, p: &Value) -> Vec<(TrackId, ClipId)> {
