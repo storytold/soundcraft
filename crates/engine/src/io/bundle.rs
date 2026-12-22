@@ -83,6 +83,7 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
             }
         };
         if let Some(audio) = &audio {
+            missing.extend(super::cut_short(src, audio));
             s.pool.insert(src.id, Arc::clone(audio));
         }
         decoded.insert(src.path.clone(), audio);
@@ -152,6 +153,17 @@ mod bundle_tests {
         }
         assert!(!r.is_dirty());
         assert_eq!(r.path.as_deref(), Some("Midnight Groove.scraftz"));
+    }
+
+    /// #2920: as from a session folder.
+    #[test]
+    fn opening_a_bundle_names_a_file_with_less_audio_than_its_session_expects() {
+        let mut s = crate::demo::demo_engine().session().clone();
+        s.sources[0].frames += 1;
+        let (bytes, fresh) = session_bundle(&s).unwrap();
+        let missing = open_session_bytes(&mut Engine::default(), "Song.scraftz", &bytes).unwrap();
+        let (file, frames) = (&fresh.sources[0].path, s.sources[0].frames);
+        assert_eq!(missing, [format!("{file}: its audio is shorter than the session expects ({} of {frames} frames)", frames - 1)]);
     }
 
     #[test]

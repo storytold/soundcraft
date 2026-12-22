@@ -620,6 +620,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         match read {
             Ok(audio) => {
+                missing.extend(crate::io::cut_short(&ns, &audio));
                 ns.frames = soundcraft_mix::source_frames(&audio) as u64;
                 ns.sample_rate = sr;
                 // A linked file stays linked; other audio is copied into this session on Save.
@@ -959,6 +960,37 @@ mod tests {
         assert!(e.session().pool.get(src).is_some());
         assert_eq!(e.session().track_by_name("Keys").unwrap().clips().len(), 1);
         assert!(e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Nope"]})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2920: as when that session is opened, also when this one runs at another rate.
+    #[test]
+    fn import_session_data_names_a_file_that_was_cut_off() {
+        let dir = std::env::temp_dir().join(format!("sc-import-cut-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        // A linked file at a rate of its own, whose length is rounded one way at 48 kHz and another at 96.
+        let take = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 4_416]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let kick = donor.session().track_by_name("Kick").unwrap().clips()[0].source().unwrap();
+        let wav = dir.join(&donor.session().source(kick).unwrap().path);
+        let missing = |rate: u32| {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "take"]})).unwrap()["missing"].clone()
+        };
+        let rates = [44_100, 48_000, 96_000];
+        assert_eq!(rates.map(missing), [json!([]), json!([]), json!([])], "a whole file is as long as expected at every rate");
+        let whole = std::fs::metadata(&wav).unwrap().len();
+        std::fs::File::options().write(true).open(&wav).unwrap().set_len(whole / 2).unwrap();
+        for named in rates.map(missing) {
+            let [named] = named.as_array().unwrap().as_slice() else { panic!("one file was cut off: {named}") };
+            assert!(named.as_str().unwrap().contains("Kick.wav: its audio is shorter than the session expects"), "{named}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
