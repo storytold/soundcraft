@@ -315,8 +315,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         let frac = tl.height() / content_h;
         let off = app.edit_layout.scroll_y / content_h;
         let thumb = Rect::from_min_size(pos2(vs.min.x + 2.0, vs.min.y + vs.height() * off), vec2(vs.width() - 4.0, (vs.height() * frac).max(20.0)));
-        ui.painter().rect_filled(thumb, 3.0, t.button_hi);
         let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::drag());
+        ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
             app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());
         }
