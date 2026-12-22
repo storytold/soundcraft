@@ -2,6 +2,7 @@ use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
+use super::overviews::Overviews;
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
     write_session,
@@ -19,13 +20,14 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     let (fresh, written, p) = write_session(e.session(), path, false)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
-    rebind_streams(e.session_mut(), &p);
+    let overviews = Overviews::of_session(&p, e);
+    rebind_streams(e.session_mut(), &p, overviews.as_ref());
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
 }
 
-fn rebind_streams(s: &mut Session, saved: &Path) {
+fn rebind_streams(s: &mut Session, saved: &Path, overviews: Option<&Overviews>) {
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
     for src in s.sources.clone() {
@@ -39,7 +41,7 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
         if super::same_path(st.path(), &abs) {
             continue;
         }
-        if let Ok(audio) = decode_file(&mut files, &abs, rate, false) {
+        if let Ok(audio) = decode_file(&mut files, &abs, rate, false, overviews) {
             s.pool.insert(src.id, audio);
         }
     }
@@ -72,6 +74,10 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     let mut missing = Vec::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
     let mut reader = SourceReader::new(e, s.sample_rate.hz());
+    // A recovered session is saved elsewhere, and its autosave folder goes away.
+    if path == links {
+        reader.overviews = Overviews::of_session(path, e);
+    }
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
@@ -108,6 +114,8 @@ pub(crate) fn linked(src: &Source) -> bool {
 pub(crate) struct SourceReader {
     rate: u32,
     files: DecodedFiles,
+    /// Where the overviews of takes played from disk are kept; `None` builds them each time.
+    overviews: Option<Overviews>,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
     /// The verified recordings read so far, by the path and digest saved for them.
@@ -125,6 +133,7 @@ impl SourceReader {
         Self {
             rate,
             files: DecodedFiles::new(),
+            overviews: None,
             #[cfg(any(unix, windows))]
             finder: super::managed::Finder::new(e),
             #[cfg(any(unix, windows))]
@@ -161,14 +170,15 @@ impl SourceReader {
         }
         // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
-        let audio = decode_file(&mut self.files, &path, self.rate, whole)?;
+        let audio = decode_file(&mut self.files, &path, self.rate, whole, self.overviews.as_ref())?;
         Ok((path, audio, None))
     }
 
     /// Only an embedded identity allows searching Media Folders after the saved path fails.
     #[cfg(any(unix, windows))]
     fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
-        use super::managed::load_source;
+        use super::managed::{Want, load_source};
+        let want = Want { rate: self.rate, whole, overviews: self.overviews.as_ref() };
         // A digestless AAF path is only a hint. Import may have refused it
         // because copies disagreed. Never grant it a digest by reopening.
         let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
@@ -176,11 +186,7 @@ impl SourceReader {
             return Err("unverified MXF recording: scan Media Folders to resolve it".into());
         }
         let why = match &saved {
-            Ok(path) => match if unresolved {
-                self.finder.load_candidate(src, path, None, self.rate, whole)
-            } else {
-                load_source(src, path, self.rate, whole)
-            } {
+            Ok(path) => match if unresolved { self.finder.load_candidate(src, path, None, want) } else { load_source(src, path, want) } {
                 Ok(loaded) => {
                     if unresolved && let Some(identity) = &src.media_identity {
                         self.finder.agrees(identity, path, loaded.digest).map_err(|err| err.to_string())?;
@@ -196,7 +202,7 @@ impl SourceReader {
             return Err(why);
         }
         let (path, digest) = self.finder.find_saved(identity, src.reference.digest, saved.as_deref().ok()).map_err(|err| format!("{why}; {err}"))?;
-        let loaded = self.finder.load_candidate(src, &path, Some(digest), self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
+        let loaded = self.finder.load_candidate(src, &path, Some(digest), want).map_err(|err| format!("{why}; {err}"))?;
         Ok((path, loaded.audio, Some(loaded.digest)))
     }
 }
@@ -208,12 +214,18 @@ type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<S
 /// With `whole` the file is always decoded into memory (a sampler reads its sample directly); a file
 /// first asked for that way stays in memory for every source sharing it, so ask for those first.
 /// A file named in a session is hostile input too: a path that leaves the read root is not read.
-fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
+fn decode_file(
+    files: &mut DecodedFiles,
+    p: &Path,
+    rate: u32,
+    whole: bool,
+    overviews: Option<&Overviews>,
+) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     files
         .entry(file_key(p))
         .or_insert_with(|| {
-            if !whole && let Ok(Some(audio)) = stream_file(p, rate) {
+            if !whole && let Ok(Some(audio)) = stream_file(p, rate, overviews) {
                 return Ok(audio);
             }
             let bytes = read_file(p).map_err(|_| p.display().to_string())?;
@@ -255,11 +267,18 @@ impl Drop for StreamThreshold {
     }
 }
 
-pub(super) fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
-    if cfg!(target_arch = "wasm32") {
-        return Ok(None);
+/// The file at `p` played from disk, its overview kept in `overviews` if given.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn stream_file(p: &Path, rate: u32, overviews: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+    match overviews {
+        Some(o) => soundcraft_mix::open_streamed_kept(p, rate, stream_min_samples(), &o.file_of(p)),
+        None => soundcraft_mix::open_streamed(p, rate, stream_min_samples()),
     }
-    soundcraft_mix::open_streamed(p, rate, stream_min_samples())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn stream_file(_: &Path, _: u32, _: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -442,6 +461,136 @@ mod save_tests {
         drop(_threshold);
         let copied = reopen(&copy);
         assert_eq!(soundcraft_mix::render_range(copied.session(), range, 1_024), soundcraft_mix::render_range(decoded.session(), range, 1_024));
+    }
+
+    /// The streamed takes of `e`, once every overview waiting to be saved is written.
+    fn takes(e: &Engine) -> Vec<Arc<soundcraft_mix::StreamedAudio>> {
+        super::super::overviews::settle();
+        let s = e.session();
+        s.sources.iter().map(|src| soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).expect("the take plays from disk")).collect()
+    }
+
+    fn loaded(e: &Engine) -> Vec<bool> {
+        takes(e).iter().map(|st| st.overview_loaded()).collect()
+    }
+
+    /// The files in the session folder's peak file folder.
+    fn peak_files(folder: &Path) -> Vec<PathBuf> {
+        let Ok(dir) = std::fs::read_dir(folder.join(super::super::overviews::FOLDER)) else { return Vec::new() };
+        dir.map(|f| f.unwrap().path()).collect()
+    }
+
+    #[test]
+    fn a_session_opened_again_loads_the_overviews_it_saved() {
+        // #2229: the first open scans each take for its waveform; later ones load what that saved.
+        let dir = Scratch::new("overviews");
+        let path = long_takes(&dir, 2, 5 * soundcraft_mix::STREAM_BLOCK + 99);
+        let _threshold = StreamThreshold::set(1 << 10);
+        let first = reopen(&path);
+        assert_eq!(loaded(&first), [false, false]);
+        let files = peak_files(&dir.0.join("Long"));
+        assert!(files.len() == 2 && files.iter().all(|f| f.extension().is_some_and(|e| e == "peaks")), "{files:?}");
+        let second = reopen(&path);
+        assert_eq!(loaded(&second), [true, true]);
+        for (a, b) in takes(&first).iter().zip(takes(&second)) {
+            assert_eq!((a.overview(), a.power()), (b.overview(), b.power()));
+        }
+        // One damaged file costs one scan, and is put right.
+        std::fs::write(&files[0], b"CRFTPEAK").unwrap();
+        assert_eq!(loaded(&reopen(&path)).iter().filter(|l| **l).count(), 1);
+        assert_eq!(loaded(&reopen(&path)), [true, true]);
+        // The overviews go with a copy of the session's folder that keeps the files' times.
+        for sub in ["", "Audio Files", super::super::overviews::FOLDER] {
+            let (from, to) = (dir.0.join("Long").join(sub), dir.0.join("Copied").join(sub));
+            std::fs::create_dir_all(&to).unwrap();
+            for file in std::fs::read_dir(from).unwrap().map(|f| f.unwrap().path()).filter(|f| f.is_file()) {
+                let copy = to.join(file.file_name().unwrap());
+                std::fs::copy(&file, &copy).unwrap();
+                let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+                std::fs::OpenOptions::new().write(true).open(&copy).unwrap().set_modified(time).unwrap();
+            }
+        }
+        assert_eq!(loaded(&reopen(&dir.0.join("Copied/Long.scraft").to_string_lossy())), [true, true]);
+    }
+
+    #[test]
+    fn save_as_saves_the_overviews_of_the_takes_it_copies() {
+        let dir = Scratch::new("overviews-save-as");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        let mut e = reopen(&path);
+        let copy = dir.0.join("Other/Other.scraft").to_string_lossy().into_owned();
+        save_session(&mut e, &copy).unwrap();
+        assert_eq!(loaded(&e), [false], "the copy is scanned once, by the save");
+        assert_eq!(loaded(&reopen(&copy)), [true]);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_linked_takes_overview_is_saved_with_the_session_not_beside_the_take() {
+        let dir = Scratch::new("overviews-linked");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let library = dir.0.join("Library");
+        std::fs::create_dir(&library).unwrap();
+        let take = library.join("Take.wav");
+        std::fs::rename(dir.0.join("Long").join(&reopen(&path).session().sources[0].path), &take).unwrap();
+        let _threshold = StreamThreshold::set(1 << 10);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"link": true, "path": take})).unwrap();
+        let linked = dir.0.join("Linked/Linked.scraft").to_string_lossy().into_owned();
+        save_session(&mut e, &linked).unwrap();
+        assert!(e.session().sources[0].reference.digest.is_some(), "the take is checked by its digest on each open");
+        assert_eq!(loaded(&reopen(&linked)), [false]);
+        assert_eq!(loaded(&reopen(&linked)), [true]);
+        assert_eq!(peak_files(&dir.0.join("Linked")).len(), 1);
+        assert_eq!(std::fs::read_dir(&library).unwrap().count(), 1, "nothing is written beside the take");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_session_in_a_media_folder_writes_no_overviews_there() {
+        // Its scan, which opening a session can start, fails when the folder changes under it.
+        let dir = Scratch::new("overviews-media-folder");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled": true, "folders": [dir.0]})).unwrap();
+        open_session(&mut e, &path).unwrap();
+        assert_eq!(loaded(&e), [false]);
+        assert!(!dir.0.join("Long").join(super::super::overviews::FOLDER).exists());
+    }
+
+    #[test]
+    fn a_session_whose_overviews_cannot_be_written_opens_as_before() {
+        let dir = Scratch::new("overviews-refused");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        // A file of the folder's name: no peak file can be made on any platform.
+        std::fs::write(dir.0.join("Long").join(super::super::overviews::FOLDER), b"taken").unwrap();
+        for _ in 0..2 {
+            let e = reopen(&path);
+            assert_eq!(loaded(&e), [false]);
+            assert!(takes(&e)[0].overview()[0].iter().any(|p| p.1 > 0.5), "the waveform is there");
+        }
+    }
+
+    #[test]
+    fn an_agent_saves_overviews_only_inside_its_write_root() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = Scratch::new("overviews-confined");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let song = dir.0.join("Long");
+        let out = dir.0.join("Out");
+        std::fs::create_dir(&out).unwrap();
+        let _threshold = StreamThreshold::set(1 << 10);
+        let outside = AutomationRoots::new(&[&song], &[&out]).unwrap();
+        assert_eq!(loaded(&confine(outside.as_ref(), || reopen(&path))), [false]);
+        assert!(!song.join(super::super::overviews::FOLDER).exists(), "written outside the write root");
+        let inside = AutomationRoots::new(&[&song], &[&song]).unwrap();
+        assert_eq!(loaded(&confine(inside.as_ref(), || reopen(&path))), [false]);
+        assert_eq!(peak_files(&song).len(), 1);
+        // What is there already is read under the read root alone.
+        assert_eq!(loaded(&confine(outside.as_ref(), || reopen(&path))), [true]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # File-format parity
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-10 · **Change:** minor (audio imported and recorded into a Media Folder) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-22 · **Change:** minor (waveform overviews of long takes saved with the session) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every format Pro Tools reads or writes, and ours. The Pro Tools list comes from the document types
 its bundle declares (`CFBundleDocumentTypes` in Info.plist: names only, nothing else read) and its
@@ -49,7 +49,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | ReCycle / REX | import | ❌ | — | Loops |
 | MXF audio (OP-Atom, OP1a) | import | 🟡 | ❌ | PCM OP-Atom files in a Media Folder can be linked (#1946), not copied into a session |
 | iXML / polyphonic field-recorder metadata | read | ❌ | ❌ | G-17 |
-| Peak overviews | `.wfm` cache | ✅ (own, in memory) | — | `craft_audio::peaks`; not cached on disk |
+| Peak overviews | `.wfm` cache | ✅ (own) | ✅ (own) | Takes played from disk: `craft_audio::peak_file`, one `.peaks` file per audio file in `Waveform Cache` beside the session, rebuilt when missing, damaged or out of date (#2229). Audio held in memory: `craft_audio::peaks`, computed on open, not saved |
 
 ## MIDI and notation
 
@@ -90,6 +90,7 @@ complete MIDI or XG playback parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | minor | Waveform overviews of takes played from disk are saved in the session's folder and reused (#2229); readiness estimate unchanged |
 | 2026-12-10 | minor | Audio imported and recorded into a Media Folder (#1946); readiness estimate unchanged |
 | 2026-12-10 | minor | AAF edits of MXF recordings, found by file package and kept when offline (#1946); readiness estimate unchanged |
 | 2026-12-10 | minor | Audio linked in place, and identified recordings found again in the Media Folders (#1946); readiness estimate unchanged |

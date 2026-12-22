@@ -409,9 +409,15 @@ fn linked_media_reports_a_background_read_failure() {
     h.state_mut().run("file.import_audio", json!({"path": take, "link": true})).unwrap();
     let broken = Arc::new(AtomicBool::new(false));
     let fail = broken.clone();
-    let audio = soundcraft_mix::open_streamed_mono(&take, 48_000, 4800, move |_, n| {
-        if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.25; n]) }
-    })
+    let audio = soundcraft_mix::open_streamed_mono(
+        &take,
+        48_000,
+        4800,
+        move |_, n| {
+            if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.25; n]) }
+        },
+        None,
+    )
     .unwrap();
     let stream = soundcraft_mix::streamed(&audio).unwrap();
     let session = h.state_mut().engine.session_mut();

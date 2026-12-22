@@ -1,0 +1,138 @@
+//! Where a session keeps the waveform overviews of the takes it plays from disk: one peak file per
+//! audio file, in [`FOLDER`] beside the session file (and so beside its `Audio Files`).
+//!
+//! The files are a cache. One that is missing, damaged or made from other audio is built again
+//! from the take, and one that can't be written is left out: neither stops a session from opening.
+//! A linked take outside the session has its peak file here too, so nothing is ever written next
+//! to audio the session doesn't own.
+//!
+//! A session kept inside a Media Folder saves none: on Windows a scan of the folder fails on a file
+//! being written, and everywhere on a folder that changes under it, and opening a session starts one.
+
+use super::{Path, PathBuf};
+use crate::file_access::{self, AutomationRoots};
+use crate::{Engine, EngineError, Result};
+use soundcraft_mix::BuiltOverview;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, OnceLock};
+
+/// The folder of the peak files, in the session's folder.
+pub(super) const FOLDER: &str = "Waveform Cache";
+
+/// The peak files of the session in one folder.
+#[derive(Clone, Debug)]
+pub(crate) struct Overviews {
+    dir: PathBuf,
+    /// Whether new ones may be written.
+    save: bool,
+}
+
+impl Overviews {
+    /// Those of the session file at `session`, opened in `e`.
+    pub(crate) fn of_session(session: &Path, e: &Engine) -> Option<Overviews> {
+        let full = std::path::absolute(session).ok()?;
+        Some(Overviews { dir: full.parent()?.to_path_buf(), save: !e.media_catalog.holds(session) })
+    }
+
+    /// The peak file of the audio file at `audio`. It is named after the audio file's place in
+    /// the session's folder, so a session moved or copied with its media keeps its overviews;
+    /// for a take elsewhere, after its whole path.
+    pub(crate) fn file_of(&self, audio: &Path) -> OverviewFile {
+        let place = audio.strip_prefix(&self.dir).unwrap_or(audio);
+        // Separators and `.` are left out, so one file has one name however its path is spelled.
+        let mut name = blake3::Hasher::new();
+        for part in place.components() {
+            name.update(part.as_os_str().as_encoded_bytes()).update(&[0]);
+        }
+        let name = name.finalize().to_hex();
+        let path = self.dir.join(FOLDER).join(format!("{}.peaks", name.get(..32).unwrap_or(&name)));
+        OverviewFile { path, save: self.save }
+    }
+}
+
+/// One take's peak file.
+#[derive(Debug)]
+pub(crate) struct OverviewFile {
+    path: PathBuf,
+    save: bool,
+}
+
+impl soundcraft_mix::OverviewStore for OverviewFile {
+    fn open(&self) -> Option<super::OpenFile> {
+        super::open_read(&self.path).ok()
+    }
+
+    /// Hands the overview to a thread that writes it: opening a session never waits for it.
+    fn save(&self, built: BuiltOverview) {
+        if !self.save {
+            return not_saved(&"the session is in a Media Folder");
+        }
+        let roots = file_access::current();
+        match file_access::check_write(&self.path) {
+            Ok(()) => queue(Job::Write { path: self.path.clone(), built, roots }),
+            Err(why) => not_saved(&why),
+        }
+    }
+}
+
+fn not_saved(why: &dyn std::fmt::Display) {
+    log::info!("a waveform overview was not saved: {why}");
+}
+
+enum Job {
+    /// `roots`: the automation roots in force where the take was opened.
+    Write { path: PathBuf, built: BuiltOverview, roots: Option<Arc<AutomationRoots>> },
+    #[cfg(test)]
+    Settle(Sender<()>),
+}
+
+fn queue(job: Job) {
+    static WRITER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = channel();
+        let run = move || {
+            for job in rx {
+                match job {
+                    Job::Write { path, built, roots } => {
+                        if let Err(why) = file_access::confine(roots.as_ref(), || write(&path, &built)) {
+                            not_saved(&why);
+                        }
+                    }
+                    #[cfg(test)]
+                    Job::Settle(done) => drop(done.send(())),
+                }
+            }
+        };
+        std::thread::Builder::new().name("soundcraft-overviews".into()).spawn(run).ok().map(|_| tx)
+    });
+    if writer.as_ref().is_none_or(|w| w.send(job).is_err()) {
+        not_saved(&"its writer did not start");
+    }
+}
+
+/// Writes the peak file beside its place and moves it there, so a crash part-way leaves the
+/// file as it was.
+fn write(path: &Path, built: &BuiltOverview) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    // The session's own folder is not made: a session deleted meanwhile does not come back.
+    super::make_folder_in_place(dir)?;
+    // Parts left by a run that stopped while it wrote this file.
+    if let Some(stem) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+        super::remove_files_named(dir, |n| n.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".part")));
+    }
+    for tmp in super::temp_names(path) {
+        let Some(file) = super::create_new_file(&tmp)? else { continue };
+        let mut out = std::io::BufWriter::new(file);
+        let written = built.write_to(&mut out).and_then(|()| out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all());
+        return super::replace_with(&tmp, path, written);
+    }
+    Err(EngineError::Io(format!("{}: no name left to write it under", path.display())))
+}
+
+/// Waits until every overview handed over so far is written.
+#[cfg(test)]
+pub(crate) fn settle() {
+    let (tx, rx) = channel();
+    queue(Job::Settle(tx));
+    rx.recv().unwrap();
+}
