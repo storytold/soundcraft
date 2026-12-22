@@ -149,17 +149,22 @@ fn resolve(theme: &ThemeDef, mode: Mode) -> craft_theme::Resolved {
     craft_theme::resolve(theme, appearance, None)
 }
 
-/// The contrast pairs SoundCraft's own theme already fails in each mode: a custom look is not blamed for them.
-static BUILTIN_WARNINGS: std::sync::LazyLock<[Vec<(ColorToken, ColorToken)>; 2]> = std::sync::LazyLock::new(|| {
+/// The contrast pairs SoundCraft's own theme already fails in each mode: a custom look is not blamed for them unless
+/// it makes them worse.
+static BUILTIN_WARNINGS: std::sync::LazyLock<[Vec<ContrastCheck>; 2]> = std::sync::LazyLock::new(|| {
     let builtin = crate::theme::builtin_theme();
-    let pairs = |mode| resolve(&builtin, mode).warnings.iter().map(|w| (w.fg, w.bg)).collect();
-    [pairs(Mode::Dark), pairs(Mode::Light)]
+    [Mode::Dark, Mode::Light].map(|mode| resolve(&builtin, mode).warnings)
 });
 
-/// `warnings` from resolving a custom look in `mode`, without the pairs SoundCraft's own theme fails too.
+/// The share of the built-in ratio a pair SoundCraft's own theme fails has to drop below before a custom look is told
+/// about it, so rounding a colour or nudging it a step stays quiet.
+const WORSE_THAN_BUILTIN: f64 = 0.9;
+
+/// `warnings` from resolving a custom look in `mode`, without the pairs SoundCraft's own theme fails about as badly.
 pub(crate) fn new_warnings(mode: Mode, warnings: Vec<ContrastCheck>) -> Vec<ContrastCheck> {
     let builtin = &BUILTIN_WARNINGS[usize::from(mode == Mode::Light)];
-    warnings.into_iter().filter(|w| !w.passes() && !builtin.contains(&(w.fg, w.bg))).collect()
+    let ours = |w: &ContrastCheck| builtin.iter().find(|b| (b.fg, b.bg) == (w.fg, w.bg));
+    warnings.into_iter().filter(|w| !w.passes() && ours(w).is_none_or(|b| w.ratio < b.ratio * WORSE_THAN_BUILTIN)).collect()
 }
 
 /// The warnings that involve `token`, each with the token on the other side of the pair.
@@ -632,6 +637,43 @@ mod tests {
         let in_force = crate::theme::look_warnings(Mode::Dark);
         assert!(warnings_for(ColorToken::TextNormal, &in_force).any(|(other, _)| other == ColorToken::SurfacePanel));
         assert!(crate::theme::look_warnings(Mode::Light).is_empty(), "the light look is untouched");
+    }
+
+    #[test]
+    fn a_pair_the_builtin_theme_fails_is_said_only_when_the_look_makes_it_worse() {
+        let mut worsened = 0;
+        for mode in [Mode::Dark, Mode::Light] {
+            let builtin = resolve(&crate::theme::builtin_theme(), mode);
+            for pair in &builtin.warnings {
+                let said = |ratio: f64| {
+                    let check = ContrastCheck { fg: pair.fg, bg: pair.bg, ratio, minimum: pair.minimum };
+                    !new_warnings(mode, vec![check]).is_empty()
+                };
+                let better = f64::midpoint(pair.ratio, pair.minimum);
+                assert!(!said(pair.ratio), "{mode:?} {pair:?}: the built-in theme's own failure is not the user's");
+                assert!(!said(pair.ratio * 0.99), "{mode:?} {pair:?}: a rounding step stays quiet");
+                assert!(!said(better), "{mode:?} {pair:?}: better, though still below the minimum, stays quiet");
+                assert!(said(pair.ratio * 0.5), "{mode:?} {pair:?}: clearly worse is said");
+                // The same through a real look: a colour the window edits, set to the other side's, reads on nothing.
+                let Some((token, other)) = [(pair.fg, pair.bg), (pair.bg, pair.fg)].into_iter().find(|(t, _)| editable().any(|e| e == *t)) else {
+                    continue;
+                };
+                let mut look = CustomLook::default();
+                look.set(mode, token, Some(to_color32(builtin.tokens.color.get(other))));
+                let theme = theme_with(crate::theme::builtin_theme(), &look);
+                if look_ratio(&theme, mode, pair).is_some_and(|r| r < pair.ratio * 0.5) {
+                    let warnings = new_warnings(mode, resolve(&theme, mode).warnings);
+                    assert!(warnings_for(token, &warnings).any(|(t, _)| t == other), "{mode:?} {pair:?}: {} must say it", token.path());
+                    worsened += 1;
+                }
+            }
+        }
+        assert!(worsened > 0, "at least one built-in failure must be one the window's colours can make worse");
+    }
+
+    /// `pair`'s ratio in `theme`, when it is below its minimum there.
+    fn look_ratio(theme: &ThemeDef, mode: Mode, pair: &ContrastCheck) -> Option<f64> {
+        resolve(theme, mode).warnings.iter().find(|w| (w.fg, w.bg) == (pair.fg, pair.bg)).map(|w| w.ratio)
     }
 
     #[test]

@@ -258,7 +258,11 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     ui.horizontal(|ui| {
         if app.ui.custom_look.color(mode, token).is_some() {
             ui.label(RichText::new(text("Custom")).font(regular(11.0)).color(t.text_dim));
-            if ui.button(text("Reset")).on_hover_text(text("Go back to SoundCraft's color")).clicked() {
+            let reset = ui.button(text("Reset")).on_hover_text(text("Go back to SoundCraft's color"));
+            // Every changed row has a Reset, so each one's name says which color it is for, after the word it shows.
+            let reset_name = format!("{}, {swatch_name}", text("Reset"));
+            reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), reset_name.as_str()));
+            if reset.clicked() {
                 set(app, ui.ctx(), mode, token, None);
                 announce(ui.ctx(), crate::localized_format!("{} reset", name), Politeness::Polite);
             }

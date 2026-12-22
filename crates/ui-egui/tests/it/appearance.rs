@@ -145,6 +145,34 @@ fn a_hard_to_read_pair_is_said_next_to_the_color() {
 }
 
 #[test]
+fn each_reset_button_says_which_color_it_is_for() {
+    let _look = one_look_at_a_time();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    for token in ["surface.panel", "surface.raised"] {
+        app.run("ui.theme.color", serde_json::json!({"token": token, "color": "#203040", "mode": "dark"})).unwrap();
+    }
+    let mut h = customization_window(app);
+    let names: Vec<String> = h
+        .get_all_by_role(Role::Button)
+        .filter_map(|n| n.accesskit_node().label())
+        .filter(|name| name.starts_with("Reset") && !["Reset section", "Reset all"].contains(&name.as_str()))
+        .collect();
+    assert_eq!(names.len(), 2, "one per changed color: {names:?}");
+    assert_ne!(names[0], names[1], "a screen reader must tell them apart");
+    for (name, color) in names.iter().zip(["Panels", "Raised panels"]) {
+        assert!(name.contains(color), "`{name}` must say {color}");
+    }
+    // The name is that row's: pressing it clears that color only.
+    h.get_by_role_and_label(Role::Button, &names[0]).click();
+    h.run_steps(3);
+    let look = &h.state().ui.custom_look;
+    assert_eq!(look.color(craft_theme::Mode::Dark, craft_theme::ColorToken::SurfacePanel), None);
+    assert!(look.color(craft_theme::Mode::Dark, craft_theme::ColorToken::SurfaceRaised).is_some());
+    let _ = h.state_mut().run("ui.theme.reset", serde_json::json!({}));
+    h.run_steps(2);
+}
+
+#[test]
 fn a_warning_wraps_inside_the_window_and_moves_nothing_sideways() {
     let _look = one_look_at_a_time();
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
