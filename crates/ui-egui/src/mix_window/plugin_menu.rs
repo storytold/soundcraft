@@ -284,7 +284,7 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
     }
 }
 
-/// The instrument picker of an instrument track: a search field that takes typing at once, then
+/// The instrument picker of an instrument or MIDI track: a search field that takes typing at once, then
 /// (until something is typed) its instrument's editor and the built-in, CLAP, VST3 and Audio Units
 /// instruments.
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
@@ -307,7 +307,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             app.show_plugin_window((id, slot), false);
             ui.close();
         }
-        if let Some(p) = &app.player
+        if let Some(p) = app.player()
             && p.has_editor(id, slot)
         {
             if p.editor_open(id, slot) {
@@ -364,7 +364,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         None if pick_held(app, id, slot, plugin) => {}
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
-            Err(e) => app.ui.status = e,
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
         Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
             Ok(r) => {
@@ -372,7 +372,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
                 app.ui.announcement = app.ui.status.clone();
                 app.ui.announcements += 1;
             }
-            Err(e) => app.ui.status = e,
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
     }
     ui.close();
@@ -407,11 +407,7 @@ pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
 pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
     match keep_held(app, id, slot, plugin) {
         None => return false,
-        Some(Kept::Running) => app.defer_open((id, slot), true, false),
-        // Opening its own editor would let a save replace a stored state the plugin refused.
-        Some(Kept::Reloading) => {
-            app.show_plugin_window((id, slot), false);
-        }
+        Some(Kept::Running | Kept::Reloading) => app.defer_open((id, slot), true, false),
         Some(Kept::Failed(e)) => app.ui.status = e,
     }
     true
@@ -424,7 +420,7 @@ pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
         let track = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
         app.ui.status = crate::plugin_browser::kept_note(&kept, name, &track, slot);
     } else if let Err(e) = app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
 }
 
@@ -496,7 +492,7 @@ fn insert_summary(r: &serde_json::Value) -> String {
 /// Runs a menu's pick, shows its error in the status line and closes the menu.
 fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
     if let Err(e) = app.run(cmd, params) {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
     ui.close();
 }
@@ -818,8 +814,7 @@ mod tests {
         assert!(app.pending_open.take().is_some(), "and opens, editor included");
         assert!(pick_held(&mut app, track, 1, missing));
         assert_ne!(generation(&app, 1), was[1], "one with no instance is made again");
-        assert!(app.pending_open.is_none(), "without opening its editor");
-        assert_eq!(app.ui.plugin_windows, vec![(track, 1)], "only its window");
+        assert!(app.pending_open.is_some(), "and opens once the player has it");
         assert!(matches!(keep_held(&mut app, track, 2, missing), Some(Kept::Failed(_))), "a state that can't be read is said");
         assert!(!pick_held(&mut app, track, 0, "compressor"), "another plugin replaces it");
         assert_eq!(app.engine.session().tracks[0].mixer.inserts, before, "every insert keeps its settings and state");
