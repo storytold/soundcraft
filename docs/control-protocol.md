@@ -204,7 +204,8 @@ slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windo
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
 the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
-insert opens both, and the editor closes when the slot leaves the window (Hide All Floating
+insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
+editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it.
 
 ## Panel docking

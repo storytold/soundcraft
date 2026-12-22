@@ -660,6 +660,9 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Slots whose window was shown before the audio engine had their plugin's instance: the
+    /// plugin's own editor opens once it does, if the window is still open.
+    pub(crate) pending_editors: Vec<(TrackId, usize)>,
     /// The document epoch, and what the source held, when the current insert drag
     /// started: a drop after either changed (another session opened, an Undo
     /// mid-drag) moves nothing.
