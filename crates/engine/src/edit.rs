@@ -440,8 +440,9 @@ fn ripple(s: &mut Session, track: TrackId, from: Samples, by: Samples) -> (Sampl
 }
 
 /// Automation Follows Edit for a Shuffle ripple (`moved` from [`ripple`]): the points from `from`
-/// up to the lock move with the clips, and when material closes up the points in the span that
-/// goes away go too.
+/// up to the lock move with the clips, and the points in the span that goes away go: before
+/// `from` when material closes up, or just before the lock when it moves towards one, so no point
+/// crosses into the locked clip.
 pub fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock): (Samples, Samples)) {
     if !s.edit.automation_follows_edit || by == 0 {
         return;
@@ -450,6 +451,8 @@ pub fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lo
     for l in &mut t.automation {
         if by < 0 {
             l.clear_range(from.saturating_add(by), from);
+        } else if lock != Samples::MAX && lock > from {
+            l.clear_range(lock.saturating_sub(by).max(from), lock);
         }
         for p in l.points.iter_mut().filter(|p| p.at >= from && p.at < lock) {
             p.at = p.at.saturating_add(by);
