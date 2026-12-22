@@ -532,14 +532,9 @@ fn a_pass_leaves_the_lane_of_a_parameter_switched_off_alone() {
     }
 }
 
-/// A box under "Enabled parameters" in the Automation window switches its parameter off and on, and
-/// shows what a command set.
-#[test]
-fn the_automation_windows_boxes_switch_the_parameters_that_are_written() {
-    use egui::accesskit::{Role, Toggled};
-    use egui_kittest::kittest::{NodeT, Queryable};
-    use soundcraft_model::AutomationKind;
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+/// The app with the Automation window open.
+fn automation_window(engine: soundcraft_engine::Engine) -> egui_kittest::Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.automation", json!({})).unwrap();
     let mut h =
         egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
@@ -551,6 +546,17 @@ fn the_automation_windows_boxes_switch_the_parameters_that_are_written() {
             app,
         );
     h.run_steps(4);
+    h
+}
+
+/// A box under "Enabled parameters" in the Automation window switches its parameter off and on, and
+/// shows what a command set.
+#[test]
+fn the_automation_windows_boxes_switch_the_parameters_that_are_written() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use soundcraft_model::AutomationKind;
+    let mut h = automation_window(soundcraft_engine::Engine::default());
     let shown = |h: &egui_kittest::Harness<'_, SoundApp>, kind: AutomationKind| {
         h.get_by_role_and_label(Role::CheckBox, kind.label()).accesskit_node().toggled() == Some(Toggled::True)
     };
@@ -565,6 +571,37 @@ fn the_automation_windows_boxes_switch_the_parameters_that_are_written() {
         h.run_steps(2);
         assert!(shown(&h, kind), "{kind:?}");
     }
+}
+
+/// A pass is one undo step, also when a box in the Automation window is clicked while it writes. Undo takes the pass
+/// back and leaves the box as it is.
+#[test]
+fn a_box_clicked_during_a_pass_does_not_split_its_undo_step() {
+    use egui_kittest::kittest::Queryable;
+    use soundcraft_model::{AutoParam, AutomationKind};
+    let mut h = automation_window(soundcraft_engine::demo::demo_engine());
+    h.state_mut().run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "write"})).unwrap();
+    let volume =
+        |h: &egui_kittest::Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Lead").unwrap().lane(&AutoParam::Volume).cloned();
+    let (steps, before) = (h.state().engine.undo_history(), volume(&h));
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    for click in [true, false] {
+        for _ in 0..4 {
+            h.state_mut().handle_transport(0.1);
+            h.state_mut().write_automation();
+        }
+        if click {
+            h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "pan").click();
+            h.run_steps(2);
+        }
+    }
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.undo_history().len(), steps.len() + 1, "one step for the whole pass");
+    assert_ne!(volume(&h), before);
+    assert!(h.state_mut().engine.undo());
+    assert_eq!(volume(&h), before);
+    assert!(!AutomationKind::Pan.enabled(&h.state().engine.session().edit), "the box stays as it was clicked");
 }
 
 #[test]

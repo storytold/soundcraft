@@ -116,7 +116,8 @@ fn automation(app: &mut SoundApp, ctx: &egui::Context) {
         for kind in AutomationKind::ALL {
             let mut on = kind.enabled(&app.engine.session().edit);
             if crate::widgets::checkbox(ui, &mut on, kind.label()).changed() {
-                let _ = app.run("automation.enable", json!({"param": kind.label(), "value": on}));
+                // Merged, so that a pass that is writing stays one undo step.
+                let _ = app.engine.execute_merged("automation.enable", &json!({"param": kind.label(), "value": on}), "automation_enable");
             }
         }
         ui.separator();

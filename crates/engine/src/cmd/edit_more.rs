@@ -932,7 +932,7 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
             lanes += 1;
         }
     }
-    if lanes == 0 && skipped > 0 {
+    if lanes == 0 && (skipped > 0 || (!pan_only && enabled.is_empty())) {
         return Err(bad(id, super::mix::ALL_SWITCHED_OFF));
     }
     Ok(json!({"lanes": lanes}))

@@ -1931,16 +1931,19 @@ fn a_command_that_names_its_parameter_writes_it_although_it_is_switched_off() {
 }
 
 /// With everything it could change switched off, a command says so instead of reporting success and
-/// leaving an Undo step that undoes nothing.
+/// leaving an Undo step that undoes nothing, also for a track without automation.
 #[test]
 fn to_all_enabled_with_every_parameter_switched_off_is_refused() {
     let (mut e, t, lanes) = track_with_every_kind_of_lane();
+    let bare = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     for kind in AutomationKind::ALL {
         e.execute("automation.enable", &json!({"param": kind.label(), "value": false})).unwrap();
     }
     let (steps, before) = (e.undo_history().len(), lanes.map(|(_, id)| lane_of(&e, t, id)));
     for (command, _) in TO_ALL_ENABLED {
-        assert!(e.execute(command, &json!({"tracks": [t.0], "start": 1000, "end": 2000})).is_err(), "{command}");
+        for track in [t, bare] {
+            assert!(e.execute(command, &json!({"tracks": [track.0], "start": 1000, "end": 2000})).is_err(), "{command}");
+        }
         assert_eq!(e.undo_history().len(), steps, "{command}");
         assert_eq!(lanes.map(|(_, id)| lane_of(&e, t, id)), before, "{command}");
     }
