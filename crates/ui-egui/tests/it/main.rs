@@ -56,6 +56,7 @@ mod midi_panel;
 mod midi_patterns;
 mod midi_quantize;
 mod midi_reference;
+mod midi_toolbar;
 mod midi_tools;
 mod midi_view_switch;
 mod mix_all_views_insert_instrument;

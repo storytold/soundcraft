@@ -58,7 +58,7 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
         frame(&ctx, &mut app, vec![]);
     }
     let body = panel(&ctx);
-    let point = pos2(body.left() + 200.0, body.top() + 60.0);
+    let point = pos2(body.left() + 200.0, body.top() + 130.0);
     for tool in Tool::ALL.into_iter().filter(|tool| *tool != Tool::Pencil).chain([Tool::Pencil]) {
         app.run("edit.tool", json!({"tool": tool.id()})).unwrap();
         let before = app.engine.session().clone();
@@ -104,7 +104,9 @@ fn midi_history_harness() -> (Harness<'static, SoundApp>, ClipId) {
 fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
     let rect = panel(&h.ctx);
     let x = rect.left() + 48.0 + (start + 70) as f32 / 1920.0 * (rect.width() - 52.0);
-    let y = rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
+    // The roll starts under the toolbar, whose lowest controls leave 6 points below them.
+    let roll = h.get_by_role_and_label(egui::accesskit::Role::Button, "Quantize").rect().bottom() + 6.0;
+    let y = roll + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
     let point = pos2(x, y);
     h.event(Event::PointerMoved(point));
     h.event(button(point, true));
@@ -229,7 +231,7 @@ fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
     }
 }
 
-/// The velocity button `label` steps the selected note to `stepped`; a click on it that lands
+/// The Actions menu's velocity item `label` steps the selected note to `stepped`; a click on it that lands
 /// after the editor switched clips edits neither clip.
 fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -259,11 +261,16 @@ fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
     h.run_steps(6);
     h.state_mut().midi.selected = vec![0];
     h.step();
-    // A plain click steps A's selected note, so the click below does reach the button.
+    // A plain click steps A's selected note, so the click below does reach the item.
+    h.get_by_label("Actions").click();
+    h.run_steps(3);
     h.get_by_label(label).click();
     h.step();
     assert_eq!(notes(h.state(), a)[0].velocity, stepped, "{label}");
     let before = [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity];
+    h.run_steps(2);
+    h.get_by_label("Actions").click();
+    h.run_steps(3);
     // The control channel retargets the editor after the click arrives and before the frame that handles it.
     h.get_by_label(label).click();
     h.state_mut().run("edit.select", json!({"clips": [b.0]})).unwrap();

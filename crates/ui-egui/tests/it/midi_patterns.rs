@@ -78,6 +78,13 @@ fn block<'a>(h: &'a Harness<'_, SoundApp>, name: &'a str) -> Node<'a> {
     h.get_by_role_and_label(Role::RadioButton, name)
 }
 
+/// The open menu's row for the pattern named so. The map's blocks, named alike, are in the strip
+/// beside the menu's button; the rows open below it.
+fn row<'a>(h: &'a Harness<'_, SoundApp>, button: &str, name: &'a str) -> Option<Node<'a>> {
+    let below = h.get_by_role_and_label(Role::Button, button).rect().bottom();
+    h.query_all_by_role(Role::RadioButton).find(|n| n.accesskit_node().label().as_deref() == Some(name) && n.rect().top() >= below)
+}
+
 const STEP: &str = "Low Floor Tom (F1), step 1";
 const FRET: &str = "string 1 (E4), fret 0";
 
@@ -95,14 +102,13 @@ fn has_map(h: &Harness<'_, SoundApp>) -> bool {
 #[test]
 fn the_menu_switches_by_keyboard_and_gives_the_focus_back() {
     for view in VIEWS {
-        // Too narrow for the map, so every radio button named like a pattern is a row of the menu.
         let (mut h, ids) = harness_sized(700.0, view, &SONG);
         menu(&h, "Intro, bars 1 to 8").focus();
         h.run_steps(2);
         press(&mut h, Key::Enter);
-        let row = block(&h, "Intro, bars 1 to 8");
-        assert!(row.accesskit_node().is_focused(), "{view}: the menu opens on the current pattern");
-        assert_eq!(row.accesskit_node().toggled(), Some(Toggled::True));
+        let current = row(&h, "Intro, bars 1 to 8", "Intro, bars 1 to 8").expect("the menu lists it");
+        assert!(current.accesskit_node().is_focused(), "{view}: the menu opens on the current pattern");
+        assert_eq!(current.accesskit_node().toggled(), Some(Toggled::True));
         press(&mut h, Key::ArrowDown);
         press(&mut h, Key::ArrowDown);
         assert_eq!(edited(&h), Some(ids[0]), "{view}: moving along the menu switches nothing");
@@ -113,7 +119,7 @@ fn the_menu_switches_by_keyboard_and_gives_the_focus_back() {
         // Esc closes without a change and gives the focus back too.
         press(&mut h, Key::Enter);
         press(&mut h, Key::Escape);
-        assert!(h.query_by_role_and_label(Role::RadioButton, "Intro, bars 1 to 8").is_none(), "{view}: Esc closes the menu");
+        assert!(row(&h, "Fill, bar 25", "Intro, bars 1 to 8").is_none(), "{view}: Esc closes the menu");
         assert!(menu(&h, "Fill, bar 25").accesskit_node().is_focused(), "{view}");
         assert_eq!(edited(&h), Some(ids[2]), "{view}");
     }
@@ -231,18 +237,23 @@ fn the_map_is_one_tab_stop_walked_with_the_arrows() {
     assert_eq!(edited(&h), Some(ids[3]), "Enter edits the block reached");
     assert!(block(&h, "Chorus, bars 26 to 49").accesskit_node().is_focused(), "and it keeps the focus");
     press(&mut h, Key::Tab);
-    let still = h.query_all_by_role(Role::RadioButton).any(|n| n.accesskit_node().is_focused());
+    let still = SONG.iter().any(|(_, _, name)| {
+        h.query_all_by_role(Role::RadioButton)
+            .any(|n| n.accesskit_node().is_focused() && n.accesskit_node().label().is_some_and(|l| l.starts_with(&format!("{name}, bar"))))
+    });
     assert!(!still, "Tab leaves the map");
 }
 
-/// The toolbar beside the map moves to its own row in a narrow editor, which frees room in the
-/// header. The map must not come back into it.
+/// The map shares the title strip with the pattern menu and the note count, whose widths change as
+/// the editor narrows. Once gone, the map must not come back.
 #[test]
 fn as_the_editor_narrows_the_map_goes_once_and_stays_away() {
     for view in VIEWS {
-        let shown: Vec<(u16, bool)> = (0..=14).map(|i| 2300 - i * 120).map(|w| (w, has_map(&harness_sized(f32::from(w), view, &SONG).0))).collect();
-        assert!(shown[0].1 && !shown[shown.len() - 1].1, "{view}: the sweep covers both: {shown:?}");
-        assert_eq!(shown.windows(2).filter(|w| w[0].1 != w[1].1).count(), 1, "{view}: {shown:?}");
+        let shown: Vec<(u16, bool)> = (0..=16).map(|i| 2300 - i * 120).map(|w| (w, has_map(&harness_sized(f32::from(w), view, &SONG).0))).collect();
+        // The Step Sequencer has no note count in the strip, so there the map fits at any width.
+        let goes = view != "step_grid";
+        assert!(shown[0].1 && shown[shown.len() - 1].1 != goes, "{view}: the sweep covers both: {shown:?}");
+        assert_eq!(shown.windows(2).filter(|w| w[0].1 != w[1].1).count(), usize::from(goes), "{view}: {shown:?}");
     }
 }
 

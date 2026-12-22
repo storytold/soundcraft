@@ -1,0 +1,624 @@
+//! The MIDI Editor's toolbar, under its title strip (#2443): the view switch and the tools, the
+//! Actions menu, the menus for note color, grid and note length, Quantize with its strength and
+//! swing, and the switch that keeps the editor on the selected track. Everything it changes goes
+//! through a registered command.
+//!
+//! The controls come in groups. With room they are [`FULL`]: tall, with a small label above each
+//! menu and field. A group that doesn't fit beside the others goes on a further row, and when the
+//! rows would leave the notes too little height they are all [`COMPACT`]: lower, with the label
+//! beside the value. Nothing is ever left out or cut off.
+use super::{announce, clip_notes, header_radio, tool_icon_and_name, view_icon_and_name};
+use crate::SoundApp;
+use crate::localization::text;
+use crate::theme::{Tokens, bold, regular};
+use crate::toolbar::{note_value_id, note_value_name};
+use egui::{Align2, Color32, FontId, Id, Key, Popup, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use serde_json::{Value, json};
+use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView, MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
+use soundcraft_midi::Note;
+use soundcraft_model::ClipId;
+use soundcraft_time::{GridValue, NoteValue};
+
+/// One of the toolbar's two sizes.
+#[derive(Clone, Copy)]
+struct Size {
+    /// A control's height.
+    control: f32,
+    /// The room above each row's controls, for the labels where they are above.
+    above: f32,
+    below: f32,
+    /// The labels stand above the menus and fields rather than beside the values.
+    labels_above: bool,
+    view_w: f32,
+    icon_w: f32,
+}
+
+const FULL: Size = Size { control: 32.0, above: 18.0, below: 6.0, labels_above: true, view_w: 40.0, icon_w: 32.0 };
+const COMPACT: Size = Size { control: 24.0, above: 2.0, below: 2.0, labels_above: false, view_w: 28.0, icon_w: 28.0 };
+
+impl Size {
+    fn row(self) -> f32 {
+        self.above + self.control + self.below
+    }
+}
+
+/// The height the full-size toolbar must leave the notes and the velocity lane.
+const MIN_BODY: f32 = 180.0;
+/// The toolbar's margin at each side.
+const MARGIN: f32 = 8.0;
+/// The space between the controls of a group.
+const ITEM_GAP: f32 = 4.0;
+/// The space between groups, with a line down its middle.
+const GROUP_GAP: f32 = 15.0;
+/// The room a menu's arrow takes.
+const CARET_W: f32 = 16.0;
+/// The width of a percentage's box.
+const FIELD_W: f32 = 54.0;
+
+fn font() -> FontId {
+    regular(12.0)
+}
+
+fn label_font() -> FontId {
+    bold(9.5)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Item {
+    View(MidiEditorView),
+    Tool(MidiEditorTool),
+    Actions,
+    Color,
+    Grid,
+    Length,
+    Quantize,
+    Strength,
+    Swing,
+    FollowTrack,
+}
+
+/// The groups shown in `view`. The Step Sequencer edits steps, so the note tools and settings
+/// don't apply to it, and the neck doesn't color its notes. Without a clip there is nothing for
+/// the clip's controls to act on.
+fn groups(view: MidiEditorView, has_clip: bool) -> Vec<Vec<Item>> {
+    let mut groups = vec![MidiEditorView::ALL.map(Item::View).to_vec()];
+    if view != MidiEditorView::StepGrid {
+        groups.push(MidiEditorTool::ALL.map(Item::Tool).to_vec());
+        if has_clip {
+            groups.push(vec![Item::Actions]);
+            let color = (view == MidiEditorView::PianoRoll).then_some(Item::Color);
+            groups.push(color.into_iter().chain([Item::Grid, Item::Length]).collect());
+            groups.push(vec![Item::Quantize, Item::Strength, Item::Swing]);
+        }
+    }
+    groups.push(vec![Item::FollowTrack]);
+    groups
+}
+
+/// Where each control goes: its row and its left edge from the row's start. A group moves to the
+/// next row whole; one wider than a row on its own is split between its controls. The last group
+/// stands at the right end of its row.
+fn flow(groups: &[Vec<f32>], width: f32) -> Vec<Vec<(usize, f32)>> {
+    let (mut row, mut x) = (0, 0.0);
+    let mut placed = Vec::with_capacity(groups.len());
+    for (g, items) in groups.iter().enumerate() {
+        let whole = items.iter().sum::<f32>() + ITEM_GAP * items.len().saturating_sub(1) as f32;
+        if x > 0.0 && x + whole > width {
+            (row, x) = (row + 1, 0.0);
+        }
+        if g > 0 && g + 1 == groups.len() {
+            x = (width - whole).max(x);
+        }
+        let mut at = Vec::with_capacity(items.len());
+        for (i, w) in items.iter().enumerate() {
+            if i > 0 && x + w > width {
+                (row, x) = (row + 1, 0.0);
+            }
+            at.push((row, x));
+            x += w + ITEM_GAP;
+        }
+        x += GROUP_GAP - ITEM_GAP;
+        placed.push(at);
+    }
+    placed
+}
+
+fn rows(placed: &[Vec<(usize, f32)>]) -> usize {
+    placed.iter().flatten().map(|(row, _)| row + 1).max().unwrap_or(1)
+}
+
+fn text_width(ui: &Ui, words: &str, font: FontId) -> f32 {
+    ui.painter().layout_no_wrap(words.to_owned(), font, Color32::PLACEHOLDER).size().x
+}
+
+/// A note value with its dot or triplet, as the menus show it.
+fn value_name(value: NoteValue, dotted: bool, triplet: bool) -> String {
+    let name = note_value_name(value);
+    if triplet {
+        crate::localized_format!("{value}, triplet", value = name)
+    } else if dotted {
+        crate::localized_format!("{value}, dotted", value = name)
+    } else {
+        name.to_string()
+    }
+}
+
+fn color_name(color: MidiNoteColor) -> &'static str {
+    match color {
+        MidiNoteColor::Track => text("Track"),
+        MidiNoteColor::Velocity => text("Velocity"),
+        MidiNoteColor::Pitch => text("Pitch"),
+        MidiNoteColor::Channel => text("Channel"),
+    }
+}
+
+/// The session's grid as a note value, `None` when it is another kind (timecode, say).
+fn grid_note(app: &SoundApp) -> Option<(NoteValue, bool, bool)> {
+    match app.engine.session().edit.grid {
+        GridValue::Note { value, dotted, triplet } => Some((value, dotted, triplet)),
+        _ => None,
+    }
+}
+
+/// A labelled menu's label, its value, and its name: both together, as the compact size shows it.
+fn labelled(app: &SoundApp, item: Item) -> Option<(&'static str, String, String)> {
+    let s = app.engine.session();
+    Some(match item {
+        Item::Color => {
+            let value = color_name(MidiNoteColor::current(s));
+            (text("Note color"), value.to_string(), crate::localized_format!("Note color: {value}", value = value))
+        }
+        Item::Grid => {
+            // With a grid that is no note value the editor snaps to sixteenths, and the menu says so.
+            let (value, dotted, triplet) = grid_note(app).unwrap_or((NoteValue::Sixteenth, false, false));
+            let value = value_name(value, dotted, triplet);
+            let name = crate::localized_format!("Grid: {value}", value = value);
+            (text("Grid"), value, name)
+        }
+        Item::Length => {
+            let value = match MidiNoteLength::current(s) {
+                MidiNoteLength::Grid => text("Grid").to_string(),
+                MidiNoteLength::Note { value, dotted, triplet } => value_name(value, dotted, triplet),
+            };
+            let name = crate::localized_format!("Length: {value}", value = value);
+            (text("Length"), value, name)
+        }
+        _ => return None,
+    })
+}
+
+fn field_label(item: Item) -> &'static str {
+    if item == Item::Swing { text("Swing") } else { text("Strength") }
+}
+
+/// A control's width. A menu is as wide as the longest of its plain values, so choosing another
+/// moves nothing beside it; only a longer one (a triplet) makes it wider.
+fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size) -> f32 {
+    match item {
+        Item::View(_) => size.view_w,
+        Item::Tool(_) | Item::FollowTrack => size.icon_w,
+        Item::Actions => text_width(ui, text("Actions"), font()) + 16.0 + CARET_W,
+        Item::Quantize => text_width(ui, text("Quantize"), font()) + 16.0,
+        Item::Strength | Item::Swing => {
+            let label = field_label(item);
+            if size.labels_above {
+                FIELD_W.max(text_width(ui, &label.to_uppercase(), label_font()))
+            } else {
+                text_width(ui, label, font()) + 5.0 + FIELD_W
+            }
+        }
+        Item::Color | Item::Grid | Item::Length => {
+            let Some((label, value, name)) = labelled(app, item) else { return 0.0 };
+            let of = |words: &str| text_width(ui, words, font());
+            let shown = of(&value);
+            let values = if item == Item::Color {
+                MidiNoteColor::ALL.into_iter().map(|c| of(color_name(c))).fold(shown, f32::max)
+            } else {
+                NoteValue::ALL.into_iter().map(|v| of(note_value_name(v))).fold(shown, f32::max)
+            };
+            if size.labels_above {
+                (values + 16.0 + CARET_W).max(text_width(ui, &label.to_uppercase(), label_font()))
+            } else {
+                of(&name) - shown + values + 14.0 + CARET_W
+            }
+        }
+    }
+}
+
+/// What a click or a choice in the toolbar runs. The toolbar draws first and runs after.
+enum Run {
+    /// A setting: only a refusal is announced, the control itself shows the rest.
+    Set(&'static str, Value),
+    /// An operation on the clip's notes, named so its result can be announced.
+    Notes { label: &'static str, id: &'static str, params: Value },
+    /// A step of the selected notes' velocity.
+    Velocity { label: &'static str, add: i64 },
+}
+
+/// Draw the toolbar from `top` down in the editor `full`; returns its bottom edge.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: Option<ClipId>, grid_ticks: i64) -> f32 {
+    let t = Tokens::current();
+    let groups = groups(MidiEditorView::current(app.engine.session()), clip.is_some());
+    let place = |size: Size| {
+        let widths: Vec<Vec<f32>> = groups.iter().map(|g| g.iter().map(|i| width(app, ui, *i, size)).collect()).collect();
+        let placed = flow(&widths, full.width() - 2.0 * MARGIN);
+        (size, widths, placed)
+    };
+    let whole = place(FULL);
+    let fits = full.max.y - top - rows(&whole.2) as f32 * FULL.row() >= MIN_BODY;
+    let (size, widths, placed) = if fits { whole } else { place(COMPACT) };
+    let bar = Rect::from_min_max(pos2(full.min.x, top), pos2(full.max.x, top + rows(&placed) as f32 * size.row()));
+    ui.painter().rect_filled(bar, 0.0, t.panel_bg2);
+    ui.painter().hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0, t.border));
+    let mut run = None;
+    let mut before: Option<usize> = None;
+    for ((group, widths), placed) in groups.iter().zip(&widths).zip(&placed) {
+        for (i, ((item, width), (row, x))) in group.iter().zip(widths).zip(placed).enumerate() {
+            let min = pos2(bar.min.x + MARGIN + x, bar.min.y + *row as f32 * size.row() + size.above);
+            let r = Rect::from_min_size(min, vec2(*width, size.control));
+            if i == 0 && before == Some(*row) {
+                ui.painter().vline(r.min.x - GROUP_GAP / 2.0, r.y_range(), Stroke::new(1.0, t.border_light));
+            }
+            before = Some(*row);
+            run = control(app, ui, *item, r, size, grid_ticks).or(run);
+        }
+    }
+    match (run, clip) {
+        (Some(Run::Set(id, params)), _) => {
+            if let Err(e) = app.run(id, params) {
+                announce(app, e);
+            }
+        }
+        (Some(Run::Notes { label, id, params }), Some(cid)) => run_on_notes(app, cid, label, id, params),
+        (Some(Run::Velocity { label, add }), Some(cid)) => {
+            match app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": add})) {
+                Ok(reply) => {
+                    app.midi.follow_moves(&reply);
+                    announce(app, crate::localized_format!("Done: {action}", action = label));
+                }
+                Err(e) => announce(app, e),
+            }
+        }
+        _ => {}
+    }
+    bar.max.y
+}
+
+fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, grid_ticks: i64) -> Option<Run> {
+    let s = app.engine.session();
+    match item {
+        Item::View(view) => {
+            let (icon, name) = view_icon_and_name(view);
+            let on = view == MidiEditorView::current(s);
+            let resp = header_radio(ui, r, ("midi_view", view.id()), icon, name, on, true);
+            resp.clicked().then(|| Run::Set("midi.editor_view", json!({"view": view.id()})))
+        }
+        Item::Tool(tool) => {
+            // A tool with nothing to do in this view (Erase on the neck) shows as unavailable but
+            // stays in the Tab order; choosing it runs the command, whose refusal is announced.
+            let (icon, name) = tool_icon_and_name(tool);
+            let (on, available) = (tool == MidiEditorTool::current(s), tool.works_in(MidiEditorView::current(s)));
+            let resp = header_radio(ui, r, ("midi_tool", tool.id()), icon, name, on, available);
+            resp.clicked().then(|| Run::Set("midi.editor_tool", json!({"tool": tool.id()})))
+        }
+        Item::Actions => actions(app, ui, r),
+        Item::Color => {
+            let current = MidiNoteColor::current(s);
+            labelled_menu(app, ui, item, r, size, |ui| {
+                let (mut run, mut focus) = (None, None);
+                for color in MidiNoteColor::ALL {
+                    let resp = ui.radio(color == current, color_name(color));
+                    if color == current {
+                        focus = Some(resp.id);
+                    }
+                    if resp.clicked() {
+                        run = Some(Run::Set("midi.note_color", json!({"by": color.id()})));
+                    }
+                }
+                (run, focus)
+            })
+        }
+        Item::Grid => {
+            // It is the session's grid, so the Edit window's changes with it.
+            let current = grid_note(app);
+            labelled_menu(app, ui, item, r, size, |ui| {
+                let (picked, focus) = note_values(ui, &NoteValue::ALL, current, true);
+                let run = picked.map(|(value, dotted, triplet)| {
+                    let suffix = if triplet {
+                        "t"
+                    } else if dotted {
+                        "."
+                    } else {
+                        ""
+                    };
+                    Run::Set("view.grid", json!({"value": format!("{}{suffix}", note_value_id(value))}))
+                });
+                (run, focus)
+            })
+        }
+        Item::Length => {
+            let current = match MidiNoteLength::current(s) {
+                MidiNoteLength::Grid => None,
+                MidiNoteLength::Note { value, dotted, triplet } => Some((value, dotted, triplet)),
+            };
+            labelled_menu(app, ui, item, r, size, |ui| {
+                let grid = ui.radio(current.is_none(), text("Grid"));
+                ui.separator();
+                // Triplet and Dotted change a fixed length, so they wait for one.
+                let (picked, focus) = note_values(ui, &MidiNoteLength::VALUES, current, current.is_some());
+                let length = if grid.clicked() {
+                    Some(MidiNoteLength::Grid)
+                } else {
+                    picked.map(|(value, dotted, triplet)| MidiNoteLength::Note { value, dotted, triplet })
+                };
+                (length.map(|l| Run::Set("midi.note_length", json!({"length": l.id()}))), focus.or(Some(grid.id)))
+            })
+        }
+        Item::Quantize => {
+            let label = text("Quantize");
+            let resp = ui.interact(r, ui.scope_id().with("midi_quantize"), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+            let color = paint_button(ui, r, false, resp.hovered(), resp.has_focus());
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(), color);
+            let MidiQuantize { strength, swing } = MidiQuantize::current(s);
+            let params = json!({"grid": grid_ticks, "strength": strength, "swing": swing});
+            resp.on_hover_text(text("Quantize to the grid")).clicked().then_some(Run::Notes { label, id: "event.quantize", params })
+        }
+        Item::Strength | Item::Swing => percent(app, ui, item, r, size),
+        Item::FollowTrack => {
+            let (name, on) = (text("Follow track selection"), midi_follows_track(s));
+            let resp = ui.interact(r, ui.scope_id().with("midi_follow_track"), Sense::click());
+            resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
+            let color = paint_button(ui, r, on, resp.hovered(), resp.has_focus());
+            crate::icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), "track_to_editor", color);
+            let tip = if on { text("Selecting a track shows its clip here") } else { text("Selecting a track keeps this clip here") };
+            let resp = resp.on_hover_ui(|ui| {
+                ui.label(name);
+                ui.label(tip);
+            });
+            resp.clicked().then(|| Run::Set("midi.follow_track", json!({"on": !on})))
+        }
+    }
+}
+
+/// A button's face; returns the color for what is drawn on it.
+pub(super) fn paint_button(ui: &Ui, r: Rect, on: bool, lit: bool, focused: bool) -> Color32 {
+    let t = Tokens::current();
+    let fill = if on {
+        t.accent
+    } else if lit {
+        t.button_hi
+    } else {
+        t.button
+    };
+    // The outline is what marks an idle button off from the toolbar.
+    ui.painter().rect(r, 5.0, fill, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
+    if focused {
+        crate::widgets::focus_ring(ui.painter(), r);
+    }
+    if on { t.on_selection } else { t.text }
+}
+
+/// What an open menu's items return: the choice made, and the item the keyboard starts on.
+type Chosen = (Option<Run>, Option<Id>);
+
+/// A menu showing its value under its label, or in the compact size its whole name.
+fn labelled_menu(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, items: impl FnOnce(&mut Ui) -> Chosen) -> Option<Run> {
+    let (label, value, name) = labelled(app, item)?;
+    if size.labels_above {
+        above(ui, r, label);
+    }
+    let (resp, picked) = menu(ui, r, label, if size.labels_above { &value } else { &name }, &name, items);
+    if item == Item::Grid && grid_note(app).is_none() {
+        resp.on_hover_text(text("The session's grid is not a note value; the editor snaps to 1/16 notes"));
+    }
+    picked
+}
+
+/// The small label above a menu or field.
+fn above(ui: &Ui, r: Rect, label: &str) {
+    let t = Tokens::current();
+    ui.painter().text(pos2(r.min.x, r.min.y - 3.0), Align2::LEFT_BOTTOM, label.to_uppercase(), label_font(), t.text_dim);
+}
+
+/// A menu button in `r` showing `words`, called `name`. Escape and a choice give the button the
+/// focus back.
+fn menu(ui: &mut Ui, r: Rect, key: &str, words: &str, name: &str, items: impl FnOnce(&mut Ui) -> Chosen) -> (egui::Response, Option<Run>) {
+    let resp = ui.interact(r, ui.scope_id().with(("midi_menu", key)), Sense::click());
+    let popup = Popup::default_response_id(&resp);
+    let was_open = Popup::is_id_open(ui.ctx(), popup);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let color = paint_button(ui, r, false, resp.hovered() || was_open, resp.has_focus());
+    let caret = pos2(r.max.x - 11.0, r.center().y);
+    let arrow = vec![caret + vec2(-3.5, -2.0), caret + vec2(3.5, -2.0), caret + vec2(0.0, 2.5)];
+    ui.painter().add(egui::Shape::convex_polygon(arrow, color, Stroke::NONE));
+    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, words, font(), color);
+    let opening = popup.with("opening");
+    if resp.clicked() && !was_open {
+        ui.data_mut(|d| d.insert_temp(opening, true));
+    }
+    let shown = Popup::menu(&resp).show(|ui| {
+        let (run, focus) = items(ui);
+        if !ui.is_sizing_pass()
+            && ui.data_mut(|d| d.remove_temp::<bool>(opening)).is_some()
+            && let Some(id) = focus
+        {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        run
+    });
+    let picked = shown.and_then(|out| out.inner);
+    if picked.is_some() {
+        // A click closes the menu by itself; a key on an item doesn't.
+        Popup::close_id(ui.ctx(), popup);
+    }
+    let open = Popup::is_id_open(ui.ctx(), popup);
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+    });
+    if was_open && !open && (picked.is_some() || ui.input(|i| i.key_pressed(Key::Escape))) {
+        resp.request_focus();
+    }
+    (resp, picked)
+}
+
+/// A note value, dotted, triplet.
+type NoteLength = (NoteValue, bool, bool);
+
+/// The items for a note value: one for each of `values`, then Triplet and Dotted, which are
+/// disabled without `modify`. Returns the choice and the current value's item.
+fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, modify: bool) -> (Option<NoteLength>, Option<Id>) {
+    let (value, mut dotted, mut triplet) = current.unwrap_or((NoteValue::Sixteenth, false, false));
+    let (mut picked, mut focus) = (None, None);
+    for v in values {
+        let on = current.is_some_and(|(c, _, _)| c == *v);
+        let resp = ui.radio(on, note_value_name(*v));
+        if on {
+            focus = Some(resp.id);
+        }
+        if resp.clicked() {
+            picked = Some((*v, dotted, triplet));
+        }
+    }
+    ui.separator();
+    if ui.add_enabled(modify, egui::Checkbox::new(&mut triplet, text("Triplet"))).clicked() {
+        picked = Some((value, false, triplet));
+    }
+    if ui.add_enabled(modify, egui::Checkbox::new(&mut dotted, text("Dotted"))).clicked() {
+        picked = Some((value, dotted, false));
+    }
+    (picked, focus)
+}
+
+/// The Actions menu: operations on the whole clip, and the velocity steps on the selected notes.
+fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
+    let has_selection = !app.midi.selected.is_empty();
+    let label = text("Actions");
+    let items = |ui: &mut Ui| {
+        let (mut run, mut first) = (None, None);
+        let items = [
+            (text("Legato"), "event.change_duration", json!({"legato": 0})),
+            (text("Transpose up a semitone"), "event.transpose", json!({"semitones": 1})),
+            (text("Transpose down a semitone"), "event.transpose", json!({"semitones": -1})),
+            (text("Transpose up an octave"), "event.transpose", json!({"semitones": 12})),
+            (text("Transpose down an octave"), "event.transpose", json!({"semitones": -12})),
+            (text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
+        ];
+        for (label, id, params) in items {
+            let resp = ui.button(label);
+            first = first.or(Some(resp.id));
+            if resp.clicked() {
+                run = Some(Run::Notes { label, id, params });
+            }
+        }
+        ui.separator();
+        // These change the selected notes only, so they wait for a selection.
+        for (label, add) in [(text("Vel −10"), -10), (text("Vel +10"), 10)] {
+            let resp = ui.add_enabled(has_selection, egui::Button::new(label));
+            if resp.on_disabled_hover_text(text("Select notes to change their velocity")).clicked() {
+                run = Some(Run::Velocity { label, add });
+            }
+        }
+        (run, first)
+    };
+    menu(ui, r, "actions", label, label, items).1
+}
+
+/// Quantize's strength or swing: a percentage to drag, type, or step with the arrow keys.
+fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Option<Run> {
+    let t = Tokens::current();
+    let label = field_label(item);
+    let field = if size.labels_above {
+        above(ui, r, label);
+        r
+    } else {
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, font(), t.text);
+        Rect::from_min_max(pos2(r.max.x - FIELD_W, r.min.y), r.max)
+    };
+    let now = MidiQuantize::current(app.engine.session());
+    let (key, was, min, tip) = if item == Item::Swing {
+        ("swing", now.swing, 0, text("How far Quantize delays every second grid line"))
+    } else {
+        ("strength", now.strength, 1, text("How much of the way to the grid Quantize moves a note"))
+    };
+    let mut value = was;
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("midi_quantize", key)).max_rect(field));
+    let widgets = &mut child.visuals_mut().widgets;
+    for w in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+        w.bg_stroke = Stroke::new(1.0, t.text_dim);
+        w.corner_radius = 5.0.into();
+        w.expansion = 0.0;
+    }
+    widgets.inactive.weak_bg_fill = t.button;
+    widgets.hovered.weak_bg_fill = t.button_hi;
+    child.style_mut().override_font_id = Some(font());
+    // A typed number counts once it is finished, not digit by digit.
+    let drag = egui::DragValue::new(&mut value).range(min..=100).suffix("%").speed(1.0).update_while_editing(false);
+    let resp = child.add_sized(field.size(), drag);
+    if resp.has_focus() {
+        crate::widgets::focus_ring(ui.painter(), field);
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_label(label));
+    resp.on_hover_text(tip);
+    (value != was).then(|| Run::Set("midi.quantize_settings", json!({key: value})))
+}
+
+/// Run `id` on the notes of `cid` and say how it went.
+fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut params: Value) {
+    params["clips"] = json!([cid.0]);
+    let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
+    match app.run(id, params) {
+        Ok(_) => {
+            // The selection holds indices: once a note moved, was re-sorted or went, they would
+            // name other notes.
+            if before.as_deref() != clip_notes(app.engine.session(), cid) {
+                app.midi.selected.clear();
+            }
+            announce(app, crate::localized_format!("Done: {action}", action = label));
+        }
+        Err(e) => announce(app, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every control for a range of widths: none past the end, none over another, and all in
+    /// reading order.
+    #[test]
+    fn controls_wrap_without_overlapping_at_any_width() {
+        let groups = vec![vec![40.0; 3], vec![32.0; 3], vec![80.0], vec![90.0, 110.0, 110.0], vec![70.0, 54.0, 54.0], vec![32.0]];
+        let mut most = 0;
+        for width in (120u16..1200).step_by(7).map(f32::from) {
+            let placed = flow(&groups, width);
+            most = most.max(rows(&placed));
+            let all: Vec<(usize, f32, f32)> = placed.iter().flatten().zip(groups.iter().flatten()).map(|((row, x), w)| (*row, *x, x + w)).collect();
+            assert_eq!(all.len(), groups.iter().flatten().count());
+            assert!(all.iter().all(|(_, a, b)| *a >= 0.0 && *b <= width + 0.01), "{width}: {all:?}");
+            assert!(all.windows(2).all(|w| w[1].0 > w[0].0 || (w[1].0 == w[0].0 && w[1].1 > w[0].2)), "{width}: {all:?}");
+        }
+        assert!(most > rows(&flow(&groups, 2000.0)), "the narrow ones wrapped");
+    }
+
+    /// The controls against the toolbar they stand on, in both themes.
+    #[test]
+    fn the_toolbar_meets_contrast_in_both_themes() {
+        for (theme, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let pairs = [
+                ("a label", t.text_dim, t.panel_bg2, 4.5),
+                ("a compact label", t.text, t.panel_bg2, 4.5),
+                ("a value", t.text, t.button, 4.5),
+                ("a value under the pointer", t.text, t.button_hi, 4.5),
+                ("an idle button's outline", t.text_dim, t.panel_bg2, 3.0),
+                ("a chosen button", t.accent, t.panel_bg2, 3.0),
+                ("a chosen button's icon", t.on_selection, t.accent, 3.0),
+            ];
+            for (what, a, b, least) in pairs {
+                let ratio = crate::theme::contrast_ratio(a, b);
+                assert!(ratio >= least, "{theme}: {what} is {ratio:.2}, below {least}");
+            }
+        }
+    }
+}

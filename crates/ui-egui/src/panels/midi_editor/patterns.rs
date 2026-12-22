@@ -13,7 +13,7 @@ use soundcraft_model::{ClipId, TrackId};
 use std::sync::Arc;
 
 /// The menu button's height, as the header's other buttons.
-const BUTTON_H: f32 = 18.0;
+const BUTTON_H: f32 = 24.0;
 const ROW_H: f32 = 24.0;
 const MENU_W: f32 = 260.0;
 /// The most pattern rows the open menu shows before it scrolls.
@@ -329,12 +329,10 @@ fn apply_name(app: &mut SoundApp, rename: &Rename) {
     announce(app, said);
 }
 
-/// The map's width in the piano roll and the fretboard, where it shares the header with a toolbar
-/// `toolbar` wide and at least `count` of text; `None` when it doesn't fit. It counts the toolbar
-/// even after a narrow editor has moved it to a row of its own: the map would otherwise go, and
-/// come back in the room the toolbar left, as the editor narrows.
-pub(super) fn map_width(header: Rect, left: f32, toolbar: f32, count: f32) -> Option<f32> {
-    let room = header.max.x - 6.0 - toolbar - 8.0 - count - SWITCH_GAP - left;
+/// The map's width in the piano roll and the fretboard, where it shares the strip with at least
+/// `count` of text; `None` when it doesn't fit.
+pub(super) fn map_width(header: Rect, left: f32, count: f32) -> Option<f32> {
+    let room = header.max.x - 8.0 - count - SWITCH_GAP - left;
     (room >= MAP_MIN).then(|| room.min(MAP_MAX))
 }
 

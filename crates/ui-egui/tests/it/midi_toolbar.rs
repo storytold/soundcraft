@@ -1,0 +1,205 @@
+//! The MIDI Editor's toolbar: every control is whole and clear of the others whatever the editor's
+//! size, all are reached and worked by keyboard, and the settings it holds do what they say.
+use egui::accesskit::{Role, Toggled};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+use egui_kittest::{
+    Harness, Node,
+    kittest::{NodeT, Queryable},
+};
+use serde_json::{Value, json};
+use soundcraft_model::ClipId;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+/// The editor on its own, `width` by `height`, on track A's clip; track B has one too. The clips
+/// are a whole note times four long.
+fn harness(width: f32, height: f32, view: &str) -> (Harness<'static, SoundApp>, [ClipId; 2]) {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let clips = ["A", "B"].map(|name| {
+        app.run("track.new", json!({"name": name, "kind": "midi"})).unwrap();
+        ClipId(app.run("midi.new_clip", json!({"track": name, "start": 0, "end": 384_000})).unwrap()["clip"].as_u64().unwrap())
+    });
+    app.run("edit.select", json!({"tracks": ["A"], "start": 0})).unwrap();
+    app.run("midi.editor_view", json!({"view": view})).unwrap();
+    let editor = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+    let setup = |ctx: &egui::Context| {
+        soundcraft_ui_egui::framework::install_headless(ctx);
+        soundcraft_ui_egui::fonts::install(ctx, false);
+    };
+    let mut h = Harness::builder().with_context_setup(setup).with_size(editor.size()).build_ui_state(
+        move |ui, app: &mut SoundApp| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| soundcraft_ui_egui::panels::midi_editor::show(app, ui));
+        },
+        app,
+    );
+    h.run_steps(4);
+    (h, clips)
+}
+
+fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
+    for pressed in [true, false] {
+        h.event(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+}
+
+/// The start of each control's name in `view`. The piano roll has them all.
+fn controls(view: &str) -> Vec<&'static str> {
+    let mut names = vec!["Piano roll", "Step Sequencer", "Fretboard", "Follow track selection"];
+    if view != "step_grid" {
+        names.extend(["Select", "Draw", "Erase", "Actions", "Grid: ", "Length: ", "Quantize", "Strength", "Swing"]);
+    }
+    if view == "piano_roll" {
+        names.push("Note color: ");
+    }
+    names
+}
+
+/// The toolbar's control whose name is `name`, or starts with it when it ends in a space.
+fn control<'a>(h: &'a Harness<'_, SoundApp>, name: &'a str) -> Node<'a> {
+    h.get_by(move |n| {
+        !matches!(n.role(), Role::Label | Role::RadioGroup)
+            && n.label().is_some_and(|l| if name.ends_with(' ') { l.starts_with(name) } else { l == name })
+    })
+}
+
+fn setting(h: &mut Harness<'_, SoundApp>, id: &str) -> Value {
+    h.state_mut().run(id, json!({})).unwrap()
+}
+
+#[test]
+fn no_control_is_lost_cut_off_or_covered_at_any_size() {
+    for view in ["piano_roll", "step_grid", "fretboard"] {
+        for (width, height) in [(420.0, 260.0), (420.0, 320.0), (420.0, 700.0), (560.0, 320.0), (700.0, 320.0), (900.0, 320.0), (1500.0, 320.0)] {
+            let (h, _) = harness(width, height, view);
+            let editor = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let rects: Vec<(&str, Rect)> = controls(view).into_iter().map(|name| (name, control(&h, name).rect())).collect();
+            for (i, (name, r)) in rects.iter().enumerate() {
+                assert!(editor.contains_rect(*r), "{view} {width}x{height}: {name} is cut off: {r:?}");
+                assert!(r.width() >= 24.0 && r.height() >= 24.0, "{view} {width}x{height}: {name} is too small a target: {r:?}");
+                for (other, o) in &rects[i + 1..] {
+                    assert!(!r.shrink(0.5).intersects(o.shrink(0.5)), "{view} {width}x{height}: {name} {r:?} overlaps {other} {o:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_roomy_editor_gets_taller_controls_than_a_cramped_one() {
+    let height = |width, height| control(&harness(width, height, "piano_roll").0, "Quantize").rect().height();
+    assert!(height(1500.0, 320.0) > height(420.0, 260.0));
+}
+
+#[test]
+fn tab_reaches_every_control_and_leaves_the_toolbar() {
+    for view in ["piano_roll", "step_grid", "fretboard"] {
+        let (mut h, _) = harness(1500.0, 320.0, view);
+        control(&h, "Piano roll").focus();
+        h.run_steps(2);
+        let mut left = controls(view);
+        for _ in 0..controls(view).len() {
+            left.retain(|name| !control(&h, name).accesskit_node().is_focused());
+            press(&mut h, Key::Tab);
+        }
+        assert!(left.is_empty(), "{view}: Tab passes over {left:?}");
+        assert!(!controls(view).into_iter().any(|name| control(&h, name).accesskit_node().is_focused()), "{view}: Tab goes on past the toolbar");
+    }
+}
+
+/// Open the menu whose name starts with `menu` and pick `item` with the keyboard alone.
+fn choose(h: &mut Harness<'_, SoundApp>, menu: &str, item: &str) {
+    control(h, menu).focus();
+    h.run_steps(2);
+    press(h, Key::Enter);
+    for _ in 0..12 {
+        if h.get_by_label(item).accesskit_node().is_focused() {
+            break;
+        }
+        press(h, Key::ArrowDown);
+    }
+    assert!(h.get_by_label(item).accesskit_node().is_focused(), "the arrows reach {item} in {menu}");
+    press(h, Key::Space);
+}
+
+#[test]
+fn each_menu_opens_on_its_value_and_gives_the_focus_back() {
+    let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
+    for (menu, item, now) in
+        [("Note color: ", "Channel", "Note color: Channel"), ("Length: ", "1/2 note", "Length: 1/2 note"), ("Grid: ", "1/32 note", "Grid: 1/32 note")]
+    {
+        choose(&mut h, menu, item);
+        assert!(h.query_by_label(item).is_none(), "{menu}: a choice closes the menu");
+        assert!(control(&h, now).accesskit_node().is_focused(), "the button, now {now}, has the focus");
+        press(&mut h, Key::Enter);
+        let row = h.get_by_label(item);
+        assert!(row.accesskit_node().is_focused() && row.accesskit_node().toggled() == Some(Toggled::True), "{now}: opens on the current value");
+        press(&mut h, Key::Escape);
+        assert!(h.query_by_label(item).is_none(), "{menu}: Escape closes it");
+        assert!(control(&h, now).accesskit_node().is_focused(), "{menu}: and gives the focus back");
+    }
+    assert_eq!(setting(&mut h, "midi.note_color")["by"], "channel");
+    assert_eq!(setting(&mut h, "midi.note_length")["length"], "1/2");
+}
+
+#[test]
+fn strength_and_swing_step_with_the_arrow_keys() {
+    let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
+    for (name, key, back, id) in [("Strength", Key::ArrowDown, Key::ArrowUp, "strength"), ("Swing", Key::ArrowUp, Key::ArrowDown, "swing")] {
+        control(&h, name).focus();
+        h.run_steps(2);
+        let at = |h: &mut Harness<'_, SoundApp>, key| {
+            press(h, key);
+            setting(h, "midi.quantize_settings")[id].as_i64().unwrap()
+        };
+        let one = at(&mut h, key);
+        let two = at(&mut h, key);
+        assert_ne!(one, two, "{name}");
+        assert_eq!(at(&mut h, back), one, "{name} steps back as far");
+    }
+}
+
+fn click(h: &mut Harness<'_, SoundApp>, at: Pos2) {
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+}
+
+/// Click in the roll at `x`; returns the start and length of the last note there then is.
+fn draw_at(h: &mut Harness<'_, SoundApp>, clip: ClipId, x: f32) -> (i64, i64) {
+    click(h, pos2(x, 150.0));
+    let notes = h.state_mut().run("midi.notes", json!({"clip": clip.0})).unwrap()["notes"].clone();
+    notes.as_array().unwrap().iter().map(|n| (n["start"].as_i64().unwrap(), n["length"].as_i64().unwrap())).max().unwrap()
+}
+
+#[test]
+fn a_drawn_note_has_the_length_set() {
+    let (mut h, [clip, _]) = harness(1500.0, 320.0, "piano_roll");
+    h.state_mut().run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
+    h.state_mut().run("view.grid", json!({"value": "1/16"})).unwrap();
+    let (first, grid) = draw_at(&mut h, clip, 200.0);
+    h.state_mut().run("midi.note_length", json!({"length": "1/4"})).unwrap();
+    let (second, fixed) = draw_at(&mut h, clip, 903.0);
+    assert!(second > first);
+    assert_eq!(fixed, 4 * grid, "a quarter note on a sixteenth grid");
+    assert_eq!(second % grid, 0, "and it still starts on the grid");
+}
+
+#[test]
+fn follow_track_selection_off_keeps_the_clip_shown() {
+    let (mut h, [a, b]) = harness(1500.0, 320.0, "piano_roll");
+    let shown = |h: &Harness<'_, SoundApp>| soundcraft_ui_egui::panels::midi_editor::target_clip(h.state());
+    let on = |h: &Harness<'_, SoundApp>| control(h, "Follow track selection").accesskit_node().toggled();
+    assert_eq!((on(&h), shown(&h)), (Some(Toggled::True), Some(a)));
+    control(&h, "Follow track selection").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Space);
+    assert_eq!(on(&h), Some(Toggled::False));
+    h.state_mut().run("edit.select", json!({"tracks": ["B"], "start": 0})).unwrap();
+    h.run_steps(2);
+    assert_eq!(shown(&h), Some(a), "another track selected");
+    press(&mut h, Key::Space);
+    assert_eq!((on(&h), shown(&h)), (Some(Toggled::True), Some(b)));
+}
