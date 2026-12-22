@@ -418,7 +418,7 @@ fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
         }
         None => {
             ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
-                .on_disabled_hover_text(crate::localization::text("Select an instrument track"));
+                .on_disabled_hover_text(crate::localization::text("Select an instrument or MIDI track"));
         }
     }
 }
