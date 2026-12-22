@@ -927,7 +927,8 @@ impl Engine {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
         // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
-        if !Arc::ptr_eq(&before, &self.doc) && Arc::ptr_eq(&gens, &self.state_gens) && before == self.doc {
+        let copied = !Arc::ptr_eq(&before, &self.doc);
+        if copied && Arc::ptr_eq(&gens, &self.state_gens) && before == self.doc {
             self.doc = Arc::clone(&before);
         }
         let result = match result {
@@ -942,8 +943,9 @@ impl Engine {
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
-        if !Arc::ptr_eq(&before, &self.doc) {
-            // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
+        if copied {
+            // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
+            // left it equal does too: it is in the journal, and a cancel must not go back to before it.
             self.merge_key = None;
             self.merge_start = None;
         }
@@ -1461,6 +1463,20 @@ mod merge_tests {
         assert!(e.journal.len() > journal.len());
         assert!(e.cancel_merge("fader"));
         assert_eq!(e.journal, journal, "the cancelled ticks are still journaled");
+    }
+
+    /// Another command between two ticks ends the gesture, also when it sets what is set already: a cancel goes back to
+    /// that command, and so does a replay of the journal.
+    #[test]
+    fn a_command_that_changes_nothing_still_ends_a_gesture() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.execute("mix.volume", &json!({"track": t.0, "db": -2.0})).unwrap();
+        let journal = e.journal.clone();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert!(e.cancel_merge("fader"));
+        assert_eq!((volume(&e, t), &e.journal), (-2.0, &journal));
     }
 
     /// A gesture whose ticks run different commands leaves none of them in the journal when it
