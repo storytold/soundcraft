@@ -961,6 +961,10 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
         d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
         d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
     }
+    // egui ends the drag on Escape as on a release: drop it first, so it isn't committed.
+    if app.midi.drag.is_some() && crate::framework::escape_pressed(ui.ctx()) {
+        app.midi.drag = None;
+    }
     if resp.drag_stopped()
         && let Some(d) = app.midi.drag.take()
     {

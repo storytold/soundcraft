@@ -1,4 +1,4 @@
-//! Dragging an instrument track's instrument onto another instrument track's instrument slot moves
+//! Dragging an instrument or MIDI track's instrument onto another such track's instrument slot moves
 //! it there; Alt (Option) at the drop copies it (#2000). An instrument goes on no insert slot, and
 //! the instrument slot takes no insert.
 
@@ -131,6 +131,30 @@ fn the_instrument_menu_moves_and_copies_without_a_drag() {
             h.run_steps(2);
         }
     }
+}
+
+/// A MIDI strip has the same instrument slot (#2886): the menu offers the MIDI track, and what it
+/// put there drags on to an instrument track.
+#[test]
+fn an_instrument_goes_to_a_midi_strip_and_back() {
+    let mut h = mix();
+    h.state_mut().run("track.new", json!({"count": 1, "name": "Seq", "kind": "midi"})).unwrap();
+    h.run_steps(4);
+    let synth = instrument(&h, "Keys");
+    h.get_by_label("Instrument for Keys").click_secondary();
+    h.run_steps(2);
+    let named = |h: &Harness<'_, SoundApp>, track: &str| h.query_all_by_label(track).count();
+    let audio_before = named(&h, "Vox");
+    h.get_by_label("Move to").hover();
+    h.run_steps(2);
+    let menu = h.get_by_label("Move to").rect();
+    assert_eq!(named(&h, "Vox"), audio_before, "the submenu doesn't offer an audio track");
+    h.query_all_by_label("Seq").find(|n| n.rect().left() >= menu.right() - 1.0).expect("Seq in the submenu").click();
+    h.run_steps(3);
+    assert_eq!((instrument(&h, "Keys"), instrument(&h, "Seq")), (None, synth.clone()), "the menu moved it to the MIDI track");
+    let (from, to) = (instrument_slot(&h, "Seq"), instrument_slot(&h, "Bass"));
+    drag_and_drop::<InstrumentDrag>(&mut h, from, to, false);
+    assert_eq!((instrument(&h, "Seq"), instrument(&h, "Bass")), (None, synth), "and a drag moved it on, settings and all");
 }
 
 fn gain_state(gain: f64) -> Vec<u8> {

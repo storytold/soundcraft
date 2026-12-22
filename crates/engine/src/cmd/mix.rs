@@ -6,9 +6,7 @@ use super::{
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{
-    AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind, TrackPlugins,
-};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackPlugins};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -1576,17 +1574,13 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
         "mix.instrument_transfer" => {
             let from = tracks_required(e, id, p).ok().and_then(|t| t.first().copied());
             let to = track_param(e, id, p, "to_track").ok().flatten();
-            let instrument_track = |t| e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::Instrument);
+            let has_slot = |t| super::instrument::has_instrument_slot(e, t);
             let has_instrument = |t| e.session().track(t).is_some_and(|tr| tr.instrument.is_some());
             match (from, to) {
                 // The instrument it replaces is named too: Undo brings that one back with the state
                 // it last stored, so a host must store its live state first or refuse.
                 (Some(from), Some(to))
-                    if from != to
-                        && instrument_track(from)
-                        && instrument_track(to)
-                        && has_instrument(from)
-                        && super::flag_param(p, id, "copy").is_ok() =>
+                    if from != to && has_slot(from) && has_slot(to) && has_instrument(from) && super::flag_param(p, id, "copy").is_ok() =>
                 {
                     vec![(from, soundcraft_mix::INSTRUMENT_SLOT), (to, soundcraft_mix::INSTRUMENT_SLOT)]
                 }
