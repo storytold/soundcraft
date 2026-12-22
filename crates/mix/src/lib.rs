@@ -492,6 +492,10 @@ impl MixEngine {
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
+            if strip.buf.len() != ch {
+                // Clip effects, like the inserts below, are made for a number of channels.
+                strip.clip_fx.clear();
+            }
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
             }

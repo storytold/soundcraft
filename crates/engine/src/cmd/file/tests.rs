@@ -444,6 +444,20 @@ fn import_surround_creates_a_matching_track() {
 }
 
 #[test]
+fn a_file_placed_on_a_new_track_gets_the_format_an_import_gives_it() {
+    for channel_count in [1, 2, 6, 12] {
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channel_count] };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
+        let mut e = Engine::default();
+        let imported = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
+        e.execute("clip.place_source", &json!({"source": imported["source"]})).unwrap();
+        let [first, placed] = e.session().tracks.as_slice() else { panic!("{channel_count} channels: expected a second track") };
+        assert_eq!(placed.format, first.format, "{channel_count} channels");
+        assert_eq!(placed.format.channels(), channel_count, "every channel has a place on the track");
+    }
+}
+
+#[test]
 fn repeated_consolidate_keeps_distinct_audio_files() {
     let (mut e, track) = tone_engine();
     e.execute("edit.consolidate", &json!({"track": track, "start": 0, "end": 4800})).unwrap();

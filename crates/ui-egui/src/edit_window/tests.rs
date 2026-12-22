@@ -3035,6 +3035,9 @@ fn a_click_in_a_track_while_playing_moves_the_insertion_point_and_the_arrow_not_
     let (mut h, at) = playing_from_an_insertion_point();
     let (s, tl) = (h.state().engine.session(), timeline(&h));
     assert!(matches!(arrow_xs(&h)[..], [a] if (a - x_of(s, tl, at)).abs() < 0.01), "{:?} is not on the insertion point", arrow_xs(&h));
+    // With the app's clock held, from the next frame on nothing but the click can move playback.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    h.step();
     let before = h.state().position();
     let b = lane_point(&h, 0) + vec2(300.0, 0.0);
     click(&mut h, b);
@@ -3044,12 +3047,9 @@ fn a_click_in_a_track_while_playing_moves_the_insertion_point_and_the_arrow_not_
     assert_eq!(s.edit.selected_tracks, row_ids(&h)[..1]);
     let x = x_of(s, timeline(&h), want);
     assert!(matches!(arrow_xs(&h)[..], [a] if (a - x).abs() < 0.01), "{:?} is not on {x}", arrow_xs(&h));
-    // Playback went on from where it was: it neither stopped nor jumped to the click. The harness steps
-    // 1/60 s per frame (800 samples at 48 kHz) and the click takes five of them (measured: 4 000 samples),
-    // so allow seven. The old bound, one second, let a seek up to 60 frames ahead pass.
-    let pos = h.state().position();
+    // Playback goes on from where it was: it neither stopped nor jumped to the click.
     assert!(h.state().is_playing());
-    assert!(pos >= before && pos < before + 7 * 800 && pos < want, "playback went from {before} to {pos}, the click is at {want}");
+    assert_eq!(h.state().position(), before, "the click is at {want}");
     step_to_insertion_on(&mut h);
     assert!(matches!(insertion_xs(&h)[..], [i] if (i - x).abs() < 0.01), "{:?} is not on {x}", insertion_xs(&h));
     assert_eq!(insertion_rows(&h), [0]);
