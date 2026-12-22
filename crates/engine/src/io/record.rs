@@ -22,6 +22,11 @@ pub struct Recording {
     /// moment. Older plans have none.
     #[serde(default)]
     pub placement_offset: Samples,
+    /// The record offset `placement_offset` includes (it is the measured offset less this). A
+    /// take that keeps nothing keeps its files when it would have kept something without it: an
+    /// offset set wrong must not cost the recording. Older plans have none.
+    #[serde(default)]
+    pub record_offset: Samples,
     /// The input's sample rate, which the take files are written at.
     pub rate: u32,
     pub takes: Vec<Take>,
@@ -148,17 +153,18 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 
 /// Place recorded take files as `plan` says, as one undo step ("Record").
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, plan.start, plan.placement_offset, takes, plan.pass, plan.punch, &[]).clips
+    add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.pass, plan.punch, &[]).clips
 }
 
 /// What [`finish_recording`] placed.
 #[derive(Debug, Default)]
 pub struct Finished {
     pub clips: Vec<soundcraft_model::ClipId>,
-    /// A take outside a punch or loop held audio, but the placement offset moved all of it before
-    /// the record start, where a take is cropped: nothing was placed from it. Its files stay on
-    /// disk: the offset may have been mistyped, and Undo can't bring back a deleted take.
-    pub before_start: bool,
+    /// The first file of each take that held audio and would have kept some without the record
+    /// offset, but kept none with it: the offset moved it before the record start, outside the
+    /// punch range, or past the loop passes. Nothing was placed from it, and its files stay on
+    /// disk: the offset may have been set wrong, and Undo can't bring back a deleted take.
+    pub kept_for_offset: Vec<PathBuf>,
 }
 
 /// A take file that couldn't be read as its take was placed, which ended that take there.
@@ -180,7 +186,7 @@ pub(crate) fn place_recording_reporting(
     takes: Vec<(TrackId, PathBuf)>,
     placed: &[PathBuf],
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
-    let placed = add_recording_in(e, plan.start, plan.placement_offset, takes, plan.pass, plan.punch, placed);
+    let placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.pass, plan.punch, placed);
     (placed.clips, placed.unread)
 }
 
@@ -188,8 +194,8 @@ pub(crate) fn place_recording_reporting(
 /// placed from: a pass stopped in the pre-roll, before the punch range, leaves no file behind. A
 /// take with a placed clip keeps all its files, even those that hold only pre-roll: until the
 /// finished session is saved, recovering an interrupted session finds the take from its first
-/// file on. A take the placement offset moved wholly before the record start keeps its files
-/// ([`Finished::before_start`]). A take with a file that couldn't be read (that is reported) is
+/// file on. A take that keeps nothing only because of the record offset keeps its files
+/// ([`Finished::kept_for_offset`]). A take with a file that couldn't be read (that is reported) is
 /// kept, and so is a file a source names, in the session, in a document Undo or Redo can bring
 /// back, or in the session as last saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Finished {
@@ -202,8 +208,9 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
 /// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (Finished, Option<Recording>) {
-    let Placed { clips, unused, before_start, retry, .. } = add_recording_in(e, plan.start, plan.placement_offset, takes, plan.pass, plan.punch, &[]);
-    let finished = Finished { clips, before_start };
+    let Placed { clips, unused, kept_for_offset, retry, .. } =
+        add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.pass, plan.punch, &[]);
+    let finished = Finished { clips, kept_for_offset };
     let kept: Vec<Take> = plan.takes.iter().filter(|t| retry.contains(&t.track)).cloned().collect();
     let kept = (!kept.is_empty()).then(|| Recording { takes: kept, ..plan.clone() });
     if unused.is_empty() {
@@ -241,18 +248,19 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// `pass` (loop recording), a take becomes one clip per pass (at most 1000), each pass after the
 /// first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, 0, takes, pass, None, &[]).clips
+    add_recording_in(e, start, (0, 0), takes, pass, None, &[]).clips
 }
 
 /// What [`add_recording_in`] placed and left.
 struct Placed {
     clips: Vec<soundcraft_model::ClipId>,
     /// The files of the takes nothing was placed from because the pre-roll, a punch or a loop kept
-    /// none of them, whose files could all be read.
+    /// none of them, whose files could all be read, and that would have kept none without the
+    /// record offset either.
     unused: Vec<PathBuf>,
-    /// Such a take held audio the shift moved wholly before `start` (see
-    /// [`Finished::before_start`]).
-    before_start: bool,
+    /// The first file of each take kept on disk because only the record offset made it keep
+    /// nothing (see [`Finished::kept_for_offset`]).
+    kept_for_offset: Vec<PathBuf>,
     /// The files that couldn't be read, each of which ended its take.
     unread: Vec<Unread>,
     /// The tracks whose take, recorded into a Media Folder, ended at a file that couldn't be read,
@@ -262,13 +270,14 @@ struct Placed {
 }
 
 /// [`add_recording`] limited to the `punch` range: each clip is cut to it before it's placed, so
-/// the material around the punch isn't overwritten. Also tells which takes nothing was placed
+/// the material around the punch isn't overwritten. `shift` is the placement offset and the
+/// record offset it includes ([`Recording::record_offset`]). Also tells which takes nothing was placed
 /// from, and which files couldn't be read ([`Placed`]). The files in `placed` are already in the
 /// session ([`place_recording_reporting`]).
 fn add_recording_in(
     e: &mut Engine,
     start: Samples,
-    shift: Samples,
+    (shift, record_offset): (Samples, Samples),
     takes: Vec<(TrackId, PathBuf)>,
     pass: Option<Samples>,
     punch: Option<Range>,
@@ -296,7 +305,7 @@ fn add_recording_in(
     let every_file_placed = pass.is_none() && punch.is_none() && shift <= 0;
     let mut out = Vec::new();
     let mut unused = Vec::new();
-    let mut before_start = false;
+    let mut kept_for_offset = Vec::new();
     let mut unread = Vec::new();
     let mut retry = Vec::new();
     for (tid, paths) in tracks {
@@ -345,11 +354,14 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
-        // Outside a punch or loop a take is cropped to `start` onwards: one the shift moved
-        // wholly before it keeps nothing, though it held audio.
+        // What the take would keep with the record offset taken out: a take that keeps nothing
+        // but would have kept audio without it was moved out by the offset, not stopped in the
+        // pre-roll or before the punch, and keeps its files.
         let held = files.iter().fold(0, |n: Samples, f| n.saturating_add(f.len));
-        let cropped = pass.is_none_or(|p| p <= 0) && punch.is_none() && held > 0 && shift >= held;
-        let cropped = cropped && all_read && e.session().track(tid).is_some();
+        let first = files.first().map(|f| f.path.clone());
+        let unshifted = shift.saturating_add(record_offset);
+        let kept_without_offset = record_offset != 0 && held > 0 && !kept_spans(start, unshifted, held, pass, punch).is_empty();
+        let kept_without_offset = kept_without_offset && all_read && e.session().track(tid).is_some();
         let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
         if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
@@ -361,8 +373,10 @@ fn add_recording_in(
         }
         // A take the offset alone threw away keeps its files: only a pre-roll, punch or loop
         // that keeps none of a take makes them unused.
-        let thrown_away = cropped && clips.is_empty();
-        before_start |= thrown_away;
+        let thrown_away = kept_without_offset && clips.is_empty();
+        if thrown_away {
+            kept_for_offset.extend(first);
+        }
         out.extend(clips);
         if all_read && !thrown_away {
             unused.extend(skipped);
@@ -371,7 +385,7 @@ fn add_recording_in(
     if !out.is_empty() {
         e.push_undo("Record", before);
     }
-    Placed { clips: out, unused, before_start, unread, retry }
+    Placed { clips: out, unused, kept_for_offset, unread, retry }
 }
 
 /// One file of a take: its length at the session's rate (`hz`), whether it is recorded at
@@ -716,7 +730,8 @@ mod record_tests {
         write_take(&take, 700);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        let plan = Recording { start: 1_000, pass: Some(400), punch: None, placement_offset: -500, rate: 48_000, takes: Vec::new() };
+        let plan =
+            Recording { start: 1_000, pass: Some(400), punch: None, placement_offset: -500, record_offset: 0, rate: 48_000, takes: Vec::new() };
         place_recording(&mut e, &plan, vec![(vox, take)]);
         let t = |n: &str, start, len, at| (n.to_string(), start, len, at);
         assert_eq!(passes(&e, vox), [vec![t("Vox_01", 1_100, 300, 0)], vec![t("Vox_01", 1_000, 400, 300)]]);
@@ -797,6 +812,7 @@ mod record_tests {
             pass: None,
             punch: Some(Range::new(1_400, 1_600)),
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
@@ -828,6 +844,7 @@ mod record_tests {
             pass: None,
             punch: Some(Range::new(5_000, 6_000)),
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
@@ -854,6 +871,7 @@ mod record_tests {
             pass: None,
             punch: Some(Range::new(5_000, 6_000)),
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
         };
@@ -895,6 +913,7 @@ mod record_tests {
             pass: None,
             punch: Some(Range::new(1_200, 1_800)),
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: first.clone(), channels: 1 }],
         };
@@ -903,38 +922,125 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A take outside a punch that the placement offset moves wholly before the record start places
+    /// A take outside a punch that the record offset moves wholly before the record start places
     /// nothing and says so, but its file stays on disk; one that keeps a sample, or held nothing,
-    /// is not reported.
+    /// is not reported, and neither is one the measured timing alone moved there.
     #[test]
     fn a_take_the_offset_moves_before_the_record_start_is_told_apart() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-before-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        let plan = |shift: Samples, path: &Path| Recording {
+        // The measured offset is `measured`; the placement offset is that less the record offset.
+        let plan = |measured: Samples, record_offset: Samples, path: &Path| Recording {
             start: 1_000,
             pass: None,
             punch: None,
-            placement_offset: shift,
+            placement_offset: measured - record_offset,
+            record_offset,
             rate: 48_000,
             takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
         };
         let early = dir.join("Vox_01.wav");
         write_take(&early, 1_000);
-        let done = finish_recording(&mut e, &plan(1_000, &early), vec![(vox, early.clone())]);
-        assert!(done.clips.is_empty() && done.before_start, "the whole take precedes the record start");
+        let done = finish_recording(&mut e, &plan(0, -1_000, &early), vec![(vox, early.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset == [early.clone()], "the whole take precedes the record start");
         assert!(early.exists(), "its file stays: a mistyped offset must not cost the recording, which Undo can't bring back");
 
         let kept = dir.join("Vox_02.wav");
         write_take(&kept, 1_000);
-        let done = finish_recording(&mut e, &plan(999, &kept), vec![(vox, kept.clone())]);
-        assert!(done.clips.len() == 1 && !done.before_start, "its last sample is kept");
+        let done = finish_recording(&mut e, &plan(0, -999, &kept), vec![(vox, kept.clone())]);
+        assert!(done.clips.len() == 1 && done.kept_for_offset.is_empty(), "its last sample is kept");
 
         let empty = dir.join("Vox_03.wav");
         write_take(&empty, 0);
-        let done = finish_recording(&mut e, &plan(1_000, &empty), vec![(vox, empty.clone())]);
-        assert!(done.clips.is_empty() && !done.before_start, "a take that held nothing is not blamed on the offset");
+        let done = finish_recording(&mut e, &plan(0, -1_000, &empty), vec![(vox, empty.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset.is_empty(), "a take that held nothing is not blamed on the offset");
+
+        // The devices' timing alone put it all before the start: it held only what came before
+        // playback reached the record start, as a pre-roll stop does, and is removed.
+        let measured = dir.join("Vox_04.wav");
+        write_take(&measured, 1_000);
+        let done = finish_recording(&mut e, &plan(1_000, 0, &measured), vec![(vox, measured.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset.is_empty());
+        assert!(!measured.exists(), "nothing the offset could have changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A punch that a positive record offset (set wrong: +96,000, 2 s at 48 kHz) moves wholly past
+    /// the punch range keeps nothing, but would have kept the punch without the offset: its file
+    /// stays and the take is reported. A pass stopped in the pre-roll, which keeps nothing with
+    /// or without the offset, still leaves no file.
+    #[test]
+    fn a_punch_the_offset_moves_past_its_range_keeps_its_file() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-punch-offset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let plan = |start: Samples, record_offset: Samples, path: &Path| Recording {
+            start,
+            pass: None,
+            punch: Some(Range::new(48_000, 96_000)),
+            placement_offset: -record_offset,
+            record_offset,
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
+        };
+        // A 1 s punch from the punch-in.
+        let punch = dir.join("Audio Files/Vox_01.wav");
+        write_take(&punch, 48_000);
+        let done = finish_recording(&mut e, &plan(48_000, 96_000, &punch), vec![(vox, punch.clone())]);
+        assert!(done.clips.is_empty(), "the take lands after the punch range");
+        assert_eq!(done.kept_for_offset, [punch.clone()]);
+        assert!(punch.exists(), "the offset moved it out: the recording stays on disk");
+
+        // The other way, -96,000 moves the same punch wholly before the punch-in.
+        let before = dir.join("Audio Files/Vox_02.wav");
+        write_take(&before, 48_000);
+        let done = finish_recording(&mut e, &plan(48_000, -96_000, &before), vec![(vox, before.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset == [before.clone()] && before.exists());
+
+        // Stopped 20,000 samples into a pre-roll from 0: before the punch-in with the offset or
+        // without it, so the file is removed as before.
+        let preroll = dir.join("Audio Files/Vox_03.wav");
+        write_take(&preroll, 20_000);
+        let done = finish_recording(&mut e, &plan(0, 10_000, &preroll), vec![(vox, preroll.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset.is_empty());
+        assert!(!preroll.exists(), "a pre-roll stop still cleans up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loop recording that a negative record offset (-96,000) moves past every pass it held keeps
+    /// no pass, but would have kept one without the offset: its file stays and the take is
+    /// reported.
+    #[test]
+    fn a_loop_the_offset_moves_past_its_passes_keeps_its_file() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-loop-offset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let plan = |record_offset: Samples, path: &Path| Recording {
+            start: 0,
+            pass: Some(48_000),
+            punch: None,
+            placement_offset: -record_offset,
+            record_offset,
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
+        };
+        // Stopped 1.9 s in: a pass and most of a second.
+        let looped = dir.join("Audio Files/Vox_01.wav");
+        write_take(&looped, 91_200);
+        let done = finish_recording(&mut e, &plan(-96_000, &looped), vec![(vox, looped.clone())]);
+        assert!(done.clips.is_empty(), "every pass the take held is before its first sample");
+        assert_eq!(done.kept_for_offset, [looped.clone()]);
+        assert!(looped.exists(), "the offset moved it out: the recording stays on disk");
+
+        // Without the offset the same take keeps its passes.
+        let plain = dir.join("Audio Files/Vox_02.wav");
+        write_take(&plain, 91_200);
+        let done = finish_recording(&mut e, &plan(0, &plain), vec![(vox, plain.clone())]);
+        assert!(!done.clips.is_empty() && done.kept_for_offset.is_empty() && plain.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1013,6 +1119,7 @@ mod record_tests {
             pass: None,
             punch: Some(Range::new(5_000, 6_000)),
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
@@ -1035,6 +1142,7 @@ mod record_tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
@@ -1068,6 +1176,7 @@ mod record_tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
@@ -1110,6 +1219,7 @@ mod record_tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: saved.clone(), channels: 1 }, Take { track: bass, path: early.clone(), channels: 1 }],
         };
@@ -1148,6 +1258,7 @@ mod record_tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
@@ -1188,8 +1299,15 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
 
         let sources = e.session().sources.len();
-        let plan =
-            Recording { start: 1_000, pass: None, punch: Some(Range::new(1_800, 2_200)), placement_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 1_000,
+            pass: None,
+            punch: Some(Range::new(1_800, 2_200)),
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+        };
         place_recording(&mut e, &plan, takes);
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 1_800, 200, 800), ("Vox_01-2".into(), 2_000, 200, 0)]]);
         assert_eq!(e.session().sources.len(), sources + 2, "the third file holds nothing inside the punch");
@@ -1263,7 +1381,15 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
         // a punch over the second and third files: only they are read and placed
         let sources = e.session().sources.len();
-        let plan = Recording { start: 0, pass: None, punch: Some(Range::new(1_500, 1_900)), placement_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: Some(Range::new(1_500, 1_900)),
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+        };
         place_recording(&mut e, &plan, takes);
         assert_eq!(heard(&e, vox), [vec![0.2, 0.3]]);
         assert_eq!(passes(&e, vox), [vec![("Vox_01-2".into(), 1_500, 200, 500), ("Vox_01-3".into(), 1_700, 200, 0)]]);
@@ -1288,7 +1414,15 @@ mod record_tests {
         add_recording(&mut e, 0, takes.clone(), None);
         assert_eq!(heard(&e, vox), [vec![0.1]]);
         e.execute("edit.undo", &json!({})).unwrap();
-        let plan = Recording { start: 0, pass: None, punch: Some(Range::new(500, 5_000)), placement_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: Some(Range::new(500, 5_000)),
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+        };
         place_recording(&mut e, &plan, takes);
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 500, 500, 500)]]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1381,8 +1515,15 @@ mod record_tests {
         assert_eq!(heard, soundcraft_mix::render_range(decoded.session(), range, 1_024));
 
         e.execute("edit.undo", &json!({})).unwrap();
-        let plan =
-            Recording { start: 1_000, pass: None, punch: Some(Range::new(5_000, 9_000)), placement_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 1_000,
+            pass: None,
+            punch: Some(Range::new(5_000, 9_000)),
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+        };
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
         assert!(last_take(&e).1, "a punched take plays from its file too");
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 5_000, 4_000, 4_000)]]);
@@ -1402,7 +1543,8 @@ mod record_tests {
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         for (offset, placed) in [(693, ("Vox_01".to_string(), 1_000, 19_307, 693)), (-300, ("Vox_01".to_string(), 1_300, 20_000, 0))] {
-            let plan = Recording { start: 1_000, pass: None, punch: None, placement_offset: offset, rate: 48_000, takes: Vec::new() };
+            let plan =
+                Recording { start: 1_000, pass: None, punch: None, placement_offset: offset, record_offset: 0, rate: 48_000, takes: Vec::new() };
             place_recording(&mut e, &plan, vec![(vox, path.clone())]);
             assert!(last_take(&e).1, "offset {offset}: the moved take plays from its file");
             assert_eq!(passes(&e, vox), [vec![placed]], "offset {offset}");
@@ -1432,7 +1574,8 @@ mod record_tests {
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         // (compensation on: the 142 samples the stamp included; off: none) -> where the pulse lands
         for (offset, pulse) in [(142, 5_000), (0, 5_142)] {
-            let plan = Recording { start: 1_000, pass: None, punch: None, placement_offset: offset, rate: 48_000, takes: Vec::new() };
+            let plan =
+                Recording { start: 1_000, pass: None, punch: None, placement_offset: offset, record_offset: 0, rate: 48_000, takes: Vec::new() };
             place_recording(&mut e, &plan, vec![(vox, path.clone())]);
             assert!(last_take(&e).1, "offset {offset}: the take plays from its file");
             let (_, start, _, source_offset) = passes(&e, vox)[0][0].clone();
@@ -1455,7 +1598,15 @@ mod record_tests {
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         e.transport.playing = true;
-        let plan = Recording { start: 0, pass: None, punch: Some(Range::new(5_000, 9_000)), placement_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: Some(Range::new(5_000, 9_000)),
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+        };
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
         let (src, streamed) = last_take(&e);
         assert!(!streamed && !src.unsaved && src.frames == 20_000, "{src:?}");

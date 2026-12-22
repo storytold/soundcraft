@@ -1101,6 +1101,7 @@ mod tests {
             pass: None,
             punch: None,
             placement_offset: 128,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
         };
@@ -1144,6 +1145,7 @@ mod tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
         };
@@ -1179,6 +1181,7 @@ mod tests {
             pass: None,
             punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         };
@@ -1223,6 +1226,7 @@ mod tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
         };
@@ -1288,6 +1292,7 @@ mod tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
         };
@@ -1367,6 +1372,7 @@ mod tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: vox_take.clone(), channels: 1 }, Take { track: gtr, path: gtr_take.clone(), channels: 1 }],
         };
@@ -1426,6 +1432,7 @@ mod tests {
                 pass: None,
                 punch: None,
                 placement_offset: offset,
+                record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
             };
@@ -1468,6 +1475,7 @@ mod tests {
                 pass: None,
                 punch,
                 placement_offset: 0,
+                record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
             };
@@ -1501,6 +1509,7 @@ mod tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         };
@@ -1548,6 +1557,7 @@ mod tests {
                 pass: None,
                 punch: None,
                 placement_offset: 0,
+                record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path: take, channels: 1 }],
             };
@@ -1601,6 +1611,7 @@ mod tests {
             pass: None,
             punch: None,
             placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
         };
