@@ -362,3 +362,61 @@ fn audiosuite_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
         assert_tenth(label, plain_and_fine(&mut h, boxed, &read), 0.07..=0.13);
     }
 }
+
+/// A hosted plug-in's own curve sets where the handle sits (#1801): the middle of the rail is the
+/// plug-in's middle, the arrow keys move along the rail, and a screen reader still reads and sets
+/// the value itself.
+#[test]
+fn a_slider_follows_the_plugins_own_curve() {
+    use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+    use egui_kittest::kittest::NodeT as _;
+    use soundcraft_dsp::{ParamInfo, Taper, Unit};
+    let points: Vec<f32> = (0..=128).map(|i| 5000.0 * (i as f32 / 128.0).powi(3)).collect();
+    let taper = Taper::Curve(Box::leak(points.into_boxed_slice()));
+    let p = ParamInfo { id: "1", name: "Time", min: 0.0, max: 5000.0, default: 0.0, unit: Unit::Ms, taper, choices: &[] };
+    let shown = p.clone();
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = changes.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(400.0, 100.0)).build_ui_state(
+        move |ui, value: &mut f64| {
+            let r = soundcraft_ui_egui::widgets::FineSlider::new(value, 0.0..=5000.0).text("Time").curve(&shown).show(ui);
+            counted.set(counted.get() + u32::from(r.changed()));
+        },
+        40.0,
+    );
+    h.run_steps(2);
+    let slider = |h: &Harness<'_, f64>| h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").accesskit_node().numeric_value();
+    assert_eq!(slider(&h), Some(40.0), "the value, not the travel");
+
+    let rect = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").rect();
+    let rail = h.ctx.global_style().spacing.slider_width;
+    let middle = egui::pos2(rect.min.x + rail / 2.0, rect.center().y);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(middle));
+        h.event(egui::Event::PointerButton { pos: middle, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+    }
+    let at = |h: &Harness<'_, f64>| p.to_normalized(*h.state() as f32);
+    assert!((at(&h) - 0.5).abs() < 0.03, "the middle of the rail gives {} ({} of the travel)", h.state(), at(&h));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").focus();
+    h.run_steps(1);
+    let before = at(&h);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    assert!(at(&h) > before && at(&h) < before + 0.05, "an arrow key moves a little along the rail: {before} to {}", at(&h));
+
+    let target_node = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").accesskit_node().locate().0;
+    let before = changes.get();
+    for _ in 0..2 {
+        h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: Some(ActionData::NumericValue(1234.0)),
+        }));
+        h.run_steps(2);
+        assert_eq!(*h.state(), 1234.0, "a screen reader sets the value itself");
+        assert_eq!(changes.get(), before + 1, "the same value again changes nothing");
+    }
+}

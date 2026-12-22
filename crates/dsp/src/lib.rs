@@ -69,6 +69,9 @@ pub enum Unit {
 pub enum Taper {
     Linear,
     Log,
+    /// A hosted plugin's own curve: its values at evenly spaced travel, from `min` to `max`, always
+    /// rising. At least two.
+    Curve(#[serde(skip)] &'static [f32]),
 }
 
 /// Static description of one plugin parameter.
@@ -106,6 +109,14 @@ impl ParamInfo {
         }
         match self.taper {
             Taper::Log if self.min > 0.0 => ((v / self.min).ln() / (self.max / self.min).ln()).clamp(0.0, 1.0),
+            Taper::Curve(points) if points.len() >= 2 => {
+                // The first point at or above the value; the travel lies in the step that ends there.
+                let hi = points.partition_point(|p| *p < v).min(points.len() - 1);
+                let lo = hi.saturating_sub(1);
+                let (Some(&a), Some(&b)) = (points.get(lo), points.get(hi)) else { return 0.0 };
+                let into = if b > a { ((v - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+                (lo as f32 + into) / (points.len() - 1) as f32
+            }
             _ => ((v - self.min) / span).clamp(0.0, 1.0),
         }
     }
@@ -115,6 +126,12 @@ impl ParamInfo {
         let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         let v = match self.taper {
             Taper::Log if self.min > 0.0 => self.min * (self.max / self.min).powf(t),
+            Taper::Curve(points) if points.len() >= 2 => {
+                let at = t * (points.len() - 1) as f32;
+                let lo = (at as usize).min(points.len() - 2);
+                let (Some(&a), Some(&b)) = (points.get(lo), points.get(lo + 1)) else { return self.default };
+                a + (b - a) * (at - lo as f32)
+            }
             _ => self.min + (self.max - self.min) * t,
         };
         self.clamp(v)

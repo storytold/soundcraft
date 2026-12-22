@@ -839,6 +839,37 @@ pub(crate) fn unit_from_label(units: &str) -> Unit {
     }
 }
 
+/// Points kept of a plugin's own curve: close enough together that straight lines between them
+/// follow a frequency knob to a small part of a slider's point.
+const CURVE_POINTS: usize = 129;
+/// Evenly spaced points, less one, that tell a linear or logarithmic mapping from another curve.
+const CHECKS: u32 = 17;
+
+/// How the plugin's normalized value maps to its plain one over `lo..hi` (`plain` is the
+/// controller's `normalizedParamToPlain`): linear, logarithmic (frequency knobs), or the plugin's
+/// own curve. A stepped parameter (`smooth` false) or one whose value falls or stands still on
+/// the way has no curve and stays linear: the travel could not be read back from the value.
+fn taper_of(plain: impl Fn(f64) -> Option<f64>, (lo, hi): (f64, f64), smooth: bool) -> Taper {
+    let close = |to: &dyn Fn(f64) -> f64, tolerance: &dyn Fn(f64) -> f64| {
+        (1..CHECKS).map(|i| f64::from(i) / f64::from(CHECKS)).all(|n| plain(n).is_some_and(|v| (v - to(n)).abs() <= tolerance(to(n))))
+    };
+    if close(&|n| lo + n * (hi - lo), &|_| 0.01 * (hi - lo)) {
+        return Taper::Linear;
+    }
+    if lo > 0.0 && close(&|n| lo * (hi / lo).powf(n), &|v| 0.01 * v) {
+        return Taper::Log;
+    }
+    if !smooth {
+        return Taper::Linear;
+    }
+    let points: Option<Vec<f32>> =
+        (0..CURVE_POINTS).map(|i| plain(i as f64 / (CURVE_POINTS - 1) as f64).map(|v| v as f32).filter(|v| v.is_finite())).collect();
+    match points {
+        Some(points) if points.is_sorted_by(|a, b| a < b) => Taper::Curve(Box::leak(points.into_boxed_slice())),
+        _ => Taper::Linear,
+    }
+}
+
 fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     let name = if p.title.is_empty() { format!("Param {}", p.id) } else { p.title.clone() };
     let base = ParamInfo {
@@ -871,17 +902,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     match (inst.to_plain(p.id, 0.0), inst.to_plain(p.id, 1.0)) {
         (Some(lo), Some(hi)) if hi > lo && (lo as f32).is_finite() && (hi as f32).is_finite() && (hi as f32) > (lo as f32) => {
             let default = inst.to_plain(p.id, p.default_normalized).map_or(lo, |d| d.clamp(lo, hi));
-            // A logarithmic plugin mapping (frequency knobs) shows its geometric mean at mid travel.
-            let taper = match inst.to_plain(p.id, 0.5) {
-                Some(mid)
-                    if lo > 0.0
-                        && ((mid - (lo * hi).sqrt()).abs() <= 0.01 * (lo * hi).sqrt())
-                        && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) =>
-                {
-                    Taper::Log
-                }
-                _ => Taper::Linear,
-            };
+            let taper = taper_of(|n| inst.to_plain(p.id, n), (lo, hi), p.step_count == 0);
             ParamInfo { min: lo as f32, max: hi as f32, default: default as f32, unit, taper, ..base }
         }
         _ => ParamInfo { default: p.default_normalized as f32, unit, ..base },
@@ -991,6 +1012,33 @@ mod tests {
             Walk::default()
         });
         assert!(!r.scanning, "and no longer scanning after it");
+    }
+
+    /// Mid travel lands where the plugin puts it (#1801), whatever its curve.
+    #[test]
+    fn control_travel_follows_the_plugins_own_curve() {
+        let info = |plain: fn(f64) -> f64, smooth: bool| {
+            let (lo, hi) = (plain(0.0), plain(1.0));
+            let taper = taper_of(|n| Some(plain(n)), (lo, hi), smooth);
+            ParamInfo { id: "1", name: "P", min: lo as f32, max: hi as f32, default: lo as f32, unit: Unit::None, taper, choices: &[] }
+        };
+        assert_eq!(info(|n| 3.0 * n - 1.0, true).taper, Taper::Linear);
+        assert_eq!(info(|n| 20.0 * 1000f64.powf(n), true).taper, Taper::Log);
+        // A time knob from zero, and a frequency knob that is logarithmic only at mid travel.
+        let curves: [fn(f64) -> f64; 2] = [|n| 5000.0 * n.powi(3), |n| 100.0 * 100f64.powf(n + 0.2 * (n * std::f64::consts::TAU).sin() / 2.0)];
+        for plain in curves {
+            let p = info(plain, true);
+            assert!(matches!(p.taper, Taper::Curve(_)), "{:?}", p.taper);
+            for n in [0.0, 0.1, 0.33, 0.5, 0.77, 1.0] {
+                let v = plain(n) as f32;
+                assert!((f64::from(p.to_normalized(v)) - n).abs() < 0.005, "{v} sits at {} not {n}", p.to_normalized(v));
+                assert!((p.to_normalized(p.from_normalized(n as f32)) - n as f32).abs() < 1e-3, "the round trip stays at {n}");
+            }
+        }
+        assert_eq!(info(|n| (n * 30.0).round().powi(2), false).taper, Taper::Linear, "steps have no curve");
+        assert!(matches!(info(|n| n + 0.03 * (n * 8.0 * std::f64::consts::PI).sin(), true).taper, Taper::Curve(_)), "linear only at the quarters");
+        assert_eq!(info(|n| (n - 0.5).max(0.0), true).taper, Taper::Linear, "a value that stands still can't be stepped through");
+        assert_eq!(info(|n| n + (n * 9.0).sin(), true).taper, Taper::Linear, "a value that falls on the way has none");
     }
 
     #[test]
