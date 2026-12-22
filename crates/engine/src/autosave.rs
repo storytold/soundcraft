@@ -1385,6 +1385,54 @@ mod tests {
         assert!(waves.len() == 3 && waves.iter().all(|f| !f.starts_with('.')), "each part published once: {files:?}");
     }
 
+    /// The plan Stop keeps for a Media Folder take it couldn't read carries the take's measured
+    /// placement offset, and recovery places the rest by it: each part once, moved as the part Stop
+    /// placed was, and cropped at the record start the same way.
+    #[test]
+    fn a_kept_media_folder_plan_places_the_rest_by_its_placement_offset() {
+        use crate::io::Take;
+        // Placement offset, then the clips Stop and recovery leave together.
+        for (offset, expected) in [(-50, vec![(170, 1_200), (1_370, 400)]), (100, vec![(120, 1_100), (1_220, 400)])] {
+            let dir = folder(&format!("autosave-managed-offset-{offset}"));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let vox =
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
+            let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]);
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch: None,
+                placement_offset: offset,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            };
+            let clips = |e: &Engine| e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+            let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+            std::fs::rename(&part, &aside).unwrap();
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())]);
+            std::fs::rename(&aside, &part).unwrap();
+            assert_eq!(placed.clips.len(), 1, "{offset}");
+            assert_eq!(kept.as_ref().map(|k| k.placement_offset), Some(offset), "{offset}: the kept plan keeps the measured offset");
+            assert_eq!(clips(&e), expected[..1], "{offset}: the part Stop read, moved by the offset");
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, kept);
+            drop(w);
+            let left = leftovers(&root).remove(0);
+            let mut r = engine();
+            assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None), "{offset}");
+            assert_eq!(clips(&r), expected, "{offset}: the rest by the same offset, nothing placed twice");
+        }
+    }
+
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan
     /// isn't kept and its file is removed, as is a healthy take's plan.
     #[test]

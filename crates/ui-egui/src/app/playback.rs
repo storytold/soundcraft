@@ -1335,7 +1335,7 @@ mod tests {
     /// end of the punch. The take is finished first.
     #[test]
     fn a_jump_while_playing_finishes_the_take_still_in_its_tail_first() {
-        for jump in [TransportRequest::PlayFrom(24_000), TransportRequest::Locate(24_000)] {
+        for jump in [TransportRequest::PlayFrom(24_000), TransportRequest::Locate(24_000), TransportRequest::ReturnToZero] {
             let mut app = app_punching(-480);
             app.finish_recording();
             assert!(app.take_tail.is_some() && app.is_playing(), "punched out, still playing");
@@ -1343,6 +1343,47 @@ mod tests {
             app.handle_transport(1.0 / 60.0);
             assert!(app.take_tail.is_none() && app.take_plan.is_none(), "{jump:?}: the take was finished before the jump");
         }
+    }
+
+    /// Record pressed while the last punch is still in its tail starts the next pass: the tail is
+    /// placed first, so its plan is not taken for a take still waiting for its Media Folder.
+    #[test]
+    fn record_during_a_punch_tail_is_not_refused_as_a_waiting_take() {
+        let mut app = app_punching(-480);
+        app.stop_play();
+        assert!(app.take_tail.is_some() && app.take_plan.is_some(), "the take waits for its tail");
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.take_tail.is_none(), "the tail was finished first");
+        assert!(!app.ui.status.contains("still waiting to be placed"), "{}", app.ui.status);
+    }
+
+    /// A document replaced while a punch is in its tail places the take first: its plan is not
+    /// autosaved and kept as one still waiting to be placed.
+    #[test]
+    fn a_punch_tail_is_not_kept_as_a_waiting_take_when_the_session_is_replaced() {
+        let root = std::env::temp_dir().join(format!("soundcraft-replace-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = app_punching(-480);
+        app.autosave_dir = Some(root.clone());
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let _ = app.run("session.new", json!({}));
+        let left = soundcraft_engine::autosave::leftovers(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(app.take_tail.is_none() && app.take_plan.is_none());
+        assert!(left.is_empty(), "nothing kept for recovery: {}", left.len());
+    }
+
+    /// Return to Zero while recording is a jump, as Locate is: the punch-out after it keeps the
+    /// punch range instead of cutting where the restarted pass is heard.
+    #[test]
+    fn a_punch_out_after_return_to_zero_keeps_the_punch_range() {
+        let (mut app, _track, take) = app_punched_to_60_000("punch-out-after-rtz");
+        app.engine.transport_requests.push(TransportRequest::ReturnToZero);
+        app.handle_transport(1.0 / 60.0);
+        let _ = std::fs::remove_file(&take);
+        assert!(app.pass_moved, "Return to Zero marks the pass moved");
     }
 
     /// Half-Speed Playback during a punch's tail finishes the take before the pass slows down:
