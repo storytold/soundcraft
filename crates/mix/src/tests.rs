@@ -4,7 +4,7 @@
 
 use super::*;
 use craft_audio::AudioBuffer;
-use soundcraft_model::{Insert, SourceAudio, SourceId};
+use soundcraft_model::{AutomationMode, Insert, Mixer, SourceAudio, SourceId};
 use std::sync::Arc;
 
 fn synth_session(level_db: f32) -> Session {
@@ -73,6 +73,298 @@ fn stored_instrument_params_reach_the_plugin() {
     let (loud, quiet) = (rms(-6.0), rms(-12.0));
     assert!(loud > 0.0, "the synth should sound");
     assert!((quiet / loud - 0.5).abs() < 0.05, "-12 dB vs -6 dB should halve the level: {quiet} / {loud}");
+}
+
+#[test]
+fn instrument_automation_drives_the_instrument() {
+    let quiet = render_range(&synth_session(-48.0), Range::new(0, 12_000), 512);
+    let mut s = synth_session(-6.0);
+    let tr = &mut s.tracks[0];
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: "level".into() });
+    lane.set_point(0, -48.0);
+    tr.automation.push(lane);
+    assert_eq!(render_range(&s, Range::new(0, 12_000), 512), quiet, "the lane overrides the stored -6 dB");
+}
+
+#[test]
+fn automation_drives_a_parameter_the_session_holds_no_value_for() {
+    // A hosted instrument made by `track.new` starts with an empty parameter map.
+    let quiet = render_range(&synth_session(-48.0), Range::new(0, 12_000), 512);
+    let mut s = synth_session(-6.0);
+    let tr = &mut s.tracks[0];
+    if let Some(ins) = tr.instrument.as_mut() {
+        ins.params.clear();
+    }
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: "level".into() });
+    lane.set_point(0, -48.0);
+    tr.automation.push(lane);
+    assert_eq!(render_range(&s, Range::new(0, 12_000), 512), quiet);
+}
+
+/// Built-in synth with an empty parameter map, the hosted-instrument case: values live on the
+/// plugin until a lane takes them.
+fn unstored_synth() -> Option<(super::strip::PluginSlot, Insert, Session, TrackId)> {
+    let plugin = super::instances::create_plugin("subtractive_synth")?;
+    let slot = super::strip::PluginSlot::new("subtractive_synth".into(), 2, plugin);
+    let ins = Insert::new("subtractive_synth");
+    let mut session = Session::default();
+    let track = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    Some((slot, ins, session, track))
+}
+
+fn level_lane(value: f32) -> soundcraft_model::AutomationLane {
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: "level".into() });
+    lane.set_point(0, value);
+    lane
+}
+
+#[test]
+fn a_new_unstored_lane_in_the_place_of_another_is_sent() {
+    // The cache of lane values is per parameter: a different parameter whose value happens to
+    // equal the previous one's must still reach the plugin.
+    let Some((mut slot, ins, mut s, t)) = unstored_synth() else { return };
+    let lane = |param: &str| {
+        let mut l = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: param.into() });
+        l.set_point(0, -30.0);
+        l
+    };
+    let tr = s.track_mut(t).unwrap();
+    tr.automation = vec![lane("level")];
+    super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    assert_eq!(slot.plugin.param("level"), Some(-30.0));
+    let cutoff = slot.plugin.param("cutoff");
+    tr.automation = vec![lane("cutoff")];
+    super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    assert_ne!(slot.plugin.param("cutoff"), cutoff, "the cutoff lane reached the plugin");
+}
+
+#[test]
+fn a_lane_on_another_parameter_is_not_the_old_hold() {
+    // Holds are keyed by parameter, not by where the lane's string lives: a `cutoff` lane that
+    // replaces a `level` lane gives `level` back and starts its own hold.
+    let Some(plugin) = super::instances::create_plugin("subtractive_synth") else { return };
+    let mut slot = super::strip::PluginSlot::new("subtractive_synth".into(), 2, plugin);
+    let ins = Insert::new("subtractive_synth");
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let lane = |param: &str, v: f32| {
+        let mut l = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: param.into() });
+        l.set_point(0, v);
+        l
+    };
+    let level = slot.plugin.param("level").unwrap();
+    let cutoff = slot.plugin.param("cutoff").unwrap();
+    let tr = s.track_mut(t).unwrap();
+    tr.automation = vec![lane("level", -30.0)];
+    super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    assert_eq!(slot.plugin.param("level"), Some(-30.0));
+    tr.automation = vec![lane("cutoff", 300.0)];
+    super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    assert_eq!(slot.plugin.param("level"), Some(level), "level is given back");
+    assert_eq!(slot.plugin.param("cutoff"), Some(300.0), "cutoff follows its own lane");
+    assert_ne!(cutoff, 300.0);
+}
+
+#[test]
+fn an_unstored_lane_regains_control_after_an_editor_change() {
+    let Some((mut slot, ins, mut session, track)) = unstored_synth() else { return };
+    {
+        let tr = session.track_mut(track).unwrap();
+        tr.automation = vec![level_lane(-30.0)];
+        super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    }
+    assert_eq!(slot.plugin.param("level"), Some(-30.0));
+    // The plug-in editor moves the parameter while the lane stays at -30.
+    slot.plugin.set_param("level", -5.0);
+    assert_eq!(slot.plugin.param("level"), Some(-5.0));
+    let tr = session.track_mut(track).unwrap();
+    super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    assert_eq!(slot.plugin.param("level"), Some(-30.0));
+}
+
+/// Rounds every write to an integer, keeps one value per parameter id, and counts
+/// `set_param` calls. A write to the wrong parameter shows up in that parameter's value.
+struct Rounding {
+    inner: Box<dyn Plugin>,
+    values: std::collections::BTreeMap<&'static str, f32>,
+    sets: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Rounding {
+    fn new(inner: Box<dyn Plugin>, sets: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let values = inner.info().params.iter().map(|p| (p.id, inner.param(p.id).unwrap_or(p.default))).collect();
+        Rounding { inner, values, sets }
+    }
+}
+
+impl Plugin for Rounding {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        let Some(value) = self.values.get_mut(id) else { return false };
+        self.sets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *value = v.round();
+        true
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.values.get(id).copied()
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+}
+
+#[test]
+fn a_rounding_plugin_is_written_once_while_the_lane_holds_and_an_editor_edit_retakes_it() {
+    let Some(inner) = super::instances::create_plugin("eq_7band") else { return };
+    let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rounding = Rounding::new(inner, Arc::clone(&sets));
+    let others: Vec<_> = rounding.values.iter().filter(|(id, _)| **id != "mid_gain").map(|(id, v)| (*id, *v)).collect();
+    assert!(!others.is_empty(), "the EQ has parameters the lane must leave alone");
+    let mut slot = super::strip::PluginSlot::new("eq_7band".into(), 1, Box::new(rounding));
+    let ins = Insert::new("eq_7band");
+    let mut session = Session::default();
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "mid_gain".into() });
+    // 0.4 rounds to 0, so the value the plugin settles on is not the lane target.
+    lane.set_point(0, 0.4);
+    {
+        let tr = session.track_mut(track).unwrap();
+        tr.automation = vec![lane];
+        for _ in 0..32 {
+            super::strip::apply_params(&mut slot, &ins, tr, 0, 0);
+        }
+    }
+    assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 1, "a constant lane writes once");
+    assert_eq!(slot.plugin.param("mid_gain"), Some(0.0));
+    assert_eq!(slot.holds.first().map(|h| h.settled), Some(0.0));
+    assert_eq!(slot.holds.first().map(|h| h.last), Some(0.4));
+
+    // The editor moves the parameter. The lane target is unchanged, so only the live value
+    // differs from what the plugin settled on.
+    assert!(slot.plugin.set_param("mid_gain", 3.2));
+    assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(slot.plugin.param("mid_gain"), Some(3.0));
+    let tr = session.track_mut(track).unwrap();
+    super::strip::apply_params(&mut slot, &ins, tr, 0, 0);
+    assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 3, "the lane takes the parameter back");
+    assert_eq!(slot.plugin.param("mid_gain"), Some(0.0));
+    for _ in 0..16 {
+        super::strip::apply_params(&mut slot, &ins, tr, 0, 0);
+    }
+    assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 3, "the retaken lane holds again");
+    for (id, original) in others {
+        assert_eq!(slot.plugin.param(id), Some(original), "{id} was not under automation");
+    }
+}
+
+#[test]
+fn removing_an_unstored_lane_restores_the_plugin_value() {
+    let Some((mut slot, ins, mut session, track)) = unstored_synth() else { return };
+    let original = slot.plugin.param("level");
+    {
+        let tr = session.track_mut(track).unwrap();
+        tr.automation = vec![level_lane(-30.0)];
+        super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    }
+    assert_eq!(slot.plugin.param("level"), Some(-30.0));
+    let tr = session.track_mut(track).unwrap();
+    tr.automation.clear();
+    super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    assert_eq!(slot.plugin.param("level"), original);
+    assert!(slot.holds.is_empty());
+}
+
+#[test]
+fn an_unstored_lane_restores_when_reading_stops_and_again_after_reenable() {
+    let Some((mut slot, ins, mut session, track)) = unstored_synth() else { return };
+    let original = slot.plugin.param("level");
+    {
+        let tr = session.track_mut(track).unwrap();
+        tr.automation = vec![level_lane(-30.0)];
+        super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    }
+    assert_eq!(slot.plugin.param("level"), Some(-30.0));
+    {
+        let tr = session.track_mut(track).unwrap();
+        tr.mixer.automation_mode = AutomationMode::Off;
+        super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    }
+    assert_eq!(slot.plugin.param("level"), original, "stopping read restores the pre-lane value");
+    {
+        let tr = session.track_mut(track).unwrap();
+        tr.mixer.automation_mode = AutomationMode::Read;
+        super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    }
+    assert_eq!(slot.plugin.param("level"), Some(-30.0), "the lane takes the parameter again");
+    {
+        let tr = session.track_mut(track).unwrap();
+        tr.mixer.automation_mode = AutomationMode::Off;
+        super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    }
+    assert_eq!(slot.plugin.param("level"), original, "a second stop restores again");
+}
+
+/// Lanes on these synth parameters, all unstored (the insert stores none), each at `value`.
+fn synth_lanes(ids: &[&str], value: f32) -> Vec<soundcraft_model::AutomationLane> {
+    ids.iter()
+        .map(|id| {
+            let mut l =
+                soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: (*id).into() });
+            l.set_point(0, value);
+            l
+        })
+        .collect()
+}
+
+#[test]
+fn unstored_holds_never_grow_on_the_audio_thread() {
+    // Every parameter of the synth under automation at once, more than any small fixed reserve,
+    // then lanes switched, removed and added back: the holds keep the storage the slot was made with.
+    let Some((mut slot, ins, mut session, track)) = unstored_synth() else { return };
+    let ids: Vec<&str> = slot.plugin.info().params.iter().map(|p| p.id).collect();
+    assert!(ids.len() > 8, "the test needs more parameters than a small fixed reserve");
+    let cap = slot.holds.capacity();
+    assert!(cap >= ids.len(), "a new slot reserves a hold for every parameter");
+    let ptr = slot.holds.as_ptr();
+    let (first, second) = ids.split_at(ids.len() / 2);
+    let steps: [Vec<&str>; 6] = [ids.clone(), first.to_vec(), second.to_vec(), Vec::new(), ids.clone(), ids.iter().rev().copied().collect()];
+    for (n, step) in steps.iter().enumerate() {
+        for _ in 0..3 {
+            let tr = session.track_mut(track).unwrap();
+            tr.automation = synth_lanes(step, 0.0);
+            super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+        }
+        assert_eq!(slot.holds.len(), step.len(), "step {n}: one hold per driven parameter");
+        assert_eq!(slot.holds.capacity(), cap, "step {n}: holds grew on the audio thread");
+        assert_eq!(slot.holds.as_ptr(), ptr, "step {n}: holds reallocated on the audio thread");
+    }
+    assert_eq!(slot.plugin.param("level"), Some(0.0));
+}
+
+#[test]
+fn a_full_hold_store_leaves_a_further_lane_undriven_without_allocating() {
+    // The overflow policy, should a slot ever have fewer holds reserved than lanes: the extra lane
+    // is not driven, and the plugin keeps its own value.
+    let Some((mut slot, ins, mut session, track)) = unstored_synth() else { return };
+    slot.holds = Vec::with_capacity(1);
+    let cap = slot.holds.capacity();
+    let ptr = slot.holds.as_ptr();
+    let cutoff = slot.plugin.param("cutoff");
+    let tr = session.track_mut(track).unwrap();
+    tr.automation = synth_lanes(&["level", "cutoff"], -30.0);
+    super::strip::apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+    assert_eq!(slot.holds.len(), cap);
+    assert_eq!(slot.holds.as_ptr(), ptr, "a full hold store reallocated");
+    let driven = [slot.plugin.param("level") == Some(-30.0), slot.plugin.param("cutoff") != cutoff];
+    assert_eq!(driven.iter().filter(|d| **d).count(), cap, "only the lanes with a hold are driven");
 }
 
 #[test]
@@ -315,6 +607,30 @@ fn fades_and_clip_gain_apply() {
     assert!(out[0][0].abs() < 1e-3);
     assert!((out[0][500] - 0.5 * g).abs() < 0.02, "{}", out[0][500]);
     assert!((out[0][1500] - g).abs() < 1e-3);
+}
+
+#[test]
+fn fades_shorter_than_a_gain_step_keep_their_length() {
+    let (mut s, t) = session_with_dc(1.0, 48_000);
+    {
+        let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        c.fade_in = soundcraft_model::Fade { len: 5, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+        c.fade_out = soundcraft_model::Fade { len: 5, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    }
+    let out = render_range(&s, Range::new(0, 48_000), 512);
+    // The steady level is the clip's own full gain; the fades are checked against it.
+    let g = out[0][24_000];
+    assert!((g - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "{g}");
+    for (k, v) in out[0][..=5].iter().enumerate() {
+        let want = k as f32 / 5.0 * g;
+        assert!((v - want).abs() < 1e-4, "fade-in sample {k}: {v} vs {want}");
+    }
+    assert!((out[0][6] - g).abs() < 1e-4, "{}", out[0][6]);
+    assert!((out[0][47_994] - g).abs() < 1e-4, "{}", out[0][47_994]);
+    for k in 0..5 {
+        let want = (5 - k) as f32 / 5.0 * g;
+        assert!((out[0][47_995 + k] - want).abs() < 1e-4, "fade-out sample {k}: {} vs {want}", out[0][47_995 + k]);
+    }
 }
 
 #[test]
@@ -1084,6 +1400,28 @@ fn clip_effects_gain_and_trim_automation_apply() {
     s.track_mut(t).unwrap().lane_mut(&AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }).set_point(0, -12.0);
     let out = render_range(&s, Range::new(0, 4800), 512);
     assert!(out[0][2000] < 0.2, "{}", out[0][2000]);
+}
+
+/// Changing a track's width leaves no channel without the clip effects.
+#[test]
+fn clip_effects_cover_every_channel_after_a_track_gets_wider() {
+    for (param, value) in [("eq.output_gain", 12.0), ("comp.makeup", 12.0)] {
+        let (mut s, t) = session_with_dc(0.1, 9600);
+        s.edit.click = false;
+        let cid = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{cid}.{param}"), value);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.render(&s, 0, 512, &mut out);
+        let track = s.track_mut(t).unwrap();
+        track.format = ChannelFormat::Stereo;
+        track.mixer.pan = Mixer::new(ChannelFormat::Stereo).pan;
+        eng.render(&s, 512, 512, &mut out);
+        let mut fresh = MixEngine::new(48_000.0, 512);
+        let mut expect = vec![vec![0.0f32; 512]; 2];
+        fresh.render(&s, 512, 512, &mut expect);
+        assert_eq!(out, expect, "{param}: the wider track plays as it does in an engine that never saw it mono");
+    }
 }
 
 #[test]
@@ -1874,6 +2212,67 @@ fn click_sounds_on_every_beat_only_in_playback() {
     // Blocks that start mid-beat render the same clicks as a single pass.
     let split = render_playback(&s, len, 97, false);
     assert_eq!(out, split);
+}
+
+#[test]
+fn dotted_quarter_click_in_six_eight_fires_twice_per_bar_and_preserves_default() {
+    let mut s = Session::default();
+    s.tempo.set_meter(0, 6, 8).unwrap();
+    s.edit.click = true;
+    s.edit.values.insert("click.note_value".into(), 4.0);
+    s.edit.set_flag("click.dotted", true);
+    let out = render_playback(&s, 48_000 * 3, 512, false);
+    for at in [0, 36_000, 72_000, 108_000] {
+        assert!(out[0][at..at + 200].iter().any(|v| v.abs() > 0.1), "expected dotted-quarter click at {at}");
+    }
+    for at in [18_000, 54_000, 90_000] {
+        assert!(out[0][at..at + 200].iter().all(|v| *v == 0.0), "unexpected click at {at}");
+    }
+    let mut legacy = Session::default();
+    legacy.tempo.set_meter(0, 6, 8).unwrap();
+    legacy.edit.click = true;
+    let default = render_playback(&legacy, 48_000, 512, false);
+    for at in [0, 12_000, 24_000, 36_000] {
+        assert!(default[0][at..at + 200].iter().any(|v| v.abs() > 0.1), "legacy denominator click missing at {at}");
+    }
+}
+
+#[test]
+fn eighth_note_click_accents_only_the_bar_downbeat_and_is_block_continuous() {
+    let mut s = Session::default();
+    s.tempo.set_meter(0, 4, 4).unwrap();
+    s.edit.click = true;
+    s.edit.values.insert("click.note_value".into(), 8.0);
+    let whole = render_playback(&s, 48_000, 512, false);
+    let split = render_playback(&s, 48_000, 97, false);
+    assert_eq!(whole, split, "changing callback block size preserves click timing and envelopes");
+    let peak = |start: usize| whole[0][start..start + 200].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let downbeat = peak(0);
+    let second_subdivision = peak(12_000);
+    let next_beat = peak(24_000);
+    assert!(downbeat > second_subdivision * 1.1, "bar downbeat is accented: {downbeat} vs {second_subdivision}");
+    assert!((second_subdivision - next_beat).abs() < 1e-6, "later subdivisions, including the rest of beat 1, are normal clicks");
+}
+
+#[test]
+fn click_timing_ignores_saturating_bar_numbers_across_meter_changes() {
+    let mut session = Session::default();
+    session.tempo.set_meter(4 * soundcraft_time::TICKS_PER_QUARTER, 6, 8).unwrap();
+    session.edit.click = true;
+    for (denominator, next_click) in [(None, 108_000), (Some(4.0), 132_000)] {
+        if let Some(denominator) = denominator {
+            session.edit.values.insert("click.note_value".into(), denominator);
+            session.edit.set_flag("click.dotted", true);
+        }
+        let ordinary = render_playback(&session, 144_000, 512, false);
+        for at in [0, 96_000, next_click] {
+            assert!(ordinary[0][at..at + 200].iter().any(|sample| sample.abs() > 0.1), "expected click at {at}");
+        }
+        let mut renumbered = session.clone();
+        renumbered.tempo.set_first_bar(i64::MAX);
+        let actual = render_playback(&renumbered, 144_000, 97, false);
+        assert_eq!(actual, ordinary, "display labels must not change the click grid or its accents");
+    }
 }
 
 #[test]
@@ -3154,6 +3553,73 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     eng.midi_lost = midi_port_bit(0);
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
+}
+
+const fn unsorted_param(id: &'static str) -> soundcraft_dsp::ParamInfo {
+    soundcraft_dsp::ParamInfo {
+        id,
+        name: id,
+        min: 0.0,
+        max: 1.0,
+        default: 0.5,
+        unit: soundcraft_dsp::Unit::None,
+        taper: soundcraft_dsp::Taper::Linear,
+        choices: &[],
+        automatable: true,
+    }
+}
+
+/// Ids out of order, with a duplicate: the slot's id index must not depend on the plugin's order.
+static UNSORTED_PARAMS: [soundcraft_dsp::ParamInfo; 5] =
+    [unsorted_param("zeta"), unsorted_param("alpha"), unsorted_param("mid"), unsorted_param("alpha"), unsorted_param("Beta")];
+
+static UNSORTED_INFO: soundcraft_dsp::PluginInfo = soundcraft_dsp::PluginInfo {
+    id: "unsorted",
+    name: "Unsorted",
+    short_name: "Unsorted",
+    category: soundcraft_dsp::Category::Other,
+    params: &UNSORTED_PARAMS,
+    is_instrument: false,
+    audiosuite: false,
+};
+
+struct Unsorted(Box<dyn Plugin>);
+
+impl Plugin for Unsorted {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        &UNSORTED_INFO
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.0.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.0.process(io, frames);
+    }
+}
+
+#[test]
+fn a_slot_finds_each_parameter_by_id_as_a_scan_would() {
+    for id in ["gain", "subtractive_synth", "eq_7band"] {
+        let Some(plugin) = super::instances::create_plugin(id) else { continue };
+        let slot = super::strip::PluginSlot::new(id.into(), 2, plugin);
+        for (i, p) in slot.plugin.info().params.iter().enumerate() {
+            assert_eq!(super::strip::plugin_param_index(&slot, p.id), Some(i), "{id}: {}", p.id);
+        }
+        assert_eq!(super::strip::plugin_param_index(&slot, "no such parameter"), None);
+    }
+    let Some(inner) = super::instances::create_plugin("gain") else { return };
+    let slot = super::strip::PluginSlot::new("unsorted".into(), 1, Box::new(Unsorted(inner)));
+    let found: Vec<_> = ["zeta", "alpha", "mid", "Beta", "beta", "", "zz"].iter().map(|id| super::strip::plugin_param_index(&slot, id)).collect();
+    assert_eq!(found, [Some(0), Some(1), Some(2), Some(4), None, None, None], "the first of two equal ids wins");
 }
 
 /// A mono track playing a `hz` sine at half scale for `frames`, in a 5.1 session.

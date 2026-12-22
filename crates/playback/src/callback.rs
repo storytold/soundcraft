@@ -449,7 +449,7 @@ impl AudioState {
     /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
     /// `rate` is the session's sample rate the frames are counted at.
     fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
+        self.shared.output_latency.last_report().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.
@@ -1363,6 +1363,19 @@ impl Side {
     /// The state generation the live instance of `key` was made for, if it has one.
     pub(crate) fn generation(&self, key: (TrackId, usize)) -> Option<u64> {
         self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
+    }
+
+    /// Whether `key`'s instance is the one `prepare` keeps for a session that needs `spec` there
+    /// (plugin, channel count and state generation), or, with no `spec`, none: a slot the player
+    /// knows nothing of.
+    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, u64)>) -> bool {
+        match (self.shadow.get(&key), spec) {
+            (None, None) => true,
+            (Some((id, ch, _)), Some((want_id, want_ch, generation))) => {
+                id == want_id && *ch == want_ch && self.made_for.get(&key).copied().unwrap_or(0) == generation
+            }
+            _ => false,
+        }
     }
 
     /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
