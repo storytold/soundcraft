@@ -3884,6 +3884,91 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
 
+/// The live regions announcing `message`: polite status nodes, as screen readers hear them.
+fn said(h: &Harness<SoundApp>, message: &str) -> Vec<String> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    h.query_all_by_role(egui::accesskit::Role::Status)
+        .filter(|n| n.accesskit_node().label().is_some_and(|l| l == message) && n.accesskit_node().live() == egui::accesskit::Live::Polite)
+        .map(|n| format!("{:?}", n.accesskit_node().id()))
+        .collect()
+}
+
+#[test]
+fn a_status_said_away_from_focus_is_announced() {
+    let mut h = harness(1);
+    let message = "The sampler's sample isn't in this session: load kick.wav again";
+    h.state_mut().ui.say(message.into());
+    h.run_steps(2);
+    assert_eq!(said(&h, message).len(), 1, "a message said away from focus is read out, once");
+}
+
+/// The same message said again is read out again, in the Edit and the Mix window, even when a
+/// frame is laid out twice (a pass discarded and run again): it arrives as a new live region.
+#[test]
+fn the_same_status_again_is_announced_again() {
+    for window in ["window.edit", "window.mix"] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run(window, json!({})).unwrap();
+        let discard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let again = discard.clone();
+        let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+                if again.take() {
+                    ctx.request_discard("a second layout pass in this frame");
+                }
+            },
+            app,
+        );
+        let message = "The sampler's sample isn't in this session: load kick.wav again";
+        h.state_mut().ui.say(message.into());
+        h.run_steps(3);
+        let first = said(&h, message);
+        assert_eq!(first.len(), 1, "{window}: the message is read out");
+        h.state_mut().ui.say(message.into());
+        discard.set(true);
+        h.run_steps(2);
+        let second = said(&h, message);
+        assert_eq!(second.len(), 1, "{window}: said again, it is read out once");
+        assert_ne!(first, second, "{window}: as a new live region, so screen readers say it again");
+    }
+}
+
+/// In a narrow Edit window a long status stays left of the Undo text on the right of the status
+/// bar, instead of running into it.
+#[test]
+fn a_long_status_stops_before_the_undo_text_in_a_narrow_edit_window() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    let mut app = SoundApp::new(engine, None, crate::Services::default());
+    let names = (1..=6).map(|i| format!("a long sample file name {i}.wav")).collect::<Vec<_>>().join(", ");
+    app.ui.say(format!("The sampler's sample isn't in this session: load {names} again"));
+    let width = 700.0;
+    let mut h = Harness::builder().with_size(vec2(width, 600.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let text = |needle: &str| {
+        h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(needle) => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+    let status = text("isn't in this session").expect("the status bar shows the status");
+    let undo = text("Undo").expect("the status bar shows the Undo text");
+    assert!(status.max.x < undo.min.x, "the status stops before the Undo text: {status:?} {undo:?}");
+    assert!(status.max.x <= width, "and inside the window: {status:?}");
+}
+
 /// The Edit window's open/close button for `folder`: named for what it does, described by the
 /// folder's name, and the one of those that reports whether the folder is expanded.
 fn folder_button<'h>(h: &'h Harness<'_, SoundApp>, folder: &str) -> egui_kittest::Node<'h> {

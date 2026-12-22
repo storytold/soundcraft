@@ -38,7 +38,7 @@ mod strip_silence;
 mod surround;
 mod tab;
 pub(crate) mod track;
-mod track_more;
+pub(crate) mod track_more;
 mod track_paths;
 mod transport;
 mod video;

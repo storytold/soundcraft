@@ -4,7 +4,7 @@ use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, 
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
 
-/// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
+/// An instrument or MIDI track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
 /// insert's click does (see `insert_slot`); right-click (or click, when none is set) picks another
 /// instrument. Dropping an audio file on it loads the sampler.
 pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
