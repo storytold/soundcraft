@@ -355,4 +355,9 @@ impl PluginEditor for AuEditor {
             self.link.set_param(aid, p.clamp(value));
         }
     }
+
+    /// A value set through the link is the unit's, and its view hears of it.
+    fn shows_host_values(&self) -> bool {
+        true
+    }
 }

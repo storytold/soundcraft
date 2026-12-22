@@ -1644,6 +1644,22 @@ mod tests {
     }
 
     #[test]
+    fn a_view_hears_of_a_value_the_host_sets() {
+        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let Ok(inst) = Instance::new(code(b"aufx"), code(b"dely"), code(b"appl"), true) else {
+            eprintln!("AUDelay not installed; skipping");
+            return;
+        };
+        let link = inst.state_link();
+        link.listen(&[0, 1]);
+        // A Cocoa view listens to its unit's parameters in the same way.
+        let view = Listener::new(inst.unit, &[0, 1]).unwrap();
+        link.set_param(1, 0.4);
+        assert_eq!(view.edits().take(), vec![(1, 0.4)]);
+        view.dispose();
+    }
+
+    #[test]
     fn edits_are_bounded() {
         let e = Edits::default();
         for i in 0..EDIT_CAP + 10 {
