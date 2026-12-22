@@ -912,14 +912,19 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
-    let desc = {
+    let (mut desc, known) = {
         let r = ensure_scanned(lock());
         let desc = copy_for(&r, id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
         }
-        desc
+        (desc, r.infos.contains_key(id))
     };
+    // The first successful instance pins the verified copy and its info for this id.
+    if !known && let Err(why) = crate::isolated::confirm_first_load(&mut desc) {
+        lock().failed.insert(id.to_string(), desc.path.clone());
+        return Err(helper_error(&desc.path, why));
+    }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
@@ -1017,6 +1022,7 @@ mod tests {
     /// menu asks every frame) don't wait for a slow folder, while another scan does.
     #[test]
     fn a_scan_walks_the_folders_with_the_registry_unlocked() {
+        let _guard = crate::registry_test_guard();
         let (r, _, _) = plan_walked(lock(), false, false, |_, _| {
             let during = registry().try_lock().map(|r| r.scanning);
             assert!(matches!(during, Ok(true)), "the registry is free during the walk, marked as scanning");
@@ -1182,6 +1188,7 @@ mod tests {
     /// A scan for new plugins that finds every file unchanged reports nothing read, however many plugins are listed.
     #[test]
     fn a_scan_that_reads_nothing_says_so() {
+        let _guard = crate::registry_test_guard();
         let dir = std::env::temp_dir().join(format!("sc-vst3-read-nothing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Kept.vst3");
@@ -1216,6 +1223,7 @@ mod tests {
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.
     #[test]
     fn a_scan_counts_the_files_it_took_in() {
+        let _guard = crate::registry_test_guard();
         let dir = std::env::temp_dir().join(format!("sc-vst3-took-in-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("New.vst3");

@@ -1312,3 +1312,21 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
     assert!(opened.session().tracks[0].instrument.is_some(), "the Sampler itself is part of the template");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Copying a file too long for memory into a Media Folder is refused with a message that offers
+/// the session import instead, and leaves nothing in the folder.
+#[test]
+fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy() {
+    let dir = fresh_dir("import-long-media-folder");
+    let flac = tone_flac(&dir, "long.flac");
+    let media = dir.join("Media");
+    std::fs::create_dir(&media).unwrap();
+    let mut e = Engine { catalog_index: Some(dir.join("index.sqlite")), ..Engine::default() };
+    e.execute("media.configure", &json!({"enabled": true, "folders": [media]})).unwrap();
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let err = e.execute("file.import_audio", &json!({"path": flac, "media_folder": media})).unwrap_err().to_string();
+    assert!(err.contains("too long to copy into a Media Folder") && err.contains("into the session"), "{err}");
+    assert_eq!(files_in(&media), 0);
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}

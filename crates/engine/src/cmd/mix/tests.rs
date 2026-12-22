@@ -230,6 +230,34 @@ fn insert_params_rejects_unknown_and_non_numeric_keys() {
 }
 
 #[test]
+fn automation_writes_reject_a_parameter_the_plugin_does_not_have() {
+    for cmd in ["automation.set_point", "automation.write_range"] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("track.new", &json!({})).unwrap();
+        let (t, other) = (e.session().tracks[0].id, e.session().tracks[1].id);
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+        e.execute("mix.insert", &json!({"track": other.0, "slot": 0, "plugin": "eq_7band"})).unwrap();
+        let lane = |e: &Engine, track: TrackId, id: &str| e.session().track(track).and_then(|tr| tr.lane(&AutoParam::parse(id)?)).cloned();
+        let p = |tracks: &[TrackId], id: &str| json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>(), "param": id, "at": 0, "start": 0, "end": 48_000, "value": -6.0});
+
+        // A typo names no parameter of the plug-in in that slot: the call fails and says which id.
+        let err = e.execute(cmd, &p(&[t], "plugin:a:gain_db")).unwrap_err();
+        assert!(err.to_string().contains("gain_db"), "{cmd}: {err}");
+        assert!(lane(&e, t, "plugin:a:gain_db").is_none(), "{cmd}: a refused write makes no lane");
+
+        // One track without the parameter fails the whole call: the track before it is not written.
+        let err = e.execute(cmd, &p(&[t, other], "plugin:a:gain")).unwrap_err();
+        assert!(err.to_string().contains("eq_7band"), "{cmd}: {err}");
+        assert!(lane(&e, t, "plugin:a:gain").is_none(), "{cmd}: nothing is written when one track is refused");
+
+        // A parameter the plug-in has is still written.
+        e.execute(cmd, &p(&[t], "plugin:a:gain")).unwrap();
+        assert_eq!(lane(&e, t, "plugin:a:gain").map(|l| l.value_at(0, 0.0)), Some(-6.0), "{cmd}");
+    }
+}
+
+#[test]
 fn copy_to_send_rejects_an_invalid_send_slot() {
     let mut e = crate::demo::demo_engine();
     let history = e.undo_history().len();
