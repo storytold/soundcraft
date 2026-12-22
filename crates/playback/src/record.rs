@@ -149,6 +149,12 @@ impl Shared {
         }
     }
 
+    /// The input latency the input callback times captured audio by: the last report, even after
+    /// the input was marked lost (see [`crate::latency::ReportedLatency::last_report`]).
+    fn capture_latency(&self) -> Option<std::time::Duration> {
+        self.input_latency.last_report()
+    }
+
     /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
     /// the input does not share the output's clock), the first time only, with the input latency
     /// `at` is moved back by (`None`: the input had reported none). Only the input callback latches.
@@ -250,11 +256,12 @@ where
     // Set by the error callback when cpal moves the stream to another default device.
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_by = Arc::clone(&moved);
+    let hz = config.sample_rate;
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
-            sh.input_latency.observe(crate::latency::input_report(info));
+            sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.period.store((data.len() / frame) as u64, Ordering::Relaxed);
             let called = std::time::Instant::now();
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
@@ -269,7 +276,7 @@ where
                     if sh.armed.load(Ordering::Acquire) {
                         // The take's first sample: this part's first frame, captured the reported
                         // input latency before the callback, and so on the stream clock.
-                        let latency = sh.input_latency.get();
+                        let latency = sh.capture_latency();
                         let into = (index * chunk / frame) as f64 / rate;
                         let back = latency.unwrap_or_default().as_secs_f64();
                         if let Some(at) = crate::latency::shift(called, into - back) {
@@ -381,9 +388,12 @@ impl Recorder {
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
-    /// captured to the callback. `None` before the stream reported one, or after it was lost.
+    /// captured to the callback. `None` before the stream reported one. The last callback's
+    /// report, for timing: kept after the input was marked lost, as its capture moments keep it
+    /// (see [`crate::latency::ReportedLatency::last_report`]); the window shows
+    /// [`Recorder::recent_input_latency`].
     pub fn input_latency(&self) -> Option<std::time::Duration> {
-        self.shared.input_latency.get()
+        self.shared.capture_latency()
     }
 
     /// When the first sample of the armed take was captured: its input callback's time less the
@@ -400,6 +410,12 @@ impl Recorder {
     /// does not change. `None` with no capture moment.
     pub fn first_capture_latency(&self) -> Option<std::time::Duration> {
         self.shared.first_capture_latency()
+    }
+
+    /// The typical full-period input latency reported over the last half to one second of audio,
+    /// for display: WASAPI's report varies from one callback to the next (see [`crate::latency`]).
+    pub fn recent_input_latency(&self) -> Option<std::time::Duration> {
+        self.shared.input_latency.recent()
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
@@ -749,7 +765,7 @@ mod tests {
     fn a_first_capture_keeps_the_input_latency_it_was_latched_with() {
         let shared = Shared::new(CaptureRing::new(8));
         let ms = std::time::Duration::from_millis;
-        shared.input_latency.observe(Some(ms(6)));
+        shared.input_latency.observe(Some(ms(6)), 480, 48_000);
         shared.latch_first_capture(std::time::Instant::now(), None, shared.input_latency.get());
         shared.input_latency.lose();
         assert_eq!(shared.input_latency.get(), None);
@@ -757,6 +773,19 @@ mod tests {
         assert!(shared.first_capture().is_some());
         shared.clear_first_capture();
         assert_eq!(shared.first_capture_latency(), None);
+    }
+
+    /// An input marked lost keeps timing its capture by its last report (an ASIO driver can report
+    /// an error and record on): the take's first sample is still latched with that latency, so
+    /// the take keeps its device timing; only the shown figure goes.
+    #[test]
+    fn an_input_marked_lost_still_times_its_first_capture() {
+        let shared = Shared::new(CaptureRing::new(8));
+        let ms = std::time::Duration::from_millis;
+        shared.input_latency.observe(Some(ms(6)), 480, 48_000);
+        shared.input_latency.lose();
+        assert_eq!(shared.input_latency.get(), None, "not shown");
+        assert_eq!(shared.capture_latency(), Some(ms(6)));
     }
 
     #[test]

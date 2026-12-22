@@ -508,7 +508,7 @@ impl AudioState {
     /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
     /// `rate` is the session's sample rate the frames are counted at.
     fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
+        self.shared.output_latency.last_report().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.
@@ -889,8 +889,9 @@ impl AudioState {
         let called = self.callback_at.filter(|_| self.playing)?;
         let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
         // Without a report yet the stamp is the callback's time alone, and says so: a take it
-        // times is placed without the device timing, whatever the stream reports later.
-        let output_latency = self.shared.output_latency.get();
+        // times is placed without the device timing, whatever the stream reports later. A stream
+        // marked lost that plays on keeps its last report, as the audio it times does.
+        let output_latency = self.shared.output_latency.last_report();
         let lead = output_latency.unwrap_or_default().as_secs_f64() + into;
         let at = super::latency::shift(called, lead)?;
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
@@ -1512,6 +1513,19 @@ impl Side {
     /// The state generation the live instance of `key` was made for, if it has one.
     pub(crate) fn generation(&self, key: (TrackId, usize)) -> Option<u64> {
         self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
+    }
+
+    /// Whether `key`'s instance is the one `prepare` keeps for a session that needs `spec` there
+    /// (plugin, channel count and state generation), or, with no `spec`, none: a slot the player
+    /// knows nothing of.
+    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, u64)>) -> bool {
+        match (self.shadow.get(&key), spec) {
+            (None, None) => true,
+            (Some((id, ch, _)), Some((want_id, want_ch, generation))) => {
+                id == want_id && *ch == want_ch && self.made_for.get(&key).copied().unwrap_or(0) == generation
+            }
+            _ => false,
+        }
     }
 
     /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
