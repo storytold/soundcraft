@@ -1181,6 +1181,12 @@ mod tests {
     /// Cmd+= are shared on purpose: they switch between the commands that show them.
     #[test]
     fn the_keys_of_a_command_run_that_command() {
+        // None for a shortcut that stands for several keys, such as Cmd+Alt+0-5; those have code of their own.
+        let parse = |shortcut| {
+            let keys = parse(shortcut);
+            assert!(keys.is_some() || shortcut.contains(['-', '/', ',', ' ']), "{shortcut:?} names no key");
+            keys
+        };
         for command in soundcraft_engine::command_specs() {
             let Some((modifiers, key)) = command.shortcut.and_then(parse).filter(|(_, key)| *key != Key::Space) else { continue };
             assert_eq!(command_for(key, modifiers, true), Some(command.id), "{:?}", command.shortcut);
