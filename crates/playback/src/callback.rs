@@ -10,13 +10,16 @@ use soundcraft_model::TrackKind;
 #[derive(Default)]
 pub(crate) struct Fault {
     /// A block panicked: output stays silent from then on.
-    failed: AtomicBool,
+    pub(crate) failed: AtomicBool,
     /// The device went away or the stream was invalidated: only a reconnect can restore audio.
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
+    pub(super) inactive: AtomicBool,
+    /// A new project play request is watched even if output has not recovered yet.
+    pub(super) stall_reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -50,7 +53,8 @@ impl Fault {
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
         } else if stalled {
-            OutputTrouble::Stalled
+            self.inactive.store(true, Ordering::Release);
+            return (!self.stall_reported.swap(true, Ordering::AcqRel)).then_some(OutputTrouble::Stalled);
         } else {
             return None;
         };
@@ -122,6 +126,8 @@ pub(crate) fn stalled(seen: &mut Option<(u64, std::time::Instant)>, beats: u64, 
 /// Fill one block with `fill`. If it panics, the block and every later one are silent and the
 /// transport stops, rather than the panic taking the app down.
 pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fill: impl FnOnce(&mut [f32])) {
+    fault.stall_reported.store(false, Ordering::Release);
+    fault.inactive.store(false, Ordering::Release);
     fault.beats.fetch_add(1, Ordering::Relaxed);
     if fault.failed.load(Ordering::Relaxed) || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(out))).is_err() {
         fault.failed.store(true, Ordering::Relaxed);
@@ -136,6 +142,15 @@ pub(crate) struct AudioState {
     pub(crate) shared: Arc<Shared>,
     pub(crate) session: Arc<Session>,
     pub(crate) mix: MixEngine,
+    mix_rate: f32,
+    other_rate: f32,
+    other_mix: Box<MixEngine>,
+    project: Option<Arc<Session>>,
+    project_pos: Samples,
+    restore_after_end: bool,
+    retired_projects: Vec<Arc<Session>>,
+    audition: bool,
+    audition_channel: Option<usize>,
     pos: Samples,
     playing: bool,
     end: Option<Samples>,
@@ -200,6 +215,8 @@ pub(crate) struct AudioState {
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
     midi_started: bool,
+    deferred_take: bool,
+    deferred_end: Option<Pass>,
     /// Where the transport last started (Play), was moved to (Locate) or went round the loop to:
     /// the first position the player heard since. A recorded event heard before it (in the first
     /// output latency) goes there.
@@ -212,6 +229,12 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// Simulate a port reopening between the loss snapshot and the queue bound.
+    #[cfg(test)]
+    pub(crate) before_prefix: Option<Box<dyn FnOnce() + Send>>,
+    /// Simulate a device publishing more input just after the queue bound was read.
+    #[cfg(test)]
+    pub(crate) after_prefix: Option<Box<dyn FnOnce() + Send>>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     garbage: Sender<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<SyncSender<Arc<Session>>>,
@@ -226,12 +249,12 @@ pub(crate) struct AudioState {
 /// lost input for the ports concerned (see `take_midi`).
 pub(crate) const MIDI_EVENTS: usize = 256;
 
-fn new_engine(sr: f32) -> MixEngine {
+fn new_engine(sr: f32, measure_loudness: bool) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.set_external_instances(true);
     m.metronome = true;
-    m.measure_loudness(true);
+    m.measure_loudness(measure_loudness);
     m
 }
 
@@ -251,7 +274,16 @@ impl AudioState {
             fold: fold_gains(&session),
             rx,
             shared,
-            mix: new_engine(sr),
+            mix: new_engine(sr, true),
+            other_mix: Box::new(new_engine(sr, false)),
+            mix_rate: sr,
+            other_rate: sr,
+            project: None,
+            project_pos: 0,
+            restore_after_end: false,
+            retired_projects: Vec::with_capacity(OLD_SESSIONS),
+            audition: false,
+            audition_channel: None,
             session,
             pos: 0,
             playing: false,
@@ -278,23 +310,88 @@ impl AudioState {
             midi_stopped: None,
             midi_stopped_loop: None,
             midi_started: false,
+            deferred_take: false,
+            deferred_end: None,
             heard_from: 0,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
+            #[cfg(test)]
+            before_prefix: None,
+            #[cfg(test)]
+            after_prefix: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
         }
     }
 
+    fn begin_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.shared.position.store(from, Ordering::Relaxed);
+        self.pos = from;
+        self.heard_from = from;
+        self.end = end;
+        self.looped = looped.filter(|r| super::loops(*r));
+        self.midi_wraps = 0;
+        self.midi_reach = Samples::MIN;
+        self.midi_stopped = None;
+        self.playing = true;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.mix.reset();
+    }
+    fn return_session(&mut self, old: Arc<Session>) {
+        if let Some(tx) = &self.old_sessions {
+            if !self.retired_projects.is_empty() {
+                self.retired_projects.push(old);
+            } else if let Err(std::sync::mpsc::TrySendError::Full(doc) | std::sync::mpsc::TrySendError::Disconnected(doc)) = tx.try_send(old) {
+                self.retired_projects.push(doc);
+            }
+        }
+    }
+    fn flush_retired(&mut self) {
+        if let Some(tx) = &self.old_sessions {
+            // Transfer ownership: the receiver may drop the last reference immediately.
+            while let Some(doc) = self.retired_projects.pop() {
+                if let Err(std::sync::mpsc::TrySendError::Full(doc) | std::sync::mpsc::TrySendError::Disconnected(doc)) = tx.try_send(doc) {
+                    self.retired_projects.push(doc);
+                    break;
+                }
+            }
+        }
+    }
     fn drain(&mut self) {
         let mut changed = false;
-        while let Ok(c) = self.rx.try_recv() {
+        let mut accepted = None;
+        self.flush_retired();
+        // Replacing an audition may retire both the parked and the playing snapshot.
+        // Leave commands in FIFO order until the UI has room for their snapshots.
+        while self.retired_projects.len() + 2 <= OLD_SESSIONS {
+            let Some(c) = std::mem::take(&mut self.restore_after_end).then_some(Cmd::Stop).or_else(|| self.rx.try_recv().ok()) else { break };
+            let restore = match &c {
+                Cmd::ProjectPlay(from, end, looped, id) if self.audition => Some((*from, *end, *looped, *id)),
+                _ => None,
+            };
+            let c = if restore.is_some() { if let Some(doc) = self.project.take() { Cmd::Session(doc, Vec::new()) } else { c } } else { c };
+            let c = if matches!(c, Cmd::Stop)
+                && self.audition
+                && let Some(doc) = self.project.take()
+            {
+                self.playing = false;
+                self.end = None;
+                self.looped = None;
+                self.midi_stopped = None;
+                Cmd::Session(doc, Vec::new())
+            } else {
+                c
+            };
+            let preview = matches!(c, Cmd::Audition(..) | Cmd::StartAudition(..));
+            let start = if let Cmd::StartAudition(_, range, looped, id, _) = &c { Some((*range, *looped, *id)) } else { None };
             match c {
                 Cmd::Input(r) => self.input = Some(r),
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
+                    self.other_mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
                     // Another feed: releases of what is held now would never come.
                     self.midi_pending.clear();
@@ -313,19 +410,27 @@ impl AudioState {
                     }
                     self.forget_meters();
                 }
-                Cmd::ResetLoudness => {
-                    self.mix.reset_loudness();
-                    // Nothing is rendered while the transport is stopped, so say so here.
-                    self.unsent.loudness = self.mix.main_loudness;
-                    self.unsent.loudness_resets_done += 1;
-                    self.unsent.fresh = true;
-                    if let Ok(mut m) = self.shared.meters.try_lock() {
-                        m.loudness = self.unsent.loudness;
-                        m.loudness_resets_done = self.unsent.loudness_resets_done;
-                        m.fresh = true;
-                    }
-                }
+                Cmd::ResetLoudness => self.reset_project_loudness(),
                 Cmd::Recording(r, pass) => {
+                    if !r && pass != 0 && self.deferred_take && !self.audition && self.recording {
+                        self.deferred_end = Some(Pass {
+                            record: true,
+                            running: true,
+                            playing: self.playing,
+                            begun: true,
+                            until: self.midi_stopped.unwrap_or(i64::MAX),
+                            stopped: self.midi_stopped.is_some(),
+                            pos: self.pos,
+                            floor: self.heard_from,
+                            looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
+                            wraps: self.midi_wraps,
+                            reach: self.midi_reach,
+                            rate: self.session.sample_rate.as_f64(),
+                        });
+                    }
+                    if r && !self.playing {
+                        self.deferred_take = true;
+                    }
                     self.recording = r;
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
@@ -341,7 +446,7 @@ impl AudioState {
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
-                        self.midi_started = self.playing && feed.begin_pending();
+                        self.midi_started = !self.audition && self.playing && feed.begin_pending();
                         feed.pass_begun();
                     }
                     // The UI thread waits for this pass before it builds the clips. It is told
@@ -352,11 +457,42 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances) | Cmd::Audition(s, instances) | Cmd::StartAudition(s, _, _, _, instances) => {
+                    // Keep the document mixer and its plugin instances parked during audition.
+                    if preview != self.audition {
+                        std::mem::swap(&mut self.mix, &mut *self.other_mix);
+                        std::mem::swap(&mut self.mix_rate, &mut self.other_rate);
+                        if preview {
+                            self.pending_len = 0;
+                            self.read = 0.;
+                            self.project_pos = self.pos;
+                            self.project = Some(self.session.clone());
+                        } else {
+                            self.pos = self.project_pos;
+                            self.heard_from = self.pos;
+                            self.shared.position.store(self.pos, Ordering::Relaxed);
+                            self.playing = false;
+                            self.end = None;
+                            self.looped = None;
+                            self.pending_len = 0;
+                            if let Some(old) = self.project.take() {
+                                self.return_session(old);
+                            }
+                            self.mix.reset();
+                            self.pending_len = 0;
+                            self.read = 0.;
+                        }
+                        self.audition = preview;
+                    }
+                    self.audition_channel = if preview { s.edit.values.get("wave_monitor_channel").map(|v| *v as usize) } else { None };
                     changed = true;
-                    if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
-                        let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
-                        let _ = self.garbage.send(old.drain_plugins());
+                    if (s.sample_rate.as_f64() - f64::from(self.mix_rate)).abs() > 0.5 {
+                        self.mix_rate = s.sample_rate.as_f64() as f32;
+                        let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32, !self.audition));
+                        let retired = old.drain_plugins();
+                        if !retired.is_empty() {
+                            let _ = self.garbage.send(retired);
+                        }
                         self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
                     }
                     self.mix.adopt(instances);
@@ -368,26 +504,27 @@ impl AudioState {
                         self.read = 0.0;
                     }
                     self.fold = fold_gains(&s);
-                    let old = std::mem::replace(&mut self.session, s);
-                    if let Some(tx) = &self.old_sessions {
-                        let _ = tx.try_send(old);
+                    if let Some((range, looped, id)) = start {
+                        self.begin_play(range.start, Some(range.end), looped);
+                        accepted = Some(id);
                     }
+                    if let Some((from, end, looped, id)) = restore {
+                        self.begin_play(from, end, looped);
+                        accepted = Some(id);
+                    }
+                    let old = std::mem::replace(&mut self.session, s);
+                    self.return_session(old);
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
-                Cmd::Play { from, end, looped } => {
-                    self.pos = from;
-                    self.heard_from = from;
-                    self.end = end;
-                    self.looped = looped.filter(|r| super::loops(*r));
-                    self.midi_wraps = 0;
-                    self.midi_reach = Samples::MIN;
-                    self.midi_stopped = None;
-                    self.playing = true;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.mix.reset();
+                Cmd::ProjectPlay(from, end, looped, id) => {
+                    self.begin_play(from, end, looped);
+                    accepted = Some(id);
                 }
+                #[cfg(test)]
+                Cmd::Play { from, end, looped } => self.begin_play(from, end, looped),
                 Cmd::Stop => {
+                    self.pending_len = 0;
+                    self.read = 0.;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -401,6 +538,7 @@ impl AudioState {
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
+                    self.shared.position.store(at, Ordering::Relaxed);
                     self.pos = at;
                     self.heard_from = at;
                     self.pending_len = 0;
@@ -416,6 +554,9 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+        if let Some(id) = accepted {
+            self.shared.acknowledged.store(id, Ordering::Release);
+        }
     }
 
     fn send_garbage(&mut self) {
@@ -506,10 +647,33 @@ impl AudioState {
     /// is later than that (the port overflowed, played on and was then closed), that later loss
     /// keeps its own mark.
     fn capture_midi(&mut self, callback: i64, speed: f64, pass: Pass) -> Samples {
+        let Some(feed) = &self.midi else { return pass.pos };
+        self.capture_midi_prefix(callback, speed, pass, usize::MAX, MidiLosses::take(feed))
+    }
+    fn midi_prefix(&mut self, feed: &midi::MidiFeed) -> Option<(usize, MidiLosses)> {
+        // A close publishes its flag before a reopened port can enqueue a note.
+        // Check after acquiring the queue bound, without advancing the consumer.
+        // Retry once, leaving a still-changing prefix and its flags for later.
+        for _ in 0..2 {
+            let losses = MidiLosses::take(feed);
+            #[cfg(test)]
+            if let Some(hook) = self.before_prefix.take() {
+                hook();
+            }
+            let limit = feed.queued_input();
+            if !feed.loss_pending() {
+                return Some((limit, losses));
+            }
+            if losses.ports != 0 {
+                feed.put_back_lost(losses.ports);
+            }
+        }
+        None
+    }
+    fn capture_midi_prefix(&mut self, callback: i64, speed: f64, pass: Pass, limit: usize, losses: MidiLosses) -> Samples {
         let lag = self.heard_lag(pass.rate, speed);
         let Some(feed) = &self.midi else { return pass.pos };
-        // The loss flags first, then the time they stand for: see `MidiFeed::take_lost`.
-        let mut input_lost = feed.take_lost();
+        let mut input_lost = losses.ports;
         let now = feed.clock();
         // A flag for a loss that was already met at its mark in the queue is not a new loss.
         // Losses are followed whenever a pass runs or may begin while the queue is read (the
@@ -521,7 +685,7 @@ impl AudioState {
         let flagged = input_lost;
         for bit in (0..64u8).filter(|b| flagged & (1u64 << b) != 0) {
             let seen = self.midi_loss_seen.get(usize::from(bit)).copied().unwrap_or(i64::MIN);
-            let at = feed.lost_at(bit_port(bit));
+            let at = losses.latest(bit_port(bit));
             // Nor is one for a loss that was dealt with from an earlier flag: a port closed
             // while the callback was reading the queue is met there through the mark of its
             // overflow, and its own flag comes a callback later.
@@ -534,7 +698,7 @@ impl AudioState {
             // later. The overflow comes first when nothing has told of it yet (not its mark in
             // the queue, not an earlier flag): it has its own time, and nothing of the port got
             // into the queue between the two.
-            let overflow = feed.overflow_at(bit_port(bit));
+            let overflow = losses.overflow.get(usize::from(bit)).copied().unwrap_or(i64::MIN);
             let at = if overflow > told { overflow.min(at) } else { at };
             if let Some(t) = lost_time.get_mut(usize::from(bit)) {
                 *t = at;
@@ -571,7 +735,8 @@ impl AudioState {
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
         let mut marks = if record { input_lost } else { 0 };
         let mut unplayed = 0u64;
-        while let Some((stamp, e)) = feed.next() {
+        for _ in 0..limit {
+            let Some((stamp, e)) = feed.next() else { break };
             let age = frames(stamp);
             let take_age = take_frames(stamp);
             if e.status == midi::RecordedMidi::LOST {
@@ -585,7 +750,7 @@ impl AudioState {
                 // The port lost its input again later (it was closed after it played on): the
                 // flag stands for that loss too, whose mark stays owed and goes in at its own
                 // time.
-                let again = feed.lost_at(e.port);
+                let again = losses.latest(e.port);
                 if again <= stamp {
                     marks &= !bit;
                 } else if input_lost & bit != 0
@@ -624,7 +789,7 @@ impl AudioState {
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
             // From before its port's loss: its release may be among what was lost.
-            if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
+            if input_lost & midi_port_bit(e.port) != 0 && stamp <= losses.latest(e.port) {
                 continue;
             }
             if self.midi_pending.len() < self.midi_pending.capacity() {
@@ -721,6 +886,7 @@ impl AudioState {
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
+                self.restore_after_end = self.audition;
                 n = 0;
             } else {
                 n = n.min(usize::try_from(e - self.pos).unwrap_or(BLOCK));
@@ -751,6 +917,21 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        if let Some(selected) = self.audition_channel
+            && let [l, r, ..] = self.pending.as_mut_slice()
+        {
+            if selected == 0 {
+                r[..n].copy_from_slice(&l[..n]);
+            } else {
+                l[..n].copy_from_slice(&r[..n]);
+            }
+            let peak = l[..n].iter().fold(0f32, |p, x| p.max(x.abs()));
+            let m = &mut self.mix.main_meter;
+            m.peak = [peak; 2];
+            for value in m.peaks.iter_mut().take(2) {
+                *value = peak;
+            }
+        }
         self.send_garbage();
         self.pending_len = n;
         self.publish_meters();
@@ -770,12 +951,41 @@ impl AudioState {
         }
     }
 
+    fn reset_project_loudness(&mut self) {
+        let project = if self.audition { &mut *self.other_mix } else { &mut self.mix };
+        project.reset_loudness();
+        // A stopped transport may have no further block to publish the reset.
+        self.unsent.loudness = project.main_loudness;
+        self.unsent.loudness_resets_done += 1;
+        self.unsent.fresh = true;
+        if let Ok(mut m) = self.shared.meters.try_lock() {
+            m.loudness = self.unsent.loudness;
+            m.loudness_resets_done = self.unsent.loudness_resets_done;
+            m.fresh = true;
+        }
+    }
+
+    /// Audition peaks follow the preview, but programme loudness belongs to the parked project.
+    fn project_loudness(&self) -> soundcraft_mix::Loudness {
+        if self.audition {
+            self.other_mix.main_loudness.while_stopped()
+        } else if self.playing {
+            self.mix.main_loudness
+        } else {
+            self.mix.main_loudness.while_stopped()
+        }
+    }
+
     /// Hand this block's meters to the UI without blocking: they are folded (max) into what the
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
-        self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
-        // Monitoring an input with the transport stopped comes through here too.
-        self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
+        if self.audition {
+            self.unsent.main.accumulate(&self.mix.main_meter);
+            self.unsent.fresh = true;
+        } else {
+            self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        }
+        self.unsent.loudness = self.project_loudness();
         self.forget_meters();
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
@@ -798,12 +1008,12 @@ impl AudioState {
         // A pass runs while playing and recording, and on through a transport stop until the
         // command that ends it. One the UI has begun during playback counts from when it began,
         // though the command that starts it is only read below.
-        let running = self.recording && (self.playing || self.midi_stopped.is_some());
+        let running = !self.audition && self.recording && (self.playing || self.midi_stopped.is_some());
         let begun = self.midi.as_ref().is_some_and(|f| f.begin_pending());
         let pass = Pass {
-            record: running || (self.playing && begun),
+            record: running || (!self.audition && self.playing && begun),
             running,
-            playing: self.playing,
+            playing: self.playing && !self.audition,
             begun,
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
@@ -819,13 +1029,68 @@ impl AudioState {
         if let Some(hook) = &mut self.before_capture {
             hook();
         }
-        let _ = self.capture_midi(callback, age_speed, pass);
+        // A project pass can begin after the transport snapshot, even before a
+        // queued audition is installed. Check again with MIDI producers held
+        // so no note from a new pass can enter an idle queue drain.
+        if self.audition {
+            self.deferred_take = true;
+        }
+        if running {
+            let _ = self.capture_midi(callback, age_speed, pass);
+        } else if let Some(feed) = self.midi.clone() {
+            // Even if a device owns the writer lock, capture the already
+            // published prefix promptly. A new pass cannot append a note
+            // to that prefix after we check the transport.
+            let writers = feed.hold_writers();
+            let prefix = self.midi_prefix(&feed);
+            #[cfg(test)]
+            if let Some(hook) = self.after_prefix.take() {
+                hook();
+            }
+            let pending = feed.begin_pending();
+            let moving = self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire);
+            // Stop publishes playing=false without a request number.
+            let stopped = !pass.playing || !self.shared.playing.load(Ordering::Acquire);
+            let defer = (pending || writers.is_none()) && (moving || stopped);
+            if defer {
+                self.deferred_take = true;
+            }
+            if let Some((limit, losses)) = prefix {
+                if !defer && (!self.deferred_take || (self.audition && !self.recording && !pending)) {
+                    let pass = Pass { record: pass.record || (pending && pass.playing), begun: pending || pass.begun, ..pass };
+                    let _ = self.capture_midi_prefix(callback, age_speed, pass, limit, losses);
+                } else if losses.ports != 0 {
+                    feed.put_back_lost(losses.ports);
+                }
+            }
+        }
         let (owed, reach) = (self.midi_wraps, self.midi_reach);
         #[cfg(test)]
         if let Some(hook) = &mut self.before_commands {
             hook();
         }
         self.drain();
+        if self.deferred_take && !self.audition && !self.recording && !self.midi.as_ref().is_some_and(|f| f.begin_pending()) {
+            self.deferred_take = false;
+        }
+        if self.deferred_take && !self.audition && self.recording && self.playing {
+            self.deferred_take = false;
+            let start = Pass {
+                record: true,
+                running: true,
+                playing: true,
+                pos: self.pos,
+                floor: self.heard_from,
+                looped: self.looped,
+                stopped: false,
+                until: i64::MAX,
+                wraps: self.midi_wraps,
+                reach: self.midi_reach,
+                rate: self.session.sample_rate.as_f64(),
+                ..pass
+            };
+            let _ = self.capture_midi(callback, age_speed, start);
+        }
         if let Some(ended) = self.midi_ended.take() {
             // A command ended the pass. What arrived after the queue was read above and before
             // that command belongs to the pass too: take it in as well, with the pass as it was,
@@ -842,7 +1107,8 @@ impl AudioState {
             // or a new pass read with the end forgets them for what comes next, not for this, and
             // so for how far the take reached.
             let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
-            let heard = self.capture_midi(callback, age_speed, pass);
+            let capture = self.deferred_end.take().unwrap_or(pass);
+            let heard = self.capture_midi(callback, age_speed, capture);
             if let Some(feed) = &feed {
                 feed.capture_done(ended, heard);
             }
@@ -854,6 +1120,8 @@ impl AudioState {
         self.midi_started = false;
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
+        let speed = if self.audition { 1. } else { speed };
+        self.midi_speed = speed;
         let step = self.step(speed);
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
@@ -894,7 +1162,7 @@ impl AudioState {
             // Nothing is measured while stopped, but the mix may have started its measurement again (another
             // main format, a session at another rate): what it holds now is what is shown, less the readings
             // of the moment.
-            self.unsent.loudness = self.mix.main_loudness.while_stopped();
+            self.unsent.loudness = self.project_loudness();
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
                 m.loudness = self.unsent.loudness;
@@ -931,6 +1199,34 @@ impl AudioState {
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
         }
+    }
+}
+
+/// Read both the loss flags and their timestamps before bounding the queue. A device
+/// publishes events before marking a loss, so the prefix includes their predecessors.
+/// A later close of the same port must not move this prefix's release past its end.
+struct MidiLosses {
+    ports: u64,
+    at: [i64; 64],
+    overflow: [i64; 64],
+}
+
+impl MidiLosses {
+    fn take(feed: &midi::MidiFeed) -> Self {
+        let ports = feed.take_lost();
+        let mut losses = Self { ports, at: [i64::MIN; 64], overflow: [i64::MIN; 64] };
+        for (bit, (at, overflow)) in (0u8..64).zip(losses.at.iter_mut().zip(&mut losses.overflow)) {
+            if ports & (1u64 << bit) != 0 {
+                let port = bit_port(bit);
+                *at = feed.lost_at(port);
+                *overflow = feed.overflow_at(port);
+            }
+        }
+        losses
+    }
+
+    fn latest(&self, port: u8) -> i64 {
+        self.at.get(usize::from(port).min(63)).copied().unwrap_or(i64::MIN)
     }
 }
 
