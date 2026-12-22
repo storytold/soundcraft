@@ -351,6 +351,10 @@ fn silence_span(strip: &mut Strip, from: usize, to: usize) {
 fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
+    // Effects that were all removed must not come back with their old state when one is set again, so
+    // they go at once, also while their clip doesn't play. Bypassed ones stay, so switching them on
+    // again makes no plugins.
+    strip.clip_fx.retain(|&clip, _| stored_clip_fx_params(s, clip).is_some());
     for clip in t.clips() {
         if clip.muted || !clip.is_audio() {
             continue;
@@ -362,14 +366,7 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             continue;
         }
         match clip_fx_params(s, clip.id.0) {
-            None => {
-                // Effects that were all removed must not come back with their old state when one is
-                // set again. Bypassed ones stay, so switching them on again makes no plugins.
-                if strip.clip_fx.contains_key(&clip.id.0) && stored_clip_fx_params(s, clip.id.0).is_none() {
-                    strip.clip_fx.remove(&clip.id.0);
-                }
-                render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch);
-            }
+            None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
             Some(params) => {
                 let nch = strip.buf.len();
                 if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < frames {
