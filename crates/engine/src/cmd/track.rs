@@ -903,11 +903,14 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let s = e.session_mut();
+    let folders = summing_folders(s, &tracks);
     let mut out = Vec::new();
+    let mut copies = Vec::new();
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
         nt.id = soundcraft_model::TrackId(s.alloc());
+        copies.push((t, nt.id));
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
             for p in &mut nt.playlists {
@@ -933,8 +936,47 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
+    separate_copied_folders(s, &folders, &copies);
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out}))
+}
+
+/// The routing folders among `tracks`, each with the bus it sums its members on. One that only tracks outside it feed,
+/// such as a converted effect return, isn't among them: its copy hears them too, like the copy of an Aux Input.
+pub(super) fn summing_folders(s: &Session, tracks: &[TrackId]) -> Vec<(TrackId, soundcraft_model::BusId)> {
+    let sums = |folder: TrackId, bus: soundcraft_model::BusId| {
+        s.tracks.iter().any(|t| t.mixer.output == Route::Bus(bus) && in_folder(s, t.id, folder)) || !bus_used_beyond_folder(s, bus, &[folder], folder)
+    };
+    tracks.iter().filter_map(|t| Some((*t, owned_folder_bus(s, *t)?))).filter(|(folder, bus)| sums(*folder, *bus)).collect()
+}
+
+/// Gives the copy of each of `folders` a bus of its own, and puts the copies of its members into it: on the original's
+/// bus it would play the members a second time. `copies` holds each duplicated track with its copy.
+fn separate_copied_folders(s: &mut Session, folders: &[(TrackId, soundcraft_model::BusId)], copies: &[(TrackId, TrackId)]) {
+    let copy_of = |track: TrackId| copies.iter().find(|(original, _)| *original == track).map(|(_, copy)| *copy);
+    for (_, copy) in copies {
+        if let Some(track) = s.track_mut(*copy)
+            && let Some(folder) = track.folder.and_then(copy_of)
+        {
+            track.folder = Some(folder);
+        }
+    }
+    for (folder, bus) in folders {
+        let Some(copy) = copy_of(*folder) else { continue };
+        let Some(name) = s.track(copy).map(|track| track.name.clone()) else { continue };
+        let format = s.bus(*bus).map_or(ChannelFormat::Stereo, |bus| bus.format);
+        let bus_name = unique_folder_bus_name(s, &format!("{name} Bus"), None);
+        let own = Route::Bus(s.add_bus(&bus_name, format));
+        for (_, member) in copies {
+            let inside = in_folder(s, *member, copy);
+            if let Some(track) = s.track_mut(*member).filter(|track| inside && track.mixer.output == Route::Bus(*bus)) {
+                track.mixer.output = own.clone();
+            }
+        }
+        if let Some(track) = s.track_mut(copy) {
+            track.mixer.input = own;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1087,7 +1129,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {

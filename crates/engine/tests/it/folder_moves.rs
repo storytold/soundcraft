@@ -5,6 +5,7 @@ use serde_json::json;
 use soundcraft_engine::Engine;
 use soundcraft_engine::folders::{dragged_tracks, drop_index, track_block};
 use soundcraft_model::{Route, TrackId};
+use soundcraft_time::Range;
 use std::sync::Arc;
 
 /// Folder 1 (T1, T2), T3, T4, Folder 2 (T5, T6).
@@ -244,6 +245,92 @@ fn a_duplicated_folder_lands_after_its_members() {
     assert_blocks_whole(&e);
     assert!(before(&e, "T2", "Folder 1.dup") && before(&e, "Folder 1.dup", "T3"), "{:?}", names(&e));
     assert_eq!(parent(&e, "T1").as_deref(), Some("Folder 1"), "the members stay with the original");
+}
+
+/// Also when an Aux Input hears the folder's bus too, for parallel compression.
+#[test]
+fn a_duplicated_folder_does_not_play_the_members_a_second_time() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    e.execute("track.new", &json!({"name": "Parallel", "kind": "aux"})).unwrap();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+    e.execute("track.input", &json!({"tracks": ["Parallel"], "input": "Drums Bus"})).unwrap();
+    let from = e.session().track_by_name("Kick").unwrap().clips()[0].start;
+    let mix = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(from, from + 24_000), 512);
+    let before = mix(&e);
+    e.execute("track.duplicate", &json!({"tracks": ["Drums"]})).unwrap();
+    assert_eq!(mix(&e), before);
+}
+
+/// Or a track moved into the copy would play through both.
+#[test]
+fn the_copy_of_an_empty_folder_has_a_bus_of_its_own() {
+    let mut e = session();
+    e.execute("track.new", &json!({"name": "Empty", "kind": "folder"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["Empty"]})).unwrap();
+    assert_ne!(folder_bus(&e, "Empty.dup"), folder_bus(&e, "Empty"));
+}
+
+#[test]
+fn copies_of_a_folders_members_go_into_the_copy_of_the_folder() {
+    let mut e = session();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["Folder 1"], "name": "Outer"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["T1", "Outer", "Folder 1"]})).unwrap();
+    assert_blocks_whole(&e);
+    let places = [("Folder 1", "Outer"), ("T1", "Folder 1"), ("T2", "Folder 1"), ("Folder 1.dup", "Outer.dup"), ("T1.dup", "Folder 1.dup")];
+    for (track, folder) in places {
+        assert_eq!(parent(&e, track).as_deref(), Some(folder), "{track}");
+        assert_eq!(output(&e, track), folder_bus(&e, folder), "{track} plays into {folder}");
+    }
+}
+
+#[test]
+fn a_copied_track_whose_folder_is_not_copied_stays_with_the_original() {
+    let mut e = session();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["Folder 1"], "name": "Outer"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["T1"], "output": "Outer Bus"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["Outer", "T1"]})).unwrap();
+    assert_eq!(parent(&e, "T1.dup").as_deref(), Some("Folder 1"));
+    assert_eq!(output(&e, "T1.dup"), folder_bus(&e, "Outer"));
+}
+
+/// Like the copy of an Aux Input.
+#[test]
+fn the_copy_of_a_folder_that_only_other_tracks_feed_hears_them_too() {
+    let mut e = session();
+    e.execute("track.new", &json!({"name": "Return", "kind": "folder"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["T3"], "output": "Return Bus"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["Return"]})).unwrap();
+    assert_eq!(folder_bus(&e, "Return.dup"), folder_bus(&e, "Return"));
+}
+
+/// Imports `tracks` into `e` from a session that has the same tracks, as another song made from one template does.
+fn import_from_a_twin(e: &mut Engine, tracks: &[&str]) {
+    let dir = std::env::temp_dir().join(format!("sc-import-folder-{}-{}", tracks.join("-"), std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("twin.scraft").to_string_lossy().into_owned();
+    let mut twin = Engine::new(e.session().clone());
+    soundcraft_engine::io::save_session(&mut twin, &path).unwrap();
+    e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_imported_folder_does_not_play_the_members_of_one_with_its_name() {
+    let mut e = session();
+    import_from_a_twin(&mut e, &["Folder 1", "T1"]);
+    assert_ne!(folder_bus(&e, "Folder 1 1"), folder_bus(&e, "Folder 1"));
+    assert_eq!(output(&e, "T1 1"), folder_bus(&e, "Folder 1 1"));
+    assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1"));
+}
+
+/// Like an imported Aux Input.
+#[test]
+fn an_imported_folder_that_only_other_tracks_feed_hears_the_bus_of_that_name() {
+    let mut e = session();
+    e.execute("track.new", &json!({"name": "Return", "kind": "folder"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["T3"], "output": "Return Bus"})).unwrap();
+    import_from_a_twin(&mut e, &["Return"]);
+    assert_eq!(folder_bus(&e, "Return 1"), folder_bus(&e, "Return"));
 }
 
 #[test]

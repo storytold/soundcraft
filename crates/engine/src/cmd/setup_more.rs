@@ -693,6 +693,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         map.insert(src.id.0, ns.id);
         s.sources.push(ns);
     }
+    // A folder sums its tracks on a bus of its own: one of the same name here may be another folder's.
+    let ids: Vec<TrackId> = picked.iter().map(|t| t.id).collect();
+    let mut folder_busses: std::collections::BTreeMap<u64, BusId> = Default::default();
+    for bus in super::track::summing_folders(&other, &ids).into_iter().filter_map(|(_, bus)| other.bus(bus)) {
+        let name = super::track::unique_folder_bus_name(s, &bus.name, None);
+        folder_busses.insert(bus.id.0, s.add_bus(&name, bus.format));
+    }
     let mut out = Vec::new();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
@@ -723,10 +730,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for plugin in crate::track_plugins_mut(&mut tr) {
             plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
         }
-        // Busses are matched by name (created when missing).
+        // Other busses are matched by name (created when missing).
         let remap = |s: &mut Session, r: &Route| -> Route {
             match r {
-                Route::Bus(b) => other.bus(*b).map_or(Route::None, |ob| Route::Bus(s.add_bus(&ob.name, ob.format))),
+                Route::Bus(b) => match folder_busses.get(&b.0) {
+                    Some(own) => Route::Bus(*own),
+                    None => other.bus(*b).map_or(Route::None, |ob| Route::Bus(s.add_bus(&ob.name, ob.format))),
+                },
                 x => x.clone(),
             }
         };
