@@ -2478,6 +2478,26 @@ fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rend
 }
 
 #[test]
+fn recorded_midi_is_still_placed_by_the_last_report_after_a_stream_error() {
+    // An error that marks the stream lost hides the figures; a stream that keeps running (an ASIO
+    // driver can report an error and go on) keeps its offset: the key is placed as without the error.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    st.shared.output_latency.lose();
+    assert_eq!(st.shared.output_latency.get(), None, "the figure is hidden");
+    assert_eq!(st.shared.output_latency.recent(), None, "the figure is hidden");
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 49_024 - 96 - 480)]);
+}
+
+#[test]
 fn the_output_latency_is_counted_at_the_transport_speed() {
     let (mut st, tx, feed) = latent_keyboard_session(480);
     // Half speed: the 10 ms the player is behind cover 240 session frames.

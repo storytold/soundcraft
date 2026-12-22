@@ -436,7 +436,7 @@ impl AudioState {
     /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
     /// `rate` is the session's sample rate the frames are counted at.
     fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
+        self.shared.output_latency.last_report().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.

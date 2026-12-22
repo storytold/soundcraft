@@ -5,7 +5,7 @@
 //! Audio: the I/O buffer plus the device latency and safety offset).
 //!
 //! Two figures are kept per stream. Code that times audio by the latency uses the last report as
-//! it came ([`ReportedLatency::get`]). The window and the commands show the typical full-period
+//! it came ([`ReportedLatency::last_report`], which a stream error does not hide). The window and the commands show the typical full-period
 //! report of the last half to one second of audio ([`ReportedLatency::recent`]). WASAPI times each
 //! input callback against the clock when cpal reads it, so its report varies from one callback to
 //! the next. A TASCAM Model 12 input in shared mode (48 kHz, 480-frame period) read the full-period
@@ -14,14 +14,11 @@
 //! drains every pending packet, and the oldest is two periods old). The last report jumps between
 //! these, the smallest is the residual, and the largest is an outlier.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 /// A report longer than this is treated as missing: it would come from a mismatched clock.
 const PLAUSIBLE: Duration = Duration::from_secs(1);
-
-/// Stored once the stream is lost: nothing is reported from then on.
-const LOST: u64 = u64::MAX;
 
 /// The shown figure covers the current bucket of this fraction of a second of audio and the
 /// bucket before it, so between 0.5 and 1 s. Half a second holds about 50 WASAPI shared periods
@@ -38,8 +35,10 @@ const KEPT: usize = 128;
 #[derive(Debug)]
 pub struct ReportedLatency {
     /// The last plausible report, nanoseconds + 1 (0: nothing reported, so a zero-latency report
-    /// stays visible); [`LOST`] once the stream failed.
+    /// stays visible). Kept after the stream is marked lost: see [`ReportedLatency::last_report`].
     last: AtomicU64,
+    /// The stream's error callback said it is gone: the figures are hidden (not the last report).
+    lost: AtomicBool,
     /// The last [`KEPT`] plausible reports, each its nanoseconds (a plausible report fits in 32
     /// bits) with the number of its bucket + 1 in the high 32 bits; 0 is an empty slot.
     kept: [AtomicU64; KEPT],
@@ -59,6 +58,7 @@ impl Default for ReportedLatency {
     fn default() -> ReportedLatency {
         ReportedLatency {
             last: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
             kept: std::array::from_fn(|_| AtomicU64::new(0)),
             next: AtomicUsize::new(0),
             bucket: AtomicU64::new(0),
@@ -70,8 +70,8 @@ impl Default for ReportedLatency {
 
 impl ReportedLatency {
     /// Record one callback's report, for a callback of `frames` frames at `rate` Hz. A missing or
-    /// implausible report keeps the last valid one, and a lost stream keeps reporting nothing.
-    /// Only the stream's audio callback calls this.
+    /// implausible report keeps the last valid one. A lost stream still keeps its last report
+    /// (see [`ReportedLatency::last_report`]), but shows nothing. Only the stream's audio callback calls this.
     pub fn observe(&self, report: Option<Duration>, frames: usize, rate: u32) {
         let rate = u64::from(rate.max(1));
         let handled = self.frames.load(Relaxed).saturating_add(frames as u64);
@@ -87,31 +87,37 @@ impl ReportedLatency {
         let callback = (frames as u64).saturating_mul(1_000_000_000) / rate;
         self.period[(bucket % 2) as usize].fetch_max(callback, Relaxed);
         if let Some(latency) = report.filter(|d| *d <= PLAUSIBLE) {
-            let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX).min(LOST - 2);
+            let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX).min(u64::MAX - 1);
             let slot = self.next.load(Relaxed);
             self.kept[slot].store(((bucket + 1) << 32) | nanos, Relaxed);
             self.next.store((slot + 1) % KEPT, Relaxed);
-            let mut seen = self.last.load(Relaxed);
-            while seen != LOST {
-                match self.last.compare_exchange_weak(seen, nanos + 1, Relaxed, Relaxed) {
-                    Ok(_) => break,
-                    Err(now) => seen = now,
-                }
-            }
+            self.last.store(nanos + 1, Relaxed);
         }
     }
 
-    /// The stream failed (its error callback said it is gone): its figures are no longer the
-    /// device's, so nothing is reported until a new stream replaces it.
+    /// The stream's error callback said it is gone: nothing is shown until a new stream replaces
+    /// it ([`ReportedLatency::get`] and [`ReportedLatency::recent`] return `None`). The last
+    /// report stays for [`ReportedLatency::last_report`]: an error does not always stop the
+    /// stream (an ASIO driver can report one and keep running), and audio still timed by it
+    /// keeps its offset.
     pub fn lose(&self) {
-        self.last.store(LOST, Relaxed);
+        self.lost.store(true, Relaxed);
     }
 
     /// The last plausible report, or `None` before the stream reported one or after it was lost.
-    /// This is the figure for timing.
     pub fn get(&self) -> Option<Duration> {
+        if self.lost.load(Relaxed) {
+            return None;
+        }
+        self.last_report()
+    }
+
+    /// The last plausible report whether or not the stream was marked lost, `None` before the
+    /// stream reported one. This is the figure for timing: a stream error hides the figures but
+    /// does not move recorded audio or MIDI.
+    pub fn last_report(&self) -> Option<Duration> {
         match self.last.load(Relaxed) {
-            0 | LOST => None,
+            0 => None,
             v => Some(Duration::from_nanos(v - 1)),
         }
     }
@@ -129,10 +135,7 @@ impl ReportedLatency {
     /// A window with no full-period report (an input with nothing buffered) shows the median of
     /// all its reports.
     pub fn recent(&self) -> Option<Duration> {
-        let last = match self.last.load(Relaxed) {
-            0 | LOST => return None,
-            v => v - 1,
-        };
+        let last = u64::try_from(self.get()?.as_nanos()).unwrap_or(u64::MAX);
         let bucket = self.bucket.load(Relaxed);
         let mut window: Vec<u64> = self
             .kept
@@ -325,6 +328,7 @@ mod tests {
         latency.observe(Some(Duration::from_micros(6750)), 480, 48_000);
         assert_eq!(latency.get(), None, "a callback after the error does not bring them back");
         assert_eq!(latency.recent(), None);
+        assert_eq!(latency.last_report(), Some(Duration::from_micros(6750)), "timing keeps the last report");
     }
 
     #[test]
