@@ -25,6 +25,7 @@ mod health;
 pub(crate) mod impulse;
 mod instrument;
 mod midi;
+mod midi_options;
 mod mix;
 mod more_util;
 mod options;
@@ -85,6 +86,8 @@ pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_reference_tracks, scientific_note_name};
+pub(crate) use midi_options::{KEPT_BY_UNDO as MIDI_OPTIONS_KEPT_BY_UNDO, hold_clip};
+pub use midi_options::{MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 pub use patterns::{Pattern, edited_midi_clip, patterns};
 
@@ -174,6 +177,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_options::specs());
         v.extend(patterns::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());

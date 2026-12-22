@@ -75,11 +75,15 @@ fn is_midi(c: &Clip) -> bool {
     matches!(c.content, ClipContent::Midi { .. })
 }
 
-/// The MIDI clip the MIDI Editor edits: the first selected MIDI clip, else a MIDI clip under the
+/// The MIDI clip the MIDI Editor edits: the first selected MIDI clip, else, while it does not
+/// follow the track selection (`midi.follow_track`), the clip it was on, else a MIDI clip under the
 /// insertion point on a selected track, else the first clip of a selected MIDI track.
 pub fn edited_midi_clip(s: &Session) -> Option<ClipId> {
     if let Some(id) = s.edit.selected_clips.iter().find(|id| s.find_clip(**id).is_some_and(|(_, c)| is_midi(c))) {
         return Some(*id);
+    }
+    if let Some(id) = super::midi_options::held_clip(s).filter(|id| s.find_clip(*id).is_some_and(|(_, c)| is_midi(c))) {
+        return Some(id);
     }
     let at = s.edit.selection.start;
     let clips = || s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi()).flat_map(|t| t.clips().iter());
