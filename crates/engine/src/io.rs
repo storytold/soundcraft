@@ -1828,7 +1828,9 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
             return Err(EngineError::Io(format!("{}: {}", file.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
         }
         Ok(m) => Some(m),
-        Err(_) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        // Something is there but can't be looked at: replacing it could skip the checks below.
+        Err(err) => return Err(EngineError::Io(format!("{}: {err}", file.display()))),
     };
     #[cfg(all(unix, not(target_os = "linux")))]
     if replaced.is_some() {
