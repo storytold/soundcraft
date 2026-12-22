@@ -322,8 +322,8 @@ impl<'a> MarkerRow<'a> {
     }
 
     /// The location whose flag or name is at `p`: on a pin, the stop whose start is nearest (a tie
-    /// goes to the earlier one) and the stripe under `p.y`; on a name, its stop's first location,
-    /// whose colour it sits on; else, within [`MARKER_REACH`] of a start, that stop's band there.
+    /// goes to the earlier one) and the stripe under `p.y`; on a name, its stop's point marker whose
+    /// stripe is under `p.y` when it holds several, else its first location; else, within [`MARKER_REACH`] of a start, that stop's band there.
     fn label_at(&self, p: egui::Pos2) -> Option<&'a MemoryLocation> {
         let near = self.xs.iter().map(|x| (x - p.x).abs()).enumerate().filter(|(_, d)| *d < MARKER_REACH).min_by(|a, b| a.1.total_cmp(&b.1));
         let on_stop = |i: usize| self.stops[i].markers.get(stripe_at(p.y, self.top, self.bottom, self.stops[i].markers.len())).copied();
@@ -333,7 +333,10 @@ impl<'a> MarkerRow<'a> {
             return on_stop(i);
         }
         if let Some(i) = self.plates.iter().position(|plate| plate.is_some_and(|r| r.x_range().contains(p.x))) {
-            return self.stops[i].markers.first().copied();
+            // A name holds the stripes of its stop's point markers, as its band does; any other
+            // location of the stop is reached by its range, and the name is the first one's.
+            let points = self.stops[i].markers.iter().filter(|m| m.kind == MarkerKind::Marker).count();
+            return if points > 1 { self.on_band(i, p.y) } else { self.stops[i].markers.first().copied() };
         }
         near.and_then(|(i, _)| self.on_band(i, p.y).or_else(|| on_stop(i)))
     }

@@ -5410,6 +5410,25 @@ fn right_clicking_anywhere_on_a_marker_offers_to_delete_it_in_one_undo_step() {
 }
 
 #[test]
+fn a_name_shared_by_markers_at_one_position_acts_on_the_one_under_the_pointer() {
+    let (mut h, [verse, ..]) = marker_harness();
+    point_marker(h.state_mut().engine.session_mut(), "Solo", verse, 1, [40, 200, 200]);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
+    let x = name_extent(&h, "Verse / Solo").expect("the stop's names read as one label").0.center().x;
+    for (y, name) in [(top + (bottom - top) * 0.25, "Verse"), (top + (bottom - top) * 0.75, "Solo")] {
+        right_click(&mut h, pos2(x, y));
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        assert!(!h.state().engine.session().markers.iter().any(|m| m.name == name), "at {y}: {name}'s stripe of the name is under the pointer");
+        assert_eq!(h.state().engine.session().markers.len(), 4, "only {name} went");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+    }
+}
+
+#[test]
 fn a_marker_drags_by_its_name_and_a_right_click_that_slips_opens_its_menu_in_place() {
     let (mut h, [verse, ..]) = marker_harness();
     let start = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().start;
