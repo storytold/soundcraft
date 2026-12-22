@@ -873,9 +873,13 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     make_dir(dir)?;
     let ext = opts.format.extension();
     let mut out = Vec::new();
-    // The files written so far, each by the name the disk has for it (the browser has none to ask).
+    // The files written so far, each by the name the disk has for it (the browser has none to ask). Looking that up
+    // follows links, so it comes after the check that refuses one leading out of bounds.
     let mut written = std::collections::HashSet::new();
-    let on_disk = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let on_disk = |p: &Path| -> Result<PathBuf> {
+        crate::file_access::check_write(p).map_err(EngineError::Io)?;
+        Ok(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+    };
     let stems: Vec<(TrackId, String)> = s
         .tracks
         .iter()
@@ -913,12 +917,12 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
         // earlier bounce are replaced.
         let mut k = 2u32;
-        while written.contains(&on_disk(&path)) {
+        while written.contains(&on_disk(&path)?) {
             path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
             k = k.saturating_add(1);
         }
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
-        written.insert(on_disk(&path));
+        written.insert(on_disk(&path)?);
         out.push(path.to_string_lossy().into_owned());
     }
     Ok(out)
