@@ -288,7 +288,8 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
     let mut pan = f64::from(send.pan);
     let panned = is_panned(app, id);
     ui.add_enabled_ui(panned, |ui| {
-        say_why_off(crate::widgets::FineSlider::new(&mut pan, -1.0..=1.0).text(crate::localization::text("Pan")).show(ui));
+        // The number box is a control of its own, which would be off without saying why.
+        say_why_off(crate::widgets::FineSlider::new(&mut pan, -1.0..=1.0).text(crate::localization::text("Pan")).show_value(panned).show(ui));
     });
     let pan = pan as f32;
     // A fine drag moves the value once more in the frame that turns the slider off.

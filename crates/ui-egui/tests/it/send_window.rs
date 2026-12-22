@@ -206,6 +206,8 @@ fn only_a_mono_tracks_send_has_a_pan_to_turn() {
         let slider = h.get_by_role_and_label(role, "Pan");
         assert_eq!(!slider.accesskit_node().is_disabled(), on, "{format}: the options menu's pan");
         assert_eq!(says_why(&slider), !on, "{format}: the options menu's pan");
+        let number = h.query_by_role_and_label(egui::accesskit::Role::SpinButton, "Pan");
+        assert_eq!(number.is_some(), on, "{format}: the slider's number box, which doesn't say why");
     }
 }
 
