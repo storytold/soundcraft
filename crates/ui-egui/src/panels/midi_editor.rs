@@ -207,7 +207,9 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
         drag.end();
     }
     if !history {
-        // An Erase drag notices a changed clip itself and says that nothing was erased.
+        // Whatever changed: the values an Erase drag checks when it draws can't tell a crossed note
+        // from an identical one put in its place, nor keep the drag off a note just added (#2919).
+        drop_erase(app);
         match map {
             Some(new_of) => app.midi.renumber(&new_of),
             None => app.midi.selected.clear(),
@@ -229,6 +231,15 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
         true
     });
     app.midi.selected.sort_unstable();
+}
+
+/// End an Erase drag without erasing anything, and say so: the notes changed under it.
+fn drop_erase(app: &mut SoundApp) {
+    if app.midi.erasing.take().is_some() {
+        let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
+        app.ui.status.clone_from(&words);
+        announce(app, words);
+    }
 }
 
 /// Move the selection to where the command's `note_map` for clip `id` put its notes; a selected
@@ -1102,10 +1113,7 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
     if let Some(drag) = &app.midi.erasing
         && drag.notes.iter().any(|(i, n)| g.sequence.notes.get(*i) != Some(n))
     {
-        app.midi.erasing = None;
-        let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
-        app.ui.status.clone_from(&words);
-        announce(app, words);
+        drop_erase(app);
     }
     // The last stretch is taken on the frame the button comes up too.
     if (resp.dragged() || resp.drag_stopped())
