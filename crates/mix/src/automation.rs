@@ -1,3 +1,4 @@
+use super::send_automation::Clock;
 use super::{AutoParam, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
 use soundcraft_model::AutomationLane;
@@ -28,27 +29,27 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
 pub(crate) enum Level<'a> {
     Fixed(f32),
     Lane(&'a AutomationLane, f32),
-    /// A straight line in dB from `start` at sample `from` to `end` at sample `to`, then `end`.
+    /// A straight line in dB over the block, from `start` at its first frame to `end` at its frame `last`.
     Ramp {
-        from: Samples,
-        to: Samples,
+        last: usize,
         start: f32,
         end: f32,
     },
 }
 
 impl Level<'_> {
-    fn at(&self, pos: Samples) -> f32 {
+    /// The level at the block's `frame`, which is at `pos`.
+    fn at(&self, frame: usize, pos: Samples) -> f32 {
         match self {
             Level::Fixed(v) => *v,
             Level::Lane(l, default) => l.value_at(pos, *default),
-            Level::Ramp { from, to, start, end } => {
-                if pos <= *from || to <= from {
+            Level::Ramp { last, start, end } => {
+                if frame == 0 {
                     *start
-                } else if pos >= *to {
+                } else if frame >= *last {
                     *end
                 } else {
-                    *start + (*end - *start) * (pos.saturating_sub(*from) as f64 / to.saturating_sub(*from) as f64) as f32
+                    *start + (*end - *start) * (frame as f64 / *last as f64) as f32
                 }
             }
         }
@@ -57,9 +58,8 @@ impl Level<'_> {
     /// The lane's first breakpoint after `pos`. Up to it, the level is linear in time.
     fn next_point(&self, pos: Samples) -> Option<Samples> {
         match self {
-            Level::Fixed(_) => None,
+            Level::Fixed(_) | Level::Ramp { .. } => None,
             Level::Lane(l, _) => l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at),
-            Level::Ramp { to, .. } => (*to > pos).then_some(*to),
         }
     }
 }
@@ -76,21 +76,19 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     Level::Fixed(t.mixer.volume_db)
 }
 
-/// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block at `pos` over which the sum of
+/// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block that `clock` reads over which the sum of
 /// `levels` is linear in dB, with its values at `i` and `j`. Lanes are linear between breakpoints,
 /// so a stretch ends at the next breakpoint or at the block's last frame.
-fn for_each_segment(levels: &[Level<'_>], pos: Samples, frames: usize, mut f: impl FnMut(usize, usize, f32, f32)) {
-    let db = |at: Samples| levels.iter().map(|l| l.at(at)).sum::<f32>();
+fn for_each_segment(levels: &[Level<'_>], clock: Clock, frames: usize, mut f: impl FnMut(usize, usize, f32, f32)) {
+    let db = |i: usize| levels.iter().map(|l| l.at(i, clock.at(i))).sum::<f32>();
     let last = frames.saturating_sub(1);
+    // Up to this frame the clock stands still.
+    let start = clock.frame(Samples::MIN);
     let mut i = 0usize;
     while i < frames {
-        let at = pos.saturating_add(i as i64);
-        let j = levels
-            .iter()
-            .filter_map(|l| l.next_point(at))
-            .min()
-            .map_or(last, |k| usize::try_from(k.saturating_sub(pos)).map_or(last, |j| j.min(last)));
-        f(i, j, db(at), db(pos.saturating_add(j as i64)));
+        let next = if i < start { Some(start) } else { levels.iter().filter_map(|l| l.next_point(clock.at(i))).min().map(|k| clock.frame(k)) };
+        let j = next.map_or(last, |j| j.min(last));
+        f(i, j, db(i), db(j));
         i = j + 1;
     }
 }
@@ -158,10 +156,10 @@ fn gain(db: f32, max_db: f32) -> f32 {
     if db.is_nan() { 0.0 } else { db_to_gain(db.min(max_db)) }
 }
 
-/// Fader gain over the block at `pos`, read at every frame: multiplies `buf`'s channels by the
+/// Fader gain over the block that `clock` reads, at every frame: multiplies `buf`'s channels by the
 /// gain of the sum of `levels` (dB, at most `max_db`).
-pub(crate) fn apply_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_db: f32, buf: &mut [Vec<f32>]) {
-    for_each_segment(levels, pos, frames, |i, j, d0, d1| {
+pub(crate) fn apply_gain(levels: &[Level<'_>], clock: Clock, frames: usize, max_db: f32, buf: &mut [Vec<f32>]) {
+    for_each_segment(levels, clock, frames, |i, j, d0, d1| {
         for c in buf.iter_mut() {
             if let Some(x) = c.get_mut(i..=j) {
                 scale(x, d0, d1, max_db);
@@ -171,8 +169,8 @@ pub(crate) fn apply_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_
 }
 
 /// [`apply_gain`] from `src` into `dst`.
-pub(crate) fn copy_with_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_db: f32, src: &[Vec<f32>], dst: &mut [Vec<f32>]) {
-    for_each_segment(levels, pos, frames, |i, j, d0, d1| {
+pub(crate) fn copy_with_gain(levels: &[Level<'_>], clock: Clock, frames: usize, max_db: f32, src: &[Vec<f32>], dst: &mut [Vec<f32>]) {
+    for_each_segment(levels, clock, frames, |i, j, d0, d1| {
         for (d, s) in dst.iter_mut().zip(src) {
             if let (Some(d), Some(s)) = (d.get_mut(i..=j), s.get(i..=j)) {
                 d.copy_from_slice(s);
@@ -197,14 +195,14 @@ pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
 /// so playback (callback-sized blocks) and bounces (1024-frame blocks) pan identically.
 const PAN_STEP: Samples = 64;
 
-/// The position to read the pan at for the frames from `start` of the block at `pos`, and the end
+/// The position to read the pan at for the frames from `start` of the block that `clock` reads, and the end
 /// of the frames that share it. Without pan automation the whole block shares one pan.
-pub(crate) fn pan_segment(t: &Track, pos: Samples, start: usize, frames: usize) -> (Samples, usize) {
+pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) -> (Samples, usize) {
     let automated = t.mixer.automation_mode.reads() && t.automation.iter().any(|l| matches!(l.param, AutoParam::Pan(_)) && !l.points.is_empty());
+    let here = clock.at(start);
     if !automated {
-        return (pos, frames);
+        return (here, frames);
     }
-    let here = pos.saturating_add(start as i64);
     let at = here.div_euclid(PAN_STEP).saturating_mul(PAN_STEP);
     let left = usize::try_from(at.saturating_add(PAN_STEP).saturating_sub(here)).unwrap_or(1).max(1);
     (at, start.saturating_add(left).min(frames))

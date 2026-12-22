@@ -98,20 +98,39 @@ impl<'a> Reader<'a> {
 /// Timeline position represented by a delayed source tap. Widen the entire expression before
 /// clamping, so advancing a frame near MIN/MAX does not lose an earlier delay subtraction.
 #[derive(Clone, Copy)]
-pub(super) struct Clock {
+pub(crate) struct Clock {
     position: Samples,
     age: u64,
+    /// The first position it reads: see [`Self::not_before`].
+    start: Samples,
 }
 
 impl Clock {
     pub(super) fn new(position: Samples, age: u64) -> Self {
-        Self { position, age }
+        Self { position, age, start: Samples::MIN }
     }
 
-    pub(super) fn at(self, frame: usize) -> Samples {
+    /// Not before `start`, where the transport was last moved to: what a plugin still holds then is from elsewhere, not
+    /// from the time before `start`.
+    pub(crate) fn not_before(self, start: Samples) -> Self {
+        Self { start, ..self }
+    }
+
+    /// The same sound `frames` later.
+    pub(crate) fn delayed(self, frames: usize) -> Self {
+        Self { age: self.age.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX)), ..self }
+    }
+
+    pub(crate) fn at(self, frame: usize) -> Samples {
         let frame = i128::try_from(frame).unwrap_or(i128::MAX);
         let at = i128::from(self.position).saturating_add(frame).saturating_sub(i128::from(self.age));
-        at.clamp(i128::from(Samples::MIN), i128::from(Samples::MAX)) as Samples
+        at.clamp(i128::from(self.start), i128::from(Samples::MAX)) as Samples
+    }
+
+    /// The frame that is at `position` ([`Self::at`]), or the first one after it.
+    pub(crate) fn frame(self, position: Samples) -> usize {
+        let frame = i128::from(position.max(self.start)).saturating_add(i128::from(self.age)).saturating_sub(i128::from(self.position));
+        usize::try_from(frame.max(0)).unwrap_or(usize::MAX)
     }
 }
 
