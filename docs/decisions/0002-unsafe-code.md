@@ -245,8 +245,9 @@ and linked here before this record is accepted (0001, decision 10):
 
 - No crate has an interface contract yet ([#2564](https://github.com/storytold/soundcraft/issues/2564)).
 - At a listed location, `cargo xtask unsafe-locations` accepts any form of override, where
-  decision 3 permits only an outer `allow`. An `expect`, a `warn` or a `cfg_attr` on a listed item
-  or statement passes, and so does an inner `#![allow(unsafe_code)]` in a listed `ffi` file. The
+  decision 3 permits only an outer `allow`. An `expect` or a `warn` (written directly or through
+  `cfg_attr`) on a listed item or statement passes, and so does an inner
+  `#![allow(unsafe_code)]` in a listed `ffi` file. The
   negative controls above that cover these cases would not fail (no issue yet; left over from
   [#2565](https://github.com/storytold/soundcraft/issues/2565), closed by #2594).
 - `clippy::undocumented_unsafe_blocks` is not enabled. The 9 `unsafe` blocks in the three test
