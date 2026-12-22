@@ -725,12 +725,11 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
                     crate::localization::text("Input Trim"),
                     track.name
                 ));
+            let step = format!("trim:{}", id.0);
             if resp.changed() {
-                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
+                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &step);
             }
-            if resp.drag_stopped() || resp.lost_focus() {
-                app.engine.end_merge();
-            }
+            crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
         } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
             // No input to trim, but a trim saved on this track (by an older session) still sets its
             // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The

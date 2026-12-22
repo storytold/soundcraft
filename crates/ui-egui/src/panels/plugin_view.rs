@@ -118,7 +118,7 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
                 ui.data_mut(|d| d.insert_temp(move_id, (wrote_move, split_move)));
             }
         }
-        if change.ends {
+        if change.ends && app.engine.merge_key() == Some(merge.as_str()) {
             app.engine.end_merge();
         }
     }

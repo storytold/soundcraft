@@ -207,6 +207,15 @@ fn button_style(selected_fill: Color32, normal_icon: Color32, radius: u8) -> Ico
     }
 }
 
+/// Ends the undo step `key` of the value field `resp` once its drag or its typing is over. In a field that is typed
+/// in, a drag selects text and ends nothing. The step of something else, such as an automation pass, goes on.
+pub(crate) fn end_value_edit(engine: &mut soundcraft_engine::Engine, resp: &Response, key: &str) {
+    let ended = resp.lost_focus() || (resp.drag_stopped() && !resp.has_focus());
+    if ended && engine.merge_key() == Some(key) {
+        engine.end_merge();
+    }
+}
+
 /// Give a bare text field an accessible name without changing its visible layout.
 ///
 /// `TextEdit` alone has a text-input node but no label; kittest 0.37 panics on a visible unnamed
