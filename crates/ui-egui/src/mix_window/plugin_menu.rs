@@ -473,6 +473,7 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
 /// One kind of plugin matching the search, arranged as the picker arranges it: hidden plugins
 /// stay findable and marked, favorites lead, and each kind's built-ins and hosted plugins keep the
 /// order the single-kind picker uses.
+#[derive(Default)]
 struct SearchSide<'a> {
     built_in: Vec<&'static soundcraft_dsp::PluginInfo>,
     hosted: Vec<&'a Hosted>,
@@ -505,12 +506,6 @@ impl<'a> SearchSide<'a> {
 
     fn id(&self, own: bool, index: usize) -> &str {
         if own { self.built_in[index].id } else { self.hosted[index].id.as_str() }
-    }
-}
-
-impl Default for SearchSide<'_> {
-    fn default() -> Self {
-        Self { built_in: Vec::new(), hosted: Vec::new(), order: Vec::new(), favorites: 0 }
     }
 }
 
