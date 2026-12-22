@@ -393,29 +393,38 @@ struct WorkspaceFolder {
     dir: String,
     /// What it held when it was last read, and when that came in (egui's input time).
     read: Option<(Arc<WorkspaceEntries>, f64)>,
-    /// Filled by the read that runs now.
-    reading: Option<Arc<OnceLock<Arc<WorkspaceEntries>>>>,
+    /// The reads that run, of this folder and of those shown before it. Each fills its slot when it is done.
+    reading: Vec<(String, Arc<OnceLock<Arc<WorkspaceEntries>>>)>,
+    /// The number of the last frame that showed the window.
+    frame: u64,
 }
 
 /// What `dir` held when it was last read; nothing until its first read is done. `read` runs on a thread of its own, when
-/// the folder changes and again once [`WORKSPACE_TTL`] has passed since the last read came in, so that a slow drive or a
-/// large folder holds up no frame.
+/// the folder changes or the window opens, and again once [`WORKSPACE_TTL`] has passed since the last read came in, so that
+/// a slow drive or a large folder holds up no frame. A folder has one read at a time, however often the window comes back
+/// to it.
 fn workspace_entries(
     ctx: &egui::Context,
     dir: &str,
     read: impl FnOnce(&str) -> WorkspaceEntries + Clone + Send + 'static,
 ) -> Option<Arc<WorkspaceEntries>> {
     let id = egui::Id::unique("workspace_folder");
-    let now = ctx.input(|i| i.time);
-    let mut folder = ctx
-        .data(|d| d.get_temp::<WorkspaceFolder>(id))
-        .filter(|folder| folder.dir == dir)
-        .unwrap_or_else(|| WorkspaceFolder { dir: dir.to_owned(), ..Default::default() });
-    if let Some(entries) = folder.reading.as_ref().and_then(|slot| slot.get().cloned()) {
-        folder.read = Some((entries, now));
-        folder.reading = None;
+    let (now, frame) = (ctx.input(|i| i.time), ctx.cumulative_frame_nr());
+    let mut folder = ctx.data(|d| d.get_temp::<WorkspaceFolder>(id)).unwrap_or_default();
+    if folder.dir != dir {
+        folder.dir = dir.to_owned();
+        folder.read = None;
     }
-    if folder.reading.is_none() && folder.read.as_ref().is_none_or(|(_, at)| now - at > WORKSPACE_TTL) {
+    // The window was not in the last frame: what is known of the folder may be from long ago.
+    let opened = std::mem::replace(&mut folder.frame, frame).saturating_add(1) < frame;
+    folder.reading.retain(|(of, slot)| {
+        if let Some(entries) = slot.get().filter(|_| of == dir) {
+            folder.read = Some((Arc::clone(entries), now));
+        }
+        slot.get().is_none()
+    });
+    let due = opened || folder.read.as_ref().is_none_or(|(_, at)| now - at > WORKSPACE_TTL);
+    if due && folder.reading.iter().all(|(of, _)| of != dir) {
         let slot = Arc::new(OnceLock::new());
         let (filled, dir, repaint) = (Arc::clone(&slot), dir.to_owned(), ctx.clone());
         let work = move || {
@@ -426,7 +435,7 @@ fn workspace_entries(
         if std::thread::Builder::new().name("workspace-folder".into()).spawn(work.clone()).is_err() {
             work();
         }
-        folder.reading = Some(slot);
+        folder.reading.push((folder.dir.clone(), slot));
     }
     let entries = folder.read.as_ref().map(|(entries, _)| Arc::clone(entries));
     ctx.data_mut(|d| d.insert_temp(id, folder));
@@ -1194,6 +1203,13 @@ mod workspace_tests {
             shown.map(|entries| entries[0].1.clone())
         }
 
+        /// A frame at `time` in which the window is closed.
+        fn without_the_window(&self, time: f64) {
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut output = self.ctx.run_ui(input, |_| {});
+            output.textures_delta.clear();
+        }
+
         /// Waits until `n` reads have begun.
         fn begun(&self, n: usize) {
             let give_up = Instant::now() + Duration::from_secs(60);
@@ -1230,7 +1246,18 @@ mod workspace_tests {
         frames.until(later, "a", &open, "a 2");
     }
 
-    /// Frames go on while a folder on a slow drive is read, also those that show another folder by then (#924).
+    /// What was found before the window closed may be out of date: it is shown, and the folder is read again at once.
+    #[test]
+    fn a_reopened_workspace_window_reads_its_folder_again() {
+        let (frames, open) = (Frames::default(), Gate::new(OnceLock::from(())));
+        frames.until(10.0, "a", &open, "a 1");
+        frames.without_the_window(10.0);
+        assert_eq!(frames.at(10.0, "a", &open).as_deref(), Some("a 1"));
+        frames.until(10.0, "a", &open, "a 2");
+    }
+
+    /// Frames go on while a folder on a slow drive is read, also those that show another folder by then. Coming back to it
+    /// starts no second read beside the one that still runs (#924).
     #[test]
     fn a_frame_does_not_wait_for_the_workspace_folder() {
         let (frames, open, closed) = (Frames::default(), Gate::new(OnceLock::from(())), Gate::default());
@@ -1241,7 +1268,8 @@ mod workspace_tests {
         frames.until(10.0, "quick", &open, "quick 2");
         assert_eq!(frames.at(10.0, "slow", &closed), None, "the other folder's files are not shown as this one's");
         closed.set(()).unwrap();
-        frames.until(10.0, "slow", &closed, "slow 3");
+        frames.until(10.0, "slow", &closed, "slow 1");
+        assert_eq!(frames.reads.load(Ordering::SeqCst), 2);
     }
 
     /// The window shows what the read finds: folders, then the files a session can take in.
