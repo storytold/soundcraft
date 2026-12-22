@@ -41,7 +41,7 @@ fn the_app_says_the_device_has_not_answered_and_takes_it_up_when_it_does() {
     assert_eq!((&r["device"]["silent"], &r["device"]["pending"]), (&json!(true), &json!(true)), "{r}");
 
     answer.send(true).unwrap();
-    assert!(frames_until(&mut app, |app| app.player.as_ref().is_some_and(|p| !p.silent)), "the device that answered is not in use");
+    assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)), "the device that answered is not in use");
     assert!(app.ui.status.contains("“Late device” has answered and is in use"), "status: {}", app.ui.status);
     let r = app.run("ui.audio_device", json!({})).unwrap();
     assert_eq!((&r["device"]["name"], &r["device"]["silent"], &r["device"]["pending"]), (&json!("Late device"), &json!(false), &json!(false)), "{r}");
@@ -53,7 +53,7 @@ fn a_device_that_answers_that_it_cannot_open_leaves_the_silent_clock_and_says_so
     assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")));
     answer.send(false).unwrap();
     assert!(frames_until(&mut app, |app| app.ui.status.contains("cannot be opened")), "status: {}", app.ui.status);
-    let player = app.player.as_ref().unwrap();
+    let player = app.player().unwrap();
     assert!(player.silent && !player.output_pending());
 }
 
@@ -66,13 +66,13 @@ fn a_take_in_progress_is_finished_before_the_late_device_is_taken_up() {
     // The answer is there before the frames that must leave it alone are run.
     let answered = (0..1_000).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        app.player.as_ref().is_some_and(|p| p.output_answered())
+        app.player().is_some_and(|p| p.output_answered())
     });
     assert!(answered, "the device did not answer");
     assert!(!frames_until_quickly(&mut app), "the player was replaced under a take");
-    assert!(app.player.as_ref().is_some_and(|p| p.output_pending()), "the answer waits for the take to end");
+    assert!(app.player().is_some_and(|p| p.output_pending()), "the answer waits for the take to end");
     app.engine.transport.recording = false;
-    assert!(frames_until(&mut app, |app| app.player.as_ref().is_some_and(|p| !p.silent)));
+    assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)));
 }
 
 /// A quarter of a second of frames: whether the device was taken up within them.
@@ -80,7 +80,7 @@ fn frames_until_quickly(app: &mut SoundApp) -> bool {
     let ctx = egui::Context::default();
     for _ in 0..50 {
         frame(&ctx, app);
-        if app.player.as_ref().is_some_and(|p| !p.silent) {
+        if app.player().is_some_and(|p| !p.silent) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -146,8 +146,8 @@ fn the_late_player_has_the_engines_plugin_state_generations() {
     let mut app = SoundApp::new(engine, Some(player), Services::default());
     assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")));
     answer.send(true).unwrap();
-    assert!(frames_until(&mut app, |app| app.player.as_ref().is_some_and(|p| !p.silent)), "the device that answered is not in use");
+    assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)), "the device that answered is not in use");
     let generation = app.engine.state_generation(vox, 0);
     assert_ne!(generation, 0);
-    assert_eq!(app.player.as_ref().unwrap().state_generation(vox, 0), Some(generation));
+    assert_eq!(app.player().unwrap().state_generation(vox, 0), Some(generation));
 }
