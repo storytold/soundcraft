@@ -389,8 +389,18 @@ fn click_zones(blocks: &[(f32, f32)], current: usize, well: Rangef) -> (Vec<(f32
     }
     let drawn = |i: usize, (a, b): (f32, f32)| (a.max(well.min), b.max(a + if i == current { CURRENT_MIN } else { 2.0 }).min(well.max));
     let seen: Vec<(f32, f32)> = blocks.iter().enumerate().map(|(i, b)| drawn(i, *b)).collect();
-    let alone: Vec<bool> =
-        blocks.iter().enumerate().map(|(i, b)| !blocks.iter().enumerate().any(|(j, o)| i != j && o.0 < b.1 && o.1 > b.0)).collect();
+    // In timeline order, so a block touches no other when all before it have ended and the next starts after it.
+    let mut ended = f32::NEG_INFINITY;
+    let nexts = blocks.iter().skip(1).map(|b| b.0).chain([f32::INFINITY]);
+    let alone: Vec<bool> = blocks
+        .iter()
+        .zip(nexts)
+        .map(|(b, next)| {
+            let before = ended;
+            ended = before.max(b.1);
+            before <= b.0 && b.1 <= next
+        })
+        .collect();
     let over = |(a, b): (f32, f32), x: f32| a <= x && x < b;
     // What a click at `x` picks: an overlapped current block, then a block with its place to itself,
     // with its reach, then the last one drawn there, then whichever reaches into the empty space.

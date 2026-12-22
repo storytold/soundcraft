@@ -119,8 +119,8 @@ fn with_automation_follows_edit_a_duplicate_takes_its_automation_along() {
 #[test]
 fn a_duplicate_says_when_it_replaced_automation() {
     let param = soundcraft_model::AutoParam::Volume;
-    // Automation in the bar the duplicate goes to, and past it, where nothing is touched.
-    for (at, replaced) in [(BAR + BAR / 4, true), (3 * BAR, false)] {
+    // Automation in the bar the duplicate goes to, from its first moment, and from its end on, where nothing is touched.
+    for (at, replaced) in [(BAR, true), (BAR + BAR / 4, true), (2 * BAR, false), (3 * BAR, false)] {
         let (mut e, ids) = song(&[(0, 1, "Verse")]);
         let track = e.session().tracks[0].id;
         e.session_mut().edit.automation_follows_edit = true;
