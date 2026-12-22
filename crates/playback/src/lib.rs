@@ -537,13 +537,7 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         side.collect_garbage();
-        let mut out = Vec::new();
-        for (&(t, slot), e) in side.editors.iter_mut() {
-            for (id, v) in e.idle() {
-                out.push((t, slot, id, v));
-            }
-        }
-        out
+        side.edits()
     }
 
     /// True when the plugin in this slot has an editor window. Parameter-only handles (Audio Units)

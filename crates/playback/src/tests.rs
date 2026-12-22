@@ -886,24 +886,81 @@ fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     }
 }
 
+/// An editor that reports these parameter edits, once.
+struct Reports(Arc<Mutex<Vec<(String, f32)>>>);
+
+impl PluginEditor for Reports {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
 /// A VST3 state has two parts: the settings, and what the editor shows.
+fn vst3_state(settings: &[u8], view: &[u8]) -> Vec<u8> {
+    let part = |bytes: &[u8]| [&u32::try_from(bytes.len()).unwrap().to_le_bytes(), bytes].concat();
+    [b"SCV3".to_vec(), part(settings), part(view)].concat()
+}
+
+/// A VST3 plugin that refused its stored state, with its editor open.
+struct RefusedVst3 {
+    side: Side,
+    state: Arc<Mutex<Vec<u8>>>,
+    reports: Arc<Mutex<Vec<(String, f32)>>>,
+}
+
+impl RefusedVst3 {
+    const SLOT: (TrackId, usize) = (TrackId(1), 0);
+
+    fn new() -> RefusedVst3 {
+        let mut side = Side::new(48_000.0, channel().1);
+        let state = Arc::new(Mutex::new(vst3_state(b"defaults", b"page 1")));
+        let (live, reports) = (Arc::clone(&state), Arc::default());
+        side.shadow.insert(Self::SLOT, ("vst3:00000000000000000000000000000001".into(), 2, true));
+        side.states.insert(Self::SLOT, Box::new(move || Some(live.lock().unwrap().clone())));
+        side.editors.insert(Self::SLOT, Box::new(Reports(Arc::clone(&reports))));
+        side.refused.insert(Self::SLOT, None);
+        side.open_editor(Self::SLOT).unwrap();
+        RefusedVst3 { side, state, reports }
+    }
+
+    /// What a save takes from the plugin once it holds `state`, and its editor has reported a parameter if it `reports`.
+    fn saved(&mut self, state: Vec<u8>, reports: bool) -> Option<Vec<u8>> {
+        *self.state.lock().unwrap() = state;
+        if reports {
+            self.reports.lock().unwrap().push(("tone".into(), 0.5));
+            assert_eq!(self.side.edits(), vec![(TrackId(1), 0, "tone".into(), 0.5)]);
+        }
+        self.side.capture_states().pop().map(|(_, _, state)| state)
+    }
+}
+
 #[test]
 fn a_refused_state_is_kept_while_only_the_view_of_the_editor_changes() {
-    let part = |bytes: &[u8]| [&u32::try_from(bytes.len()).unwrap().to_le_bytes(), bytes].concat();
-    let vst3 = move |settings: &[u8], view: &[u8]| [b"SCV3".to_vec(), part(settings), part(view)].concat();
-    let mut side = Side::new(48_000.0, channel().1);
-    let k = (TrackId(1), 0);
-    let state = Arc::new(Mutex::new(vst3(b"defaults", b"page 1")));
-    let live = Arc::clone(&state);
-    side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
-    side.editors.insert(k, Box::new(Window));
-    side.refused.insert(k, None);
-    side.open_editor(k).unwrap();
-    *state.lock().unwrap() = vst3(b"defaults", b"page 2");
-    assert!(side.capture_states().is_empty(), "only looked at");
-    let made = vst3(b"the user's", b"page 2");
-    *state.lock().unwrap() = made.clone();
-    assert_eq!(side.capture_states(), vec![(TrackId(1), 0, made)]);
+    let mut plugin = RefusedVst3::new();
+    assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 2"), false), None, "only looked at");
+    let made = vst3_state(b"the user's", b"page 2");
+    assert_eq!(plugin.saved(made.clone(), false), Some(made));
+}
+
+/// Some plugins keep a parameter only in the part for what the editor shows.
+#[test]
+fn a_parameter_that_a_plugin_keeps_with_the_view_ends_a_refused_state() {
+    let mut plugin = RefusedVst3::new();
+    let made = vst3_state(b"defaults", b"page 1, tone 0.5");
+    assert_eq!(plugin.saved(made.clone(), true), Some(made));
+}
+
+#[test]
+fn a_refused_state_is_kept_when_the_editor_reports_a_parameter_that_has_not_changed() {
+    let mut plugin = RefusedVst3::new();
+    assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 1"), true), None);
 }
 
 /// Nothing is there to compare later states with, so the user's work must not be left out of saves as unchanged.

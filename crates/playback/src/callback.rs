@@ -1200,6 +1200,14 @@ fn out_sample(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
+/// An instance that refused its stored state, as its editor first opened.
+pub(crate) struct Opened {
+    state: Vec<u8>,
+    /// Whether its editor has reported a parameter since. Then the part of a VST3 state for what the editor shows
+    /// counts too: some plugins keep a parameter only there.
+    edited: bool,
+}
+
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
@@ -1215,10 +1223,10 @@ pub(crate) struct Side {
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
-    /// Instances that refused their stored state, each with the state it had when its editor first
+    /// Instances that refused their stored state, each with what it had when its editor first
     /// opened (`None` until then). Saves keep the stored state until the instance has other
-    /// settings than in that one: from then on, what it holds is the user's work.
-    pub(crate) refused: HashMap<(TrackId, usize), Option<Vec<u8>>>,
+    /// settings than that: from then on, what it holds is the user's work.
+    pub(crate) refused: HashMap<(TrackId, usize), Option<Opened>>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
@@ -1314,7 +1322,7 @@ impl Side {
     /// Every live instance's state, and the slots whose instance failed to give one.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| self.refused.get(*k) != Some(&None)) {
+        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !matches!(self.refused.get(*k), Some(None))) {
             match r.save_state() {
                 Some(data) => read.push((t, slot, data)),
                 None => failed.push((t, slot)),
@@ -1329,13 +1337,28 @@ impl Side {
     fn leave_out_refused(&mut self, read: &mut PluginStates) {
         read.retain(|(t, slot, state)| {
             let key = (*t, *slot);
-            let opened = self.refused.get(&key).and_then(Option::as_ref);
-            let unchanged = opened.is_some_and(|opened| soundcraft_mix::same_settings(opened, state));
+            let Some(Some(opened)) = self.refused.get(&key) else { return true };
+            let plugin = self.shadow.get(&key).map_or("", |(id, _, _)| id);
+            let unchanged = opened.state == *state || !opened.edited && soundcraft_mix::same_settings(plugin, &opened.state, state);
             if !unchanged {
                 self.refused.remove(&key);
             }
             !unchanged
         });
+    }
+
+    /// The parameter edits that the editors report, once each.
+    pub(crate) fn edits(&mut self) -> Vec<super::EditorEdit> {
+        let mut out = Vec::new();
+        for (key, e) in &mut self.editors {
+            for (id, v) in e.idle() {
+                if let Some(Some(opened)) = self.refused.get_mut(key) {
+                    opened.edited = true;
+                }
+                out.push((key.0, key.1, id, v));
+            }
+        }
+        out
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
@@ -1346,7 +1369,7 @@ impl Side {
         let mut read = self
             .states
             .iter_mut()
-            .filter(|(k, _)| self.refused.get(*k) != Some(&None) && slots.contains(k))
+            .filter(|(k, _)| !matches!(self.refused.get(*k), Some(None)) && slots.contains(k))
             .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
             .collect();
         self.leave_out_refused(&mut read);
@@ -1372,7 +1395,7 @@ impl Side {
         e.open()?;
         // Not every plugin says when its state changes, so a later state is compared with this one.
         if let Some(opened @ None) = self.refused.get_mut(&key) {
-            *opened = self.states.get_mut(&key).and_then(|r| r.save_state());
+            *opened = self.states.get_mut(&key).and_then(|r| r.save_state()).map(|state| Opened { state, edited: false });
             if opened.is_none() {
                 // Without it, what the user does can't be told from the plugin's defaults: saves read it from now on.
                 self.refused.remove(&key);

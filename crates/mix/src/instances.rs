@@ -139,9 +139,12 @@ pub(crate) fn create_instance_for(
     Some(NewInstance { plugin, refused_state })
 }
 
-/// Whether two saved states of a hosted plugin hold the same settings. A VST3 plugin's state also has a part for what
-/// its editor shows, which is not compared.
-pub fn same_settings(a: &[u8], b: &[u8]) -> bool {
+/// Whether two saved states of the hosted plugin `id` hold the same settings. A VST3 plugin's state also has a part for
+/// what its editor shows, which is not compared.
+pub fn same_settings(id: &str, a: &[u8], b: &[u8]) -> bool {
+    if !id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        return a == b;
+    }
     soundcraft_vst3_host::component_state(a) == soundcraft_vst3_host::component_state(b)
 }
 
