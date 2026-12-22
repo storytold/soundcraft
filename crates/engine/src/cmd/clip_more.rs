@@ -629,6 +629,7 @@ mod tests {
             let after = soundcraft_mix::render_clips(e.session(), t, range);
             let diff = max_abs_diff(&before, &after);
             assert!(diff < 1e-5, "{command} {params} changed the audio by {diff}");
+            assert!(e.session().edit.values.contains_key(&format!("clip_fx.{}.gain", id.0)), "{command} {params}: the clip has its effects");
         }
     }
 }
