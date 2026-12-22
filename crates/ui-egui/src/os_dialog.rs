@@ -4,9 +4,18 @@
 
 use egui::{Context, Id, Pos2, Rect, Ui, Vec2, ViewportCommand, ViewportId, vec2};
 
+/// Control gestures and captures both use the main viewport. Keep every dialog there while either channel runs.
+#[cfg(target_os = "macos")]
+pub(crate) fn follow_control(app: &crate::SoundApp, ctx: &Context) {
+    let hosted = app.control_rx.is_some() || app.agents().is_some_and(|agents| agents.status().port.is_some());
+    ctx.data_mut(|data| data.insert_temp(Id::unique("soundcraft.os_dialog.hosted"), hosted));
+}
+
 /// Whether dialogs open in OS windows of their own.
 pub(crate) fn native(ctx: &Context) -> bool {
-    cfg!(target_os = "macos") && !ctx.embed_viewports()
+    cfg!(target_os = "macos")
+        && !ctx.embed_viewports()
+        && !ctx.data(|data| data.get_temp::<bool>(Id::unique("soundcraft.os_dialog.hosted"))).unwrap_or(false)
 }
 
 /// The window of the modal dialog shown in the last pass, for the next frame's `FrameInput::app_modal`.
@@ -191,3 +200,6 @@ mod tests {
         assert_eq!(take_modal(&ctx), None);
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod native_tests;

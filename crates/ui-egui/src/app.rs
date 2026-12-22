@@ -257,6 +257,8 @@ impl SoundApp {
         self.last_frame = Some(self.uptime);
         crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
+        #[cfg(target_os = "macos")]
+        crate::os_dialog::follow_control(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
