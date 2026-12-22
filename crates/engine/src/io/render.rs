@@ -19,11 +19,13 @@ pub(crate) fn render_track_checked(
     Ok(audio)
 }
 
-/// Consolidate `r` on a track into one new clip backed by a rendered source. The clip covers the
-/// whole range, silence included; a range too long to render is refused rather than shortened.
+/// Consolidate `r` on an audio playlist into a clip backed by a rendered source. The clip covers
+/// the whole range, silence included; a range too long to render is refused rather than shortened.
 pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bool> {
     let s = e.session();
-    let Some(tr) = s.track(t).filter(|tr| tr.kind.has_playlist() && !tr.kind.is_midi()) else { return Ok(false) };
+    let Some(tr) = s.track(t).filter(|tr| tr.kind.has_playlist() && !tr.kind.is_midi() && tr.kind != TrackKind::Video) else {
+        return Ok(false);
+    };
     let start = r.start.max(0);
     let len = r.end.saturating_sub(start);
     if len <= 0 {
