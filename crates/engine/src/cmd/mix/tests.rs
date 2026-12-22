@@ -1904,5 +1904,9 @@ fn live_toggles_can_leave_mix_groups_out() {
         assert_eq!(on(&e, f), [true, true, false], "{cmd}: only the listed tracks");
         e.execute(cmd, &json!({"tracks": [ids[0].0], "value": false})).unwrap();
         assert_eq!(on(&e, f), [false, false, false], "{cmd}: by default the group follows");
+        for malformed in [json!("false"), json!(0), json!(null)] {
+            assert!(e.execute(cmd, &json!({"tracks": [ids[0].0], "value": true, "follow_groups": malformed})).is_err(), "{cmd}: {malformed}");
+            assert_eq!(on(&e, f), [false, false, false], "{cmd}: refused before any track changed");
+        }
     }
 }
