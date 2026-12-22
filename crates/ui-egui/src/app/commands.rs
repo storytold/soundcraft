@@ -56,6 +56,19 @@ impl SoundApp {
         }
     }
 
+    /// Puts a command's error on the status line, and keeps its text when a session replacement should clear it.
+    fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
+        self.ui.status = crate::localization::error_text(&e.to_string());
+        // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
+        let document_error =
+            matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
+        self.document_command_status = document_error.then(|| self.ui.status.clone());
+        if id == "edit.move_clips" {
+            // A refused drop is heard, like one that lands.
+            self.ui.announce_status();
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -64,6 +77,9 @@ impl SoundApp {
             return Err(self.ui.status.clone());
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
+                self.document_command_status = None;
+            }
             return r;
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
@@ -180,11 +196,7 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
-                self.ui.status = crate::localization::error_text(&e.to_string());
-                if id == "edit.move_clips" {
-                    // A refused drop is heard, like one that lands.
-                    self.ui.announce_status();
-                }
+                self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }

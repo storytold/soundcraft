@@ -711,10 +711,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.heal", p)?;
-    let mut r = range_param(e, "edit.heal", p)?;
-    if r.is_empty() {
-        r = soundcraft_time::Range::new(r.start.saturating_sub(1), r.start.saturating_add(1));
-    }
+    let r = ops::heal_range(range_param(e, "edit.heal", p)?);
     let plan = ops::plan_heal(e.session(), &tracks, r);
     let result = json!(plan.report);
     if plan.report.healed > 0 {

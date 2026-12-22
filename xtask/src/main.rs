@@ -1,6 +1,7 @@
 //! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates.
 
 mod ico;
+mod unsafe_locations;
 mod version;
 
 use std::collections::BTreeSet;
@@ -245,6 +246,7 @@ fn ci() -> Result<(), String> {
         ("doctest", Box::new(doctest)),
         ("assets", Box::new(assets)),
         ("layers", Box::new(layers)),
+        ("unsafe-locations", Box::new(unsafe_locations::check)),
         ("wasm", Box::new(wasm)),
     ];
     let mut summary = Vec::new();
@@ -268,6 +270,7 @@ fn main() -> ExitCode {
         Some("ci") => ci(),
         Some("test") => test(),
         Some("layers") => layers(),
+        Some("unsafe-locations") => unsafe_locations::check(),
         Some("assets") => assets(),
         Some("parity") => parity(),
         Some("wasm") => wasm(),

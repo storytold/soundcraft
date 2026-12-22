@@ -28,6 +28,7 @@ mod session_transport;
 mod split_into_mono;
 mod step_grid;
 mod sysex_import;
+mod tap_tempo;
 mod time_key_signatures;
 mod track_name_collisions;
 mod track_palette_color;

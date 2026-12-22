@@ -114,7 +114,7 @@ pub fn run(app: &mut SoundApp, action: &Action) {
         Action::ClearRecent => crate::recent::clear(app),
         Action::SetInstrument { track, plugin, .. } => {
             if let Err(e) = app.run("mix.instrument", json!({"track": track.0, "plugin": plugin})) {
-                app.ui.status = e;
+                app.ui.status = crate::localization::error_text(&e);
             }
         }
         Action::EditInstrument { track, .. } => {

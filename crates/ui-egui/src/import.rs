@@ -297,7 +297,7 @@ fn run_now(app: &mut SoundApp, params: Value) -> bool {
     match app.run("file.import_audio", params) {
         Ok(_) => true,
         Err(e) => {
-            app.ui.status = e;
+            app.ui.status = crate::localization::error_text(&e);
             false
         }
     }
