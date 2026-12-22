@@ -3,9 +3,10 @@
 
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use egui::accesskit::Role;
-use egui::{DroppedFile, Event, vec2};
+use egui::{DroppedFile, Event, Modifiers, PointerButton, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use serde_json::json;
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
@@ -134,6 +135,38 @@ fn dropping_audio_without_a_path_reads_its_bytes() {
     h.state_mut().load_sample_bytes(&reads[0], Err("permission denied".into()));
     assert!(h.state().ui.status.contains("permission denied"));
     assert_eq!(h.state().engine.session().sources.len(), before);
+}
+
+/// With Loop on, the loop's start "L" is drawn over the sample's start "S" as long as both are at the beginning. The
+/// drag is a quick one: it counts as a drag only when the pointer is well past the flag.
+#[test]
+fn a_drag_moves_the_flag_that_shows_where_it_was_pressed() {
+    let (mut h, keys) = harness();
+    drop_on_window(&mut h, keys, Dropped { path: PathBuf::from("web drop.wav"), bytes: wav(0.25) });
+    for r in h.state_mut().take_sample_reads() {
+        h.state_mut().load_sample_bytes(&r, r.file.bytes());
+    }
+    h.state_mut().run("mix.instrument_param", json!({"track": keys.0, "param": "loop_mode", "value": 1.0})).unwrap();
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    let flags = |h: &Harness<'_, SoundApp>, tag: &str| -> Vec<Rect> {
+        let texts = h.output().shapes.iter().filter_map(|s| if let Shape::Text(t) = &s.shape { Some(t) } else { None });
+        texts.filter(|t| t.galley.job.text == tag).map(|t| t.visual_bounding_rect()).collect()
+    };
+    let (start, looped) = (flags(&h, "S"), flags(&h, "L"));
+    let at = looped.iter().find(|l| start.iter().any(|s| s.center().distance(l.center()) < 3.0)).expect("L on top of S").center();
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let mut events = vec![Event::PointerMoved(at), button(at, true)];
+    events.extend((1..=5).map(|i| Event::PointerMoved(at + vec2(20.0 * i as f32, 0.0))));
+    events.push(button(at + vec2(100.0, 0.0), false));
+    for event in events {
+        h.input_mut().events.push(event);
+        step(&mut h);
+    }
+    let params = instrument(&h, keys).params;
+    assert!(params.get("loop_start").is_some_and(|v| *v > 1.0), "{params:?}");
+    assert!(params.get("start").is_none_or(|v| *v == 0.0), "{params:?}");
 }
 
 /// A non-audio drop goes to the shell exactly once and does not change the instrument or queue a sample read.

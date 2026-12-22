@@ -225,8 +225,10 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     // Dragging the nearest marker sets its parameter.
     let grab_id = ui.scope_id().with(("sample_marker", tid.0));
     let nearest = |x: f32| {
+        // Of several in one place, the one drawn last, on top of the others.
         shown
             .iter()
+            .rev()
             .map(|(id, pct, ..)| (*id, (x_of(*pct) - x).abs()))
             .filter(|(_, d)| *d <= 10.0)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -237,8 +239,9 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
+    // The marker that was pressed on: a quick drag is past it before it counts as one.
     if resp.drag_started()
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
         let grabbed = nearest(pos.x).map(str::to_string);
         ui.ctx().data_mut(|d| d.insert_temp(grab_id, grabbed));
