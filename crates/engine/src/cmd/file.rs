@@ -164,6 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
+            s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
             crate::io::save_session(&mut tmp, &path)?;
             Ok(json!({"path": path}))
@@ -299,15 +300,15 @@ fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
 
 /// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
 /// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them,
-/// the sample a Sampler plays).
+/// the sample a Sampler plays, the impulse response an IR Reverb plays).
 fn strip_to_template(s: &mut Session) {
     for t in &mut s.tracks {
         for pl in &mut t.playlists {
             pl.clips.clear()
         }
-        // The sample names a source, and the sources go.
-        if let Some(ins) = t.instrument.as_mut() {
-            ins.sample = None;
+        // What a plugin plays names a source, and the sources go.
+        for plugin in crate::track_plugins_mut(t) {
+            plugin.sample = None;
         }
     }
     s.sources.clear();

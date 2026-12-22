@@ -4,7 +4,7 @@ use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, 
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
 
-/// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
+/// An instrument or MIDI track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
 /// insert's click does (see `insert_slot`); right-click (or click, when none is set) picks another
 /// instrument. Dropping an audio file on it loads the sampler.
 pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
@@ -30,7 +30,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let menu_resp = if used {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
         resp.clone().on_hover_text(crate::localized_format!(
-            "Click: open instrument · right-click: change · drag to another instrument track to move it · {alt}drag to copy it",
+            "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
             alt = alt
         ))
     } else {
@@ -41,7 +41,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     if popup.show(|ui| instrument_menu(app, ui, id)).is_some() {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
-    crate::sampler_window::drop_target(app, ui.ctx(), r, id);
+    crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), r, id);
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 

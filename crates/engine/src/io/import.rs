@@ -815,6 +815,15 @@ pub(crate) fn place_decoded(
     Ok((r, Placed(Some(file))))
 }
 
+/// The format of a new audio track made for a file with `channels` channels.
+pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
+    match channels {
+        // 7.1.4 is the only 12-channel layout in the registry.
+        12 => ChannelFormat::Atmos714,
+        _ => ChannelFormat::for_channels(channels),
+    }
+}
+
 fn place_import(
     e: &mut Engine,
     name: &str,
@@ -842,12 +851,7 @@ fn place_import(
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            // 7.1.4 is the only 12-channel layout in the registry.
-            let format = match channels {
-                12 => ChannelFormat::Atmos714,
-                _ => ChannelFormat::for_channels(channels),
-            };
-            let t = s.add_track(TrackKind::Audio, format, Some(&stem));
+            let t = s.add_track(TrackKind::Audio, new_track_format(channels), Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };
@@ -857,7 +861,7 @@ fn place_import(
     Ok(json!({"track": track, "clip": cid, "source": src, "frames": frames, "channels": channels}))
 }
 
-/// Loads an audio file's bytes into an instrument track's Sampler as one undo step ("Load
+/// Loads an audio file's bytes into an instrument or MIDI track's Sampler as one undo step ("Load
 /// Sampler Sample"): for files that have no path, such as one dropped into the browser. The same
 /// checks as `mix.sampler_load`; not journaled, since the bytes can be large.
 pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u8]) -> Result<Value> {

@@ -29,13 +29,15 @@ pub fn loops(range: Range) -> bool {
 }
 
 pub mod devices;
+mod load;
 pub mod midi;
 pub mod record;
 
 pub use devices::AudioConfig;
+pub use load::AudioLoad;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -63,7 +65,7 @@ use callback::{STALL, copy_meter_snapshot};
 use callback::{guarded_block, stalled};
 #[cfg(test)]
 use stream::pick_output_config;
-use stream::{Opened, build_output, first_started, open_device, running_buffer, start_stream};
+use stream::{Opened, Output, build_output, first_started, open_device, running_buffer, start_stream};
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -73,8 +75,25 @@ use stream::{Opened, build_output, first_started, open_device, running_buffer, s
 pub struct MeterSnapshot {
     pub tracks: HashMap<TrackId, StripMeter>,
     pub main: StripMeter,
+    /// Loudness of the main mix as of the latest block played: measured after the master fader,
+    /// without the metronome, since the last [`Player::reset_loudness`]. Unlike the peaks it is
+    /// not started again by a take, and it stays when playback stops.
+    pub loudness: Loudness,
+    /// Loudness resets asked for ([`Player::reset_loudness`]) and those the audio callback has
+    /// answered here. While they differ, `loudness` is still the reading from before the reset
+    /// and is not shown ([`MeterSnapshot::shown_loudness`]).
+    loudness_resets_asked: u64,
+    loudness_resets_done: u64,
     /// Something was written since the UI last took the values.
     fresh: bool,
+}
+
+impl MeterSnapshot {
+    /// The loudness to show: `loudness`, or nothing measured while a reset is on its way to the
+    /// audio callback, so a reading taken right after a reset is never the old programme's.
+    fn shown_loudness(&self) -> Loudness {
+        if self.loudness_resets_asked > self.loudness_resets_done { Loudness::default() } else { self.loudness }
+    }
 }
 
 impl MeterSnapshot {
@@ -152,6 +171,8 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Start the loudness measurement of the main mix again from nothing.
+    ResetLoudness,
     /// Slots given a new state whose new instance could not be made: their old one goes.
     Unload(Vec<(TrackId, usize)>),
 }
@@ -226,6 +247,7 @@ pub enum OutputTrouble {
 pub struct Player {
     shared: Arc<Shared>,
     fault: Arc<Fault>,
+    load: Arc<load::LoadMeter>,
     /// The block count last seen while playing, and since when.
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
@@ -269,6 +291,18 @@ impl Player {
         // Hand the initial session's third-party plugins over.
         p.update_session(session, gens);
         p
+    }
+
+    /// How much of each device callback's time the render takes, and how many were late
+    /// (dropouts). Not measured without a device.
+    pub fn audio_load(&self) -> AudioLoad {
+        self.load.snapshot()
+    }
+
+    /// Clears the published load and the dropout counts. The in-progress window is dropped on the
+    /// next callback.
+    pub fn reset_audio_load(&self) {
+        self.load.reset();
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -336,17 +370,19 @@ impl Player {
                         let (gtx, grx) = channel();
                         let state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx);
                         let fault = Arc::new(Fault::default());
+                        let load = Arc::new(load::LoadMeter::default());
+                        let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                         let stream = match format {
-                            cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, channels, &fault, &shared),
-                            cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, channels, &fault, &shared),
-                            _ => build_output::<f32>(&device, *config, state, channels, &fault, &shared),
+                            cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, &out),
+                            cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, &out),
+                            _ => build_output::<f32>(&device, *config, state, &out),
                         }?;
-                        Ok(Opened { stream, tx, grx, fault })
+                        Ok(Opened { stream, tx, grx, fault, load })
                     },
                     |opened| start_stream(&opened.stream),
                 );
                 match opened {
-                    Some((config, Opened { stream, tx, grx, fault })) => {
+                    Some((config, Opened { stream, tx, grx, fault, load })) => {
                         let rate = config.sample_rate;
                         let channels = usize::from(config.channels);
                         let buffer = match config.buffer_size {
@@ -362,6 +398,7 @@ impl Player {
                         Player {
                             shared,
                             fault,
+                            load,
                             #[cfg(not(target_arch = "wasm32"))]
                             watch: Mutex::new(None),
                             tx,
@@ -442,6 +479,7 @@ impl Player {
         Player {
             shared,
             fault,
+            load: Arc::default(),
             watch: Mutex::new(None),
             tx,
             side,
@@ -468,6 +506,7 @@ impl Player {
         Player {
             shared,
             fault: Arc::default(),
+            load: Arc::default(),
             tx,
             side,
             _stream: None,
@@ -642,6 +681,14 @@ impl Player {
         let _ = self.tx.send(Cmd::Stop);
     }
 
+    /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
+    /// nothing: the integrated loudness, the highest momentary loudness and the true peak
+    /// otherwise build up across stops and locates.
+    pub fn reset_loudness(&self) {
+        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).loudness_resets_asked += 1;
+        let _ = self.tx.send(Cmd::ResetLoudness);
+    }
+
     pub fn locate(&self, at: Samples) {
         self.shared.position.store(at, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Locate(at));
@@ -676,6 +723,13 @@ impl Player {
     /// place (for inspection; the UI takes them instead).
     pub fn meters(&self) -> MeterSnapshot {
         self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The loudness of the main mix as of the latest block played ([`MeterSnapshot::loudness`]),
+    /// without taking the meters. Right after [`Player::reset_loudness`] it is nothing measured,
+    /// also before the audio callback has run again.
+    pub fn loudness(&self) -> Loudness {
+        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).shown_loudness()
     }
 
     /// Take the meters accumulated since the last call into reusable UI storage and start a new

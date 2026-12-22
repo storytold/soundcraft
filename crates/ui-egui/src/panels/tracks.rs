@@ -22,6 +22,27 @@ fn in_closed_folder(s: &soundcraft_model::Session, track: &soundcraft_model::Tra
     true
 }
 
+/// The toggle at the right of a MIDI track's row that shows its notes, read-only, behind the clip
+/// in the MIDI Editor. A small note drawn filled when on and as an outline when off, so the state
+/// does not rest on colour alone. Returns the area it takes.
+fn reference_toggle(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, name: &str, on: bool) -> Rect {
+    let t = Tokens::current();
+    let area = Rect::from_center_size(pos2(row.max.x - 10.0, row.center().y), vec2(16.0, row.height()));
+    let label = crate::localized_format!("Show Notes in MIDI Editor: {name}", name = name);
+    let resp = ui.interact(area, ui.scope_id().with(("midi_reference", id)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &label));
+    let note = Rect::from_center_size(area.center(), vec2(10.0, 5.0));
+    let ink = if on || resp.hovered() || resp.has_focus() { t.text } else { t.text_dim };
+    ui.painter().rect(note, 1.5, if on { ink } else { Color32::TRANSPARENT }, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(area, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    }
+    if resp.on_hover_text(&label).clicked() {
+        let _ = app.run("midi.reference_tracks", json!({"tracks": [id]}));
+    }
+    area
+}
+
 /// The strip down the Tracks panel's right edge: the lists' scroll bars, and a clear line between
 /// the panel and the window beside it.
 const GUTTER_W: f32 = 10.0;
@@ -46,9 +67,11 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     }
     // One row per track in session order, less the members of a closed folder at any level: the
     // same folder state the Edit and Mix windows follow, so the three views stay in step. A
-    // folder's row carries `Some(open)`, and its arrow opens or closes it everywhere.
-    let tracks: Vec<(u64, String, bool, [u8; 3], bool, usize, Option<bool>)> = {
+    // folder's row carries `Some(open)`, and its arrow opens or closes it everywhere. A MIDI
+    // track's row carries whether the MIDI Editor shows its notes behind the edited clip.
+    let tracks: Vec<(u64, String, bool, [u8; 3], bool, usize, Option<bool>, Option<bool>)> = {
         let s = app.engine.session();
+        let reference = soundcraft_engine::cmd::midi_reference_tracks(s);
         s.tracks
             .iter()
             .filter(|x| !in_closed_folder(s, x))
@@ -68,7 +91,8 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                     current = folder.folder;
                 }
                 let folder = x.is_folder().then_some(x.folder_open);
-                (x.id.0, x.name.clone(), !x.hidden, x.color, s.edit.selected_tracks.contains(&x.id), depth, folder)
+                let reference = x.kind.is_midi().then(|| reference.contains(&x.id));
+                (x.id.0, x.name.clone(), !x.hidden, x.color, s.edit.selected_tracks.contains(&x.id), depth, folder, reference)
             })
             .collect()
     };
@@ -79,7 +103,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         .scroll_bar_visibility(hidden);
     let out = lists.show(ui, |ui| {
         let mut rows = Vec::with_capacity(tracks.len());
-        for (id, name, shown, color, sel, depth, folder) in tracks {
+        for (id, name, shown, color, sel, depth, folder, reference) in tracks {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click_and_drag());
             rows.push((TrackId(id), r.min.y, r.max.y));
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, &name));
@@ -119,7 +143,14 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 None => x + 20.0,
             };
             ui.painter().rect_filled(Rect::from_min_size(pos2(bar_x, r.min.y + 3.0), vec2(4.0, 11.0)), 0.0, rgb(color));
-            ui.painter().with_clip_rect(r).text(
+            let name_clip = match reference {
+                Some(on) => {
+                    let toggle = reference_toggle(app, ui, r, id, &name, on);
+                    r.with_max_x(toggle.min.x - 2.0)
+                }
+                None => r,
+            };
+            ui.painter().with_clip_rect(name_clip).text(
                 pos2(bar_x + 10.0, r.center().y),
                 Align2::LEFT_CENTER,
                 &name,
