@@ -464,6 +464,22 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_use_is_reported_in_the_singular_and_the_plural() {
+        let one = "bad parameters for `clip.clear`: `Take 7` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too";
+        let six = "bad parameters for `clip.clear`: `Take 7` is used by 6 clips on the timeline; pass `with_clips: true` to remove them too";
+        for (language, singular, plural) in [
+            (Language::Spanish, "lo usa 1 clip de", "lo usan 6 clips de"),
+            (Language::PortugueseBrazil, "usado por 1 clipe na", "usado por 6 clipes na"),
+        ] {
+            let _scope = enter(language);
+            for (message, expected) in [(one, singular), (six, plural)] {
+                let translated = error_text(message);
+                assert!(translated.contains(expected) && translated.contains("`Take 7`"), "{language:?}: {translated}");
+            }
+        }
+    }
+
+    #[test]
     fn positional_templates_fill_in_order() {
         assert_eq!(format_positional("{} of {}", &[Arg::new(&1), Arg::new(&"two")]), "1 of two");
         assert_eq!(format_positional("no fields", &[Arg::new(&1)]), "no fields");
