@@ -14,6 +14,15 @@ input), and every command is reachable from:
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 
+## Pasting from streamed recordings
+
+The desktop can verify a local paste in the background. When a recording needs a
+private copy, allow temporary space for the full recording at four bytes per
+sample per channel, plus the file header. Keeping the full take lets you extend
+the clip beyond the pasted region. Switching projects cancels pending verification.
+Paste commands from the control channel return their own result synchronously,
+even while a local paste is pending.
+
 ## The agents channel
 
 While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
@@ -145,6 +154,65 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
   `"samples:48000"`.
 - Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
 
+## Waveform Editor
+
+Double-click an audio clip with the Grabber or choose **Clip > Waveform Editor**.
+Drag on the waveform to select time or draw a rectangle on the spectrogram to
+select time and frequency. The sample and frequency fields also accept typed
+values. Use **Full band** to return to time edits. **Play in mix** uses the
+session transport, including its loop and roll settings.
+
+- `window.waveform_editor` opens a clip by numeric `clip` id, or the selected
+  audio clip. Pass `{"value":false}` to close it. Open-window agents should use
+  `clip.waveform_edit` instead. Their close and hide commands leave the waveform
+  editor open, hide other floating windows and report the restriction.
+- `clip.waveform_edit` works without a window. Supply `clip`, `operation` and
+  two integer frame offsets from the **page start**. Optional page defaults to 0. The first sample is
+  included and the end is excluded. Use `gain` with `db`, `reverse`, `silence`,
+  `fade_in`, `fade_out` or `trim`. Trim keeps the selected interval in its
+  original timeline position. Use `band` with `db`, `low_hz` and `high_hz` to
+  change only a frequency band. The 2048-point transform softens the mask by
+  one bin and blends the change over up to 2 ms at the time edges.
+- The display reads pre-fader source samples before clip gain or fades, with
+  the louder channel in each frequency bin. It accepts unstretched mono and
+  stereo clips in [pages](waveform-workflows.md) of 8,388,608 frames each. Consolidate stretched audio first. Sample edits create new session media
+  and keep other clips and the original file intact. Each edit is undoable.
+
+For example, attenuate a tone near 1 kHz by 12 dB between 1 s and 2 s of
+clip 3 at 48 kHz.
+
+```json
+{"id":1,"method":"engine.execute","params":{"command":"clip.waveform_edit","params":{"clip":3,"operation":"band","start":48000,"end":96000,"low_hz":900,"high_hz":1100,"db":-12}}}
+```
+
+### Freehand selection and repair
+
+Choose **Freehand selection** to trace an area on the spectrogram. The last
+point connects back to the first. Apply band gain or repair the marked area.
+With **Repair brush**, adjust the time and frequency radii of the rectangular
+tip, then dab or drag. Each new stroke replaces the preview. To draw without a
+pointer, enter a sample and frequency and choose **Add point** repeatedly.
+Choose **Repair selection** to commit one undoable edit.
+
+For `clip.waveform_edit`, supply `points` as up to 1024 pairs of page-relative
+sample and Hz within the edit range instead of frequency limits. A polygon
+needs at least three points. Edges follow the square-root frequency axis.
+For a brush, include both radii (`brush_ms` from 1 to 500 and `brush_hz` from
+1 to Nyquist). One point makes a dab. The interval must include the intended
+tip extent, as processing stops at the interval boundaries.
+
+Operation `repair` accepts a rectangle, polygon or brush. Optional `strength`
+is a linear mix from 0 to 1 (default 1). The reference comes from the 2048
+samples immediately before and after the entire interval, or one side if only
+one is available. Leave clean audio on at least one side. The editor estimates
+spectral levels between these references and retains local phase where
+available. It works best on short disturbances against a steady background.
+Details below the FFT resolution can smear or be missed.
+
+```json
+{"id":2,"method":"engine.execute","params":{"command":"clip.waveform_edit","params":{"clip":3,"operation":"repair","start":46080,"end":97920,"points":[[48000,1000],[96000,1100]],"brush_ms":40,"brush_hz":200,"strength":0.9}}}
+```
+
 ## Examples
 
 ```sh
@@ -229,3 +297,34 @@ rules apply equally to both forms.
 The saved UI preferences and window configurations carry `docking_version`. Settings with no
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the
 default Edit and Mix layouts and keep every other setting.
+
+### Waveform coordinates
+
+Use an optional zero-based page (8,388,608 frames each). Start and exclusive end are page-relative frame offsets. The limit applies per page. For example, clip frames 9,000,000 to 9,001,000 use page 1 and offsets 611392 to 612392. Edits are refused when a page boundary would cut through a fade. Preview repair uses the current brush or polygon and needs 2,048 unselected frames on one side. The editor can read adjacent pages for this context.
+
+## Waveform commands and document revisions
+
+The browser Page API and open-window agents require the numeric
+`waveform_revision` from `session.inspect` in the command's inner `params`
+for `clip.wave*` and `file.wave*`. Inspect again after a change. The Page API
+also requires it for `window.waveform_editor` through `engine.execute` or
+`command`. Open-window agents cannot open or close the waveform editor
+or start local audio processors. Use the local editor for selection gestures.
+
+Personal desktop control binds queued waveform commands to the current revision
+at submission. Include the inspected revision to guard against changes since
+inspection.
+
+Use a private output directory for WAV exports. The application refuses
+existing destinations and checks file identity around publication. The
+portable publication step uses filenames and assumes that no other process
+can substitute entries in the directory. Inspect any unverified output
+before retrying. An uncertain destination is never deleted automatically.
+
+Queued waveform commands expire if the revision changes before admission.
+On the desktop, `engine.execute` and `command` accept either `command` or `id`.
+The server waits up to 90 seconds for a reply. If it has already admitted
+the operation, it waits up to another 90 seconds. An unconfirmed write can still finish.
+Check the session and destination before retrying.
+
+For synchronous stem separation through desktop control, select at most 30 seconds and supply both endpoints. Use the editor queue for longer recordings.
