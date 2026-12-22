@@ -57,6 +57,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
     ("window.event_list", "MIDI Event List", "Window > MIDI Event List", Some("Alt+=")),
     ("window.midi_keyboard", "MIDI Keyboard", "Window > MIDI Keyboard", Some("Shift+K")),
+    ("window.step_grid", "Step Sequencer", "", None),
     ("window.workspace", "Workspace", "Window > New Workspace > Default", Some("Alt+I")),
     ("window.workspace_presets", "Workspace", "Window > New Workspace > Track Presets", None),
     ("window.workspace_sounds", "Workspace", "Window > New Workspace > Soundbase", None),
@@ -68,6 +69,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.config_auto_update", "Auto-Update Active Configuration", "Window > Configurations > Auto-Update Active Configuration", None),
     ("window.waveform_editor", "Waveform Editor", "Clip > Waveform Editor", None),
     ("window.renderer", "Renderer", "Window > Renderer", None),
+    ("window.loudness", "Loudness", "", None),
+    ("meters.loudness", "Read Loudness", "", None),
+    ("meters.loudness_reset", "Reset Loudness", "", None),
     ("window.ui_customization", "UI Customization", "Window > UI Customization", None),
     ("window.arrange_tile", "Tile", "Window > Arrange > Tile", None),
     ("window.arrange_tile_h", "Tile Horizontal", "Window > Arrange > Tile Horizontal", None),
@@ -197,6 +201,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.shift",
     "edit.fades_create",
     "setup.session",
+    "setup.midi_input_filter",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -284,9 +289,13 @@ pub fn tree() -> Vec<MenuNode> {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
         clip.children.insert(at, MenuNode { label: "Remove Sync Point".into(), path: "Clip > Remove Sync Point".into(), children: Vec::new() });
     }
-    // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
-    // recorded silence, so it sits right under Strip Silence.
     if let Some(edit) = roots.iter_mut().find(|n| n.path == "Edit") {
+        let path = "Edit > Invert Clip Mute";
+        let at = edit.children.iter().position(|n| n.path == "Edit > Mute").map_or(edit.children.len(), |i| i + 1);
+        edit.children.insert(at, MenuNode { label: display_menu_label(path, "Invert Clip Mute"), path: path.into(), children: Vec::new() });
+
+        // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
+        // recorded silence, so it sits right under Strip Silence.
         let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
         let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Edit > Room Tone > {label}"), children: Vec::new() };
         let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
@@ -644,6 +653,7 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
+    ("Event > Step Sequencer", "window.step_grid"),
 ];
 
 /// The shortcut of an engine or window command.
@@ -784,6 +794,37 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
+fn close_floating_windows(app: &mut SoundApp) -> Result<Value, String> {
+    app.ui.show_transport = false;
+    app.ui.show_big_counter = false;
+    app.ui.show_memory_locations = false;
+    app.ui.show_undo_history = false;
+    app.ui.show_plugins = false;
+    app.ui.show_plugin_browser = false;
+    app.ui.show_plugin_slot = false;
+    app.ui.show_session_info = false;
+    app.ui.show_audio_health = false;
+    app.ui.show_preferences = false;
+    crate::preferences::discard_drafts(app);
+    app.ui.show_automation = false;
+    app.extra.show_loudness = false;
+    app.close_all_plugin_windows();
+    app.ui.output_window = None;
+    app.ui.audiosuite = None;
+    // The waveform editor is local-only. A refusal must not prevent the
+    // other windows from closing or be reported as a complete close.
+    if app.wave_editor.is_some() {
+        if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+            let msg = crate::localization::text("Other floating windows closed. Close the waveform editor locally.").to_owned();
+            app.ui.status.clone_from(&msg);
+            app.ui.announce_status();
+            return Err(msg);
+        }
+        crate::wave_editor::open(app, &json!({"value":false}))?;
+    }
+    Ok(json!({}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "window.waveform_editor" {
         let result = crate::wave_editor::open(app, p);
@@ -910,6 +951,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
+            app.ui.reveal_midi_editor = true;
+            // The editor lives in the Edit layout, as for `window.step_grid`.
+            if !app.ui.mix_separate {
+                app.ui.window = MainWindow::Edit;
+            }
             json!({"value": true})
         }
         "window.midi_back" => {
@@ -953,6 +999,23 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.metadata" => toggle(&mut app.ui.show_metadata),
         "window.event_list" => toggle(&mut app.ui.show_event_list),
         "window.midi_keyboard" => toggle(&mut app.ui.show_midi_keyboard),
+        // The Step Sequencer is a view of the MIDI Editor: open the editor on it (or, with `value: false`, go back to the piano roll).
+        "window.step_grid" => {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(true);
+            if let Err(error) = app.run("midi.editor_view", json!({"view": if on { "step_grid" } else { "piano_roll" }})) {
+                return Some(Err(error));
+            }
+            if on {
+                app.ui.show_midi_editor = true;
+                app.ui.reveal_midi_editor = true;
+                app.ui.focus_step_grid = true;
+                // The editor lives in the Edit layout; a separate Mix window leaves the Edit window as it is.
+                if !app.ui.mix_separate {
+                    app.ui.window = MainWindow::Edit;
+                }
+            }
+            json!({"value": on})
+        }
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
             json!({"value": true})
@@ -991,37 +1054,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.universe" => toggle(&mut app.ui.show_universe),
         "window.video" => toggle(&mut app.ui.show_video),
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
-        "window.close" | "window.hide_floating" => {
-            app.ui.show_transport = false;
-            app.ui.show_big_counter = false;
-            app.ui.show_memory_locations = false;
-            app.ui.show_undo_history = false;
-            app.ui.show_plugins = false;
-            app.ui.show_plugin_browser = false;
-            app.ui.show_plugin_slot = false;
-            app.ui.show_session_info = false;
-            app.ui.show_audio_health = false;
-            app.ui.show_preferences = false;
-            crate::preferences::discard_drafts(app);
-            app.ui.show_automation = false;
-            app.close_all_plugin_windows();
-            app.ui.output_window = None;
-            app.ui.audiosuite = None;
-            // The waveform editor is local-only. A refusal must not prevent the
-            // other windows from closing or be reported as a complete close.
-            if app.wave_editor.is_some() {
-                if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
-                    let msg = crate::localization::text("Other floating windows closed. Close the waveform editor locally.").to_owned();
-                    app.ui.status.clone_from(&msg);
-                    app.ui.announce_status();
-                    return Some(Err(msg));
-                }
-                if let Err(msg) = crate::wave_editor::open(app, &json!({"value":false})) {
-                    return Some(Err(msg));
-                }
-            }
-            json!({})
-        }
+        "window.close" | "window.hide_floating" => return Some(close_floating_windows(app)),
         "view.mix_section" => {
             let sec = p.get("section").and_then(Value::as_str).unwrap_or("");
             match sec {
