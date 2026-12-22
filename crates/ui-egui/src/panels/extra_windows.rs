@@ -71,8 +71,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     auto_update(app, ctx);
     renderer(app, ctx);
     loudness(app, ctx);
-    ui_customization(app, ctx);
-    apply_customization(app, ctx);
+    if !ui_customization(app, ctx) {
+        apply_customization(app, ctx);
+    }
 }
 
 fn apply_customization(app: &mut SoundApp, ctx: &egui::Context) {
@@ -270,11 +271,13 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Appearance window: interface scale, reduce visual effects, theme, language, auto-update configuration and Reset.
-fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
+/// Whether the pointer is still held in Appearance, which can have its own viewport.
+fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) -> bool {
     let mut open = app.extra.show_ui_customization;
     if !open {
-        return;
+        return false;
     }
+    let mut held = false;
     let language = app.ui.language;
     let window = egui::Window::new(egui::RichText::new(crate::localization::text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
@@ -282,6 +285,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(320.0, 210.0))
         .resizable(false);
     if crate::os_dialog::show(ctx, window, "Appearance", false, crate::os_dialog::Size::Content, |ui| {
+        held = ui.input(|i| i.focused && i.pointer.any_down());
         // Each control carries its own visible label, which is also its accessible name. A
         // label in a neighbouring grid cell is only painted text: a screen reader (and the
         // kittest accessibility check) would see an unnamed slider, checkbox or combo box.
@@ -343,6 +347,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
         open = false;
     }
     app.extra.show_ui_customization = open;
+    open && held
 }
 
 #[cfg(test)]
