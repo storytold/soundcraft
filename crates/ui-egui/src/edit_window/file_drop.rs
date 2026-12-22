@@ -213,7 +213,7 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
         Some(mut h) if h.path == path && h.rate == rate => {
             h.poll();
             match (h.decoded, h.rx) {
-                (Some(decoded), _) => Prepared::Ready(decoded),
+                (Some(decoded), _) => Prepared::Ready(Box::new(decoded)),
                 #[cfg(not(target_arch = "wasm32"))]
                 (None, Some(rx)) => Prepared::Decoding { rate, rx },
                 _ => Prepared::No,

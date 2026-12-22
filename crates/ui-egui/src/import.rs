@@ -29,7 +29,7 @@ pub(crate) enum Prepared {
     /// Nothing: the file is read in its turn.
     No,
     /// The audio, decoded for this session's rate.
-    Ready(soundcraft_engine::io::DecodedImport),
+    Ready(Box<soundcraft_engine::io::DecodedImport>),
     /// A worker that is decoding it for `rate` and will send it here.
     #[cfg(not(target_arch = "wasm32"))]
     Decoding { rate: u32, rx: Decoding },
@@ -197,7 +197,7 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
     let path = job.params.get("path").and_then(Value::as_str);
     let (has_path, name) = (path.is_some(), file_name(path.unwrap_or_default()));
     let decoded = match prepared {
-        Prepared::Ready(decoded) => decoded,
+        Prepared::Ready(decoded) => *decoded,
         #[cfg(not(target_arch = "wasm32"))]
         Prepared::Decoding { rate, rx } if app.imports.running.is_none() && has_path => {
             // Cancel lets go of it as of any other import; the worker, which holds the audio in memory and can't
