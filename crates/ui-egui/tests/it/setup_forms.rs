@@ -106,6 +106,130 @@ fn session_setup_names_its_lists_and_applies_a_rate_picked_by_keyboard() {
 }
 
 #[test]
+fn midi_input_filter_menu_stages_edits_and_escape_discards_them() {
+    let mut h = harness(|app| {
+        app.engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
+        menus::invoke_menu(app, "setup.midi_input_filter", "Setup > MIDI > MIDI Input Filter...");
+    });
+    assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
+    let names = names_under(&h, "MIDI Input Filter");
+    for label in ["All", "Only", "All Except"] {
+        assert!(names.iter().any(|(role, name)| *role == Role::RadioButton && name == label), "{label} mode is an accessible radio: {names:?}");
+    }
+    assert!(names.iter().any(|(role, name)| *role == Role::CheckBox && name.starts_with("Notes")), "message kind is accessible: {names:?}");
+    let before = h.state().engine.session().edit.flags.clone();
+    h.get_by_role_and_label(Role::CheckBox, "Notes").click();
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Notes").accesskit_node().toggled(), Some(Toggled::True));
+    assert_eq!(h.state().engine.session().edit.flags, before, "editing the staged form does not mutate the session");
+    press(&mut h, Key::Escape);
+    assert_eq!(h.state().dialogs.open_name(), None, "Escape closes the hosted form");
+    assert_eq!(h.state().engine.session().edit.flags, before, "Escape discards the draft");
+}
+
+#[test]
+fn midi_input_filter_ok_applies_the_selected_kind_once() {
+    let mut h = harness(|app| {
+        app.engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
+        menus::invoke_menu(app, "setup.midi_input_filter", "Setup > MIDI > MIDI Input Filter...");
+    });
+    assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
+    h.get_by_role_and_label(Role::CheckBox, "Notes").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the hosted form");
+    assert!(h.state().engine.session().edit.flag("midi.filter.notes"), "OK applies the selected filter");
+    assert!(h.state().engine.session().edit.flag("midi.filter.mode.all_except"), "the selected mode remains explicit");
+}
+
+#[test]
+fn midi_input_filter_reopens_the_keyboard_confirmed_mode_after_an_empty_legacy_update() {
+    const COMMAND: &str = "setup.midi_input_filter";
+    const MENU: &str = "Setup > MIDI > MIDI Input Filter...";
+    let mut h = harness(|app| {
+        app.engine.execute(COMMAND, &json!({"mode": "all"})).unwrap();
+        menus::invoke_menu(app, COMMAND, MENU);
+    });
+    h.get_by_role_and_label(Role::RadioButton, "Only").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::CheckBox, "Notes").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").focus();
+    h.run_steps(3);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().edit.flag("midi.filter.only"));
+
+    h.state_mut().engine.execute(COMMAND, &json!({"filter": []})).unwrap();
+    menus::invoke_menu(h.state_mut(), COMMAND, MENU);
+    h.run_steps(4);
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::MidiInputFilter { mode, .. }) if mode == "only"));
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Notes").accesskit_node().toggled(), Some(Toggled::True));
+}
+
+#[test]
+fn midi_input_filter_ok_preserves_a_newer_legacy_edit_in_the_same_session() {
+    const COMMAND: &str = "setup.midi_input_filter";
+    const MENU: &str = "Setup > MIDI > MIDI Input Filter...";
+    let mut h = harness(|app| {
+        app.run(COMMAND, json!({"mode": "all_except", "kinds": ["notes"]})).unwrap();
+        menus::invoke_menu(app, COMMAND, MENU);
+    });
+    h.get_by_role_and_label(Role::Button, "OK").focus();
+    h.run_steps(3);
+    // A control client blocks another kind without changing the mode shown in the open form.
+    h.state_mut().run(COMMAND, json!({"filter": ["cc"]})).unwrap();
+    assert!(h.state().engine.session().edit.flag("midi.filter.cc"));
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().edit.flag("midi.filter.cc"), "the old form cannot undo the client's edit");
+    let status = h.get_by_role_and_label(Role::Status, "MIDI Input Filter changed. Reopen it to edit the current settings.");
+    assert_eq!(status.accesskit_node().live(), egui::accesskit::Live::Polite);
+
+    menus::invoke_menu(h.state_mut(), COMMAND, MENU);
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Control Change").accesskit_node().toggled(), Some(Toggled::True));
+}
+
+#[test]
+fn midi_input_filter_confirmation_survives_undo_but_not_session_replacement() {
+    const COMMAND: &str = "setup.midi_input_filter";
+    let mut h = harness(|app| {
+        app.engine.execute(COMMAND, &json!({"mode": "all_except", "kinds": []})).unwrap();
+        app.run("track.new", json!({"name": "Undo this track"})).unwrap();
+        menus::invoke_menu(app, COMMAND, "Setup > MIDI > MIDI Input Filter...");
+    });
+    let host_id = |h: &AppHarness| h.state().framework_dialogs.open_dialogs().iter().find(|d| d.key.as_deref() == Some(COMMAND)).unwrap().id;
+    let first = host_id(&h);
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, first, "notes", json!(true)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, first);
+    let undo = h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(undo["undone"], true);
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "same-document Undo leaves the existing confirmation valid");
+    assert!(h.state().engine.session().edit.flag("midi.filter.notes"));
+
+    let app = h.state_mut();
+    app.engine.execute(COMMAND, &json!({"mode": "all_except", "kinds": []})).unwrap();
+    menus::invoke_menu(app, COMMAND, "Setup > MIDI > MIDI Input Filter...");
+    h.run_steps(4);
+    let outgoing = host_id(&h);
+    let app = h.state_mut();
+    app.framework_dialogs.set_json_field(&ctx, outgoing, "notes", json!(true)).unwrap();
+    app.framework_dialogs.confirm_by_id(&ctx, outgoing);
+    app.run("session.new", json!({"template": "demo"})).unwrap();
+    app.engine.execute(COMMAND, &json!({"mode": "all_except", "kinds": []})).unwrap();
+    menus::invoke_menu(app, COMMAND, "Setup > MIDI > MIDI Input Filter...");
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
+    assert_ne!(host_id(&h), outgoing, "the replacement document gets its own form");
+    assert!(!h.state().engine.session().edit.flag("midi.filter.notes"), "the outgoing confirmation cannot change the new session");
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Notes").accesskit_node().toggled(), Some(Toggled::False));
+}
+
+#[test]
 fn score_setup_opens_on_its_title_and_enter_applies_every_row() {
     let mut h = harness(|app| menus::invoke_menu(app, "file.score_setup", "File > Score Setup..."));
     let names = names_under(&h, "Score Setup");
@@ -335,4 +459,32 @@ fn a_setup_form_opened_after_a_host_cancel_of_another_stays_open() {
         assert_eq!(h.state().dialogs.open_name(), Some(name), "{cmd} opened after the cancel stays open");
         assert!(h.state().framework_dialogs.open_dialogs().iter().any(|d| d.key.as_deref() == Some(cmd)), "{cmd} is on the dialog host");
     }
+}
+
+#[test]
+fn a_template_of_spaces_leaves_the_rate_and_demo_rows_enabled() {
+    let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
+    tab_to(&mut h, "Template");
+    type_over(&mut h, "   ");
+    h.run_steps(2);
+    for (role, label) in [(Role::ComboBox, "Sample Rate"), (Role::CheckBox, "Start from the demo session")] {
+        let row = h.query_by(|n| n.role() == role && n.label().is_some_and(|l| l.starts_with(label))).expect("the row");
+        assert!(!row.accesskit_node().is_disabled(), "{label} stays enabled: Create reads spaces as no template");
+    }
+}
+
+#[test]
+fn a_host_clients_ok_right_after_new_session_is_opened_again_creates_it() {
+    let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
+    let id = h.state().framework_dialogs.open_dialogs().iter().find(|d| d.key.as_deref() == Some("session.new")).expect("New Session is open").id;
+    let ctx = h.ctx.clone();
+    // Between passes: a menu opens New Session again, which keeps the open form, and a host client names it and presses OK.
+    menus::invoke_menu(h.state_mut(), "session.new", "File > New Session...");
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "name", json!("From the host")).unwrap();
+    // New Session holds its Create, so the press files the answer rather than closing the form: `session.new` answers it
+    // in the next pass, and the form closes only once the session is made.
+    assert!(!h.state_mut().framework_dialogs.confirm_by_id(&ctx, id), "the host presses Create, which waits for `session.new`");
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "Create closes New Session");
+    assert_eq!(h.state().engine.session().name, "From the host", "and makes the session the client named");
 }

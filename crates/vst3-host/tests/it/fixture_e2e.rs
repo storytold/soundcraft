@@ -44,11 +44,14 @@ fn info_exposes_visible_params_with_plain_ranges() {
     assert_eq!(ids, vec!["7", "3", "12", "13", "14"], "hidden 9 and bypass 11 are skipped");
     let g = info.param("7").unwrap();
     assert_eq!((g.name, g.min, g.max, g.default, g.unit, g.taper), ("Gain", 0.0, 2.0, 1.0, Unit::Db, Taper::Linear));
+    assert!(g.automatable);
     let mode = info.param("3").unwrap();
     assert_eq!((mode.unit, mode.min, mode.max), (Unit::Choice, 0.0, 2.0));
     assert_eq!(mode.choices, &["A", "B", "C"]);
+    assert!(!mode.automatable, "kIsList alone does not set kCanAutomate");
     let f = info.param("12").unwrap();
     assert_eq!((f.unit, f.taper), (Unit::Hz, Taper::Log));
+    assert!(!f.automatable);
     assert!((f.min - 20.0).abs() < 1e-3 && (f.max - 20_000.0).abs() < 1e-1, "{f:?}");
     // Cached: the same leaked info every time.
     assert!(std::ptr::eq(info, soundcraft_vst3_host::plugin_info(&gain).unwrap()));
@@ -407,6 +410,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     assert!(ed.idle().is_empty());
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");
+        assert!(p.editor_resize(640, 480).unwrap_err().contains("main thread"), "no view is created off the main thread");
     } else {
         assert!(ed.open().is_err(), "unsupported elsewhere");
     }
@@ -414,6 +418,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     // The synth's controller has no view.
     let synth = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
     assert!(synth.editor_size().is_err());
+    assert!(synth.editor_resize(640, 480).is_err());
 }
 
 fn block_of(p: &mut soundcraft_vst3_host::Vst3Plugin, sample: f32) -> f32 {

@@ -1,4 +1,4 @@
-use super::{SoundApp, TrackId, json, mix_window};
+use super::{SoundApp, TrackId, json};
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -41,15 +41,37 @@ impl SoundApp {
     /// Reads every live third-party plugin's state and stores it on its insert
     /// (`mix.insert_state`), so saves and bounces include it.
     pub fn capture_plugin_states(&mut self) {
-        let Some(p) = &self.player else { return };
-        let states = p.capture_states();
-        self.store_plugin_states(states);
+        let _ = self.capture_plugin_states_checked();
     }
 
-    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
+    /// As [`Self::capture_plugin_states`], returning the slots whose live state the session doesn't
+    /// now hold: their instance failed to give it, or it couldn't be stored (too large, say). A
+    /// state not stored because the slot was given another since isn't a failure.
+    pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
+        let Some(p) = &self.player else { return Vec::new() };
+        let (states, mut failed) = p.capture_states_checked();
+        // An instance the slot has since been given another state for holds nothing the session
+        // needs: a failed read of it doesn't hold the slot's move back.
+        failed.retain(|&(t, slot)| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot)));
+        failed.extend(self.store_plugin_states(states));
+        failed
+    }
+
+    /// Stores states read from live instances, returning the slots whose state couldn't be stored.
+    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
+        let mut failed = Vec::new();
         for (t, slot, data) in states {
+            let key = (t, slot);
+            // A state read from an instance the slot has since been given another state for isn't
+            // the session's to keep: it is dropped unsent, so it can't fail the slot (by its size,
+            // say). Each other state is stored as its instance's.
+            let generation = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if generation.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
+            let generation = generation.unwrap_or_else(|| self.engine.state_generation(t, slot));
             let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
-            let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data)});
+            let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
             // A state read while a knob is dragged (or a pass recorded) joins that gesture, so it
             // stays one undo step.
             let stored = match self.engine.merge_key().map(str::to_string) {
@@ -58,28 +80,49 @@ impl SoundApp {
             };
             if let Err(e) = stored {
                 log::warn!("storing plugin state: {e}");
+                failed.push(key);
             }
         }
+        failed
+    }
+
+    /// Opens `key`'s window (a kept one when `kept`), or with `window` false only its hosted
+    /// plugin's own editor, once the audio engine has the instance the command just run gave the
+    /// slot; dropped if the slot is given another first (see [`crate::DeferredOpen`]).
+    pub(crate) fn defer_open(&mut self, key: (TrackId, usize), window: bool, kept: bool) {
+        let (epoch, generation) = (self.doc_epoch, self.engine.state_generation(key.0, key.1));
+        self.pending_open = Some(crate::DeferredOpen { key, window, kept, epoch, generation });
     }
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
-    /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
-    /// window moves on to another insert or closes.
-    pub(super) fn open_inserted(&mut self) {
-        let Some((track, slot)) = self.pending_open.take() else { return };
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
-        else {
+    /// plugin's own editor with it (`show_plugin_window` opens it). The editor belongs to that
+    /// window (#2242): it closes when the window moves on to another insert or closes. Editors of
+    /// windows shown before the player had the session open first.
+    pub(crate) fn open_inserted(&mut self) {
+        self.open_pending_editors();
+        let Some(d) = self.pending_open.take() else { return };
+        if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
             return;
-        };
-        self.show_plugin_window((track, slot), false);
-        if soundcraft_mix::is_third_party(&plugin)
-            && let Some(p) = &self.player
-            && p.has_editor(track, slot)
-            && let Err(e) = p.open_editor(track, slot)
-        {
-            let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
-            let reason = crate::localization::error_text(&e.to_string());
-            self.ui.status = format!("{name}: {reason}");
+        }
+        let ((track, slot), keep) = (d.key, d.kept);
+        if !d.window {
+            if let Some(p) = &self.player
+                && p.has_editor(track, slot)
+                && !p.editor_open(track, slot)
+                && let Err(e) = p.open_editor(track, slot)
+            {
+                self.ui.status = crate::localization::error_text(&e);
+            }
+            return;
+        }
+        if crate::plugin_windows::slot_plugin(self, (track, slot)).is_none() {
+            return;
+        }
+        let was_open = self.plugin_window_role((track, slot)).is_some();
+        self.show_plugin_window((track, slot), keep);
+        // A replaced insert in an open window has a new, closed editor, which the window does not open.
+        if was_open && self.player.as_ref().is_some_and(|p| !p.editor_open(track, slot)) {
+            self.open_slot_editor((track, slot));
         }
     }
 
@@ -100,6 +143,7 @@ impl SoundApp {
         }
         let Some(p) = &self.player else {
             self.editor_states.clear();
+            self.panel_corrections.clear();
             return;
         };
         let (edits, states) = editor_changes(
@@ -113,14 +157,175 @@ impl SoundApp {
     }
 
     pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
+        let now = self.clock_now();
+        let session = self.engine.session();
+        self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
         for (t, slot, param, value) in edits {
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 continue;
             }
+            // Made in the editor of an instance the slot has since been given a new one for (the
+            // player not yet told): the value belongs to the plugin that was there, not this one.
+            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
+            // A member's editor reporting a value a linked edit just gave it is that link's echo.
+            let echo_key = (t, slot, param);
+            let (_, _, param) = &echo_key;
+            if self.linked_echoes.is_echo(&echo_key, value) {
+                // A report the guard takes for an echo but that the session no longer holds is a
+                // late echo, or an edit back to a value just linked, which no report can tell
+                // apart. Show the editor the held value again, so the plugin never keeps one the
+                // session dropped. An editor that can't be shown a value (CLAP) keeps what it
+                // reported, so take that as the edit: plugin and session must agree.
+                match insert_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
+                    None => continue,
+                    Some(held) if self.correct_editor(t, slot, param, held) => continue,
+                    Some(_) => {}
+                }
+            }
+            // A report of exactly the value the session holds changes nothing; linking it would
+            // only bounce it between members' editors.
+            if insert_value(self.engine.session(), t, slot, param) == Some(value) {
+                continue;
+            }
             let key = format!("param:{}:{slot}:{param}", t.0);
-            let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
+            // A VST3 edit can already be queued when the panel sets the source controller.
+            // Show the accepted edit there too, but only on the poll that drains that queue.
+            if let Some((held, _)) = self.edit_insert_param(t, slot, param, value, &key, false)
+                && self.panel_corrections.contains(&echo_key)
+            {
+                self.correct_editor(t, slot, param, held);
+            }
         }
-        self.store_plugin_states(states);
+        self.panel_corrections.clear();
+        let _ = self.store_plugin_states(states);
+    }
+}
+
+impl SoundApp {
+    /// A panel edit also reaches the source editor. An edit from the editor itself only needs
+    /// to reach its siblings. The command decides both the value and which siblings took it.
+    pub(crate) fn edit_insert_param(
+        &mut self,
+        t: TrackId,
+        slot: usize,
+        param: &str,
+        value: f32,
+        key: &str,
+        from_panel: bool,
+    ) -> Option<(f32, Vec<TrackId>)> {
+        let args = json!({"track": t.0, "slot": slot, "param": param, "value": value});
+        let reply = self.engine.execute_merged("mix.insert_param", &args, key).ok()?;
+        let held = reply["value"].as_f64()? as f32;
+        let linked = reply["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
+        // Only a sibling received a link. Guarding the source would discard a fresh edit
+        // in its own editor back to a value the panel just passed through.
+        if from_panel && self.correct_editor(t, slot, param, held) {
+            self.panel_corrections.insert((t, slot, param.to_string()));
+        }
+        let mut shown = Vec::new();
+        for track in siblings {
+            self.show_linked_value(track, slot, param, held);
+            if from_panel {
+                shown.push(track);
+            }
+        }
+        Some((held, shown))
+    }
+
+    /// Cancelling a scrub can restore a different value on each member. Read them back without
+    /// issuing another command, which would link them again and change the undo history.
+    pub(crate) fn restore_linked_editors(&mut self, siblings: Vec<TrackId>, slot: usize, param: &soundcraft_dsp::ParamInfo) {
+        for track in siblings {
+            if let Some(i) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()) {
+                let held = i.params.get(param.id).copied().unwrap_or(param.default);
+                self.show_linked_value(track, slot, param.id, held);
+            }
+        }
+    }
+
+    /// Setting a plugin's value doesn't reach a VST3 editor's controls by itself. Its report of
+    /// the value we show it is an echo, including when Escape restores a scrubbed parameter.
+    fn show_linked_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
+        self.linked_echoes.record((t, slot, param.to_string()), held, self.clock_now());
+        self.correct_editor(t, slot, param, held);
+    }
+
+    /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
+    pub(crate) fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
+        #[cfg(test)]
+        if let Some(log) = self.editor_corrections.as_mut() {
+            log.push((t, slot, param.to_string(), held));
+            return true;
+        }
+        self.player.as_ref().is_some_and(|p| p.editor_set_param(t, slot, param, held))
+    }
+}
+
+/// Whether a plugin's report of `b` is the value `a`, give or take its own rounding.
+fn same_value(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4 * (1.0 + a.abs())
+}
+
+/// The value of `param` in insert `slot` of track `t`, as the session holds it.
+fn insert_value(s: &soundcraft_model::Session, t: TrackId, slot: usize, param: &str) -> Option<f32> {
+    s.track(t)?.mixer.inserts.get(slot)?.as_ref()?.params.get(param).copied()
+}
+
+type EchoKey = (TrackId, usize, String);
+
+/// How long a linked value waits for its echo from a member's plugin editor.
+const ECHO_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Linked values kept per parameter, oldest dropped first.
+const ECHOES_PER_KEY: usize = 8;
+/// Parameters with pending echoes; past this, expired echoes go first, then the parameter whose newest echo is oldest.
+const ECHO_KEYS: usize = 256;
+
+/// Values linked plugin-control edits just gave other group members, oldest first, per (track,
+/// slot, parameter). A member's editor reports such a value back once the plugin takes it, maybe
+/// late, maybe more than once, maybe rounded: that report is the link's echo, not the user's edit,
+/// and must neither link again nor undo a newer link. Echoes are kept only briefly, and only while
+/// the session still holds the last value linked to that parameter: once undo, a command or any
+/// other edit changes it, a report of an old value is the user's again.
+#[derive(Default)]
+pub(crate) struct LinkEchoes(std::collections::HashMap<EchoKey, std::collections::VecDeque<(f32, web_time::Instant)>>);
+
+impl LinkEchoes {
+    pub(crate) fn record(&mut self, key: EchoKey, value: f32, now: web_time::Instant) {
+        if self.0.len() >= ECHO_KEYS && !self.0.contains_key(&key) {
+            // Expired echoes go first; if the map is still full, the parameter whose newest echo is oldest.
+            self.0.retain(|_, q| q.back().is_some_and(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL));
+            if self.0.len() >= ECHO_KEYS {
+                let oldest = self.0.iter().filter_map(|(k, q)| q.back().map(|(_, at)| (*at, k.clone()))).min_by_key(|(at, _)| *at).map(|(_, k)| k);
+                if let Some(oldest) = oldest {
+                    self.0.remove(&oldest);
+                }
+            }
+        }
+        let q = self.0.entry(key).or_default();
+        if q.len() >= ECHOES_PER_KEY {
+            q.pop_front();
+        }
+        q.push_back((value, now));
+    }
+
+    /// Drops expired echoes, and every echo of a parameter whose value `held` is no longer the last
+    /// one linked to it.
+    fn prune(&mut self, now: web_time::Instant, held: impl Fn(&EchoKey) -> Option<f32>) {
+        self.0.retain(|key, q| {
+            q.retain(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL);
+            q.back().is_some_and(|(v, _)| held(key) == Some(*v))
+        });
+    }
+
+    /// Whether `value` is the echo of a pending link to `key`. Matching drops nothing: a plugin
+    /// may report a value again, and may report an older link's value after a newer one's, so
+    /// each pending value stays until it expires or the session moves off the last one linked.
+    pub(crate) fn is_echo(&self, key: &EchoKey, value: f32) -> bool {
+        self.0.get(key).is_some_and(|q| q.iter().any(|(v, _)| same_value(*v, value)))
     }
 }
 
@@ -135,4 +340,119 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
         name = name,
         track = t.name
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_pick_replaced_before_the_next_update_doesnt_open_the_replacement() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        let effects: Vec<&str> = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).map(|p| p.id).take(2).collect();
+        // Picked the first; a command replaced it with the second before the update that opens it.
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": effects[0]})).unwrap();
+        app.defer_open((track, 0), true, false);
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": effects[1]})).unwrap();
+        app.open_inserted();
+        assert!(!app.ui.plugin_windows.contains(&(track, 0)), "the replacement isn't opened as if it were the pick");
+        app.defer_open((track, 0), true, false);
+        app.open_inserted();
+        assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
+    }
+
+    /// A fake plugin editor that only records being open.
+    struct Editor(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl soundcraft_dsp::PluginEditor for Editor {
+        fn open(&mut self) -> Result<(), String> {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn is_open(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    /// An app whose track has the compressor in inserts A and B, each with a fake editor, and
+    /// whether each editor is open.
+    fn app_with_editors() -> (crate::SoundApp, u64, Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        for slot in 0..2 {
+            app.run("mix.insert", json!({"track": t, "slot": slot, "plugin": "compressor"})).unwrap();
+        }
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+        let open: Vec<_> = (0..2).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
+        for (slot, flag) in open.iter().enumerate() {
+            player.set_editor(track, slot, Box::new(Editor(flag.clone())));
+        }
+        app.player = Some(player);
+        (app, t, open)
+    }
+
+    #[test]
+    fn window_commands_right_after_inserts_open_the_editors_once_the_player_has_them() {
+        let (mut app, t, open) = app_with_editors();
+        let is_open = |slot: usize| open[slot].load(std::sync::atomic::Ordering::Relaxed);
+        // Both slots are given another plugin and their windows asked for in the same batch.
+        for slot in 0..2 {
+            app.run("mix.insert", json!({"track": t, "slot": slot, "plugin": "chorus"})).unwrap();
+            app.run("window.plugin", json!({"track": t, "slot": slot, "keep": true})).unwrap();
+            assert!(app.plugin_window_role((soundcraft_model::TrackId(t), slot)).is_some());
+        }
+        assert!(!is_open(0) && !is_open(1), "the player still holds the old instances");
+        app.open_inserted();
+        assert!(is_open(0) && is_open(1), "the editors open once the player has caught up");
+    }
+
+    #[test]
+    fn a_window_shown_after_a_width_change_opens_its_editor_once_the_player_has_caught_up() {
+        let (mut app, t, open) = app_with_editors();
+        // The player is up to date; a change that leaves every state generation as it is follows.
+        app.last_rev = app.engine.revision;
+        app.last_gen_count = app.engine.state_generation_count();
+        app.run("track.change_width", json!({"tracks": [t], "format": "mono"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        assert!(app.plugin_window_role((soundcraft_model::TrackId(t), 0)).is_some());
+        assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor of the instance the player is about to replace stays closed");
+        app.open_inserted();
+        assert!(open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor opens once the player has caught up");
+    }
+
+    #[test]
+    fn an_open_window_doesnt_reopen_a_closed_editor_for_a_change_elsewhere() {
+        let (mut app, t, open) = app_with_editors();
+        let is_open = |slot: usize| open[slot].load(std::sync::atomic::Ordering::Relaxed);
+        app.run("window.plugin", json!({"track": t, "slot": 0, "keep": true})).unwrap();
+        app.open_inserted();
+        assert!(is_open(0));
+        // The user closes the editor; the player is up to date, then a change unrelated to the slot is pending.
+        open[0].store(false, std::sync::atomic::Ordering::Relaxed);
+        app.last_rev = app.engine.revision;
+        app.last_gen_count = app.engine.state_generation_count();
+        app.run("track.rename", json!({"track": t, "name": "Lead"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        app.open_inserted();
+        assert!(!is_open(0), "the closed editor stays closed");
+    }
+
+    #[test]
+    fn an_editor_waiting_for_the_player_stays_closed_when_its_window_closes_first() {
+        let (mut app, t, open) = app_with_editors();
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "chorus"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        app.run("window.plugin_close", json!({"track": t, "slot": 0})).unwrap();
+        app.open_inserted();
+        assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "no editor opens without its window");
+    }
 }

@@ -1393,8 +1393,12 @@ name = "craft-audio"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
+ "craft-behavior",
  "craft-media",
+ "craft-theme",
+ "craft-ui",
  "craft-xml",
+ "egui",
  "log",
  "serde",
  "symphonia",
@@ -6603,6 +6607,7 @@ dependencies = [
  "chrono",
  "clap",
  "craft-audio",
+ "craft-automation",
  "craft-control",
  "craft-nightly",
  "craft-update",
@@ -6630,6 +6635,9 @@ name = "soundcraft-au-host"
 version = "0.21.0"
 dependencies = [
  "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "serde",
  "soundcraft-dsp",
  "thiserror 2.0.21",
@@ -6714,6 +6722,7 @@ dependencies = [
  "craft-xml",
  "log",
  "proptest",
+ "rustix 1.1.6",
  "same-file",
  "serde",
  "serde_json",
@@ -6787,6 +6796,7 @@ dependencies = [
  "midir",
  "serde",
  "serde_json",
+ "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-mix",
  "soundcraft-model",
@@ -6833,6 +6843,7 @@ dependencies = [
  "soundcraft-time",
  "soundcraft-video",
  "soundcraft-vst3-host",
+ "tempfile",
  "toml",
  "unicode-segmentation",
  "web-time",
@@ -8804,7 +8815,10 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.21.0"
 dependencies = [
+ "proc-macro2",
  "serde_json",
+ "syn 2.0.119",
+ "toml",
 ]
 
 [[package]]

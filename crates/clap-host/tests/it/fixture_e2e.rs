@@ -36,8 +36,10 @@ fn info_exposes_visible_params_with_names() {
     assert_eq!(ids, vec!["7", "3"], "hidden param 9 is skipped");
     let gain = info.param("7").unwrap();
     assert_eq!((gain.name, gain.min, gain.max, gain.default), ("Gain", 0.0, 2.0, 1.0));
+    assert!(gain.automatable);
     let mode = info.param("3").unwrap();
     assert_eq!(mode.unit, Unit::Choice);
+    assert!(!mode.automatable, "IS_STEPPED|IS_ENUM do not imply IS_AUTOMATABLE");
     assert_eq!(mode.choices, &["A", "B", "C"]);
     // Cached: the same leaked info every time.
     assert!(std::ptr::eq(info, soundcraft_clap_host::plugin_info(GAIN).unwrap()));
@@ -286,4 +288,52 @@ fn editors_refuse_to_open_off_the_main_thread() {
     assert!(!ed.is_open());
     ed.close();
     p.close_editor();
+}
+
+#[test]
+fn setting_the_user_folders_keeps_folders_added_otherwise() {
+    let dir = fixture_dir();
+    soundcraft_clap_host::scan();
+    let user = PrivateDir::new("sc-clap-user-dirs");
+    let user = user.0.clone();
+    // The user's folders change (the engine sets them on every read of its marks), with a scan already done.
+    soundcraft_clap_host::set_search_dirs(vec![user.clone()]);
+    soundcraft_clap_host::set_search_dirs(Vec::new());
+    assert!(soundcraft_clap_host::search_dirs().1.iter().any(|d| d == dir), "the added folder is still searched");
+    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "and its plugins still listed");
+}
+
+/// The plugins an added folder holds stay listed when another file is read again, even when that read fails.
+#[test]
+fn reading_another_file_again_keeps_the_added_folders_plugins() {
+    fixture_dir();
+    let junk = PrivateDir::new("sc-clap-junk");
+    let broken = junk.0.join("Broken.clap");
+    std::fs::write(&broken, b"not a plugin").unwrap();
+    assert!(soundcraft_clap_host::rescan_file(&broken).is_err());
+    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "the fixture is still listed");
+}
+
+/// A folder only this test can write, made fresh (never one that was already there, which someone else could have
+/// filled with plugins) next to the test binary, and removed however the test ends.
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new(prefix: &str) -> Self {
+        let exe = std::env::current_exe().expect("test binary path");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+        let d = exe.parent().expect("test binary folder").join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&d);
+        #[cfg(not(unix))]
+        let made = std::fs::DirBuilder::new().create(&d);
+        made.unwrap_or_else(|e| panic!("cannot make the fresh folder {}: {e}", d.display()));
+        PrivateDir(d)
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
