@@ -605,12 +605,6 @@ impl SoundApp {
         let (soundcraft_engine::io::Finished { clips: ids, kept_for_offset }, kept) =
             soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
         self.take_plan = kept;
-        // The "Record" step stands alone: automation written after it, as the transport plays on
-        // past a punch tail, starts a step of its own instead of joining this one (an automation
-        // pass continues the step on top of the history).
-        if !ids.is_empty() {
-            self.engine.end_merge();
-        }
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
         // The audio engine may have confirmed the pass while the audio takes were finished: the
@@ -630,6 +624,12 @@ impl SoundApp {
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
+        // The "Record" step (audio, MIDI or both) stands alone: automation written after it, as
+        // the transport plays on past a punch-out, starts a step of its own instead of joining
+        // this one (an automation pass continues the step on top of the history).
+        if !ids.is_empty() || midi_clips > 0 {
+            self.engine.end_merge();
+        }
         let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, record_offset));
         self.ui.status = if let Some(kept) = offset_kept.clone().filter(|_| ids.is_empty() && midi_clips == 0) {
             kept
