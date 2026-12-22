@@ -1650,7 +1650,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.ctx().memory_mut(|m| m.data.remove::<Vec<String>>(list_key));
     }
     if let Some(n) = chosen {
-        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
+        match app.run_quietly("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
             Ok(v) => {
                 let loaded: Vec<&str> = v["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 for (flag, on) in flags.iter_mut().zip(attribute_flags(&loaded)) {
@@ -1663,8 +1663,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
                 });
             }
             Err(err) => {
-                app.ui.status = crate::localization::error_text(&err);
-                let said = crate::localization::text("Could not load the preset").to_owned();
+                let said = format!("{}: {}", crate::localization::text("Could not load the preset"), crate::localization::error_text(&err));
                 ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
             }
         }

@@ -77,6 +77,11 @@ fn a_refusal_from_a_dialog_or_a_menu_is_heard_in_the_interface_language() {
     h.run_steps(1);
     press(&mut h, Key::Enter);
     heard(&h, "ya existe una pista llamada `Keys`");
+    // A recent session with a folder in its place.
+    let mut h = harness(demo_engine(), |app| app.ui.language = Language::Spanish);
+    dynamic::run(h.state_mut(), &dynamic::Action::OpenRecent(std::env::temp_dir().to_string_lossy().into_owned()));
+    h.run_steps(2);
+    heard(&h, "no es un archivo normal");
     // Transpose, with nothing selected.
     let mut h = harness(demo_engine(), |app| {
         app.ui.language = Language::Spanish;
