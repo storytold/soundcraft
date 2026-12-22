@@ -185,6 +185,31 @@ fn render_with_law(session: &Session, law: PanLaw, block: usize) -> Vec<Vec<f32>
     out
 }
 
+fn relative_tolerance(expected: f64) -> f64 {
+    1e-4 * expected.abs() + 1e-7
+}
+
+/// The sample with the largest error in each channel over the settled tail, and that error.
+fn settled_worst(render: &[Vec<f32>], expected: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let mut worst = [0.0f64; 2];
+    let mut errors = [0.0f64; 2];
+    for (channel, expected) in expected.iter().enumerate() {
+        let mut worst_error = -1.0f64;
+        let mut worst_value = 0.0f64;
+        for &sample in render[channel].iter().skip(SETTLE) {
+            let value = f64::from(sample);
+            let error = (value - expected).abs();
+            if error > worst_error {
+                worst_error = error;
+                worst_value = value;
+            }
+        }
+        errors[channel] = worst_error.max(0.0);
+        worst[channel] = worst_value;
+    }
+    (worst, errors)
+}
+
 struct PanResult {
     expected: [f64; 2],
     actual: [f64; 2],
@@ -194,35 +219,32 @@ struct PanResult {
 fn pan_result(render_law: PanLaw, expected_law: PanLaw, pan: f32) -> PanResult {
     let mut session = session();
     add_mono_track(&mut session, "pan", dc(0.25), 0.0, pan);
-    let actual = render_with_law(&session, render_law, 512);
+    let render = render_with_law(&session, render_law, 512);
     let (gl, gr) = pan_gains(f64::from(pan), expected_law);
     let expected = [0.25 * gl, 0.25 * gr];
-    let actual = [f64::from(actual[0][FRAMES - 1]), f64::from(actual[1][FRAMES - 1])];
-    let tolerance = 1e-4;
-    let pass = (actual[0] - expected[0]).abs() <= tolerance && (actual[1] - expected[1]).abs() <= tolerance;
+    let (actual, errors) = settled_worst(&render, expected);
+    let pass = errors[0] <= relative_tolerance(expected[0]) && errors[1] <= relative_tolerance(expected[1]);
     PanResult { expected, actual, pass }
 }
 
 fn pan_case(name: &str, render_law: PanLaw, expected_law: PanLaw, pan: f32) -> bool {
     let result = pan_result(render_law, expected_law, pan);
-    let tolerance = 1e-4;
-    report(name, result.expected[0], result.actual[0], tolerance, result.pass);
-    report(&format!("{name} R"), result.expected[1], result.actual[1], tolerance, result.pass);
+    report(name, result.expected[0], result.actual[0], relative_tolerance(result.expected[0]), result.pass);
+    report(&format!("{name} R"), result.expected[1], result.actual[1], relative_tolerance(result.expected[1]), result.pass);
     result.pass
 }
 
 fn fader_case(name: &str, volume_db: f32) -> bool {
     let mut session = session();
     add_mono_track(&mut session, name, dc(0.25), volume_db, 0.0);
-    let actual = render_range(&session, Range::new(0, FRAMES as i64), 512);
+    let render = render_range(&session, Range::new(0, FRAMES as i64), 512);
     let (gl, gr) = pan_gains(0.0, DEFAULT_LAW);
     let gain = 0.25 * db_gain(f64::from(volume_db));
     let expected = [gain * gl, gain * gr];
-    let actual_last = [f64::from(actual[0][FRAMES - 1]), f64::from(actual[1][FRAMES - 1])];
-    let tolerance = 1e-4;
-    let pass = (actual_last[0] - expected[0]).abs() <= tolerance && (actual_last[1] - expected[1]).abs() <= tolerance;
-    report(name, expected[0], actual_last[0], tolerance, pass);
-    report(&format!("{name} R"), expected[1], actual_last[1], tolerance, pass);
+    let (actual, errors) = settled_worst(&render, expected);
+    let pass = errors[0] <= relative_tolerance(expected[0]) && errors[1] <= relative_tolerance(expected[1]);
+    report(name, expected[0], actual[0], relative_tolerance(expected[0]), pass);
+    report(&format!("{name} R"), expected[1], actual[1], relative_tolerance(expected[1]), pass);
     pass
 }
 
@@ -295,8 +317,9 @@ fn the_harness_catches_a_wrong_pan_law() {
     // The engine renders -6 dB at center; the case expects -3 dB. It must be caught.
     let result = pan_result(PanLaw::Minus6, PanLaw::Minus3, 0.0);
     println!(
-        "| known bad pan law | expected FAIL | caught | {:.2e} | 1.00e-4 | {} |",
+        "| known bad pan law | expected FAIL | caught | {:.2e} | {:.2e} | {} |",
         (result.actual[0] - result.expected[0]).abs(),
+        relative_tolerance(result.expected[0]),
         if result.pass { "MISSED" } else { "pass" }
     );
     assert!(!result.pass);
