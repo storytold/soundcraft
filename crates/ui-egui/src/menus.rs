@@ -909,7 +909,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             toggle(&mut app.ui.show_audio_health)
         }
         "window.about" => toggle(&mut app.ui.show_about),
-        "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
+        "window.midi_editor" => {
+            let shown = toggle(&mut app.ui.show_midi_editor);
+            if !app.ui.show_midi_editor {
+                crate::midi_editor::patterns::close_name(app);
+            }
+            shown
+        }
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
             app.ui.reveal_midi_editor = true;

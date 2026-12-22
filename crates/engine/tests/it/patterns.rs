@@ -147,6 +147,20 @@ fn a_duplicate_at_another_tempo_keeps_its_automation_on_the_beat() {
 }
 
 #[test]
+fn a_duplicate_at_a_slightly_faster_tempo_keeps_its_last_automation_inside_it() {
+    let (mut e, ids) = song(&[(0, 1, "Verse")]);
+    let bar_2 = e.session().tempo.bar_start_tick(2);
+    e.session_mut().tempo.set_tempo(bar_2, 120.05).unwrap();
+    let track = e.session().tracks[0].id;
+    let param = soundcraft_model::AutoParam::Volume;
+    e.session_mut().track_mut(track).unwrap().lane_mut(&param).set_point(BAR - 1, -12.0);
+    e.session_mut().edit.automation_follows_edit = true;
+    let made = run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}));
+    let last = e.session().track(track).unwrap().lane(&param).unwrap().points.iter().map(|p| p.at).max().unwrap();
+    assert!(last >= BAR && last < made["end"].as_i64().unwrap(), "{last} in {made}");
+}
+
+#[test]
 fn next_and_previous_walk_the_track_and_stop_at_its_ends() {
     let (mut e, ids) = song(&[(8, 1, "Fill"), (0, 4, "Verse"), (4, 4, "Chorus")]);
     let current = |e: &mut Engine, id: &str| {

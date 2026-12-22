@@ -383,14 +383,15 @@ pub fn place_copy(s: &mut Session, track: TrackId, from: Range, clip: Clip) {
     let samples = |tick| s.tempo.tick_to_samples(tick, s.sample_rate);
     let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
     let moved = tick(clip.start).saturating_sub(tick(from.start));
-    let last = clip.end().saturating_sub(1).max(clip.start);
+    let last = clip.length.saturating_sub(1).max(0);
     for (_, p) in &mut points {
         let to = tick(from.start.saturating_add(p.at)).saturating_add(moved);
-        let at = samples(to).clamp(clip.start, last).saturating_sub(clip.start);
+        let at = samples(to).saturating_sub(clip.start);
         // Up to two ticks away is only the rounding to ticks: at the same tempo a point stays put.
         if at.saturating_sub(p.at).abs() > samples(to.saturating_add(2)).saturating_sub(samples(to)) {
             p.at = at;
         }
+        p.at = p.at.clamp(0, last);
     }
     if let Some(t) = s.track_mut(track) {
         let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
