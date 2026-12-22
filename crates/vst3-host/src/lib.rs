@@ -408,6 +408,27 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
 }
 
+/// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is
+/// main-thread only (`IEditController::getParamValueByString`), so elsewhere the answer is always "no value".
+pub fn param_text_on_this_thread() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ffi::on_main_thread()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        true
+    }
+}
+
+// Scans release the registry while walking folders and reading files. Keep other tests out of
+// the same registry until the scan and any restoration of its previous contents are complete.
+#[cfg(test)]
+fn registry_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +482,7 @@ mod tests {
             assert!(load_bundle(&d.join(f)).is_err(), "{f}");
         }
         assert!(scan_paths(std::slice::from_ref(&d)).is_empty());
+        let _guard = registry_test_guard();
         let missing = "vst3:00000000000000000000000000000000";
         assert!(create(missing).is_none());
         assert!(plugin_info(missing).is_none());

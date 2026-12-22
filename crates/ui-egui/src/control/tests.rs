@@ -7,6 +7,43 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
+#[test]
+fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
+    let scope = AgentScope { roots: AutomationRoots::none(), folders: json!({}) };
+    let requests = [
+        ("ui.set", json!({"show_about": true})),
+        ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("ui.menu.invoke", json!({"id": "ui.set"})),
+    ];
+    for (method, params) in requests {
+        let error = agent_refuses(method, &params, &scope).expect_err(method);
+        assert!(error.contains("only the person"), "{method}: {error}");
+    }
+    assert!(agent_refuses("engine.execute", &json!({"command": "mix.volume"}), &scope).is_ok(), "unrelated agent commands remain available");
+}
+
+#[test]
+fn direct_agent_ui_set_is_refused_before_mutation() {
+    let mut app = app();
+    let show_about_before = app.ui.show_about;
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let req = ControlRequest::for_agent("ui.set".into(), json!({"show_about": true}), reply, scope);
+    let result = handle(&mut app, &ctx, &req).expect("direct method replies immediately");
+    assert_eq!(result["ok"], false);
+    assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
+}
+
+#[test]
+fn local_ui_state_command_remains_available() {
+    let mut app = app();
+    let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
+    assert!(result.is_some_and(|result| result.is_ok()));
+    assert!(app.ui.show_about);
+}
+
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
 fn raw_input(width: f32, height: f32, max_texture_side: usize) -> RawInput {
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
