@@ -562,6 +562,87 @@ fn a_damaged_take_in_a_connected_media_folder_does_not_keep_the_plan() {
     assert_eq!(fs::read(&files[0].1).unwrap(), bytes, "the file is left as it is");
 }
 
+/// An engine that recorded into Media Folder `media` on a drive mounted there, now that the drive
+/// is away and an ordinary folder is at its path (what an unmount can leave behind). A test can't
+/// mount a drive, so what SoundCraft remembered of it is put in by hand.
+fn drive_left_folder(dir: &Path, media: &Path) -> Engine {
+    let (mut e, _) = recording_into(dir, media);
+    e.media_catalog.mounts.insert(media.to_owned(), media.to_owned());
+    e
+}
+
+/// A take or an import copy put there would be on the system disk, and hidden once the drive is
+/// mounted over it.
+#[test]
+fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let good = dir.join("good.wav");
+    fs::write(&good, wave(None, 0.25)).unwrap();
+    let mut e = drive_left_folder(&dir, &media);
+    let settings = json!({"enabled": true, "folders": [media], "record_to": media});
+    // Setting the same folders again doesn't make the folder left behind the Media Folder.
+    for again in [false, true] {
+        if again {
+            run(&mut e, "media.configure", settings.clone());
+        }
+        let refused = io::record_folder(&e).unwrap_err().to_string();
+        assert!(refused.contains(&media.display().to_string()), "{refused}");
+        assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
+        assert!(io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).is_err());
+        assert!(fs::read_dir(&media).unwrap().next().is_none());
+        assert_eq!(run(&mut e, "media.refresh", json!({}))["offline_folders"], json!([media]));
+    }
+    // Someone who does want the folder that is there now removes it and adds it again.
+    run(&mut e, "media.configure", json!({"enabled": true, "folders": []}));
+    run(&mut e, "media.configure", settings);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(media));
+}
+
+/// The folder a drive left behind can hold files (a desktop's own, say): the take isn't there
+/// because the drive is away, not because it was deleted, so its plan is kept.
+#[test]
+fn a_take_on_a_drive_that_left_a_folder_with_files_keeps_its_plan() {
+    let (_tmp, dir) = scratch();
+    let (media, root) = (folder(&dir, "Stage"), dir.join("Autosave"));
+    let (e, _) = recording_into(&dir, &media);
+    let (plan, _) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    Autosaver::new(root.clone()).write(e.session_arc(), None, Some(plan));
+    let left = autosave::leftovers(&root).remove(0);
+    let drive = dir.join("drive");
+    fs::rename(&media, &drive).unwrap();
+    fs::create_dir(&media).unwrap();
+    fs::write(media.join("desktop.ini"), b"left behind").unwrap();
+
+    let mut e = drive_left_folder(&dir, &media);
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    assert_eq!((missing.len(), keep), (1, Some(PlanKept::Away)));
+
+    fs::remove_dir_all(&media).unwrap();
+    fs::rename(&drive, &media).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
+}
+
+/// `/dev` is a mounted file system of its own on the Unix systems SoundCraft runs on.
+#[cfg(unix)]
+#[test]
+fn a_media_folder_on_a_mounted_drive_is_remembered_and_connected() {
+    let (_tmp, dir) = scratch();
+    let (drive, local) = (PathBuf::from("/dev"), folder(&dir, "Local"));
+    let mut e = Engine::default();
+    let settings = json!({"enabled": true, "folders": [drive, local], "record_to": drive});
+    run(&mut e, "media.configure", settings.clone());
+    assert_eq!(e.media_catalog.mounts.get(&drive), Some(&drive));
+    assert_eq!(io::record_folder(&e).unwrap(), Some(drive.clone()));
+    // What a caller says about drives is not believed.
+    let mut forged = settings;
+    forged["mounts"] = json!({local.to_str().unwrap(): local});
+    forged["record_to"] = json!(local);
+    run(&mut e, "media.configure", forged);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(local));
+}
+
 #[test]
 fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missing() {
     let (_tmp, dir) = scratch();

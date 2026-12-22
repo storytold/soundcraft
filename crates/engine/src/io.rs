@@ -342,6 +342,25 @@ pub(crate) fn check_folder(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The folder the file system holding `folder` is mounted at; `None` when that is the root of the
+/// disk, and on Windows, where a folder on a drive that is away can't be opened.
+/// A path rather than the drive's number or name: those can change each time it is mounted, and a
+/// network share may have none. Nothing is read but which file system the folders are on, for a
+/// Media Folder that was checked and the folders above it, which can be outside the read root.
+#[cfg(unix)]
+pub(crate) fn mount_of(folder: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let device = |dir: &Path| std::fs::metadata(dir).map(|m| m.dev()).ok();
+    let folder = std::fs::canonicalize(folder).ok()?;
+    let on = device(&folder)?;
+    folder.ancestors().find(|dir| dir.parent().and_then(device).is_some_and(|above| above != on)).map(Path::to_owned)
+}
+
+#[cfg(windows)]
+pub(crate) fn mount_of(_: &Path) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;

@@ -1108,10 +1108,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         }
                         #[cfg(any(unix, windows))]
                         if ns.media_catalog != app.engine.media_catalog {
-                            if let Err(error) = ns.media_catalog.validate() {
-                                return Some(Err(error.to_string()));
+                            match ns.media_catalog.clone().replacing(&app.engine.media_catalog) {
+                                Ok(settings) => app.engine.media_catalog = settings,
+                                Err(error) => return Some(Err(error.to_string())),
                             }
-                            app.engine.media_catalog = ns.media_catalog.clone();
                             app.media.forget();
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
@@ -1120,6 +1120,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         app.ui = ns;
+                        #[cfg(any(unix, windows))]
+                        {
+                            app.ui.media_catalog = app.engine.media_catalog.clone();
+                        }
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);

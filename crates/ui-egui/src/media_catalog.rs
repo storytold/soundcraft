@@ -7,7 +7,7 @@ use crate::theme::Tokens;
 use serde_json::json;
 use soundcraft_engine::file_access;
 use soundcraft_engine::managed::{MediaFile, Refresh, Refreshed, Settings};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -193,6 +193,7 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
         });
         if let Some(i) = remove {
             let gone = media.folders.remove(i);
+            media.mounts.remove(&gone);
             if media.preferred.as_ref() == Some(&gone) {
                 media.preferred = None;
                 explicit.preferred = false;
@@ -241,6 +242,19 @@ pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
     }
     if current.preferred.as_ref().is_some_and(|p| !current.folders.contains(p)) {
         current.preferred = None;
+    }
+    // A folder removed and added again is used as it is now: what was known of its drive goes with
+    // the folder, so it is really removed first.
+    let again = |f: &PathBuf| edited.folders.contains(f) && base.mounts.contains_key(f) && !edited.mounts.contains_key(f);
+    let mut without = current.clone();
+    without.folders.retain(|f| !again(f));
+    if without != current {
+        without.preferred = without.preferred.filter(|f| !again(f));
+        without.record_to = without.record_to.filter(|f| !again(f));
+        if app.run("media.configure", json!(without)).is_err() {
+            app.media.draft = Some((base, edited, explicit));
+            return false;
+        }
     }
     if current != app.engine.media_catalog && app.run("media.configure", json!(current)).is_err() {
         app.media.draft = Some((base, edited, explicit));

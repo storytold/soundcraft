@@ -137,6 +137,46 @@ fn recording_waits_for_its_media_folder_to_be_connected() {
     assert!(!app.engine.transport.recording && !dir.media().exists());
 }
 
+/// A drive that is away left an ordinary folder at its Media Folder's path: Record says so and
+/// doesn't start, also after the Preferences file is read back, until the folder is removed and
+/// added again in Preferences to use the one that is there now.
+#[test]
+fn recording_waits_for_the_drive_its_media_folder_was_on() {
+    let dir = Scratch::new("drive-away");
+    let picked = dir.media();
+    let pick: Box<dyn Fn(&Path) -> Option<PathBuf>> = Box::new(move |_| Some(picked.clone()));
+    let mut h = harness(Services { pick_folder: Some(pick), ..Default::default() });
+    let folder = dir.media().display().to_string();
+    let app = h.state_mut();
+    app.run("media.configure", json!({"enabled": true, "folders": [dir.media()], "record_to": dir.media()})).unwrap();
+    app.run("track.new", json!({"format": "mono"})).unwrap();
+    let track = app.engine.session().tracks[0].id;
+    app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+    // A test can't mount a drive: what was remembered of it is put in by hand, and saved.
+    app.engine.media_catalog.mounts.insert(dir.media(), dir.media());
+    app.ui.media_catalog = app.engine.media_catalog.clone();
+    let saved = serde_json::to_value(&app.ui).unwrap();
+    app.engine.media_catalog = serde_json::from_value::<UiState>(saved).unwrap().media_catalog;
+    app.run("transport.record", json!({})).unwrap();
+    h.run_steps(3);
+    let app = h.state();
+    assert!(app.ui.status.contains(&folder), "{}", app.ui.status);
+    assert!(!app.engine.transport.recording && std::fs::read_dir(dir.media()).unwrap().next().is_none());
+
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    for label in [&format!("Remove {folder}"), "Add Media Folder…", &format!("Record into {folder}"), "OK"] {
+        h.get_by_label(label).scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Space);
+        h.run_steps(3);
+    }
+    assert_eq!(soundcraft_engine::io::record_folder(&h.state().engine).unwrap(), Some(dir.media()));
+}
+
 #[test]
 fn the_clips_panel_finds_recordings_and_links_one_as_an_undoable_import() {
     let dir = Scratch::new("panel");
