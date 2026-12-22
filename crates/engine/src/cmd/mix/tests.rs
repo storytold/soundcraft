@@ -257,6 +257,24 @@ fn automation_writes_reject_a_parameter_the_plugin_does_not_have() {
 }
 
 #[test]
+fn write_to_all_enabled_writes_every_panner_the_track_has() {
+    let mut e = Engine::default();
+    for (format, panners) in [("mono", 1), ("stereo", 2)] {
+        e.execute("track.new", &json!({"format": format})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        for index in 0..panners {
+            e.execute("mix.pan", &json!({"track": t.0, "index": index, "pan": 0.25})).unwrap();
+        }
+        e.execute("edit.select", &json!({"start": 0, "end": 48_000})).unwrap();
+        e.execute("automation.write_to_all", &json!({"track": t.0})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let written: Vec<_> = (0..2).map(|i| tr.lane(&AutoParam::Pan(i)).map(|l| l.value_at(24_000, 0.0))).collect();
+        let expected: Vec<_> = (0..2).map(|i| (i < panners).then_some(0.25)).collect();
+        assert_eq!(written, expected, "{format}");
+    }
+}
+
+#[test]
 fn copy_to_send_rejects_an_invalid_send_slot() {
     let mut e = crate::demo::demo_engine();
     let history = e.undo_history().len();

@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id>, at, value, from?}",
+            "{track?, param: volume|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id>, at, value, from?}",
             has_selection,
             set_point
         ),
@@ -1313,6 +1313,10 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
         if let Some(tr) = s.track_mut(*t) {
             let params: Vec<AutoParam> = if all {
                 let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
+                // A stereo track's right panner.
+                if tr.mixer.pan.len() > 1 {
+                    v.push(AutoParam::Pan(1));
+                }
                 v.extend(tr.automation.iter().map(|l| l.param.clone()));
                 v.sort();
                 v.dedup();

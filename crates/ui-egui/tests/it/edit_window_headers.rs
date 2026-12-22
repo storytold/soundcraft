@@ -94,6 +94,26 @@ fn header_keys_freeze_silence_and_show_automation() {
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
+/// A stereo track pans each channel, and each panner has an automation lane of its own to pick (#2850).
+#[test]
+fn the_track_view_menu_offers_a_lane_for_each_panner() {
+    // The mix doesn't pan a master fader.
+    for (kind, format, stereo) in [("audio", "mono", false), ("audio", "stereo", true), ("master", "stereo", false)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Pad", "kind": kind, "format": format})).unwrap();
+        let (mut h, _, _) = header_harness(app, "Pad", "medium", "view.edit_io");
+        let selector = h.get_by_label("Track view for Pad").rect().center();
+        click(&mut h, selector);
+        assert!(h.query_by_label("pan").is_some(), "{format} {kind}: the menu didn't open");
+        let right = h.query_by_label("pan 2").map(|entry| entry.rect().center());
+        assert_eq!(right.is_some(), stereo, "{format} {kind}: a lane for the right panner is offered only where there is one");
+        if let Some(right) = right {
+            click(&mut h, right);
+            assert_eq!(AutoParam::parse(&track(&h, "Pad").view), Some(AutoParam::Pan(1)), "the picked view is the right panner's");
+        }
+    }
+}
+
 /// From the Edit window's insert column, clicking a plugin opens it, Cmd-click bypasses it, right-click changes or
 /// removes it through the menu and an empty slot adds a plugin.
 #[test]
