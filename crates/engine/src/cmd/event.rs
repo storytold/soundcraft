@@ -6,8 +6,8 @@ use super::{
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
-use soundcraft_model::{ClipContent, MarkerKind};
-use soundcraft_time::TICKS_PER_QUARTER;
+use soundcraft_model::{ClipContent, MarkerKind, Session};
+use soundcraft_time::{MeterEvent, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -185,7 +185,49 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
             *at = at.saturating_add(r.len());
         }
     }
+    move_tempo_and_meter(s, r.start, r.start, r.end).map_err(|err| bad("event.insert_time", err.to_string()))?;
     Ok(json!({"inserted": r.len()}))
+}
+
+/// Moves the tempo and meter changes with the clips when the time from `from` to `upto` goes and what comes after it
+/// starts at `to`: the changes before `from` stay, and from `to` on the tempo and the meter are those from `upto` on.
+fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Samples) -> std::result::Result<(), TimeError> {
+    let (map, sr) = (&mut s.tempo, s.sample_rate);
+    let (from, upto) = (map.samples_to_ticks(from, sr), map.samples_to_ticks(upto, sr));
+    let (bpm, meter) = (map.tempo_at_tick(upto), map.meter_at_tick(upto));
+    // A map always keeps the tempo and the meter at its start.
+    let tempos: Vec<_> = map.tempos().iter().filter(|t| t.tick >= from.max(1)).copied().collect();
+    let meters: Vec<_> = map.meters().iter().filter(|m| m.tick >= from.max(1)).copied().collect();
+    for t in &tempos {
+        map.remove_tempo(t.tick);
+    }
+    // From the last one back, as removing a meter moves those after it.
+    for m in meters.iter().rev() {
+        map.remove_meter(m.tick);
+    }
+    // Only now: time that is put in has the tempo before it.
+    let to = map.samples_to_ticks(to, sr);
+    if map.tempo_at_tick(to) != bpm {
+        map.set_tempo(to, bpm)?;
+    }
+    let before = map.meter_at_tick(to);
+    if (before.numerator, before.denominator) != (meter.numerator, meter.denominator) {
+        set_meter_near(map, to, meter)?;
+    }
+    let by = to.saturating_sub(upto);
+    for t in tempos.iter().filter(|t| t.tick > upto) {
+        map.set_tempo(t.tick.saturating_add(by), t.bpm)?;
+    }
+    for m in meters.iter().filter(|m| m.tick > upto) {
+        set_meter_near(map, m.tick.saturating_add(by), *m)?;
+    }
+    Ok(())
+}
+
+/// Sets `meter` at the bar line nearest to `tick`, after the other meter changes of `map`.
+fn set_meter_near(map: &mut TempoMap, tick: i64, meter: MeterEvent) -> std::result::Result<(), TimeError> {
+    let half_a_bar = map.meter_at_tick(tick).ticks_per_bar() / 2;
+    map.set_meter(tick.saturating_add(half_a_bar), meter.numerator, meter.denominator)
 }
 
 fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -222,6 +264,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
             *at -= r.len();
         }
     }
+    move_tempo_and_meter(s, r.start, r.end, r.start).map_err(|err| bad("event.cut_time", err.to_string()))?;
     Ok(json!({"removed": r.len()}))
 }
 
@@ -578,6 +621,93 @@ mod tests {
         let r = run(&mut e, sel, "event.cut_time", json!({"start": a + 1000, "end": a + 3000}));
         assert_eq!(r["removed"], 2000);
         assert_eq!(run(&mut e, sel, "event.insert_time", json!({"start": a + 1000, "length": 500}))["inserted"], 500);
+    }
+
+    /// 120 bpm in 4/4, 90 bpm from bar 5, 3/4 from bar 7, 150 bpm from bar 9 and 4/4 from bar 11.
+    fn engine_with_tempo_and_meter_changes() -> crate::Engine {
+        let mut e = crate::Engine::default();
+        let map = &mut e.session_mut().tempo;
+        map.set_tempo(map.bar_start_tick(5), 90.0).unwrap();
+        map.set_meter(map.bar_start_tick(7), 3, 4).unwrap();
+        map.set_tempo(map.bar_start_tick(9), 150.0).unwrap();
+        map.set_meter(map.bar_start_tick(11), 4, 4).unwrap();
+        e
+    }
+
+    /// The sample where `bar` starts.
+    fn bar(e: &crate::Engine, bar: i64) -> i64 {
+        let s = e.session();
+        s.tempo.tick_to_samples(s.tempo.bar_start_tick(bar), s.sample_rate)
+    }
+
+    /// The tempo, the meter, and the beat of its bar, at `at`.
+    fn rulers_at(e: &crate::Engine, at: i64) -> (f64, (u32, u32), (i64, i64)) {
+        let s = e.session();
+        let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
+        let (meter, beat) = (s.tempo.meter_at_tick(tick), s.tempo.bar_beat_at_tick(tick));
+        (s.tempo.tempo_at_tick(tick), (meter.numerator, meter.denominator), (beat.beat, beat.tick))
+    }
+
+    /// Whether every change of the tempo and of the meter is one: none repeats what is there already.
+    fn each_change_is_one(e: &crate::Engine) -> bool {
+        let map = &e.session().tempo;
+        let meter = |m: &soundcraft_time::MeterEvent| (m.numerator, m.denominator);
+        map.tempos().windows(2).all(|w| w[0].bpm != w[1].bpm) && map.meters().windows(2).all(|w| meter(&w[0]) != meter(&w[1]))
+    }
+
+    /// Insert Time moves the tempo and meter changes after it with the clips. The bars it puts in go on as before them.
+    #[test]
+    fn inserted_time_moves_the_tempo_and_meter_changes_after_it() {
+        let before = engine_with_tempo_and_meter_changes();
+        // At the start of the session, between two changes, and right at a change of the tempo and of the meter.
+        for (from, bars_at) in [(1, 1), (3, 2), (5, 4), (7, 6)] {
+            let mut e = engine_with_tempo_and_meter_changes();
+            let start = bar(&e, from);
+            let length = 2 * (bar(&e, bars_at + 1) - bar(&e, bars_at));
+            e.execute("event.insert_time", &json!({"start": start, "length": length})).unwrap();
+            for n in 1..14 {
+                let at = bar(&before, n);
+                let now = if n < from { at } else { at + length };
+                assert_eq!(rulers_at(&e, now), rulers_at(&before, at), "two bars put in at bar {from}: what was bar {n}");
+            }
+            for at in [start, start + length / 2] {
+                assert_eq!(rulers_at(&e, at), rulers_at(&before, bar(&before, bars_at)), "two bars put in at bar {from}: they go on as before");
+            }
+            assert!(each_change_is_one(&e), "two bars put in at bar {from}: {:?}", e.session().tempo);
+        }
+    }
+
+    /// Cut Time moves the tempo and meter changes after it with the clips. What follows the cut keeps the tempo and the
+    /// meter it had, also when they came from a change inside the cut.
+    #[test]
+    fn cut_time_moves_the_tempo_and_meter_changes_after_it() {
+        let before = engine_with_tempo_and_meter_changes();
+        // Past changes, right up to one, from the start of the session, and with no change inside.
+        for (from, to) in [(4, 8), (2, 5), (4, 7), (6, 12), (1, 6), (2, 4)] {
+            let mut e = engine_with_tempo_and_meter_changes();
+            let (start, end) = (bar(&e, from), bar(&e, to));
+            e.execute("event.cut_time", &json!({"start": start, "end": end})).unwrap();
+            for n in (1..14).filter(|n| *n < from || *n >= to) {
+                let at = bar(&before, n);
+                let now = if n < from { at } else { at - (end - start) };
+                assert_eq!(rulers_at(&e, now), rulers_at(&before, at), "bars {from} to {to} cut: what was bar {n}");
+            }
+            assert!(each_change_is_one(&e), "bars {from} to {to} cut: {:?}", e.session().tempo);
+        }
+    }
+
+    /// A meter starts on a bar line, so when the time is no whole number of bars its change goes to the nearest one.
+    #[test]
+    fn a_meter_change_goes_to_the_bar_line_nearest_to_where_the_time_moves_it() {
+        for (beats, bars) in [(7.9, 2), (8.0, 2), (8.1, 2), (1.0, 0)] {
+            let mut e = engine_with_tempo_and_meter_changes();
+            // A beat is half a second at 120 bpm.
+            let (start, length) = (bar(&e, 3), (beats * 24_000.0) as i64);
+            e.execute("event.insert_time", &json!({"start": start, "length": length})).unwrap();
+            let map = &e.session().tempo;
+            let at: Vec<_> = map.meters().iter().map(|m| m.tick).collect();
+            assert_eq!(at, [1, 7 + bars, 11 + bars].map(|n| map.bar_start_tick(n)), "{beats} beats put in");
+        }
     }
 
     /// The tempo-ruler dialog runs `event.tempo` with `bpm` and `at`; the change must land at that position.
