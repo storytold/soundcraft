@@ -593,7 +593,7 @@ fn slot_error(cmd: &str, max: usize) -> EngineError {
     bad(cmd, format!("`slot` must be 0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char))
 }
 
-fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
+pub(super) fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
     let t = tracks_required(e, cmd, p)?.first().copied().ok_or_else(|| bad(cmd, "no track"))?;
     let slot = slot_of(p, "slot", max).ok_or_else(|| slot_error(cmd, max))?;
     Ok((t, slot))
@@ -1002,17 +1002,13 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
         "mix.instrument_transfer" => {
             let from = tracks_required(e, id, p).ok().and_then(|t| t.first().copied());
             let to = track_param(e, id, p, "to_track").ok().flatten();
-            let instrument_track = |t| e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::Instrument);
+            let has_slot = |t| super::instrument::has_instrument_slot(e, t);
             let has_instrument = |t| e.session().track(t).is_some_and(|tr| tr.instrument.is_some());
             match (from, to) {
                 // The instrument it replaces is named too: Undo brings that one back with the state
                 // it last stored, so a host must store its live state first or refuse.
                 (Some(from), Some(to))
-                    if from != to
-                        && instrument_track(from)
-                        && instrument_track(to)
-                        && has_instrument(from)
-                        && super::flag_param(p, id, "copy").is_ok() =>
+                    if from != to && has_slot(from) && has_slot(to) && has_instrument(from) && super::flag_param(p, id, "copy").is_ok() =>
                 {
                     vec![(from, soundcraft_mix::INSTRUMENT_SLOT), (to, soundcraft_mix::INSTRUMENT_SLOT)]
                 }
@@ -1222,10 +1218,30 @@ fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
     str_param(p, "param").map_or(Ok(AutoParam::Volume), |s| AutoParam::parse(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
+/// Refuses a plug-in lane whose parameter the plug-in in that slot doesn't have, on any of
+/// `tracks`: a typo must not look like success. An empty slot, and a plug-in whose parameters
+/// aren't known here, can't be checked and pass.
+fn check_plugin_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
+    let AutoParam::Plugin { slot, param: name } = param else {
+        return Ok(());
+    };
+    for t in tracks {
+        let ins = e.session().track(*t).and_then(|tr| tr.mixer.inserts.get(usize::from(*slot))).and_then(Option::as_ref);
+        if let Some(info) = ins.and_then(|i| super::clap::plugin_info(&i.plugin))
+            && !info.params.iter().any(|x| x.id == name.as_str())
+        {
+            return Err(bad(cmd, format!("`{}` has no parameter `{name}`", info.id)));
+        }
+    }
+    Ok(())
+}
+
 /// With `from` (a write pass's previous point), the points between `from` and `at` are removed first.
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.set_point", p)?;
     let param = lane_param(p, "automation.set_point")?;
+    check_plugin_lane(e, "automation.set_point", &tracks, &param)?;
     let at = position_param(e, "automation.set_point", p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let from = position_param(e, "automation.set_point", p, "from")?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.set_point", "`value` required"))? as f32;
@@ -1242,9 +1258,11 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"at": at, "value": v}))
 }
 
+/// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_range", p)?;
     let param = lane_param(p, "automation.write_range")?;
+    check_plugin_lane(e, "automation.write_range", &tracks, &param)?;
     let r = range_param(e, "automation.write_range", p)?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.write_range", "`value` required"))? as f32;
     let s = e.session_mut();

@@ -37,6 +37,11 @@
 //!   creates third-party plugins itself, synchronously, restores their stored state before the
 //!   first `process`, and drops retired instances at the end of `sync`.
 //!
+//! A built-in insert that plays an impulse response (the IR Reverb with a response loaded, see
+//! [`made_outside`]) is kept off the audio thread the same way, because working a response out
+//! takes far longer than an audio block: the host makes it with [`create_spec_instance`], which
+//! loads the response, and `sync` adopts it. Offline, `sync` loads the response itself.
+//!
 //! An instance starts from its stored state; the insert's parameter values are then applied on
 //! top before the first block (the session's values are kept in step with the plugin, including
 //! edits made in its own editor, so both agree; the state carries everything else). A host reads
@@ -64,6 +69,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod instances;
+mod lfe;
 mod live_midi;
 mod meter;
 mod midi;
@@ -80,11 +86,15 @@ mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
-pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
+pub use instances::{
+    INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
+    is_third_party, made_outside,
+};
+pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};
-pub use meter::StripMeter;
-use midi::sync_sample;
+pub use meter::{Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
+use midi::{sync_impulse, sync_sample};
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
 };
@@ -140,6 +150,14 @@ pub struct MixEngine {
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
     pub main_meter: StripMeter,
+    /// The session's LFE low-pass corner for the block being rendered, Hz (0: off).
+    lfe_lowpass_hz: f32,
+    /// Loudness of the main mix, after the master fader and before the metronome. `None` unless a
+    /// host asked for it ([`MixEngine::measure_loudness`]).
+    loudness: Option<soundcraft_dsp::meter::LoudnessMeter>,
+    /// What [`MixEngine::measure_loudness`] has measured since the last
+    /// [`MixEngine::reset_loudness`]. It builds up across stops and locates.
+    pub main_loudness: Loudness,
     pub pan_law: PanLaw,
     /// Last rendered position end (to detect seeks).
     last_end: Samples,
@@ -200,6 +218,18 @@ pub struct MixEngine {
     work: Vec<(usize, Strip)>,
 }
 
+/// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
+/// a speaker at ear height 60 to 120 degrees to the side counts 1.41 (+1.5 dB), any other 1.
+pub fn loudness_weight(sp: Speaker) -> f32 {
+    if sp.is_lfe() {
+        0.0
+    } else if sp.elevation().abs() < 30.0 && (60.0..=120.0).contains(&sp.azimuth().abs()) {
+        1.41
+    } else {
+        1.0
+    }
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -212,6 +242,9 @@ impl MixEngine {
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
             main_meter: StripMeter::default(),
+            lfe_lowpass_hz: 0.0,
+            loudness: None,
+            main_loudness: Loudness::default(),
             pan_law: PanLaw::Minus3,
             last_end: 0,
             synced: (0, 0, 0),
@@ -337,6 +370,7 @@ impl MixEngine {
             s.align.clear();
             s.align_pre.clear();
             s.out_extra.clear();
+            s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -347,12 +381,41 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
+    /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
+    /// The meter has room for every main format, so a later format change allocates nothing.
+    pub fn measure_loudness(&mut self, on: bool) {
+        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_CHANNELS));
+        self.weigh_loudness();
+        self.main_loudness = Loudness::default();
+    }
+
+    /// Start the loudness measurement again from nothing. Never allocates.
+    pub fn reset_loudness(&mut self) {
+        if let Some(m) = &mut self.loudness {
+            m.reset();
+        }
+        self.main_loudness = Loudness::default();
+    }
+
+    /// Give each main channel its BS.1770 weight for the main format's speaker there
+    /// ([`loudness_weight`]). Never allocates.
+    fn weigh_loudness(&mut self) {
+        let Some(m) = &mut self.loudness else { return };
+        let speakers = self.main_fmt.speakers();
+        for c in 0..MAX_CHANNELS {
+            m.set_channel_weight(c, speakers.get(c).map_or(1.0, |sp| loudness_weight(*sp)));
+        }
+    }
+
     /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
     /// compensation of the tracks that were hearing it, so monitoring that starts again does not
     /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.
     pub fn forget_live_input(&mut self) {
         for s in self.strips.values_mut().filter(|s| s.listening) {
             s.forget_delay();
+            // The LFE low-pass heard that input too, and would ring it out when monitoring starts again.
+            s.lfe.reset();
             s.listening = false;
         }
     }
@@ -393,9 +456,18 @@ impl MixEngine {
     pub fn sync(&mut self, s: &Session) {
         let mb = self.max_block;
         let main_ch = main_channels(s);
-        self.main_fmt = s.main_format();
-        if self.main.len() != main_ch {
+        let fmt = s.main_format();
+        let resized = self.main.len() != main_ch;
+        if resized {
             self.main = vec![vec![0.0; mb]; main_ch];
+        }
+        if resized || fmt != self.main_fmt {
+            // Another main format is another programme: what was measured no longer applies, and
+            // the speakers (so the channel weights) may be others at the same channel count
+            // (7.1.2 to 5.1.4).
+            self.main_fmt = fmt;
+            self.reset_loudness();
+            self.weigh_loudness();
         }
         let mut cx = SlotCtx {
             sr: self.sample_rate,
@@ -416,11 +488,25 @@ impl MixEngine {
                 cx.retire(st.instrument.take());
             }
         }
+        let lfe_hz = lfe_lowpass_hz(s);
         for t in s.tracks.iter().filter(|t| has_strip(t)) {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
+            if strip.buf.len() != ch {
+                // Clip effects, like the inserts below, are made for a number of channels.
+                strip.clip_fx.clear();
+            }
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
+            }
+            // An inactive track is left out of every block, so nothing settles its LFE feeds:
+            // they forget here what they filtered, and none of it rings on when it is active
+            // again. The feeds' buffers are sized here too, not in the first block that
+            // filters.
+            if t.inactive {
+                strip.lfe.reset();
+            } else if lfe_hz > 0.0 {
+                strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
@@ -439,6 +525,9 @@ impl MixEngine {
                         cx.retire(old);
                     }
                     _ => {}
+                }
+                if let (Some(slot), Some(i)) = (slot.as_mut(), ins) {
+                    sync_impulse(slot, i, s, cx.external);
                 }
             }
             let want = t.instrument.as_ref();
@@ -513,9 +602,12 @@ impl MixEngine {
                 work.push((i, st));
             }
         }
-        for (_, st) in work.iter_mut() {
+        for (i, st) in work.iter_mut() {
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
+            }
+            if self.lfe_lowpass_hz > 0.0 {
+                st.lfe.prepare(s.tracks.get(*i).map_or(0, |t| t.mixer.sends.len()), self.max_block);
             }
         }
         let busses = std::mem::take(&mut self.busses);
@@ -552,6 +644,7 @@ impl MixEngine {
 
     /// Silence what a seek leaves ringing, sync to the session and clear the block's accumulators.
     fn begin_block(&mut self, s: &Session, pos: Samples, frames: usize) {
+        self.lfe_lowpass_hz = lfe_lowpass_hz(s);
         // While stopped (monitoring only) the position stands still: that is not a seek, and
         // notes played live keep sounding.
         if !self.monitor_only {
@@ -663,6 +756,9 @@ impl MixEngine {
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
+            if self.lfe_lowpass_hz > 0.0 {
+                st.lfe.prepare(t.mixer.sends.len(), self.max_block);
+            }
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
@@ -713,6 +809,15 @@ impl MixEngine {
     /// Add the metronome and copy the main mix to `out`.
     fn write_output(&mut self, s: &Session, blk: Block, out: &mut [Vec<f32>]) {
         let Block { pos, frames, .. } = blk;
+        // Loudness: what a bounce of the main mix would report, so after the master fader and
+        // without the metronome. Not while the transport is stopped: monitored inputs are not
+        // part of the programme.
+        if !self.monitor_only
+            && let Some(m) = &mut self.loudness
+        {
+            m.process(&self.main, frames);
+            self.main_loudness = Loudness::read(m);
+        }
         // Metronome: summed after the master fader, so it reaches the speakers without passing
         // through any track, send or insert. Only the playback engine sets `metronome`.
         // Not while monitoring only (transport stopped): the position does not advance there, so the
@@ -759,11 +864,25 @@ impl MixEngine {
 
     /// Send, meter and pan a processed strip into the busses / main mix.
     fn route_strip(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
+        strip.lfe.mutes.mark(strip.muted);
+        self.route_strip_feeds(t, strip, pos, frames);
+        strip.lfe.settle(frames);
+    }
+
+    fn route_strip_feeds(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
         m.plugin_failures = strip.failures;
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
+        let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
+        // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
+        // are gated at the same frames, or the low-pass would ring on into the mute.
+        let track_muted = strip::mute_automation_at(t);
+        let muted_at = |delay: usize| {
+            let from = pos.saturating_sub(i64::try_from(delay).unwrap_or(i64::MAX));
+            track_muted.as_ref().map(|muted| move |i: usize| muted(from.saturating_add(i64::try_from(i).unwrap_or(i64::MAX))))
+        };
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
             // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
@@ -797,13 +916,46 @@ impl MixEngine {
             // Mono sends use the send's own pan; stereo sends go straight to L/R.
             let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
             let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
-            let m = build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &PanSpec { stereo, surround }, law);
+            let spec = PanSpec { stereo, surround };
+            // With the session's LFE low-pass on, the panner's LFE send goes through it apart.
+            let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law)).flatten();
+            let m = match &lfe_send {
+                Some(split) => split.rest,
+                None => build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law),
+            };
+            let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
+                (Some(split), Some(feed)) => {
+                    feed.aim(lfe::bus_number(b));
+                    feed.filter(lfe_hz, sample_rate, src, 0..frames, &split.gains);
+                    // A pre-fader send taps the strip before the mute and keeps sending.
+                    if !snd.pre_fader
+                        && let Some(muted) = muted_at(strip.align.len)
+                    {
+                        feed.gate(0..frames, muted);
+                    }
+                    Some((&feed.buf, lfe::onto(split.channel)))
+                }
+                _ => None,
+            };
             if let Some(mute) = mute {
+                // The filtered send is gated by the same mute, read with a cursor of its own.
+                if let Some((feed, onto)) = filtered
+                    && let Some(mute) = send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))
+                {
+                    send_automation::apply_gated(feed, frames, &mut dst.buf, &onto, gain, clock, mute);
+                }
                 send_automation::apply_gated(src, frames, &mut dst.buf, &m, gain, clock, mute);
             } else {
+                if let Some((feed, onto)) = filtered {
+                    apply_matrix(feed, frames, &mut dst.buf, &onto, gain);
+                }
                 apply_matrix(src, frames, &mut dst.buf, &m, gain);
             }
         }
+        let out_delay = match &t.mixer.output {
+            Route::Main | Route::Bus(_) => strip.out_extra.len,
+            _ => 0,
+        };
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) if strip.out_extra.len > 0 => {
                 if strip.outbuf.len() != strip.buf.len() {
@@ -817,6 +969,12 @@ impl MixEngine {
                 &strip.outbuf
             }
             _ => &strip.buf,
+        };
+        // Where the output's LFE feed goes: the main mix, or the number that stands for its bus
+        // (never 2: those are odd).
+        let out_to = match &t.mixer.output {
+            Route::Bus(b) => lfe::bus_number(b),
+            _ => 2,
         };
         let (dst, dst_fmt) = match &t.mixer.output {
             Route::Main => (&mut self.main, self.main_fmt),
@@ -833,8 +991,30 @@ impl MixEngine {
         while start < frames {
             let (at, end) = pan_segment(t, pos, start, frames);
             let spec = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
-            let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
-            apply_matrix_span(src, start..end, dst, &m, 1.0);
+            let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
+            match lfe_send {
+                Some(split) => {
+                    apply_matrix_span(src, start..end, dst, &split.rest, 1.0);
+                    // An output moved to another destination takes none of the old one's audio along.
+                    strip.lfe.out.aim(out_to);
+                    strip.lfe.out.filter(lfe_hz, sample_rate, src, start..end, &split.gains);
+                    // A strip is silent from the block that muted it to the block that unmuted it,
+                    // and its output that many frames later as its alignment delays are long: the
+                    // feed follows it.
+                    let delay = strip.align.len + out_delay;
+                    let automated = muted_at(delay);
+                    if strip.lfe.mutes.any() || automated.is_some() {
+                        let mutes = &strip.lfe.mutes;
+                        let muted = |i: usize| mutes.at(i, delay) || automated.as_ref().is_some_and(|at| at(i));
+                        strip.lfe.out.gate(start..end, muted);
+                    }
+                    apply_matrix_span(&strip.lfe.out.buf, start..end, dst, &lfe::onto(split.channel), 1.0);
+                }
+                None => {
+                    let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
+                    apply_matrix_span(src, start..end, dst, &m, 1.0);
+                }
+            }
             start = end;
         }
     }

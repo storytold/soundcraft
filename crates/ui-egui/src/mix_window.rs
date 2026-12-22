@@ -37,26 +37,20 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
+    // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
+    // strips stay in view, and all of it is on hover.
     if !app.ui.status.is_empty() {
         let t = Tokens::current();
-        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
-        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let wrap = (ui.available_width() - 20.0).max(40.0);
+        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
-            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+            crate::edit_window::status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), galley);
         });
     }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
-}
-
-/// The status line's text (as the Edit window has it, under its strips: the last message, such as
-/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
-/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
-fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
-    let mut text = status.to_owned();
-    soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
-    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -66,10 +60,13 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
     let id = separate_viewport();
-    ctx.show_viewport_immediate(id, builder, |ui, _class| {
+    ctx.show_viewport_immediate(id, builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
-        // Control gestures go to the main window; a key the host injects here marks the pass itself.
-        crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        // Embedded viewports share the root pass, which already dispatched clipboard chords.
+        // Only a native viewport has its own event stream and needs its own conversion.
+        if class != egui::ViewportClass::EmbeddedWindow {
+            crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        }
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -779,29 +776,33 @@ fn readout_style(style: &mut egui::Style, text: Color32) {
     style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
-/// The instrument slot.
+/// The instrument slot. Instrument and MIDI tracks, and any track already holding an instrument
+/// plugin, show it; other strips keep the row's height, an empty panel, so sections line up.
 fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "INSTRUMENT", narrow);
-        let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
         let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
-        match slot {
-            _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
-            // The insert also shows in its Inserts row: this copy gets its own id scope so the two
-            // don't share egui's interaction and focus state.
-            Some(k) => {
-                // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
-                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
-                insert_slot(app, &mut child, track, k, sr);
+        let hosts = matches!(track.kind, TrackKind::Instrument | TrackKind::Midi) || slot.is_some();
+        if hosts {
+            section_label(ui, sec, "INSTRUMENT", narrow);
+            let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
+            // only instrument sits in an insert slot (and any other strip with one) shows that insert.
+            let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
+            match slot {
+                _ if own => instrument_slot(app, ui, track, sr),
+                // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+                // don't share egui's interaction and focus state.
+                Some(k) => {
+                    // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
+                    insert_slot(app, &mut child, track, k, sr);
+                }
+                None => {}
             }
-            None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
-            }
-            None => {}
         }
         y = sec.max.y + 4.0;
     }

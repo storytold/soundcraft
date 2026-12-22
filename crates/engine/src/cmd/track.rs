@@ -258,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Promote to Main Playlist",
             [],
             None,
-            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one)",
+            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one; gaps between its clips clear the active one)",
             has_tracks,
             |e, p| {
                 let t = track_param(e, "track.playlist_promote", p, "track")?.ok_or_else(|| bad("track.playlist_promote", "`track` required"))?;
@@ -268,14 +268,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 if r.is_empty() {
                     return Err(bad("track.playlist_promote", "give `start` and `end`"));
                 }
-                let s = e.session_mut();
-                let (src, active) = {
-                    let tr = s.track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
-                    (tr.playlists.get(idx).cloned().ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?, tr.active_playlist)
+                let (has_clips, active) = {
+                    let tr = e.session().track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
+                    let src = tr.playlists.get(idx).ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?;
+                    (src.clips.iter().any(|c| c.range().overlaps(&r)), tr.active_playlist)
                 };
                 if idx == active {
                     return Err(bad("track.playlist_promote", "that playlist is already active"));
                 }
+                // Empty space on its own copies nothing and changes nothing.
+                if !has_clips {
+                    return Ok(json!({"clips": []}));
+                }
+                let s = e.session_mut();
                 // Copy the clips of the source playlist inside the range (via a temporary active switch).
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = idx;
@@ -284,7 +289,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
-                let _ = src;
+                // From the first clip copied to the last, the main playlist takes what the source holds,
+                // its gaps included. The empty edges of the range, before the first clip and after the
+                // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 Ok(json!({"clips": ids}))
             }
@@ -294,7 +304,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks)}",
+            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -354,6 +364,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         new_track_row(e, p, &mut inputs)?
     };
+    place_after_selection(e.session_mut(), &ids);
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
@@ -420,6 +431,8 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             if kind == TrackKind::Instrument {
                 t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
             }
+            // A new Aux is usually an effect return or a submix: a solo elsewhere keeps it audible.
+            t.mixer.solo_safe = kind == TrackKind::Aux;
         }
         if kind == TrackKind::Folder {
             let folder_name = s.track(id).map(|track| track.name.clone()).unwrap_or_else(|| "Folder".into());
@@ -1152,6 +1165,35 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
 }
 
+/// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last. The
+/// engine then keeps each folder's block whole (see [`crate::folders`]).
+fn place_after_selection(s: &mut Session, created: &[TrackId]) {
+    let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
+        return;
+    };
+    let parent = s.track(anchor).and_then(|t| t.folder);
+    let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
+    s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
+    // Below the anchor's block, or above the master faders beside a selected master.
+    let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
+        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+    } else {
+        crate::folders::track_block(s, anchor).map(|block| block.end)
+    };
+    let at = at.unwrap_or(s.tracks.len());
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    for (offset, mut track) in moved.into_iter().enumerate() {
+        track.folder = parent;
+        if let Some(bus) = &bus
+            && track.mixer.output == Route::Main
+        {
+            track.mixer.output = bus.clone();
+        }
+        s.tracks.insert(at + offset, track);
+    }
+}
+
 /// The bus a routing folder sums its members through. A basic folder has none, whatever its
 /// input says: its members keep their own outputs.
 fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
@@ -1713,13 +1755,33 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
 }
 
+/// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
+/// instrument track. The input route of such a track is its choice of MIDI device and channel
+/// ([`soundcraft_model::MidiInput`]) and any other route there means every device and channel, so
+/// the choice would be lost and no audio would come in.
+fn midi_tracks_take_midi_inputs(s: &soundcraft_model::Session, tracks: &[TrackId], r: &Route) -> Result<()> {
+    if *r == Route::None || matches!(r, Route::Hardware(name) if name.starts_with("MIDI:")) {
+        return Ok(());
+    }
+    match tracks.iter().filter_map(|t| s.track(*t)).find(|t| t.kind.is_midi()) {
+        Some(t) => Err(bad(
+            "track.input",
+            format!("{}: the input of a MIDI or instrument track is a MIDI device and channel (MIDI:<channel>:<device>)", t.name),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
+    let mut r = parse_route(e.session(), &v);
+    if input {
+        midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
+    }
     let s = e.session_mut();
-    let mut r = parse_route(s, &v);
     if let Route::Hardware(name) = &r
         && create_bus
         && !name.to_ascii_lowercase().starts_with("in ")
@@ -1791,6 +1853,50 @@ mod tests {
     }
 
     #[test]
+    fn an_audio_input_or_bus_is_refused_on_a_midi_track_and_changes_nothing() {
+        let mut e = Engine::default();
+        for bus in ["Return", "MIDI:2:Pad"] {
+            e.execute("setup.io", &json!({"action": "create_bus", "name": bus})).unwrap();
+        }
+        let mut new = |kind: &str| e.execute("track.new", &json!({"name": kind, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
+        let (audio, midi, instrument) = (new("audio"), new("midi"), new("instrument"));
+        for t in [midi, instrument] {
+            e.execute("track.input", &json!({"tracks": [t], "input": "MIDI:1:Keys"})).unwrap();
+        }
+        let before = e.session_arc();
+        // A hardware input, a name `create_bus` would make a bus of, busses that exist, the main output.
+        for input in ["In 7", "Synth Return", "Return", "MIDI:2:Pad", "main"] {
+            for tracks in [vec![midi], vec![instrument], vec![audio, instrument]] {
+                let refused = e.execute("track.input", &json!({"tracks": tracks, "input": input}));
+                assert!(refused.is_err(), "{input} on {tracks:?}");
+                assert_eq!(e.session().tracks, before.tracks, "{input} on {tracks:?}: every track keeps its input");
+                assert_eq!(e.session().busses, before.busses, "{input} on {tracks:?}: no bus is made");
+            }
+        }
+        // The audio track alone still takes it.
+        e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
+        assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
+    }
+
+    /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.
+    /// Other kinds, the Folder included, do not.
+    #[test]
+    fn new_aux_tracks_start_solo_safe() {
+        let mut e = Engine::default();
+        let safe = |e: &Engine, id: u64| e.session().track(TrackId(id)).unwrap().mixer.solo_safe;
+        for (kind, expected) in [("aux", true), ("audio", false), ("instrument", false), ("midi", false), ("folder", false)] {
+            let ids = e.execute("track.new", &json!({"kind": kind, "count": 2})).unwrap()["tracks"].clone();
+            for id in ids.as_array().unwrap() {
+                assert_eq!(safe(&e, id.as_u64().unwrap()), expected, "{kind}");
+            }
+        }
+        // Still a plain setting: Solo Safe can be turned off.
+        let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.solo_safe", &json!({"tracks": [aux], "value": false})).unwrap();
+        assert!(!safe(&e, aux));
+    }
+
+    #[test]
     fn comp_from_alternate_playlist() {
         let mut e = crate::demo::demo_engine();
         let kick = e.session().track_by_name("Kick").map(|t| t.id.0).unwrap();
@@ -1804,6 +1910,61 @@ mod tests {
         e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 0, "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
         assert!(!gap(&e));
         assert!(e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 1, "start": 0, "end": 10})).is_err());
+    }
+
+    /// Copying a range of an alternate playlist to the main one: between the first and the last clip
+    /// copied, the main playlist takes exactly what the alternate holds, its gaps included; the empty
+    /// space at the range's edges, before the first clip and after the last, leaves the main playlist
+    /// as it was. A range with no clip changes nothing and makes no undo step.
+    #[test]
+    fn promote_clears_the_gaps_between_copied_clips_but_not_the_empty_edges() {
+        use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+        let at = |secs: f64| (secs * 48_000.0) as i64;
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A1"));
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "main", SourceId(1), 0, 0, at(10.0)));
+        let mut e = Engine::new(s);
+        e.execute("track.playlist_new", &json!({"track": t.0})).unwrap();
+        for start in [2.0, 5.0] {
+            let s = e.session_mut();
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "alt", SourceId(2), 0, at(start), at(1.0)));
+        }
+        e.execute("track.playlist_select", &json!({"track": t.0, "index": 0})).unwrap();
+        let main = |e: &Engine| {
+            e.session()
+                .track(t)
+                .unwrap()
+                .clips()
+                .iter()
+                .map(|c| {
+                    (
+                        c.start,
+                        c.end(),
+                        match c.content {
+                            soundcraft_model::ClipContent::Audio { source, .. } => Some(source.0),
+                            _ => None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = main(&e);
+        let history = e.undo_history();
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(3.2), "end": at(4.8)})).unwrap();
+        assert_eq!(main(&e), before, "a range of empty space changes nothing");
+        assert_eq!(e.undo_history(), history, "and makes no undo step");
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(1.5), "end": at(6.5)})).unwrap();
+        assert_eq!(
+            main(&e),
+            [(0, at(2.0), Some(1)), (at(2.0), at(3.0), Some(2)), (at(5.0), at(6.0), Some(2)), (at(6.0), at(10.0), Some(1))],
+            "1.5-2 and 6-6.5 keep the main audio; 3-5 is cleared"
+        );
+        assert!(e.undo());
+        assert_eq!(main(&e), before, "one undo restores the main playlist");
     }
 
     #[test]

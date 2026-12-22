@@ -202,25 +202,74 @@ pub struct DecodedImport {
     /// The file's format and its time stamp at `rate`.
     metadata: (FileFormat, u64),
     pub(crate) audio: Arc<SourceAudio>,
-    /// How to link the file instead of copying its audio into the session ([`decode_link`]).
+    /// The file the session plays from instead of holding its audio: the imported file itself
+    /// ([`decode_link`]), or its copy in a Media Folder ([`decode_into`]).
     pub(crate) link: Option<Link>,
+    /// The Media Folder its audio is copied to ([`decode_into`]), and the copy, which has no name
+    /// there until [`MediaCopy::publish`]. Shared by the import's clones: the first placed takes it
+    /// to publish, and dropping the last copy of an import never placed leaves nothing there.
+    #[cfg(any(unix, windows))]
+    copy: Option<(PathBuf, Arc<std::sync::Mutex<Option<MediaCopy>>>)>,
     /// The file the audio was converted into when it was too long to hold in memory
     /// ([`LargeImport`]); the source plays that file from disk. Declared after `audio`, which
     /// holds the file open, so that it is closed before an unplaced file is removed.
     converted: Option<Arc<Converted>>,
 }
 
+/// What an import does with the audio of its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportTo<'a> {
+    /// Copies it into the session.
+    Session,
+    /// Plays it from where it is.
+    Link,
+    /// Copies it into this Media Folder, and plays it from there.
+    MediaFolder(&'a Path),
+}
+
+/// Audio on its way into a Media Folder. Dropping it leaves nothing there.
+#[cfg(any(unix, windows))]
+pub(crate) type MediaCopy = craft_media_catalog::PendingWave;
+
 /// A file a session plays from where it is.
 #[derive(Debug, Clone)]
 pub(crate) struct Link {
     /// Its full path.
-    path: String,
+    pub(super) path: String,
     /// Only recordings with an embedded identity in a Media Folder can be relocated.
     identity: Option<soundcraft_model::MediaIdentity>,
     digest: [u8; 32],
 }
 
 impl Link {
+    /// The file of a recording in a Media Folder.
+    #[cfg(any(unix, windows))]
+    pub(super) fn to_wave(wave: &craft_media_catalog::PublishedWave) -> Result<Link> {
+        let path = Self::storable(&wave.path)?;
+        Ok(Link { path: path.to_owned(), identity: Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid)), digest: wave.digest })
+    }
+
+    /// `file` as a session stores a link to it, or why a session couldn't open the same file
+    /// from what it stores: as for any link ([`decode_link`]).
+    #[cfg(any(unix, windows))]
+    pub(super) fn storable(file: &Path) -> Result<&str> {
+        let path = file.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", file.display())))?;
+        if stored_path(path, file).as_deref() != Ok(file) {
+            return Err(EngineError::Io(format!("{path}: the session cannot preserve this path")));
+        }
+        Ok(path)
+    }
+
+    /// Makes `src` play from the file.
+    pub(super) fn attach(self, src: &mut Source) {
+        src.unsaved = false;
+        src.reference.external = true;
+        src.reference.location = Some(Ok(PathBuf::from(&self.path)));
+        src.path = self.path;
+        src.media_identity = self.identity;
+        src.reference.digest = Some(self.digest);
+    }
+
     /// Why a session couldn't open the file again ([`stored_path`]).
     pub(crate) fn refusal(&self, session: Option<&str>) -> Option<String> {
         if self.identity.is_some() {
@@ -254,6 +303,25 @@ impl Drop for Converted {
 }
 
 impl DecodedImport {
+    /// What it was made for.
+    pub(crate) fn to(&self) -> ImportTo<'_> {
+        #[cfg(any(unix, windows))]
+        if let Some((folder, _)) = &self.copy {
+            return ImportTo::MediaFolder(folder);
+        }
+        if self.link.is_some() { ImportTo::Link } else { ImportTo::Session }
+    }
+
+    /// The copy to publish once its clip is placed. An error when a clone of this import already
+    /// took it (or dropped it with a failed import): its file in the Media Folder may be gone, so
+    /// the file has to be imported again.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn take_copy(&mut self) -> Result<Option<MediaCopy>> {
+        let Some((_, copy)) = self.copy.take() else { return Ok(None) };
+        let taken = copy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        taken.map(Some).ok_or_else(|| EngineError::Io("its copy in the Media Folder was already used: import the file again".into()))
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         soundcraft_mix::source_frames(&self.audio)
@@ -304,7 +372,16 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
     let key = file_key(Path::new(path));
     let streamed = |hold: bool, large: &LargeImport| -> Result<DecodedImport> {
         let (info, audio, file) = decode_streaming(Path::new(path), name, rate, large, hold)?;
-        Ok(DecodedImport { key: key.clone(), rate, metadata: metadata(&info, rate), audio, link: None, converted: file.map(Converted::new) })
+        Ok(DecodedImport {
+            key: key.clone(),
+            rate,
+            metadata: metadata(&info, rate),
+            audio,
+            link: None,
+            #[cfg(any(unix, windows))]
+            copy: None,
+            converted: file.map(Converted::new),
+        })
     };
     if let Some(large) = large {
         match length_at(Path::new(path), rate) {
@@ -317,7 +394,16 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
     WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
     match (decode_in_memory(name, &bytes, rate), large) {
-        (Ok((info, audio)), _) => Ok(DecodedImport { key, rate, metadata: metadata(&info, rate), audio, link: None, converted: None }),
+        (Ok((info, audio)), _) => Ok(DecodedImport {
+            key,
+            rate,
+            metadata: metadata(&info, rate),
+            audio,
+            link: None,
+            #[cfg(any(unix, windows))]
+            copy: None,
+            converted: None,
+        }),
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
             drop(bytes);
@@ -342,6 +428,42 @@ impl From<Decoded> for EngineError {
     }
 }
 
+/// [`decode_import`], with the audio written to one of the Media Folders as a recording with an
+/// identity of its own, for the session to play from there. The file at `path` is only read.
+#[cfg(any(unix, windows))]
+pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, folder: &Path) -> Result<DecodedImport> {
+    folders.check_destination(folder)?;
+    let file = Path::new(path);
+    let name = file.file_name().and_then(OsStr::to_str).unwrap_or("Audio");
+    // A copy is written whole from memory, so a file too long to hold there is refused up front,
+    // before it is read, and the session import (which converts it to disk) is offered instead.
+    let too_long = || EngineError::Io(format!("{name}: too long to copy into a Media Folder; import it into the session instead"));
+    if matches!(length_at(file, rate), Length::TooLong) {
+        return Err(too_long());
+    }
+    let bytes = read_file(path)?;
+    let (info, audio) = decode_in_memory(name, &bytes, rate).map_err(|d| match d {
+        Decoded::TooLarge(_) => too_long(),
+        Decoded::Failed(e) => e,
+    })?;
+    drop(bytes);
+    let time_reference = metadata(&info, rate).1;
+    let mut bwf = info.bwf.unwrap_or_default();
+    bwf.time_reference = time_reference;
+    let wave = craft_media_catalog::ManagedWave::new(file.file_stem().and_then(OsStr::to_str).unwrap_or("Audio"));
+    let copy = wave.prepare(folder, &audio.buffer, bwf, Some(info.layout)).map_err(|err| EngineError::Io(err.to_string()))?;
+    let link = Link::to_wave(copy.output())?;
+    Ok(DecodedImport {
+        key: file_key(file),
+        rate,
+        metadata: (FileFormat::Wav, time_reference),
+        audio,
+        link: Some(link),
+        copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
+        converted: None,
+    })
+}
+
 /// [`decode_import`], for a file the session is to play from where it is. One in a Media Folder
 /// with an identity is found again by it.
 #[cfg(any(unix, windows))]
@@ -360,6 +482,8 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         metadata: loaded.metadata,
         audio: loaded.audio,
         link: Some(Link { path: stored, identity, digest: loaded.digest }),
+        #[cfg(any(unix, windows))]
+        copy: None,
         converted: None,
     })
 }
@@ -674,11 +798,7 @@ pub(crate) fn place_decoded(
     if let Some(link) = d.link {
         let placed = place_import(e, name, d.metadata, d.audio, Some(&link.path), target, at)?;
         if let Some(src) = e.session_mut().sources.last_mut() {
-            src.unsaved = false;
-            src.reference.external = true;
-            src.reference.location = Some(Ok(PathBuf::from(&link.path)));
-            src.media_identity = link.identity;
-            src.reference.digest = Some(link.digest);
+            link.attach(src);
         }
         return Ok((placed, Placed(None)));
     }
@@ -693,6 +813,15 @@ pub(crate) fn place_decoded(
         src.unsaved = false;
     }
     Ok((r, Placed(Some(file))))
+}
+
+/// The format of a new audio track made for a file with `channels` channels.
+pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
+    match channels {
+        // 7.1.4 is the only 12-channel layout in the registry.
+        12 => ChannelFormat::Atmos714,
+        _ => ChannelFormat::for_channels(channels),
+    }
 }
 
 fn place_import(
@@ -722,12 +851,7 @@ fn place_import(
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            // 7.1.4 is the only 12-channel layout in the registry.
-            let format = match channels {
-                12 => ChannelFormat::Atmos714,
-                _ => ChannelFormat::for_channels(channels),
-            };
-            let t = s.add_track(TrackKind::Audio, format, Some(&stem));
+            let t = s.add_track(TrackKind::Audio, new_track_format(channels), Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };
@@ -737,7 +861,7 @@ fn place_import(
     Ok(json!({"track": track, "clip": cid, "source": src, "frames": frames, "channels": channels}))
 }
 
-/// Loads an audio file's bytes into an instrument track's Sampler as one undo step ("Load
+/// Loads an audio file's bytes into an instrument or MIDI track's Sampler as one undo step ("Load
 /// Sampler Sample"): for files that have no path, such as one dropped into the browser. The same
 /// checks as `mix.sampler_load`; not journaled, since the bytes can be large.
 pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u8]) -> Result<Value> {

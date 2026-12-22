@@ -53,7 +53,9 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 ```
 
 The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel.
+channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
+hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
+track's input monitor on.
 
 ## 3. Play
 
@@ -94,7 +96,13 @@ place it up to its lateness early, but never before what was played ahead of it:
 order things were played in.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
+kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
+with the session. System Exclusive and real-time messages are not currently recorded, so their
+filter settings do not change a take. A filter change during recording applies to the next pass,
+so it cannot remove notes already played in this one.
+Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
+play incoming messages independently of this recording filter.
 
 ## If something is lost
 
