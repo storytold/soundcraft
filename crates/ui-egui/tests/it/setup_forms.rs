@@ -105,6 +105,22 @@ fn session_setup_names_its_lists_and_applies_a_rate_picked_by_keyboard() {
     assert_eq!(h.state().engine.session().frame_rate.label(), picked, "OK ran setup.session with the picked rate");
 }
 
+/// Session Setup opens with the session's own values: OK without a change leaves each bit depth as it is.
+#[test]
+fn session_setup_keeps_a_bit_depth_nobody_changed() {
+    for depth in ["16", "24", "32f"] {
+        let mut h = harness(|app| {
+            app.run("setup.session", json!({"bit_depth": depth})).unwrap();
+            menus::invoke_menu(app, "setup.session", "Setup > Session");
+        });
+        let before = h.state().engine.session().bit_depth;
+        tab_to(&mut h, "OK");
+        press(&mut h, Key::Enter);
+        assert_eq!(h.state().dialogs.open_name(), None, "OK closes Session Setup");
+        assert_eq!(h.state().engine.session().bit_depth, before, "a {depth} session");
+    }
+}
+
 #[test]
 fn midi_input_filter_menu_stages_edits_and_escape_discards_them() {
     let mut h = harness(|app| {

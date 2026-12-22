@@ -8,7 +8,7 @@ use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
-use soundcraft_model::{Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
+use soundcraft_model::{BitDepthSetting, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
@@ -621,7 +621,14 @@ impl Dialogs {
                 self.open_group(e, &e.session().edit.selected_tracks);
                 return true;
             }
-            "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
+            "setup.session" => {
+                let bit_depth = match e.session().bit_depth {
+                    BitDepthSetting::Int16 => "16",
+                    BitDepthSetting::Int24 => "24",
+                    BitDepthSetting::Float32 => "32f",
+                };
+                Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: bit_depth.into() }
+            }
             "setup.midi_input_filter" => {
                 let (mode, kinds) = midi_filter_selection(e.session());
                 Dialog::MidiInputFilter { mode: mode.into(), kinds, opened: (mode, kinds), document_epoch: self.document_epoch }
