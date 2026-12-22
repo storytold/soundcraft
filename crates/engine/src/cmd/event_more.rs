@@ -361,7 +361,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
 fn input_quantize_state(s: &Session) -> Value {
     json!({
         "enabled": s.edit.flag("midi.input_quantize"),
-        "grid_ticks": s.edit.value("midi.input_quantize.grid_ticks", (TICKS_PER_QUARTER / 4) as f64),
+        "grid_ticks": quantize_opts(s).grid_ticks as f64,
         "strength": s.edit.value("midi.input_quantize.strength", 100.0),
         "swing": s.edit.value("midi.input_quantize.swing", 0.0),
     })
@@ -856,6 +856,21 @@ mod tests {
         e.execute("event.restore_performance", &json!({})).unwrap();
         assert_eq!(notes(&e), vec![1010, 1930]);
         assert_eq!(e.execute("event.retrospective_record", &json!({})).unwrap()["recorded"], 0);
+    }
+
+    /// The reply names the grid that recorded notes go to, also when one longer than a grid can be was asked for.
+    #[test]
+    fn input_quantize_names_the_grid_that_recorded_notes_go_to() {
+        let (mut e, t) = midi_engine();
+        let r = e.execute("event.input_quantize", &json!({"enabled": true, "grid": TICKS_PER_QUARTER * 40})).unwrap();
+        let grid = r["grid_ticks"].as_f64().unwrap() as i64;
+        let played = TICKS_PER_QUARTER * 30;
+        let notes = json!([{"pitch": 60, "start_ticks": 0}, {"pitch": 64, "start_ticks": played}]);
+        let r = e.execute("event.retrospective_record", &json!({"track": t.0, "notes": notes})).unwrap();
+        let ClipContent::Midi { sequence } = &e.session().find_clip(ClipId(r["clip"].as_u64().unwrap())).unwrap().1.content else { panic!() };
+        let start = sequence.notes[1].start;
+        assert_ne!(start, played, "the note was moved");
+        assert_eq!(start % grid, 0, "{start} on a grid of {grid}");
     }
 
     #[test]
