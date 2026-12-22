@@ -139,12 +139,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             let row_of = |t: TrackId| rows.iter().position(|(i, _)| *i == t.0);
             if let (Some(a), Some(b)) = (row_of(*track), to_track.and_then(row_of)) {
                 let spanned = a.min(b)..=a.max(b);
-                *tracks = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, (i, _))| spanned.contains(k) || kept.contains(&TrackId(*i)))
-                    .map(|(_, (i, _))| TrackId(*i))
-                    .collect();
+                // Session order, as edit.select stores it; a kept track without a row (hidden) stays selected.
+                // One set per update, so a long session is not searched once per track.
+                let mut wanted: std::collections::HashSet<u64> = rows.get(spanned).into_iter().flatten().map(|(i, _)| *i).collect();
+                wanted.extend(edit_group_members(&s, &wanted).into_iter().chain(kept.iter().map(|t| t.0)));
+                *tracks = s.tracks.iter().map(|t| t.id).filter(|t| wanted.contains(&t.0)).collect();
             }
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
@@ -236,7 +235,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         let r = Range::new(lo, hi);
         if *tracks != s.edit.selected_tracks || r != s.edit.selection {
             let ids: Vec<u64> = tracks.iter().map(|x| x.0).collect();
-            let _ = app.run("edit.select", json!({"tracks": ids, "start": r.start, "end": r.end}));
+            let _ = app.run("edit.select", json!({"tracks": ids, "start": r.start, "end": r.end, "exact": true}));
         }
     }
     let out = p - inside;
@@ -248,6 +247,16 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         app.edit_layout.scroll_by(out.y * k, tl.height());
         ctx.request_repaint();
     }
+}
+
+/// Members of the active edit groups that touch `of`. A Shift selection adds them only for the tracks the press or drag
+/// reaches and is sent exact: `edit.select` would otherwise expand the groups of every kept track, hidden ones too.
+pub(super) fn edit_group_members(s: &Session, of: &std::collections::HashSet<u64>) -> Vec<u64> {
+    s.groups
+        .iter()
+        .filter(|g| g.active && g.edit && g.members.iter().any(|m| of.contains(&m.0)))
+        .flat_map(|g| g.members.iter().map(|m| m.0))
+        .collect()
 }
 
 fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
