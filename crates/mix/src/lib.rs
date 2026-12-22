@@ -436,6 +436,18 @@ impl MixEngine {
         }
     }
 
+    /// Runs the hosted instruments on `seconds` of silence before a render that starts at `pos`
+    /// (see [`strip::warm_up_instrument`]). Offline only: it allocates.
+    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64) {
+        self.ensure_synced(s);
+        let frames = (f64::from(self.sample_rate) * seconds) as usize;
+        for t in &s.tracks {
+            if let Some(strip) = self.strips.get_mut(&t.id) {
+                strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+            }
+        }
+    }
+
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
     /// blocks, the audio thread never does. True when an insert's or an instrument's latency
     /// changed (both are delay-compensated).

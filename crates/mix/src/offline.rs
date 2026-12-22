@@ -45,6 +45,10 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
 /// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
 const FIRST_BLOCK_TRIES: usize = 4;
 
+/// How long hosted instruments run on silence before a render, in seconds. An Ample Sound guitar
+/// needs about 0.13 s before it plays at full level (#2958).
+const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
+
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
     eng: MixEngine,
@@ -97,6 +101,9 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
+        if self.done == 0 {
+            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS);
+        }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
         // are restarted. If one did on the first block, start over from a clean state, so that
@@ -109,6 +116,7 @@ impl RangeRender {
             let mut settled = false;
             for _ in 0..FIRST_BLOCK_TRIES {
                 self.eng.reset_and_reprepare();
+                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS);
                 self.render(s, self.start, n);
                 if !self.eng.idle_plugins() {
                     settled = true;
