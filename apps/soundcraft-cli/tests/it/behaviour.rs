@@ -330,6 +330,25 @@ fn a_saved_template_starts_a_new_session_headless() {
     assert!(missing.stderr.contains("cannot use the template"), "{}", missing.stderr);
 }
 
+/// Opened by a relative path while its audio is away, and saved into another folder, a session still names the file it
+/// had, so it finds it once it is back.
+#[test]
+fn a_session_saved_elsewhere_finds_audio_that_was_missing_then() {
+    let dir = sandbox("save-elsewhere");
+    let import = r#"file.import_audio={"path":"in.wav"}"#;
+    let ok = |args: &[&str]| {
+        let got = invoke(&dir, args);
+        assert_eq!(got.code, 0, "{args:?}: {}", got.stderr);
+        got
+    };
+    ok(&["run", "--cmd", "track.new", "--cmd", import, "--save", "a/s.scraft"]);
+    let (audio, away) = (dir.join("a/Audio Files"), dir.join("away"));
+    std::fs::rename(&audio, &away).unwrap();
+    assert!(ok(&["run", "--in", "a/s.scraft", "--save", "b/s.scraft"]).stderr.contains("missing"));
+    std::fs::rename(&away, &audio).unwrap();
+    assert_eq!(ok(&["run", "--in", "b/s.scraft", "--inspect"]).stderr, "");
+}
+
 #[test]
 fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
     let dir = sandbox("run-repeat");
