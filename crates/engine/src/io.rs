@@ -1023,8 +1023,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             && Path::new(&src.path).is_relative()
             && let Some(f) = &from
         {
-            // Not from the folder this program runs in, which only `f` may be relative to.
-            let f = std::path::absolute(f).unwrap_or_else(|_| f.clone());
+            // Not from the folder this program runs in, which only `f` may be relative to. It is empty for a bare file name.
+            let f = std::path::absolute(Path::new(".").join(f)).unwrap_or_else(|_| f.clone());
             src.path = f.join(&src.path).to_string_lossy().into_owned();
         }
         let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && file_found(dir.join(&src.path));
