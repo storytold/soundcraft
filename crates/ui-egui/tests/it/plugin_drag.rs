@@ -141,6 +141,54 @@ fn a_plugin_given_to_the_slot_that_holds_it_keeps_its_settings() {
     }
 }
 
+/// #2877: the instrument a track already has, given to it again, keeps its settings and the document, and the status
+/// line doesn't say it was inserted.
+#[test]
+fn an_instrument_given_again_to_its_track_keeps_its_settings() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let p = built_in(true);
+    let param = p.params.first().expect("a built-in instrument with a parameter");
+    let value = if param.default == param.max { param.min } else { param.max };
+    for way in ["drop on its slot", "browser opened for its slot", "browser, track selected", "slot menu"] {
+        let mut h = harness(engine_with(&[("Keys", "instrument")]), MainWindow::Mix);
+        let track = h.state().engine.session().tracks[0].id;
+        h.state_mut().run("view.mix_section", json!({"section": "instruments"})).unwrap();
+        h.state_mut().run("mix.instrument", json!({"track": track.0, "plugin": p.id, "params": {param.id: value}})).unwrap();
+        h.state_mut().run("edit.select", json!({"tracks": [track.0]})).unwrap();
+        h.run_steps(3);
+        let slot = centre(&h, "Instrument for Keys");
+        let revision = h.state().engine.revision;
+        if way == "slot menu" {
+            h.get_by_label("Instrument for Keys").click_secondary();
+            h.run_steps(3);
+            h.event(Event::Text(p.name.to_string()));
+            h.run_steps(3);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+        } else {
+            browse(&mut h, p.name);
+            if way == "drop on its slot" {
+                let from = centre(&h, &format!("{}, ", p.name));
+                drag(&mut h, from, slot);
+            } else {
+                if way == "browser opened for its slot" {
+                    h.state_mut().plugin_browser.open_for(soundcraft_ui_egui::plugin_browser::Target::Instrument(track));
+                    h.run_steps(3);
+                }
+                for key in [egui::Key::ArrowDown, egui::Key::Enter] {
+                    h.key_press(key);
+                    h.run_steps(3);
+                }
+            }
+        }
+        let status = h.state().ui.status.clone();
+        let held = h.state().engine.session().tracks[0].instrument.clone().unwrap();
+        assert_eq!((held.plugin.as_str(), held.params.get(param.id).copied()), (p.id, Some(value)), "{way} ({status})");
+        assert!(status.contains("already the instrument on Keys"), "{way}: {status}");
+        assert_eq!(h.state().engine.revision, revision, "{way}: the document is untouched");
+    }
+}
+
 #[test]
 fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
     let _hosts = crate::plugin_manager::stable_hosts();

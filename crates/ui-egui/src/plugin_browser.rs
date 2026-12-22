@@ -337,7 +337,12 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         app.plugin_browser.note = note;
         return;
     }
-    if let DropTarget::Insert(t, slot) = target
+    let held = match target {
+        DropTarget::Insert(t, slot) => Some((t, slot)),
+        DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        DropTarget::Track(t) => drag.instrument.then_some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+    };
+    if let Some((t, slot)) = held
         && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &drag.plugin)
     {
         let note = kept_note(&kept, &drag.name, &name(app, t), slot);
@@ -382,9 +387,27 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
 }
 
 /// The note for a plugin picked for, or dropped on, the slot that already holds it: nothing is inserted, because a
-/// new insert would put its settings back to their defaults (#2563).
-fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
+/// new insert would put its settings back to their defaults (#2563, #2877). `INSTRUMENT_SLOT` is the instrument's.
+pub(crate) fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
     use crate::mix_window::Kept;
+    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+        return match kept {
+            Kept::Running => {
+                crate::localized_format!("{plugin} is already the instrument on {track}: its settings are kept", plugin = plugin, track = track)
+            }
+            Kept::Reloading => crate::localized_format!(
+                "{plugin}, the instrument on {track}, wasn't running: loading it again from its saved settings",
+                plugin = plugin,
+                track = track
+            ),
+            Kept::Failed(e) => crate::localized_format!(
+                "{plugin}, the instrument on {track}, couldn't be loaded again: {e}",
+                plugin = plugin,
+                track = track,
+                e = crate::localization::error_text(e)
+            ),
+        };
+    }
     let slot = slot_letter(slot);
     match kept {
         Kept::Running => crate::localized_format!(
@@ -583,7 +606,14 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         }
     }
     // With a preset the pick asks for other settings, so that one goes on.
-    if let (Some(Target::Insert(t, slot)), false, None) = (app.plugin_browser.target, instrument, preset)
+    let held = match (app.plugin_browser.target, instrument) {
+        (Some(Target::Insert(t, slot)), false) if preset.is_none() => Some((t, slot)),
+        (Some(Target::Instrument(t)), true) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        // `mix.instrument` without a track takes the first of these.
+        (None, true) => app.engine.target_tracks().first().map(|&t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+        _ => None,
+    };
+    if let Some((t, slot)) = held
         && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &plugin.id)
     {
         let track = app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
