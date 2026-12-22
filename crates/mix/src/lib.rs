@@ -88,7 +88,7 @@ mod threads;
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
-    is_third_party, made_outside, same_settings,
+    is_third_party, made_outside, param_text_on_this_thread, same_settings,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};

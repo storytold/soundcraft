@@ -235,18 +235,18 @@ fn a_plugins_own_editor_closes_with_its_window() {
     for (slot, flag) in flags.iter().enumerate() {
         player.set_editor(vox, slot, Box::new(Editor(flag.clone())));
     }
-    h.state_mut().player = Some(player);
+    h.state_mut().set_player(Some(player));
     let is_open = |slot: usize| flags[slot].load(std::sync::atomic::Ordering::Relaxed);
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
     assert!(!is_open(0), "A's editor closed when the reusable window moved on to B");
-    h.state().player.as_ref().unwrap().open_editor(vox, 1).unwrap();
+    h.state().player().unwrap().open_editor(vox, 1).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
     assert!(!is_open(1), "B's editor closed with its window");
     // Hide All Floating Windows closes the windows and the editors that belong to them.
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
     h.state_mut().run("window.hide_floating", json!({})).unwrap();
     h.run_steps(4);
     assert!(open(&h).is_empty());
@@ -265,7 +265,7 @@ fn showing_a_plugin_window_opens_its_own_editor() {
     for (slot, flag) in flags.iter().enumerate() {
         player.set_editor(vox, slot, Box::new(Editor(flag.clone())));
     }
-    h.state_mut().player = Some(player);
+    h.state_mut().set_player(Some(player));
     let is_open = |slot: usize| flags[slot].load(std::sync::atomic::Ordering::Relaxed);
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert!(is_open(0), "the first click opened A's editor");
@@ -296,7 +296,7 @@ fn showing_a_plugin_that_refused_its_settings_keeps_them_in_the_next_save() {
     let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     player.set_editor(vox, 0, Box::new(Editor(opened.clone())));
-    h.state_mut().player = Some(player);
+    h.state_mut().set_player(Some(player));
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert!(opened.load(std::sync::atomic::Ordering::Relaxed), "its editor opened with the window");
     let dir = std::env::temp_dir().join(format!("soundcraft-refused-settings-{}", std::process::id()));
