@@ -902,6 +902,11 @@ impl Engine {
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
     /// document is restored.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        self.execute_tick(id, params, false)
+    }
+
+    /// [`Self::execute`]. `continuing` is for a tick of a gesture that has its undo step already.
+    fn execute_tick(&mut self, id: &str, params: &Value, continuing: bool) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
@@ -927,8 +932,10 @@ impl Engine {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
         // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
+        // A drag that goes on drops the step of each tick itself, so its many ticks are spared the comparison. A new
+        // selection is found first, before the tracks of a long session are gone through.
         let copied = !Arc::ptr_eq(&before, &self.doc);
-        if copied && Arc::ptr_eq(&gens, &self.state_gens) && before == self.doc {
+        if copied && !continuing && Arc::ptr_eq(&gens, &self.state_gens) && before.edit == self.doc.edit && before == self.doc {
             self.doc = Arc::clone(&before);
         }
         let result = match result {
@@ -1024,7 +1031,7 @@ impl Engine {
             None
         };
         let journaled = self.journaled;
-        let r = self.execute(id, params);
+        let r = self.execute_tick(id, params, continuing);
         self.history_limit = limit;
         // The first tick's step, if it pushed one, took the capture.
         let pushed = !continuing && self.merge_capture.take().is_none();
@@ -1477,6 +1484,25 @@ mod merge_tests {
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
         assert!(e.cancel_merge("fader"));
         assert_eq!((volume(&e, t), &e.journal), (-2.0, &journal));
+    }
+
+    /// A tick that sets what is set already is no step of its own: not as the first one of a drag, which leaves Redo
+    /// alone, nor later, where the drag goes on and its cancel still goes back to the start.
+    #[test]
+    fn a_tick_that_changes_nothing_is_no_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        e.execute("mix.mute", &json!({"track": t.0})).unwrap();
+        assert!(e.undo());
+        let steps = e.undo_history();
+        let mut tick = |db: f64| {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+            (e.undo_history().len() - steps.len(), e.can_redo())
+        };
+        assert_eq!([-1.0, -2.0, -2.0, -3.0].map(&mut tick), [(0, true), (1, false), (1, false), (1, false)]);
+        assert!(e.cancel_merge("fader"));
+        assert_eq!((volume(&e, t), e.undo_history(), e.can_redo()), (-1.0, steps, true));
     }
 
     /// A gesture whose ticks run different commands leaves none of them in the journal when it
