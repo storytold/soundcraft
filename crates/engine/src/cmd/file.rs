@@ -111,8 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: stereo}", always, bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
-            let r = range_param(e, "file.bounce_stems", p)?;
-            let r = if r.is_empty() { soundcraft_time::Range::new(0, e.session().content_end().max(1)) } else { r };
+            let r = bounce_range(e, "file.bounce_stems", p)?;
             let format_name = match p.get("format") {
                 None => "wav",
                 Some(value) => value.as_str().ok_or_else(|| bad("file.bounce_stems", "`format` must be a string"))?,
@@ -483,6 +482,23 @@ fn fold_down_param(p: &Value, id: &str) -> Result<bool> {
     }
 }
 
+/// The range to bounce. A `start` alone goes on to the end of the session; an empty range means the whole session.
+fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Range> {
+    let r = range_param(e, id, p)?;
+    if !r.is_empty() {
+        return Ok(r);
+    }
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let end = e.session().content_end().max(1);
+    if !given("start") || given("end") || given("length") {
+        return Ok(soundcraft_time::Range::new(0, end));
+    }
+    if r.start >= end {
+        return Err(bad(id, "`start` is at or after the end of the session: give an `end` too"));
+    }
+    Ok(soundcraft_time::Range::new(r.start, end))
+}
+
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     let job = bounce_job(e, p)?;
     let (path, seconds) = (job.path().to_string_lossy().into_owned(), e.session().sample_rate.seconds(job.range().len()));
@@ -500,8 +516,7 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.
 pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let path = str_param(p, "path").ok_or_else(|| bad("file.bounce_mix", "`path` required"))?.to_string();
-    let r = range_param(e, "file.bounce_mix", p)?;
-    let r = if r.is_empty() { soundcraft_time::Range::new(0, e.session().content_end().max(1)) } else { r };
+    let r = bounce_range(e, "file.bounce_mix", p)?;
     let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("wav").to_ascii_lowercase();
     let format_name = str_param(p, "format").unwrap_or(ext.as_str());
     let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {

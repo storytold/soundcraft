@@ -393,3 +393,43 @@ fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
         assert_eq!(folder.path().read_dir().unwrap().count(), 1, "no staging file");
     }
 }
+
+/// A session of four seconds whose edit selection, from 1 s to 2 s, no bounce with a `start` of its own may use.
+fn four_seconds() -> soundcraft_engine::Engine {
+    let mut e = soundcraft_engine::Engine::default();
+    for (id, p) in [
+        ("track.new", serde_json::json!({"kind": "instrument", "name": "Keys"})),
+        ("midi.new_clip", serde_json::json!({"track": "Keys", "start": 0, "end": {"seconds": 4}})),
+        ("edit.select", serde_json::json!({"start": {"seconds": 1}, "end": {"seconds": 2}})),
+    ] {
+        e.execute(id, &p).unwrap();
+    }
+    e
+}
+
+#[test]
+fn a_bounce_with_only_a_start_goes_on_to_the_end_of_the_session() {
+    let mut e = four_seconds();
+    let dir = scratch("bounce-start-only");
+    let start = serde_json::json!({"seconds": 3});
+    let mix = e.execute("file.bounce_mix", &serde_json::json!({"path": dir.join("Mix.wav"), "start": start})).unwrap();
+    assert_eq!(mix["seconds"], 1.0);
+    let stems = e.execute("file.bounce_stems", &serde_json::json!({"dir": dir.join("Stems"), "start": start})).unwrap();
+    let stem = std::fs::read(stems["files"][0].as_str().unwrap()).unwrap();
+    assert_eq!(craft_audio::decode(&stem, None).unwrap().1.frames(), e.session().sample_rate.hz() as usize);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bounce_that_would_start_where_the_session_ends_is_refused() {
+    let mut e = four_seconds();
+    let dir = scratch("bounce-start-late");
+    for (id, key, name) in [("file.bounce_mix", "path", "Mix.wav"), ("file.bounce_stems", "dir", "Stems")] {
+        let mut params = serde_json::json!({"start": {"seconds": 4}});
+        params[key] = serde_json::json!(dir.join(name));
+        let err = e.execute(id, &params).unwrap_err().to_string();
+        assert!(err.contains("`start` is at or after the end of the session"), "{id}: {err}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
