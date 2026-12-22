@@ -56,9 +56,10 @@ fn auto_y(lane: Rect, (lo, hi): (f32, f32), v: f32) -> f32 {
     lane.max.y - 4.0 - k * (lane.height() - 8.0)
 }
 
-pub(super) fn auto_value(lane: Rect, (lo, hi): (f32, f32), y: f32) -> f32 {
-    let k = ((lane.max.y - 4.0 - y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
-    lo + (hi - lo) * k
+/// The value a breakpoint gets that was `start` and is dragged up by `up` points. One that lies outside the range the
+/// lane shows is not pulled into it.
+pub(super) fn dragged_value(lane: Rect, (lo, hi): (f32, f32), start: f32, up: f32) -> f32 {
+    (start + up * (hi - lo) / (lane.height() - 8.0)).clamp(lo.min(start), hi.max(start))
 }
 
 /// The automation a track's lane draws: its view's, or volume on the tracks that always show it.

@@ -279,8 +279,9 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
     if resp.drag_started()
         && let Some((param, at)) = &point_hit
+        && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
-        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at });
+        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at, start: point.value, anchor: origin, slid: false });
     } else if let Some(c) = gain_drag {
         // `clip.gain` refuses to run with nothing selected.
         if s.edit.selected_tracks.is_empty() && s.edit.selected_clips.is_empty() {

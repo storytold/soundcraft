@@ -1,4 +1,5 @@
-use super::automation::{auto_value, automation_id, lane_range, plugin_range};
+use super::automation::{automation_id, dragged_value, lane_range, plugin_range};
+use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at};
 use super::{
@@ -173,7 +174,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             *last = at;
             let _ = app.engine.execute("transport.locate", &json!({"at": at}));
         }
-        Some(Gesture::Breakpoint { track, param, at: from }) => {
+        Some(Gesture::Breakpoint { track, param, at: from, start, anchor, slid }) => {
             if let Some(t) = s.track(*track)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
                 && let Some(points) = t.lane(param).map(|l| l.points.as_slice())
@@ -184,9 +185,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
                 // `automation.clear` can't name a point at the last possible position on its own: the
                 // range would be empty, and an empty range clears the whole lane. Such a point keeps
-                // its place, and only its value follows the drag.
-                let to = if from.saturating_add(1) > soundcraft_time::MAX_POSITION { *from } else { snap(&s, at).clamp(after, before.max(after)) };
-                let value = auto_value(lane, lane_range(t, param), p.y);
+                // its place, and only its value follows the drag. So does one that is dragged straight up or down.
+                *slid |= (p.x - anchor.x).abs() >= SLIDE;
+                let fixed = !*slid || from.saturating_add(1) > soundcraft_time::MAX_POSITION;
+                let to = if fixed { *from } else { snap(&s, at).clamp(after, before.max(after)) };
+                let value = dragged_value(lane, lane_range(t, param), *start, anchor.y - p.y);
                 if to != *from || points.get(i).is_some_and(|pt| (pt.value - value).abs() > 1e-6) {
                     let (key, pid) = (format!("breakpoint:{}", track.0), automation_id(param));
                     // The new point first: if the engine refuses it, the old one stays and the user is told.
