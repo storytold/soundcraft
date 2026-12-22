@@ -377,9 +377,7 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
 fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
     let first = match &t.mixer.input {
         Route::None => None,
-        Route::Hardware(h) => {
-            Some(h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1)))
-        }
+        Route::Hardware(h) => Some(crate::routing::input_channel(h).unwrap_or(0)),
         _ => Some(0),
     };
     let n_in = live.input.len().max(1);

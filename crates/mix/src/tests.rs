@@ -1921,6 +1921,24 @@ fn an_aux_or_folder_plays_its_hardware_input() {
     }
 }
 
+/// A session or a command can give an aux or folder a hardware name that is no audio input, such as a MIDI input's.
+#[test]
+fn an_aux_or_folder_on_a_name_that_is_no_audio_input_plays_nothing() {
+    for kind in [TrackKind::Aux, TrackKind::Folder] {
+        for name in ["MIDI:1:*", "Mic"] {
+            let mut s = Session::default();
+            s.edit.click = false;
+            let t = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(t).unwrap().mixer.input = Route::Hardware(name.into());
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.input = vec![vec![0.5; 512]; 2];
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, 0, 512, &mut out);
+            assert!(out.iter().flatten().all(|x| *x == 0.0) && !hears_audio_input(&s), "{kind:?} on {name}");
+        }
+    }
+}
+
 /// Live input that delay compensation holds for an aux is heard without gaps while the aux hears it, and is not
 /// played once the aux has another input.
 #[test]

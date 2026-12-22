@@ -9,10 +9,16 @@ pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
 }
 
+/// The channel, counted from zero, at which the hardware input `name` starts: 2 for "In 3" and "In 3-4". `None` for a
+/// name with no number, such as a MIDI input's.
+pub(crate) fn input_channel(name: &str) -> Option<usize> {
+    name.trim_start_matches("In ").split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
+}
+
 /// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
-/// aux or folder track that has one as its input.
+/// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
 pub fn plays_live_input(t: &Track) -> bool {
-    reads_bus(t) && !t.inactive && matches!(t.mixer.input, Route::Hardware(_))
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if input_channel(name).is_some())
 }
 
 /// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
