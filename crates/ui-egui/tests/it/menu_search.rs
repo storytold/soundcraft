@@ -4,12 +4,10 @@
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::Route;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
-use std::path::Path;
-use std::process::Command;
 
 fn harness(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
@@ -56,41 +54,10 @@ fn built_in(instruments: bool, text: &str) -> Vec<&'static soundcraft_dsp::Plugi
 }
 
 /// Builds and installs the CLAP fixture once, so these tests have a known hosted instrument and
-/// hosted effects whatever the machine has installed. The install dir is separate from the one used
-/// by `track_preset_state` because tests in this binary run in parallel; duplicate ids merge away.
+/// hosted effects whatever the machine has installed. The shared installer holds the same scan lock
+/// as the other tests that publish host scan lists.
 fn install_clap_fixture() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(install_clap_fixture_now);
-}
-
-fn install_clap_fixture_now() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let st = Command::new(cargo)
-        .args(["build", "--quiet", "--manifest-path"])
-        .arg(&manifest)
-        .arg("--target-dir")
-        .arg(&target)
-        .env_remove("RUSTFLAGS")
-        .status()
-        .unwrap();
-    assert!(st.success(), "building the CLAP fixture failed");
-    let lib = if cfg!(target_os = "macos") {
-        "libclap_fixture.dylib"
-    } else if cfg!(windows) {
-        "clap_fixture.dll"
-    } else {
-        "libclap_fixture.so"
-    };
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("menu-search-clap-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
-    // The scan this runs publishes a new list; hold the binary-wide lock so it can't count as a change
-    // under a test that watches an idle window.
-    let _hosts = crate::hosts_scan_lock();
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 7);
+    crate::track_preset_state::install_clap_fixture();
 }
 
 /// A row as the plugin search draws it: label, plugin id and whether it is an instrument row.
@@ -266,6 +233,23 @@ fn an_insert_search_on_an_instrument_track_picks_one_row() {
     assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"), "one Enter picks one plugin only");
 }
 
+/// A favorite leads even a mixed instrument-and-effect search, as the single-kind search does (#372).
+#[test]
+fn a_favorite_effect_leads_a_mixed_insert_search() {
+    install_clap_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    engine.execute("plugins.set_favorite", &json!({"plugin": gain, "value": true})).unwrap();
+    let mut h = harness(engine);
+    open_quick(&mut h, "Insert A for Keys");
+    type_text(&mut h, "soundcraft tests");
+    press(&mut h, Key::Enter);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(track.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some(gain));
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"));
+}
+
 /// When a query matches instruments only, the empty effect side does not reset the highlight, so
 /// arrows still move the pick through the instrument rows. The two matching rows come from the
 /// controlled fixture instruments, whose shared token no fixture effect has.
@@ -316,6 +300,46 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     type_text(&mut h, "ver");
     press(&mut h, Key::Enter);
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus(&h, "Verb")));
+}
+
+/// Browsing categories keeps the route unchanged until an actual destination is chosen.
+#[test]
+fn output_menu_groups_destinations_without_changing_their_routes() {
+    let mut engine = vox();
+    engine.execute("mix.new_bus", &json!({"name": "Vocal Room"})).unwrap();
+    let bus = engine.session().bus_by_name("Vocal Room").unwrap().id;
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Output for Vox");
+    let bus_button = h.get_by_label("Bus");
+    assert_eq!(bus_button.accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label("Vocal Room").is_none());
+    assert!(h.query_by_label(&main).is_none());
+    h.get_by_label("Bus").hover();
+    h.run_steps(3);
+    assert_eq!(h.get_by_label("Bus").accesskit_node().data().is_expanded(), Some(true));
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    h.get_by_label("Vocal Room").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus));
+
+    open(&mut h, "Output for Vox");
+    h.get_by_label("Output").focus();
+    h.run_steps(1);
+    assert!(h.get_by_label("Output").is_focused(), "the submenu trigger receives focus before Enter");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(true));
+    assert!(h.query_by_label(&main).is_some(), "the expanded Output submenu exposes Main");
+    press(&mut h, Key::ArrowLeft);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label(&main).is_none(), "the collapsed Output submenu hides Main");
+    h.get_by_label("Output").hover();
+    h.run_steps(3);
+    h.get_by_label(&main).click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    assert_eq!(h.state().engine.session().busses.len(), 1);
 }
 
 /// The I/O menus' search finds the hardware inputs, the main output and "no input/output", not just buses.

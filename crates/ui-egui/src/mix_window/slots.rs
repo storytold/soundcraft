@@ -4,7 +4,7 @@ use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, 
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
 
-/// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
+/// An instrument or MIDI track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
 /// insert's click does (see `insert_slot`); right-click (or click, when none is set) picks another
 /// instrument. Dropping an audio file on it loads the sampler.
 pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
@@ -12,7 +12,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
     let info = ins.and_then(|i| plugin_info(&i.plugin));
-    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
     match info {
         Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
@@ -26,14 +26,23 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         let keep = OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers));
         crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
-    let menu_resp =
-        if used { resp.clone().on_hover_text(crate::localization::text("Click: open instrument · right-click: change")) } else { resp.clone() };
+    super::instrument_drag::drag_and_drop(app, ui, &resp, r, crate::InstrumentDrag { track: id }, used);
+    let menu_resp = if used {
+        let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
+        resp.clone().on_hover_text(crate::localized_format!(
+            "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
+            alt = alt
+        ))
+    } else {
+        resp.clone()
+    };
     let popup = if used { egui::Popup::context_menu(&menu_resp) } else { egui::Popup::menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     if popup.show(|ui| instrument_menu(app, ui, id)).is_some() {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
-    crate::sampler_window::drop_target(app, ui.ctx(), r, id);
+    crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), r, id);
+    crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for
@@ -157,6 +166,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
     note_slot(ui, id, slot, r, used);
     super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used);
+    super::instrument_drag::refuse_on_insert_slot(app, ui, &resp, r, id, slot);
     let command = ui.input(|i| i.modifiers.command);
     // Only a plain click is the dot's own: with Cmd/Ctrl, or a right-click, it acts as the rest of the slot.
     let dot_clicked = dot.as_ref().is_some_and(egui::Response::clicked);
@@ -182,13 +192,13 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
                 }
                 _ if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
                 // An empty slot opens the plugin browser for it.
-                _ => crate::plugin_slot::SlotPanel::open_for(app, id, slot),
+                _ => crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), id, slot),
             }
         }
         Some(true) if mouse_gesture_owns_press(ui.ctx()) => bypass_owns_click = true,
         // A non-bypass press follows the standard plugin window click behavior.
         Some(true) if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
-        Some(true) => crate::plugin_slot::SlotPanel::open_for(app, id, slot),
+        Some(true) => crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), id, slot),
         None => {}
     }
     // Built only when asked for: the description while an accessibility client listens, the tooltip
@@ -203,11 +213,13 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         };
         ui.label(tip);
     });
-    // A slot's menu is a right-click away (a click on an empty slot opens the plugin browser); Shift+F10 on the
-    // focused slot opens it from the keyboard, under the slot, as the platforms' context-menu shortcut does.
+    // A slot's menu is a right-click away (a click on an empty slot opens the plugin browser); the Menu key or
+    // Shift+F10 on the focused slot opens it from the keyboard, under the slot, as the platforms' context-menu
+    // shortcuts do.
     let popup_id = egui::Popup::default_response_id(&menu_resp);
     let keyed = popup_id.with("keyboard");
-    let by_keyboard = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let by_keyboard = resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu));
     if by_keyboard || resp.secondary_clicked() || dot_secondary {
         ui.data_mut(|d| d.insert_temp(keyed, by_keyboard));
     }
@@ -225,6 +237,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     if popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some())).is_some() {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
+    crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));
     if let Some(dot) = dot {
         // Keys let go of before the button still make a press a bypass gesture's, not the dot's.
         dot_list(app, ui, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
@@ -356,17 +369,20 @@ struct BypassGestureState {
     /// The state a set-alike drag gives every slot: the pressed slot's new state.
     value: Option<bool>,
     /// Slots already set or flipped (a bit per slot), so passing one again does nothing.
-    done: u16,
+    done: u32,
     /// Where the track's slots were last seen, clipped to what is visible, and which hold a plugin.
     /// A slot can show twice (an instrument insert also shows in the Instrument row): a drag
     /// across either copy reaches it.
     rects: [Vec<Rect>; INSERT_SLOTS],
-    used: u16,
+    used: u32,
     /// The undo key every step of the gesture shares, so it is one undo step.
     key: String,
     bypassed: usize,
     active: usize,
 }
+
+// A gesture keeps a bit per insert slot in `done` and `used`.
+const _: () = assert!(INSERT_SLOTS <= u32::BITS as usize, "widen the gesture's slot masks");
 
 /// The start of the undo key of a mouse bypass gesture.
 const GESTURE_KEY: &str = "insert_bypass:";
@@ -457,7 +473,7 @@ pub(crate) fn finish_bypass_gesture(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let learn = |s: &mut BypassGestureState| {
         // The slots seen this pass replace what was known of them: every copy drawn, in turn.
-        let mut fresh = 0u16;
+        let mut fresh = 0u32;
         for &(track, slot, r, used) in seen.iter().flat_map(|seen| &seen.slots) {
             if track == s.track && slot < INSERT_SLOTS {
                 if fresh & (1 << slot) == 0 {

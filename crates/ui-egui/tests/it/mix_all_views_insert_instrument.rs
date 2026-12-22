@@ -7,12 +7,21 @@ use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
+/// An instrument in an insert, as a session loaded from a file can hold one (`mix.insert` refuses to put one there).
+fn instrument_in_insert(engine: &mut soundcraft_engine::Engine, track: soundcraft_model::TrackId, slot: usize) {
+    let mut insert = soundcraft_model::Insert::new("sampler");
+    for p in soundcraft_dsp::plugin_info("sampler").map_or(&[][..], |i| i.params) {
+        insert.params.insert(p.id.to_string(), p.default);
+    }
+    engine.session_mut().track_mut(track).unwrap().mixer.inserts[slot] = Some(insert);
+}
+
 #[test]
 fn an_insert_instrument_shown_twice_is_two_controls() {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let vox = engine.session().tracks[0].id;
-    engine.execute("mix.insert", &json!({"track": vox.0, "slot": 0, "plugin": "sampler"})).unwrap();
+    instrument_in_insert(&mut engine, vox, 0);
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "all"})).unwrap();
@@ -42,7 +51,7 @@ fn closing_a_window_opened_from_a_hidden_copy_focuses_the_copy_shown() {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let vox = engine.session().tracks[0].id;
-    engine.execute("mix.insert", &json!({"track": vox.0, "slot": 0, "plugin": "sampler"})).unwrap();
+    instrument_in_insert(&mut engine, vox, 0);
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "all"})).unwrap();

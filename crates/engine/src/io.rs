@@ -5,7 +5,7 @@ use craft_audio::{AudioBuffer, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
-use soundcraft_time::{Range, Samples};
+use soundcraft_time::{Range, SampleRate, Samples};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,17 +24,26 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
-#[cfg(any(unix, windows))]
-pub use import::decode_link;
-pub use import::{DecodedImport, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos};
+pub use import::{
+    DecodedImport, ImportTo, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos,
+};
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, place_decoded};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
+#[cfg(any(unix, windows))]
+pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
+    records_midi,
 };
-pub use record::{Recording, Take, add_recording, finish_recording, live_span, place_recording, take_file_samples, take_part};
+#[cfg(test)]
+pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
+pub use record::{
+    Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, take_file_samples,
+    take_header, take_into, take_part,
+};
+pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
@@ -249,11 +258,40 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// Is there anything at `path` (a file, a folder, a link) inside the automation write root? A
+/// command about to write there asks this, not [`file_found`]: a file the read root hides is still
+/// written over. Outside the write root nothing is written, so nothing is probed.
+pub fn writable_entry_found(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).is_ok() && std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Is there a folder at `path` the automation read root lets us see? Like [`file_found`], a path outside the root
 /// is reported as not found.
 pub fn folder_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_read(path).is_ok() && path.is_dir()
+}
+
+/// The regular files directly in `folder`, unsorted; none when the folder does not exist (yet).
+/// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
+/// entries, is an error rather than a shorter list.
+pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    crate::file_access::check_read(folder).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(err(e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(err)?;
+        if entry.file_type().map_err(err)?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
 }
 
 /// A Media Folder may be on a disconnected drive. Reject a known non-directory,
@@ -290,6 +328,18 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     let checked = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     crate::file_access::check_write(checked).map_err(EngineError::Io)?;
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+/// An error unless files can be written to Media Folder `dir` now: inside the automation write root
+/// when there is one, and connected. It isn't made when it's missing: that would hide that its
+/// drive is away.
+#[cfg(any(unix, windows))]
+pub(crate) fn check_folder(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    if !dir.is_dir() {
+        return Err(EngineError::Io(format!("the Media Folder isn't connected: {}", dir.display())));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -364,7 +414,8 @@ pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::tim
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))),
         Ok(_) => Err(EngineError::Io(format!("{}: not a file", path.display()))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // A path that runs through a file names no file either (Windows says not found; Unix, not a directory).
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
         Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
     }
 }
@@ -492,8 +543,12 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
     }))
 }
 
+fn bounce_error(message: &str) -> EngineError {
+    EngineError::BadParams("file.bounce_mix".into(), message.into())
+}
+
 /// A bounce of the main mix, or of one bus, over a range, written to its file block by block so no
-/// bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
+/// session-rate bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
 /// progress. The file appears at its path only once complete; a bounce that fails, or is dropped
 /// unfinished, leaves any older file there alone.
 pub struct Bounce {
@@ -501,11 +556,22 @@ pub struct Bounce {
     path: PathBuf,
     part: PathBuf,
     range: Range,
+    sample_rate: SampleRate,
+    frames: usize,
+    source_frames: usize,
+    /// Converts one folded render block at a time; reset between normalization passes.
+    conversion: Option<soundcraft_dsp::offline::StreamResampler>,
+    delivered_at: usize,
     bus: Option<BusId>,
     fold: Option<ChannelFormat>,
     normalize: bool,
-    /// Measuring the peak to normalize to, the first of two passes.
+    /// Loudness normalization instead (see [`Bounce::with_loudness`]).
+    loudness: Option<LoudnessTarget>,
+    /// Measuring the peak or the loudness to normalize to, the first of two passes.
     measuring: bool,
+    /// The normalization gain applied (dB) and what a loudness target came to.
+    gain_db: f32,
+    outcome: Option<LoudnessOutcome>,
     render: soundcraft_mix::RangeRender,
     block: Vec<Vec<f32>>,
     done: usize,
@@ -523,18 +589,72 @@ pub struct Bounce {
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
 /// samples since midnight (`bext` TimeReference; 0 before midnight).
-fn time_stamp(s: &Session, at: Samples) -> craft_audio::BwfInfo {
-    let time_reference = u64::try_from(s.timecode_start.saturating_add(at)).unwrap_or(0);
+fn time_stamp(s: &Session, at: Samples, rate: SampleRate) -> craft_audio::BwfInfo {
+    let source = u128::from(u64::try_from(s.timecode_start.saturating_add(at)).unwrap_or(0));
+    let session_hz = u128::from(s.sample_rate.hz().max(1));
+    let scaled = (source * u128::from(rate.hz()) + session_hz / 2) / session_hz;
+    let time_reference = u64::try_from(scaled).unwrap_or(u64::MAX);
     craft_audio::BwfInfo::default().with_time_reference(time_reference)
 }
 
-/// A finished bounce: the size of its file and its levels.
+/// A loudness to normalize a bounce to: integrated loudness (LUFS, ITU-R BS.1770 / EBU R128) and
+/// a true-peak ceiling (dBTP). The ceiling is hard: the written samples' true peak stays at or under
+/// it, even when the loudness cannot be measured (the bounce is then lowered to it, never raised).
+/// Every format a bounce writes is PCM or lossless, so the file holds those samples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnessTarget {
+    pub lufs: f32,
+    pub true_peak_ceiling_db: f32,
+}
+
+/// What a loudness-normalized bounce came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoudnessOutcome {
+    /// The gain brought it to the target.
+    Reached,
+    /// The true-peak ceiling held the gain back, so the file is quieter than the target.
+    CeilingHeld,
+    /// Silence, or too short to measure (under one 400 ms gating block): written at unity gain,
+    /// or lowered to the true-peak ceiling when its true peak is over it.
+    Unmeasured,
+    /// Sound, but every 400 ms block is under the -70 LUFS absolute gate, so it has no
+    /// integrated loudness to move: written at unity gain, or lowered to the true-peak ceiling
+    /// when its true peak is over it.
+    TooQuiet,
+    /// The gain was applied, but the written file measures more than [`LOUDNESS_TOLERANCE_LU`]
+    /// away from the target: blocks it pushed under the -70 LUFS gate no longer count.
+    Missed,
+    /// The written true peak is over the ceiling: the second pass rendered louder than the first
+    /// measured (a plugin that does not render the same twice), so the gain could not hold it.
+    CeilingExceeded,
+}
+
+/// How far over the ceiling the written true peak may measure (float rounding) before it counts as
+/// over.
+const CEILING_TOLERANCE_DB: f32 = 0.001;
+
+/// How far from the target a loudness-normalized bounce may measure and still count as reached.
+pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
+
+/// A finished bounce: the size of its file and its levels (`lufs` and `true_peak_db` as written).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
     pub peak_db: f32,
     pub lufs: f32,
     pub true_peak_db: f32,
+    /// The normalization gain applied (0 without normalization).
+    pub gain_db: f32,
+    /// Set when the bounce was normalized to a loudness.
+    pub loudness: Option<LoudnessOutcome>,
+}
+
+/// Settings for the delivered mix; rendering and plugins stay at the session rate.
+#[derive(Debug, Clone, Copy)]
+pub struct BounceDelivery {
+    pub sample_rate: SampleRate,
+    pub normalize: bool,
+    pub fold_stereo: bool,
 }
 
 impl Bounce {
@@ -550,42 +670,75 @@ impl Bounce {
         normalize: bool,
         fold_stereo: bool,
     ) -> Result<Bounce> {
-        if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
-            return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
+        let sample_rate = s.sample_rate;
+        Self::new_at_rate(s, path, r, opts, bus, BounceDelivery { sample_rate, normalize, fold_stereo })
+    }
+
+    /// An independently selected delivery rate. Equal rates use the existing incremental path;
+    /// differing rates use a bounded planar conversion.
+    pub fn new_at_rate(s: Arc<Session>, path: &Path, r: Range, opts: &EncodeOptions, bus: Option<BusId>, delivery: BounceDelivery) -> Result<Bounce> {
+        let BounceDelivery { sample_rate, normalize, fold_stereo } = delivery;
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
+        // Literal ranges can bypass the command parser. Do not allow an invalid window to
+        // become a zero-length render or leave no headroom for the render's latency tail.
+        if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
+            return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
         }
-        let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
+        let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
+        let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
+        if layout_channels != channels {
+            return Err(bounce_error("bounce layout differs from its planned channel count"));
+        }
+        let converting = sample_rate != s.sample_rate;
         let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
         let part = path.with_file_name(format!("{name}.part"));
-        crate::file_access::check_write(path).map_err(EngineError::Io)?;
         crate::file_access::check_write(&part).map_err(EngineError::Io)?;
-        // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
-        // so post and broadcast tools can place it (only WAV has a `bext` chunk to say it in).
+        let conversion = converting.then(|| soundcraft_dsp::offline::StreamResampler::new(channels, s.sample_rate.hz(), sample_rate.hz()));
+        // Broadcast Wave stores the timeline stamp in samples at the file's delivery rate.
         let mut opts = opts.clone();
-        opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start));
-        // The speakers of the format's channels (none for Ambisonics), for the WAV speaker mask.
+        opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start, sample_rate));
         let wide = u16::try_from(channels).unwrap_or(u16::MAX);
         let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(fmt.channel_mask(), wide));
+        let mut owns_part = false;
         let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
-            let enc = craft_audio::FileEncoder::new(Out::create(&part)?, opts, s.sample_rate.hz(), wide)?;
-            enc.check_room(u64::try_from(r.len()).unwrap_or(0))?;
+            let out = Out::create(&part)?;
+            owns_part = matches!(&out, Out::File(_));
+            let enc = craft_audio::FileEncoder::new(out, opts, sample_rate.hz(), wide)?;
+            enc.check_room(u64::try_from(frames).unwrap_or(u64::MAX))?;
             Ok(enc)
         })()
         .map_err(|err| {
-            let _ = std::fs::remove_file(&part);
+            if owns_part {
+                let _ = std::fs::remove_file(&part);
+            }
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
         let reads = soundcraft_mix::read_failures_by_source(&s);
-        let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
+        let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
+        // The BS.1770 weights of the bounced format's speakers, the same rule the live meter uses. The
+        // meter's own guess goes by channel count alone. Ambisonics has no speakers: all count 1.
+        for (c, sp) in fmt.speakers().iter().enumerate().take(channels) {
+            meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
+        }
         Ok(Bounce {
             session: s,
             path: path.to_path_buf(),
             part,
             range: r,
+            sample_rate,
+            frames,
+            source_frames,
+            conversion,
+            delivered_at: 0,
             bus,
             fold,
             normalize,
+            loudness: None,
             measuring: normalize,
+            gain_db: 0.0,
+            outcome: None,
             render,
             block: Vec::new(),
             done: 0,
@@ -599,6 +752,26 @@ impl Bounce {
         })
     }
 
+    /// Normalizes to `target` instead of the peak: a first pass measures integrated loudness and
+    /// true peak of the delivered samples, and the gain moves the loudness to the target, lowered
+    /// if needed so the true peak stays at or under the ceiling (no limiter: nothing but the level
+    /// changes). Call before the first step.
+    pub fn with_loudness(mut self, target: LoudnessTarget) -> Self {
+        if self.done == 0 && !self.normalize {
+            self.loudness = Some(target);
+            self.measuring = true;
+        }
+        self
+    }
+
+    pub fn sample_rate(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -610,7 +783,7 @@ impl Bounce {
     /// How far along the bounce is, from 0 to 1.
     pub fn progress(&self) -> f32 {
         let pass = (self.done as f64 / self.range.len().max(1) as f64).min(1.0) as f32;
-        match (self.normalize, self.measuring) {
+        match (self.normalize || self.loudness.is_some(), self.measuring) {
             (false, _) => pass,
             (true, true) => pass / 2.0,
             (true, false) => 0.5 + pass / 2.0,
@@ -634,47 +807,107 @@ impl Bounce {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
-                    fill(&mut self.block, chunk, n, self.fold, self.gain);
-                    // Over what was rendered, not only the range: a plugin's latency flush reads past
-                    // its end, and those samples shape the audio inside it.
+                    fill(&mut self.block, chunk, n, self.fold, if self.conversion.is_some() { 1.0 } else { self.gain });
                     if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
                         return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
                     }
                     self.done += n;
-                    if !self.measuring {
-                        // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and
-                        // infinities to +-1, so the report must describe what it writes.
-                        for v in self.block.iter_mut().flatten() {
-                            *v = if v.is_nan() {
-                                0.0
-                            } else if self.integer || v.is_infinite() {
-                                v.clamp(-1.0, 1.0)
-                            } else {
-                                *v
-                            };
-                        }
-                    }
-                    self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
-                    if !self.measuring {
-                        self.meter.process(&self.block, n);
-                        if let Some(enc) = &mut self.enc {
-                            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
-                        }
+                    if let Some(conversion) = &mut self.conversion {
+                        self.block = conversion.push(&self.block);
+                        self.consume_delivery()?;
+                    } else if self.measuring {
+                        self.measure_block(n);
+                    } else {
+                        self.write_delivery_block(n)?;
                     }
                 }
-                None if self.measuring => {
-                    self.gain = if self.peak > 0.0 { soundcraft_dsp::db_to_gain(-0.1) / self.peak } else { 1.0 };
+                None => {
+                    if let Some(conversion) = &mut self.conversion {
+                        self.block = conversion.finish();
+                        self.consume_delivery()?;
+                        if self.done != self.source_frames || self.delivered_at != self.frames {
+                            return Err(bounce_error("resampler did not deliver the planned frame count"));
+                        }
+                    }
+                    if !self.measuring {
+                        return self.finish().map(Some);
+                    }
+                    self.gain = match self.loudness {
+                        Some(t) => self.loudness_gain(t),
+                        None if self.peak > 0.0 => soundcraft_dsp::db_to_gain(-0.1) / self.peak,
+                        None => 1.0,
+                    };
+                    if self.normalize {
+                        self.gain_db = soundcraft_dsp::gain_to_db(self.gain);
+                    }
+                    self.meter.reset();
                     self.peak = 0.0;
                     self.done = 0;
+                    self.delivered_at = 0;
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    if self.conversion.is_some() {
+                        self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
+                            self.block.len(),
+                            self.session.sample_rate.hz(),
+                            self.sample_rate.hz(),
+                        ));
+                    }
                 }
-                None => return self.finish().map(Some),
             }
             if !more() {
                 return Ok(None);
             }
         }
+    }
+
+    /// What the first pass sees of one delivered block: its peak and, for a loudness target, the
+    /// meter's input.
+    fn measure_block(&mut self, n: usize) {
+        self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+        if self.loudness.is_some() && n != 0 {
+            self.meter.process(&self.block, n);
+        }
+    }
+
+    /// The gain that brings the measured loudness to `t`, held back by the true-peak ceiling.
+    fn loudness_gain(&mut self, t: LoudnessTarget) -> f32 {
+        // A range that ends on a transient has inter-sample peaks the meter reaches only with more
+        // input: complete them before the ceiling uses the true peak (the reset after this pass
+        // clears what the flush fed).
+        self.meter.flush_true_peak();
+        let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
+        if lufs <= soundcraft_dsp::MIN_DB {
+            // Gating blocks are 400 ms long: a longer range with any sound had blocks to measure,
+            // and all of them were under the absolute gate.
+            let quiet = self.peak > 0.0 && i64::try_from(self.frames).unwrap_or(i64::MAX) >= self.sample_rate.samples(0.4);
+            self.outcome = Some(if quiet { LoudnessOutcome::TooQuiet } else { LoudnessOutcome::Unmeasured });
+            // Nothing to normalize, but the ceiling still holds: lower to it, never raise.
+            self.gain_db = (t.true_peak_ceiling_db - true_peak).min(0.0);
+            return soundcraft_dsp::db_to_gain(self.gain_db);
+        }
+        let mut gain_db = t.lufs - lufs;
+        self.outcome = Some(LoudnessOutcome::Reached);
+        if true_peak + gain_db > t.true_peak_ceiling_db {
+            gain_db = t.true_peak_ceiling_db - true_peak;
+            self.outcome = Some(LoudnessOutcome::CeilingHeld);
+        }
+        self.gain_db = gain_db;
+        soundcraft_dsp::db_to_gain(gain_db)
+    }
+
+    fn consume_delivery(&mut self) -> Result<()> {
+        let n = self.block.first().map_or(0, Vec::len);
+        self.delivered_at += n;
+        if self.measuring {
+            self.measure_block(n);
+        } else if n != 0 {
+            for sample in self.block.iter_mut().flatten() {
+                *sample *= self.gain;
+            }
+            self.write_delivery_block(n)?;
+        }
+        Ok(())
     }
 
     /// Renders the whole bounce (see [`Bounce::step`]).
@@ -686,7 +919,41 @@ impl Bounce {
         }
     }
 
+    fn write_delivery_block(&mut self, n: usize) -> Result<()> {
+        // Match the written PCM: integer output clips, while float keeps finite headroom.
+        for v in self.block.iter_mut().flatten() {
+            *v = if v.is_nan() {
+                0.0
+            } else if self.integer || v.is_infinite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                *v
+            };
+        }
+        self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+        self.meter.process(&self.block, n);
+        if let Some(enc) = &mut self.enc {
+            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<Bounced> {
+        // The second pass measures what was written: check it before calling the target reached.
+        self.meter.flush_true_peak();
+        let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
+        if let (Some(t), Some(LoudnessOutcome::Reached)) = (self.loudness, self.outcome)
+            && (lufs <= soundcraft_dsp::MIN_DB || (lufs - t.lufs).abs() > LOUDNESS_TOLERANCE_LU)
+        {
+            self.outcome = Some(LoudnessOutcome::Missed);
+        }
+        // The gain comes from the first pass: a mix that renders louder the second time can still
+        // go over the ceiling, and then no other outcome may say it held.
+        if let Some(t) = self.loudness
+            && true_peak > t.true_peak_ceiling_db + CEILING_TOLERANCE_DB
+        {
+            self.outcome = Some(LoudnessOutcome::CeilingExceeded);
+        }
         let bytes = match self.enc.take() {
             Some(enc) => enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?.complete(&self.part, &self.path)?,
             None => 0,
@@ -694,8 +961,10 @@ impl Bounce {
         Ok(Bounced {
             bytes,
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
-            lufs: self.meter.integrated_lufs(),
-            true_peak_db: self.meter.true_peak_db(),
+            lufs,
+            true_peak_db: true_peak,
+            gain_db: self.gain_db,
+            loudness: self.outcome,
         })
     }
 }
@@ -704,7 +973,9 @@ impl Drop for Bounce {
     /// Removes the part file unless the bounce completed (which renamed it).
     fn drop(&mut self) {
         drop(self.enc.take());
-        let _ = std::fs::remove_file(&self.part);
+        if cfg!(not(target_arch = "wasm32")) {
+            let _ = std::fs::remove_file(&self.part);
+        }
     }
 }
 
@@ -776,6 +1047,49 @@ impl std::io::Seek for Out {
 }
 
 const MAX_BOUNCE_SECS: f64 = 4.0 * 3600.0;
+
+fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
+    if rate == s.sample_rate {
+        // The original streaming constructor also permits an empty render. Keep its behavior
+        // independent of the stricter, explicitly selected delivery-buffer plan below.
+        if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
+            return Err(bounce_error("bounces are limited to 4 hours"));
+        }
+        let (_, channels, _) = bounce_layout(s, bus, fold);
+        let frames = usize::try_from(r.len()).unwrap_or(0);
+        return Ok((frames, frames, channels));
+    }
+    // Session deserialization can supply the private rate wrapper without calling its constructor.
+    if SampleRate::new(s.sample_rate.hz()).is_err() || SampleRate::new(rate.hz()).is_err() {
+        return Err(bounce_error("session and delivery sample rates must be within 8000..768000 Hz"));
+    }
+    let length =
+        r.end.checked_sub(r.start).filter(|len| *len > 0).ok_or_else(|| bounce_error("bounce range must have a positive, non-overflowing length"))?;
+    if length > s.sample_rate.samples(4.0 * 3600.0) {
+        return Err(bounce_error("bounces are limited to 4 hours"));
+    }
+    let render_channels = match bus {
+        Some(id) => s.bus(id).ok_or_else(|| bounce_error("unknown bounce bus"))?.format.channels(),
+        None => {
+            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_CHANNELS) {
+                return Err(bounce_error("bounce rendering supports at most 16 channels"));
+            }
+            soundcraft_mix::main_channels(s)
+        }
+    };
+    if !(1..=soundcraft_mix::MAX_CHANNELS).contains(&render_channels) {
+        return Err(bounce_error("bounce rendering supports at most 16 channels"));
+    }
+    let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
+    let channels = if fold && render_channels > 2 { 2 } else { render_channels };
+    // The resampler's own length, so the planned count is the one it delivers.
+    let frames = soundcraft_dsp::offline::converted_len(source_frames as u64, s.sample_rate.hz(), rate.hz());
+    let frames = usize::try_from(frames).map_err(|_| bounce_error("bounce output length exceeds platform limits"))?;
+    if frames == 0 {
+        return Err(bounce_error("bounce converts to zero output frames; select a longer range"));
+    }
+    Ok((source_frames, frames, channels))
+}
 
 /// The format, channel count and fold-down source of a bounce of the main mix or `bus`: every
 /// channel (a mono or stereo main mix as stereo), or an ITU stereo fold-down of a surround source
@@ -1768,6 +2082,452 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         return Err(err(std::io::ErrorKind::PermissionDenied.into()));
     }
     write_export_checked(&path, bytes).map_err(err)
+}
+
+/// [`write_file`] for a small document that must never be left half written: the bytes go to a
+/// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
+/// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
+/// is refused. A file it replaces keeps its permissions: on Unix its group and mode (a new file is
+/// created private), and on Linux its access control list and security label; on Windows its
+/// access list and attributes. If they can't be kept, the old file stays. Other Unix systems keep
+/// access lists where no safe interface reaches them, so there a file is replaced in place by
+/// [`write_in_place`], which keeps it the same file.
+pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return write_file(path, bytes);
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let file = followed_link(Path::new(path))?;
+    let replaced = match std::fs::metadata(&file) {
+        Ok(m) if !m.is_file() => return Err(EngineError::Io(format!("{}: not a regular file", file.display()))),
+        Ok(m) if m.permissions().readonly() => {
+            return Err(EngineError::Io(format!("{}: {}", file.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
+        }
+        Ok(m) => Some(m),
+        Err(_) => None,
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if replaced.is_some() {
+        return write_in_place(&file, bytes, std::io::Write::write_all);
+    }
+    // A copy an interrupted in-place save left beside a preset that is gone guards nothing now; it
+    // goes before a new file could take the old one's place.
+    if replaced.is_none() {
+        discard_saving_copy(&file)?;
+    }
+    for tmp in temp_names(&file) {
+        crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
+        // Only a name nothing holds yet is used; an entry already there, even a link, is never
+        // opened or removed. Only the file this save made is cleaned up.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The file being replaced may be private: the new one starts private and only takes the
+        // old file's permissions before anything is written to it.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut f = match options.open(&tmp) {
+            Ok(f) => f,
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => continue,
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
+        };
+        // If the old file's permissions can't be given to the new one, the old file is kept.
+        let kept = keep_permissions(&f, &file, replaced.as_ref());
+        let written = kept.and_then(|()| std::io::Write::write_all(&mut f, bytes)).and_then(|()| f.sync_all());
+        drop(f);
+        swap_in(&tmp, &file, written, replaced.is_some())?;
+        // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
+        // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
+        let _ = discard_saving_copy(&file);
+        return Ok(());
+    }
+    Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
+}
+
+/// Puts the `written` file `tmp` in place of `file`. On Windows a file being replaced is swapped
+/// with `ReplaceFile`, which gives the new file the old one's access list and attributes; a plain
+/// rename would give it the folder's.
+#[cfg(windows)]
+fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: bool) -> Result<()> {
+    if !replacing {
+        return replace_with(tmp, file, written);
+    }
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(tmp);
+        return Err(failed(&err));
+    }
+    // The old file is moved to a free name beside it rather than deleted, so a swap that fails
+    // halfway can put it back.
+    let Some(backup) = temp_names(file).find(|name| name != tmp && std::fs::symlink_metadata(name).is_err()) else {
+        let _ = std::fs::remove_file(tmp);
+        return Err(failed(&"no free name to keep the old file under"));
+    };
+    if let Err(err) = swap_files(file, tmp, &backup) {
+        settle_failed_swap(file, tmp, &backup);
+        return Err(failed(&err));
+    }
+    let _ = std::fs::remove_file(&backup);
+    sync_dir(file.parent().unwrap_or(Path::new("")));
+    Ok(())
+}
+
+/// `ReplaceFile` with verbatim paths, so a path longer than `MAX_PATH` that std handles also
+/// works here. The three files share a folder, which is resolved once.
+#[cfg(windows)]
+fn swap_files(file: &Path, tmp: &Path, backup: &Path) -> std::io::Result<()> {
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = std::fs::canonicalize(parent)?;
+    let full = |path: &Path| {
+        path.file_name()
+            .map(|name| dir.join(name))
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file name is not valid Unicode"))
+    };
+    let (old, new, aside) = (full(file)?, full(tmp)?, full(backup)?);
+    winsafe::ReplaceFile(&old, &new, Some(&aside), winsafe::co::REPLACEFILE::default()).map_err(|err| std::io::Error::other(err.to_string()))
+}
+
+/// After a failed `ReplaceFile`, makes sure a preset is still under `file`'s name. If the old file
+/// is there, the new one is dropped. If it was moved aside, it is moved back. If neither is there,
+/// the new file holds the only copy, and it takes the name.
+#[cfg(windows)]
+fn settle_failed_swap(file: &Path, tmp: &Path, backup: &Path) {
+    let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if present(file) || (present(backup) && std::fs::rename(backup, file).is_ok()) {
+        let _ = std::fs::remove_file(tmp);
+    } else {
+        let _ = std::fs::rename(tmp, file);
+    }
+}
+
+#[cfg(not(windows))]
+fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bool) -> Result<()> {
+    replace_with(tmp, file, written)
+}
+
+/// Gives the file [`write_file_replacing`] writes the group and mode of the file `old` it
+/// replaces, and on Linux its access control list and security label. If the group can't be
+/// given, the new file grants that group nothing rather than handing the old group's access to
+/// another. Set-id and sticky bits are not carried over. On Windows the one flag permissions
+/// carry, read-only, is refused before, and the swap keeps the rest.
+#[cfg(unix)]
+fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Some(held) = replaced else { return Ok(()) };
+    let mut mode = held.mode() & 0o777;
+    let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
+    if !same_group {
+        mode &= !0o070;
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    keep_access_rules(file, old, same_group)
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Linux keeps access rules finer than the mode in extended attributes: an access control list
+/// (POSIX or NFSv4) and a security label. Each one the old file has is given to the new file
+/// unless it already has the same. If it can't be, the save fails and the old file stays.
+#[cfg(target_os = "linux")]
+fn keep_access_rules(file: &std::fs::File, old: &Path, same_group: bool) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    const RULES: [&str; 3] = ["system.posix_acl_access", "system.nfs4_acl", "security.selinux"];
+    // An extended attribute holds at most 64 KiB on Linux.
+    let (mut held, mut ours) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    for name in RULES {
+        let len = match rustix::fs::getxattr(old, name, &mut held[..]) {
+            Ok(len) => len,
+            Err(err) if err == Errno::NODATA || err == Errno::NOTSUP => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let rule = &held[..len];
+        if matches!(rustix::fs::fgetxattr(file, name, &mut ours[..]), Ok(n) if &ours[..n] == rule) {
+            continue;
+        }
+        // The list's group entry is for the file's group: on another group it would grant
+        // that group the old one's access.
+        if !same_group && name == "system.posix_acl_access" {
+            return Err(std::io::Error::other("the file's group can't be kept, and its access list depends on it"));
+        }
+        rustix::fs::fsetxattr(file, name, rule, rustix::fs::XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
+/// Other Unix systems replace a file in place ([`write_in_place`]), so it keeps its access rules
+/// and only a new file, which has none to copy, comes here.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn keep_access_rules(_file: &std::fs::File, _old: &Path, _same_group: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Writes `bytes` over `file` in place, so it stays the same file with every access rule it has.
+/// The old contents, with the new ones and which file they are for, are first written to a private
+/// file beside it, synced, and only then renamed to [`saving_backup`]; the copy is removed once the
+/// new contents are synced. So whenever that name holds a copy, it is whole, and the file itself
+/// may be cut short: if this process stops mid-write, the next open ([`recover_interrupted_save`])
+/// or save puts the old contents back, unless the file is by then another or holds either whole
+/// version. If the write fails they are written back at once and the copy removed; if even that fails,
+/// the copy is kept and the error names it. The file is locked while it is written, so two saves
+/// of it can't mix, and it ends at the last byte written. `write` puts the new bytes in the opened
+/// file.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+pub(crate) fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    // The old contents are read to keep a copy of them, so reading the file must be allowed too.
+    crate::file_access::check_read(file).map_err(EngineError::Io)?;
+    // Same checks as `write_export_checked`: only this one regular file is written, never another
+    // name of it through a hard link (#1359).
+    let opened = std::fs::OpenOptions::new().read(true).write(true).open(file).and_then(|f| {
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        if m.nlink() > 1 {
+            return Err(hard_link_export_error());
+        }
+        Ok(f)
+    });
+    let mut target = opened.map_err(|err| failed(&err))?;
+    // A save already writing this file is waited for by nobody: this one is refused. Where the file
+    // system has no locks, the length set after the write still leaves no older bytes behind.
+    if let Err(std::fs::TryLockError::WouldBlock) = target.try_lock() {
+        return Err(failed(&"another save of this file is still running"));
+    }
+    // A save that stopped partway left the old contents beside the file: they go back first, so
+    // the copy made below is of a whole file.
+    restore_saving_backup(&mut target, file)?;
+    target.rewind().map_err(|err| failed(&err))?;
+    let mut old = Vec::new();
+    target.read_to_end(&mut old).map_err(|err| failed(&err))?;
+    let backup = saving_backup(file);
+    crate::file_access::check_write(&backup).map_err(EngineError::Io)?;
+    let held = target.metadata().map_err(|err| failed(&err))?;
+    let record = encode_saving_copy(held.dev(), held.ino(), &old, bytes);
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let mut copied = false;
+    for name in temp_names(file) {
+        crate::file_access::check_write(&name).map_err(EngineError::Io)?;
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name) {
+            Ok(mut copy) => {
+                // The copy only takes the name a reopen looks for once it is whole and synced. A
+                // rename works on every file system a save can write to, unlike a hard link; any
+                // copy that was there was put back or dropped above.
+                let kept = copy.write_all(&record).and_then(|()| copy.sync_all()).and_then(|()| std::fs::rename(&name, &backup));
+                if kept.is_err() {
+                    let _ = std::fs::remove_file(&name);
+                }
+                kept.map_err(|err| failed(&err))?;
+                copied = true;
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(failed(&err)),
+        }
+    }
+    if !copied {
+        return Err(failed(&"no free name to keep the old file under"));
+    }
+    sync_dir(dir);
+    let drop_backup = |result: Result<()>| {
+        let _ = std::fs::remove_file(&backup);
+        sync_dir(dir);
+        result
+    };
+    let rewrite = |target: &mut std::fs::File, contents: &[u8], write: &dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>| {
+        target.set_len(0)?;
+        target.rewind()?;
+        write(target, contents)?;
+        // Ends the file where these bytes end, whatever else was written into it meanwhile.
+        let end = target.stream_position()?;
+        target.set_len(end)?;
+        target.sync_all()
+    };
+    let Err(err) = rewrite(&mut target, bytes, &write) else {
+        return drop_backup(Ok(()));
+    };
+    match rewrite(&mut target, &old, &|f, contents| f.write_all(contents)) {
+        Ok(()) => drop_backup(Err(failed(&err))),
+        Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
+    }
+}
+
+/// The name [`write_in_place`] keeps a whole, synced copy of a file's old contents under while it
+/// writes the file. It exists only while a save runs, or after one stopped partway.
+#[cfg(unix)]
+fn saving_backup(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(".old-while-saving");
+    PathBuf::from(name)
+}
+
+/// `path`, or the file it links to: a save writes through a link at the name it is given.
+fn followed_link(path: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display()))),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+/// What starts every copy [`write_in_place`] keeps, so a file of another kind under its name is
+/// never written over a preset.
+#[cfg(unix)]
+const SAVING_COPY_MAGIC: &[u8] = b"soundcraft copy while saving 1\n";
+
+/// A copy [`write_in_place`] keeps: which file it is for (device and inode, as a save in place keeps
+/// them), then the file's old contents and the new ones being written.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn encode_saving_copy(dev: u64, ino: u64, old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut record = SAVING_COPY_MAGIC.to_vec();
+    record.extend_from_slice(format!("{dev} {ino} {} {}\n", old.len(), new.len()).as_bytes());
+    record.extend_from_slice(old);
+    record.extend_from_slice(new);
+    record
+}
+
+/// Reads back [`encode_saving_copy`]: `(dev, ino, old, new)`, or `None` for anything else.
+#[cfg(unix)]
+fn decode_saving_copy(record: &[u8]) -> Option<(u64, u64, &[u8], &[u8])> {
+    let rest = record.strip_prefix(SAVING_COPY_MAGIC)?;
+    let end = rest.iter().position(|b| *b == b'\n')?;
+    let fields: Vec<u64> = std::str::from_utf8(&rest[..end]).ok()?.split(' ').map(str::parse).collect::<std::result::Result<_, _>>().ok()?;
+    let &[dev, ino, old_len, new_len] = fields.as_slice() else { return None };
+    let body = &rest[end + 1..];
+    let (old_len, new_len) = (usize::try_from(old_len).ok()?, usize::try_from(new_len).ok()?);
+    if old_len.checked_add(new_len)? != body.len() {
+        return None;
+    }
+    let (old, new) = body.split_at(old_len);
+    Some((dev, ino, old, new))
+}
+
+/// Puts back a file that a save replacing it in place ([`write_in_place`]) stopped writing
+/// partway, as when the app quit mid-save: the old contents the copy beside it holds are written
+/// back and the copy removed. A link is followed as a save follows it. A file with no copy beside it
+/// is left alone, as is one a save is still writing. Reading a file such a save may have written
+/// starts here.
+#[cfg(unix)]
+pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
+    let named = path.as_ref();
+    let file = followed_link(named)?;
+    if std::fs::symlink_metadata(saving_backup(&file)).is_err() {
+        return Ok(());
+    }
+    crate::file_access::check_write(named).map_err(EngineError::Io)?;
+    crate::file_access::check_read(named).map_err(EngineError::Io)?;
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    let mut target = std::fs::OpenOptions::new().read(true).write(true).open(&file).map_err(|err| failed(&err))?;
+    // The same checks as a save: only this one regular file is written back.
+    let m = target.metadata().map_err(|err| failed(&err))?;
+    if !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) > 1 {
+        return Err(failed(&"not a single regular file, so the copy an interrupted save kept is not put back"));
+    }
+    match target.try_lock() {
+        // The save that made the copy is still running and removes it itself.
+        Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+        // Where the file system has no locks, the copy is settled anyway, as a save goes ahead.
+        Ok(()) | Err(std::fs::TryLockError::Error(_)) => restore_saving_backup(&mut target, &file),
+    }
+}
+
+/// No save on these systems writes a file in place, so there is nothing to put back.
+#[cfg(not(unix))]
+pub(crate) fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
+    Ok(())
+}
+
+/// Removes a copy [`write_in_place`] left beside `file` once that file has been replaced by another
+/// or is gone, so the copy is never written over the new one.
+#[cfg(unix)]
+fn discard_saving_copy(file: &Path) -> Result<()> {
+    let backup = saving_backup(file);
+    match std::fs::symlink_metadata(&backup) {
+        Ok(m) if m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) <= 1 => {
+            // Only a copy this save made is removed: a file of the user's that has this name is left alone.
+            let is_copy =
+                crate::file_access::check_read(&backup).is_ok() && std::fs::read(&backup).is_ok_and(|record| decode_saving_copy(&record).is_some());
+            if !is_copy {
+                return Ok(());
+            }
+            crate::file_access::check_write(&backup).map_err(EngineError::Io)?;
+            std::fs::remove_file(&backup).map_err(|err| EngineError::Io(format!("{}: {err}", backup.display())))?;
+            sync_dir(file.parent().unwrap_or(Path::new("")));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn discard_saving_copy(_file: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// With `target`, the opened `file`, locked: if a copy [`write_in_place`] kept is beside it, and
+/// the file is still the one it was made for and holds neither whole version, writes the old
+/// contents back and syncs them. The copy is removed in every case but a refusal.
+#[cfg(unix)]
+fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::unix::fs::MetadataExt as _;
+    let backup = saving_backup(file);
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
+    let held = match std::fs::symlink_metadata(&backup) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(failed(&err)),
+    };
+    // Only a plain file this save made is trusted, never a link planted under its name.
+    if !held.is_file() || held.nlink() > 1 {
+        return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
+    }
+    crate::file_access::check_read(&backup).map_err(EngineError::Io)?;
+    let record = std::fs::read(&backup).map_err(|err| failed(&err))?;
+    let Some((dev, ino, old, new)) = decode_saving_copy(&record) else {
+        return Err(failed(&"not a copy this SoundCraft kept while saving; move it away to save again"));
+    };
+    let drop_copy = || {
+        std::fs::remove_file(&backup).map_err(|err| failed(&err))?;
+        sync_dir(file.parent().unwrap_or(Path::new("")));
+        Ok(())
+    };
+    let now = target.metadata().map_err(|err| failed(&err))?;
+    // Since replaced by another file (deleted and saved again, or saved over by rename): the copy
+    // guards nothing now.
+    if (now.dev(), now.ino()) != (dev, ino) {
+        return drop_copy();
+    }
+    let mut current = Vec::new();
+    target.rewind().and_then(|_| target.read_to_end(&mut current)).map_err(|err| failed(&err))?;
+    // Whole as it was, or whole as saved (the save got that far, but not to removing the copy).
+    if current == old || current == new {
+        return drop_copy();
+    }
+    let restored = (|| {
+        target.set_len(0)?;
+        target.rewind()?;
+        target.write_all(old)?;
+        target.sync_all()
+    })();
+    restored.map_err(|err| {
+        EngineError::Io(format!("{}: putting back the contents an interrupted save kept in {} failed: {err}", file.display(), backup.display()))
+    })?;
+    drop_copy()
+}
+
+/// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
+pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let (file, pid) = (file.to_path_buf(), std::process::id());
+    (0..8).map(move |n| {
+        let mut name = file.clone().into_os_string();
+        name.push(format!(".{pid}-{n}.part"));
+        PathBuf::from(name)
+    })
 }
 
 /// Keep the original file and its security metadata. Refuse hard links before truncation: a
@@ -2834,6 +3594,212 @@ mod export_replacement_tests {
         assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".soundcraft-")));
         let _ = std::fs::remove_dir_all(dir);
     }
+    /// A preset saved again at a path longer than `MAX_PATH` is replaced, not refused: std writes
+    /// such paths, so the swap must take them too.
+    #[cfg(windows)]
+    #[test]
+    fn replacing_keeps_working_past_max_path() {
+        let mut dir = scratch("long");
+        let root = dir.clone();
+        while dir.as_os_str().len() < 280 {
+            dir.push("a-folder-name-of-forty-characters-or-so");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        write_file_replacing(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Replacing a preset keeps its access list. The test preset is made private (inheritance
+    /// removed, its owner and the system only), read back with `icacls`, saved again, and read
+    /// back again.
+    #[cfg(windows)]
+    #[test]
+    fn replacing_keeps_the_access_list() {
+        let dir = scratch("dacl");
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        let access_list = || {
+            let out = std::process::Command::new("icacls").arg(&file).output().unwrap();
+            assert!(out.status.success(), "icacls could not read the access list");
+            String::from_utf8_lossy(&out.stdout).replace(path, "")
+        };
+        let inherited = access_list();
+        let private =
+            std::process::Command::new("icacls").arg(&file).args(["/inheritance:r", "/grant:r", "*S-1-3-4:F", "*S-1-5-18:F"]).output().unwrap();
+        assert!(private.status.success(), "icacls could not set the access list");
+        let set = access_list();
+        assert_ne!(set, inherited, "the test preset's access list changed");
+        write_file_replacing(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        let kept = access_list();
+        println!("access list before the save:{set}access list after the save:{kept}comparing the two");
+        assert_eq!(kept, set, "the replaced preset kept its access list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On Linux a preset's access control list survives a save. The test adds an entry for the
+    /// preset's own owner, which grants nothing new. Where `setfacl` or ACL support is missing it
+    /// is skipped with the reason printed, except under CI (`CI` set), where that fails it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_keeps_an_access_control_list() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("acl");
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        let access_list = |file: &Path| {
+            let mut buf = vec![0u8; 64 * 1024];
+            rustix::fs::getxattr(file, "system.posix_acl_access", &mut buf[..]).map(|n| buf[..n].to_vec())
+        };
+        let entry = format!("u:{}:r", std::fs::metadata(&file).unwrap().uid());
+        match std::process::Command::new("setfacl").args(["-m", &entry]).arg(&file).output() {
+            Ok(out) if out.status.success() => {}
+            other => {
+                assert!(std::env::var_os("CI").is_none(), "setfacl is missing or this filesystem has no ACLs ({other:?})");
+                eprintln!("skipped: setfacl is missing or this filesystem has no ACLs ({other:?})");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        let set = access_list(&file).unwrap();
+        write_file_replacing(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        let kept = access_list(&file).unwrap();
+        println!("comparing the access list before ({} bytes) and after ({} bytes) the save", set.len(), kept.len());
+        assert_eq!(kept, set, "the replaced preset kept its access list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving in place, as macOS and FreeBSD replace a preset, keeps the same file. A write that
+    /// fails halfway puts the old contents back and leaves nothing beside the preset. It runs on
+    /// every Unix so Linux CI covers it.
+    #[cfg(unix)]
+    #[test]
+    fn writing_in_place_survives_a_failed_write() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = scratch("in-place");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"the old preset").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        let half_then_fail = |f: &mut std::fs::File, bytes: &[u8]| {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("the disk filled up"))
+        };
+        assert!(write_in_place(&file, b"a new preset that never lands", half_then_fail).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"the old preset", "the old contents were put back");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the backup was removed");
+        write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)).unwrap();
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!((after.ino(), after.mode() & 0o777), (inode, 0o640), "it is still the same file, with its permissions");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the backup was removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A user's file named like the copy an interrupted save keeps is not that copy: saving a preset,
+    /// new or replaced, leaves it alone. Where a replacement is written in place (Unix other than
+    /// Linux), that file is in the way of the copy such a save keeps, so replacing the preset is
+    /// refused, naming it, and both files stay as they were.
+    #[test]
+    fn saving_keeps_a_users_file_named_like_the_saving_copy() {
+        let dir = scratch("users-copy-name");
+        let file = dir.join("vox.json");
+        let theirs = dir.join("vox.json.old-while-saving");
+        std::fs::write(&theirs, b"my own notes").unwrap();
+        write_file_replacing(file.to_str().unwrap(), b"first").unwrap();
+        let second = write_file_replacing(file.to_str().unwrap(), b"second");
+        if cfg!(all(unix, not(target_os = "linux"))) {
+            let err = second.expect_err("a replacement in place is refused while the user's file holds the copy's name").to_string();
+            assert!(err.contains("old-while-saving"), "the refusal names the file in the way: {err}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"first", "the preset was not touched");
+        } else {
+            second.unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        }
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"my own notes", "the user's file was kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two saves of one file never mix: one still writing it turns the other away, and a longer
+    /// write that slips in anyway leaves none of its bytes past the end of this one. A file the
+    /// read root doesn't hold is never copied.
+    #[cfg(unix)]
+    #[test]
+    fn writing_in_place_never_mixes_two_saves() {
+        use std::io::Write as _;
+        let dir = scratch("in-place-race");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"the old preset").unwrap();
+        let held = std::fs::File::open(&file).unwrap();
+        held.lock().unwrap();
+        assert!(write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)).is_err(), "a save in progress turns this one away");
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), b"the old preset");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was left beside the preset");
+
+        let racing = |f: &mut std::fs::File, bytes: &[u8]| {
+            std::fs::OpenOptions::new().write(true).open(&file)?.write_all(b"a much longer preset another save wrote")?;
+            f.write_all(bytes)
+        };
+        write_in_place(&file, b"short", racing).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"short", "no bytes of the longer write are left");
+
+        let elsewhere = dir.join("read-root");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&elsewhere], &[&dir]).unwrap();
+        let copied = crate::file_access::confine(roots.as_ref(), || write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)));
+        assert!(copied.is_err(), "a file outside the read root is not read to keep a copy");
+        assert_eq!(std::fs::read(&file).unwrap(), b"short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A swap Windows refuses leaves the old file in place and nothing beside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_swap_keeps_the_old_file() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = scratch("refused");
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        // Held open without delete sharing, the old file can't be moved aside.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&file).unwrap();
+        assert!(write_file_replacing(path, b"new").is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was left beside the preset");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever state a failed swap stops in, a preset ends up under the file's name: the old one
+    /// moved back from aside, or else the new one when it is the only copy left.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_swap_never_loses_the_preset() {
+        let dir = scratch("settle");
+        let (file, tmp, backup) = (dir.join("vox.json"), dir.join("vox.json.part"), dir.join("vox.json.bak"));
+        // Old file moved aside, new one not moved in.
+        std::fs::write(&backup, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        settle_failed_swap(&file, &tmp, &backup);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert!(!tmp.exists() && !backup.exists());
+        // Old file gone, new one not moved in.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        settle_failed_swap(&file, &tmp, &backup);
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -2873,6 +3839,57 @@ mod clip_tests {
             super::clip_file(&dir.to_string_lossy(), "Take", &mut names, on_disk).unwrap();
         }
         assert_eq!(looked.get() - before, 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod loudness_tests {
+    use super::*;
+
+    /// A session with one stereo track playing a 1 kHz tone of `amp` for 2 s.
+    fn tone_session(amp: f32) -> Session {
+        let mut e = crate::Engine::default();
+        let sr = e.session().sample_rate.hz();
+        let tone: Vec<f32> = (0..96_000).map(|i| amp * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin()).collect();
+        let s = e.session_mut();
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Tone"));
+        let audio = AudioBuffer { sample_rate: sr, channels: vec![tone.clone(), tone] };
+        let source = add_source(s, "tone", audio, None, FileFormat::Wav);
+        let clip = Clip::audio(s.new_clip_id(), "tone", source, 0, 0, 96_000);
+        crate::edit::place_clip(s, track, clip);
+        s.clone()
+    }
+
+    /// The gain comes from the first pass. When the second pass renders louder (here the session
+    /// changes between the passes, as a plugin that does not render the same twice would), the
+    /// written true peak goes over the ceiling, and the outcome must say so instead of `Reached`.
+    #[test]
+    fn a_second_pass_over_the_ceiling_is_reported() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-io-ceiling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+        let target = LoudnessTarget { lufs: -16.0, true_peak_ceiling_db: -1.0 };
+        let run = |louder: Option<f32>| {
+            let quiet = Arc::new(tone_session(0.05));
+            let mut b = Bounce::new(quiet, &dir.join("Mix.wav"), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
+            while b.measuring {
+                assert!(b.step(|| false).unwrap().is_none());
+            }
+            if let Some(amp) = louder {
+                b.session = Arc::new(tone_session(amp));
+                b.render = soundcraft_mix::RangeRender::new(&b.session, None, b.range, 1024);
+            }
+            b.run().unwrap()
+        };
+        let same = run(None);
+        assert_eq!(same.loudness, Some(LoudnessOutcome::Reached), "{same:?}");
+        assert!(same.true_peak_db <= -1.0, "{same:?}");
+        // 0.05 measured, 0.5 written: 20 dB louder than the gain was set for.
+        let louder = run(Some(0.5));
+        assert!(louder.true_peak_db > -1.0, "{louder:?}");
+        assert_eq!(louder.loudness, Some(LoudnessOutcome::CeilingExceeded), "{louder:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

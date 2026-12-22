@@ -3,17 +3,12 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
-/// The hosts' scan lists are shared by every test in this binary: a test that changes them (installing a fixture,
-/// scanning), or that counts on a window staying idle or keeping what it announced while it is drawn, holds this so
-/// another test's scan publishing meanwhile doesn't count as a change under it.
-pub(crate) static HOSTS_SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(crate) fn hosts_scan_lock() -> std::sync::MutexGuard<'static, ()> {
-    HOSTS_SCAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+#[path = "../../../clap-host/tests/common/mod.rs"]
+pub(crate) mod common;
 
 mod appearance;
 mod audio_device;
+mod audio_load;
 mod auto_rename;
 mod beat_analysis;
 mod bounce;
@@ -21,6 +16,7 @@ mod bounce_dialog;
 mod clear_solos_key;
 mod clip_gain_fader;
 mod clip_gain_line;
+mod clip_list_names;
 mod clip_looping;
 mod clip_menu;
 mod color_palette;
@@ -38,27 +34,34 @@ mod header_meters;
 mod hide_floating;
 mod idle;
 mod import_browse;
+mod impulse_window;
 mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_on_many_tracks;
+mod instrument_drag;
 mod key_families;
+mod lfe_lowpass;
 mod long_menu_scroll;
+mod loudness_window;
 mod marker_dialog;
 mod media_catalog;
 mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
+mod midi_fretboard;
 mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
 mod midi_panel;
 mod midi_quantize;
+mod midi_reference;
 mod midi_tools;
 mod midi_view_switch;
 mod mix_all_views_insert_instrument;
 mod mix_color_bands;
 mod mix_comments;
 mod mix_folders;
+mod mix_instrument_section;
 mod mix_narrow_headers;
 mod mix_preamp;
 mod mix_scrolling;
@@ -70,6 +73,7 @@ mod open_on_insert;
 mod palette;
 mod plugin_browser;
 mod plugin_default_reset;
+mod plugin_drag;
 mod plugin_eq_view;
 mod plugin_fine_sliders;
 mod plugin_manager;
@@ -85,6 +89,7 @@ mod sampler_window;
 mod save_as_replace;
 mod save_changes;
 mod scroll_into_view;
+mod send_drag;
 mod send_fine_adjustment;
 mod send_window;
 mod session_view_focus;
@@ -94,6 +99,7 @@ mod shortcuts;
 mod side_lists_access;
 mod side_lists_text;
 mod solo_mute_clicks;
+mod step_grid;
 mod strip_silence_dialog;
 mod strip_silence_rectangles;
 mod strip_silence_rename;
@@ -101,6 +107,7 @@ mod strip_silence_sliders;
 mod sub_counter;
 mod toolbar_fit;
 mod toolbar_scroll;
+mod toolbar_tap_tempo;
 mod toolbar_tempo;
 mod track_height;
 mod track_list;

@@ -2,7 +2,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
-use soundcraft_model::{AutoParam, Route, Track, TrackId};
+use soundcraft_model::{AutoParam, Insert, Route, Track, TrackId};
 use soundcraft_ui_egui::edit_window::HEADER_W;
 use soundcraft_ui_egui::{Gesture, MainWindow, Services, SoundApp};
 
@@ -212,6 +212,29 @@ fn audio_tracks_do_not_list_instruments_in_the_insert_menu() {
     assert!(h.query_by_label("Instruments").is_none());
 }
 
+/// The insert menu's Instruments section follows the user's hidden marks too (#372).
+#[test]
+fn a_hidden_instrument_stays_out_of_the_insert_menus_instruments() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    h.state_mut().run("plugins.set_hidden", json!({"plugin": "subtractive_synth", "value": true})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    let slot = h.get_by_label("Insert A for VI").rect();
+    press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Drum Synth").is_some(), "the visible instruments are listed");
+    assert!(h.query_by_label("Subtractive Synth").is_none(), "the hidden one is not");
+}
+
 /// Short tracks draw insert slots as squares that still open, bypass, open the slot panel and the quick menu.
 #[test]
 fn short_tracks_show_insert_slots_as_squares() {
@@ -231,6 +254,85 @@ fn short_tracks_show_insert_slots_as_squares() {
     press(&mut h, square(4), PointerButton::Secondary, Modifiers::NONE);
     let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     assert!(h.query_by_label(&format!("{:?}", plugin.category)).is_some());
+}
+
+/// A plugin's parameter submenu in the track view selector is a bounded scroll list, so a
+/// parameter near the end of a long table stays reachable (the #1703 review's window-height case).
+#[test]
+fn a_long_param_submenu_scrolls_to_its_last_item() {
+    let size = vec2(1600.0, 420.0);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("view.edit_inserts_ae", json!({})).unwrap();
+    app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
+    let id = app.engine.session().track_by_name("Kick").unwrap().id;
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).map(|(_, r)| *r).unwrap();
+    let last = soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().name;
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("EQ 7-Band").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let bottom = |h: &Harness<'_, SoundApp>| h.query_by_label_contains(last).map(|n| n.rect().bottom());
+    assert!(bottom(&h).is_none_or(|b| b > size.y), "`{last}` starts out of view: {bottom:?}", bottom = bottom(&h));
+
+    // Scroll inside the submenu, whose first row is the pointer's hover target.
+    let over = h.get_by_label("Input").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(over));
+    step(&mut h);
+    for _ in 0..40 {
+        h.state_mut().synthetic.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        step(&mut h);
+    }
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(bottom(&h).is_some_and(|b| b <= size.y), "scrolling the submenu brings `{last}` into view");
+
+    let at = h.get_by_label(last).rect().center();
+    click(&mut h, at);
+    assert_eq!(kick(&h).view, format!("plugin:a:{}", soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().id));
+}
+
+#[test]
+fn hosted_param_menu_lists_only_automatable_params() {
+    crate::track_preset_state::install_clap_fixture();
+    let (mut h, kick_id, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().engine.session_mut().track_mut(kick_id).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("Fixture Gain").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Gain").is_some());
+    assert!(h.query_by_label("Mode").is_none());
+
+    let gain = h.get_by_label("Gain").rect().center();
+    click(&mut h, gain);
+    assert_eq!(kick(&h).view, "plugin:a:7");
 }
 
 #[test]

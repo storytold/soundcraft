@@ -398,7 +398,13 @@ fn slots_scrolled_out_of_view_during_a_drag_are_not_reached() {
 #[test]
 fn a_drag_across_the_instrument_sections_copy_of_an_insert_reaches_it() {
     let mut h = harness(&[0], &[], &[]);
-    h.state_mut().run("mix.insert", json!({"track": "One", "slot": 5, "plugin": "sampler"})).unwrap();
+    let one = h.state().engine.session().tracks[0].id;
+    let mut insert = soundcraft_model::Insert::new("sampler");
+    for p in soundcraft_dsp::plugin_info("sampler").map_or(&[][..], |i| i.params) {
+        insert.params.insert(p.id.to_string(), p.default);
+    }
+    // As a session loaded from a file can hold one: `mix.insert` refuses an instrument for an insert.
+    h.state_mut().engine.session_mut().track_mut(one).unwrap().mixer.inserts[5] = Some(insert);
     h.state_mut().run("view.mix_section", json!({"section": "all"})).unwrap();
     h.run_steps(4);
     let bypassed = |h: &Harness<SoundApp>, slot: usize| h.state().engine.session().tracks[0].mixer.inserts[slot].as_ref().map(|i| i.bypass);

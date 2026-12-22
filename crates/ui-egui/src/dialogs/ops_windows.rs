@@ -92,11 +92,21 @@ impl Default for OpsState {
     }
 }
 
+/// `s` cut to `max` chars, with an ellipsis when it was longer; cutting by chars never splits a multibyte one.
+fn clip(mut s: String, max: usize) -> String {
+    let len = s.len();
+    soundcraft_model::truncate_chars(&mut s, max);
+    if s.len() < len {
+        s.push('…');
+    }
+    s
+}
+
 fn result_line(ui: &mut egui::Ui, r: &Result<Value, String>) {
     match r {
         Ok(v) => {
             let s = v.to_string();
-            ui.label(egui::RichText::new(if s.len() > 160 { format!("{}…", &s[..160]) } else { s }).small().color(Tokens::current().counter_text));
+            ui.label(egui::RichText::new(clip(s, 160)).small().color(Tokens::current().counter_text));
         }
         Err(e) => {
             ui.label(egui::RichText::new(e).small().color(Tokens::current().rec));
@@ -289,7 +299,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             });
             if !app.ops.beat_result.is_empty() {
                 let s = app.ops.beat_result.clone();
-                ui.label(egui::RichText::new(if s.len() > 300 { format!("{}…", &s[..300]) } else { s }).small());
+                ui.label(egui::RichText::new(clip(s, 300)).small());
             }
         });
     app.ui.show_beat_detective = open;
@@ -560,6 +570,19 @@ fn rtp_form_values(s: &soundcraft_model::Session, targets: &[soundcraft_model::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_does_not_split_a_multibyte_char() {
+        // 'é' is 2 bytes, so byte 160 (and 300) falls inside one; slicing there used to panic.
+        let s = format!("a{}", "é".repeat(400));
+        for max in [160, 300] {
+            let cut = clip(s.clone(), max);
+            assert!(cut.len() < s.len() && cut.ends_with('…'), "{cut}");
+            assert!(s.starts_with(cut.trim_end_matches('…')));
+        }
+        assert_eq!(clip("short".to_string(), 160), "short");
+        assert_eq!(clip("é".repeat(160), 160), "é".repeat(160));
+    }
 
     #[test]
     fn stretch_uses_start_over_end_and_scale_uses_end_over_start() {
