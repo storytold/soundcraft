@@ -348,55 +348,117 @@ fn alt_click_after_typing_in_the_clip_effects_gain_box_is_its_own_undo_step() {
     assert_eq!(read(&h), Some(-12.0), "Undo did not bring back the typed gain");
 }
 
-/// A drag is no click, so a value box that is open for typing keeps the keyboard while a slider of the window is dragged.
-#[test]
-fn each_drag_of_a_clip_effects_slider_is_an_undo_step_while_a_value_box_is_open() {
+/// The Clip Effects window on Kick's audio clip, and the key of the clip's Threshold in the session.
+fn kick_clip_effects() -> (Harness<'static, SoundApp>, String) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
     app.ui.show_clip_effects = true;
-    let mut h = harness(app);
-    let key = format!("clip_fx.{}.comp.threshold", clip.0);
-    let read = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.values.get(&key).copied();
+    (harness(app), format!("clip_fx.{}.comp.threshold", clip.0))
+}
+
+fn stored(h: &Harness<'_, SoundApp>, key: &str) -> Option<f64> {
+    h.state().engine.session().edit.values.get(key).copied()
+}
+
+fn undo(h: &mut Harness<'_, SoundApp>) {
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+}
+
+/// A drag along `rail`, `from` and `to` as parts of its length.
+fn drag_along(h: &mut Harness<'_, SoundApp>, rail: Rect, from: f32, to: f32) {
+    let at = |along: f32| pos2(egui::lerp(rail.x_range(), along), rail.center().y);
+    move_to(h, at(from));
+    press(h, at(from), true, Modifiers::NONE);
+    for k in 1..=4u8 {
+        move_to(h, at(egui::lerp(from..=to, f32::from(k) / 4.0)));
+    }
+    press(h, at(to), false, Modifiers::NONE);
+    h.run_steps(2);
+}
+
+/// A drag is no click, so a value box that is open for typing keeps the keyboard while a slider of the window is dragged.
+#[test]
+fn each_drag_of_a_clip_effects_slider_is_an_undo_step_while_a_value_box_is_open() {
+    let (mut h, key) = kick_clip_effects();
     let [input, threshold] = ["Input", "Threshold"].map(|name| h.get_by_role_and_label(Role::Slider, name).rect());
     let open = value_box(&h, input);
     plain_click(&mut h, open);
     let steps = undo_steps(&h);
-    let mut values = Vec::new();
-    for from in [0.8, 0.5] {
-        let at = |along: f32| pos2(egui::lerp(threshold.x_range(), along), threshold.center().y);
-        move_to(&mut h, at(from));
-        press(&mut h, at(from), true, Modifiers::NONE);
-        for k in 1..=4u8 {
-            move_to(&mut h, at(from - 0.05 * f32::from(k)));
-        }
-        press(&mut h, at(from - 0.2), false, Modifiers::NONE);
-        h.run_steps(2);
-        values.push(read(&h));
-    }
+    let values = [0.8, 0.5].map(|from| {
+        drag_along(&mut h, threshold, from, from - 0.2);
+        stored(&h, &key)
+    });
     assert!(h.query_by(|n| n.is_focused()).is_some_and(|n| n.rect().contains(open)), "the value box is still open");
     assert!(values[1] < values[0], "{values:?}");
     assert_eq!(undo_steps(&h), steps + 2, "each drag is an undo step");
-    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(read(&h), values[0]);
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), values[0]);
+}
+
+#[test]
+fn a_drag_of_the_slider_whose_value_was_just_typed_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let open = value_box(&h, rail);
+    plain_click(&mut h, open);
+    h.event(Event::Text("-12".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-12.0));
+    drag_along(&mut h, rail, 0.3, 0.2);
+    assert_ne!(stored(&h, &key), Some(-12.0));
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), Some(-12.0));
+}
+
+/// A slider reached with Tab has the keyboard itself, also while it is dragged.
+#[test]
+fn each_drag_of_a_clip_effects_slider_that_has_the_keyboard_is_an_undo_step() {
+    let (mut h, key) = kick_clip_effects();
+    let slider = h.get_by_role_and_label(Role::Slider, "Threshold");
+    let rail = slider.rect();
+    slider.focus();
+    h.run_steps(2);
+    let steps = undo_steps(&h);
+    let values = [0.8, 0.5].map(|from| {
+        drag_along(&mut h, rail, from, from - 0.2);
+        assert!(h.get_by_role_and_label(Role::Slider, "Threshold").is_focused());
+        stored(&h, &key)
+    });
+    assert_eq!(undo_steps(&h), steps + 2, "each drag is an undo step");
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), values[0]);
+}
+
+#[test]
+fn a_drag_with_a_value_box_open_during_an_automation_pass_joins_its_undo_step() {
+    let (mut h, key) = kick_clip_effects();
+    h.state_mut().run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    let [input, threshold] = ["Input", "Threshold"].map(|name| h.get_by_role_and_label(Role::Slider, name).rect());
+    let open = value_box(&h, input);
+    plain_click(&mut h, open);
+    let (steps, before) = (undo_steps(&h), stored(&h, &key));
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(10);
+    assert_eq!(undo_steps(&h), steps + 1, "the pass writes automation");
+    drag_along(&mut h, threshold, 0.8, 0.6);
+    assert_ne!(stored(&h, &key), before);
+    h.run_steps(10);
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(undo_steps(&h), steps + 1);
 }
 
 #[test]
 fn a_value_typed_in_a_clip_effects_box_is_one_undo_step_also_with_digits_selected_with_the_mouse() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
-    app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
-    app.ui.show_clip_effects = true;
-    let mut h = harness(app);
-    let key = format!("clip_fx.{}.comp.threshold", clip.0);
-    let read = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.values.get(&key).copied();
+    let (mut h, key) = kick_clip_effects();
     let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
     let open = value_box(&h, rail);
-    let before = read(&h);
+    let before = stored(&h, &key);
     plain_click(&mut h, open);
     h.event(Event::Text("-12".into()));
     h.run_steps(2);
-    assert_eq!(read(&h), Some(-12.0));
+    assert_eq!(stored(&h, &key), Some(-12.0));
     let field = h.query_all_by_role(Role::SpinButton).map(|n| n.rect()).find(|r| r.contains(open)).unwrap();
     let (from, to) = (field.right_center() - vec2(2.0, 0.0), field.left_center() + vec2(2.0, 0.0));
     move_to(&mut h, from);
@@ -407,9 +469,9 @@ fn a_value_typed_in_a_clip_effects_box_is_one_undo_step_also_with_digits_selecte
     press(&mut h, to, false, Modifiers::NONE);
     h.event(Event::Text("-9".into()));
     h.run_steps(2);
-    assert_eq!(read(&h), Some(-9.0), "the text that was selected is replaced");
-    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(read(&h), before);
+    assert_eq!(stored(&h, &key), Some(-9.0), "the text that was selected is replaced");
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), before);
 }
 
 /// An Alt-click on a clip effects slider during an automation pass joins the pass's undo step:

@@ -273,15 +273,8 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard
-                && self.touched.is_empty()
-                && self.touched_sends.is_empty()
-                // A gesture in the separate Mix window has a pointer of its own; once that window
-                // is gone, nothing else will end its merge.
-                && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
-            {
-                self.engine.end_merge();
+            if !self.wants_keyboard {
+                self.end_undo_step();
             }
         }
         self.watch_output();
@@ -323,6 +316,18 @@ impl SoundApp {
         }
         if self.synthetic_batch.is_some() || !self.synthetic.is_empty() {
             ctx.request_repaint();
+        }
+    }
+
+    /// Ends the running undo step, unless what runs is an automation pass, which stays merged until playback stops.
+    fn end_undo_step(&mut self) {
+        if self.touched.is_empty()
+            && self.touched_sends.is_empty()
+            // A gesture in the separate Mix window has a pointer of its own; once that window
+            // is gone, nothing else will end its merge.
+            && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
+        {
+            self.engine.end_merge();
         }
     }
 
@@ -416,9 +421,13 @@ impl SoundApp {
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
         self.pointer_down = ctx.input(|i| i.pointer.any_down());
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
-        // What is typed in a field is one undo step until the field is left. A drag of another control leaves it open,
-        // but that step ends with the drag.
-        if ctx.drag_stopped_id().is_some_and(|id| !ctx.memory(|m| m.has_focus(id))) {
+        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
+        // drag. A drag of anything else leaves the field open, but is a step of its own.
+        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        if ctx.drag_started_id().is_some_and(|id| Some(id) != typed_in) {
+            self.end_undo_step();
+        }
+        if ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in) {
             self.wants_keyboard = false;
         }
         // The integration creates this Ui before logic resolves the current frame's palette.
