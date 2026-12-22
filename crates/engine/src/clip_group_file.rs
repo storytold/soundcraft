@@ -8,7 +8,7 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, ClipId, SourceId, TrackId};
+use soundcraft_model::{Clip, ClipContent, ClipId, SourceId, TrackId, TrackKind};
 use soundcraft_time::Samples;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -123,9 +123,20 @@ fn decode_group_audio(
     Ok((decoded, file_of))
 }
 
-/// Import a clip group file at `at`, one lane per track starting at `first` (new audio tracks
-/// are made when the session runs out). Returns the ids of the placed clips.
-pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -> Result<Vec<ClipId>> {
+/// Whether `lane` holds audio. A lane comes from one track, so its clips are of one kind.
+fn is_audio(lane: &[Clip]) -> bool {
+    lane.iter().any(|c| matches!(c.content, ClipContent::Audio { .. }))
+}
+
+/// Whether a track of this kind plays the clips of `lane`.
+fn plays(kind: TrackKind, lane: &[Clip]) -> bool {
+    if is_audio(lane) { kind == TrackKind::Audio } else { kind.is_midi() }
+}
+
+/// Import a clip group file at `at`: one lane per track, from the first of `tracks` that can play it down, past tracks
+/// that can't (new tracks are made when the session runs out). When none of `tracks` can play it, `named` ones are
+/// refused; otherwise it gets new tracks. Returns the ids of the placed clips.
+pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<Vec<ClipId>> {
     let id = "file.import_clip_groups";
     let text = crate::io::read_text(path)?;
     let file: GroupFile = serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))?;
@@ -134,6 +145,13 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
     }
     if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS {
         return Err(EngineError::BadParams(id.into(), "clip group file has too many clips".into()));
+    }
+    let s = e.session();
+    let top = file.lanes.first().map_or(&[][..], Vec::as_slice);
+    let first = tracks.iter().copied().find(|t| s.track(*t).is_some_and(|t| plays(t.kind, top)));
+    if named && first.is_none() && !tracks.is_empty() {
+        let why = if is_audio(top) { "audio clips go on audio tracks" } else { "MIDI clips go on MIDI and instrument tracks" };
+        return Err(EngineError::BadParams(id.into(), why.into()));
     }
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
@@ -151,14 +169,13 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
         })
         .collect();
     let map: BTreeMap<u64, SourceId> = file_of.into_iter().filter_map(|(old, n)| Some((old, *sources.get(n)?))).collect();
-    let start_idx = first.and_then(|t| s.tracks.iter().position(|x| x.id == t));
+    let below: Vec<_> = s.tracks.iter().skip_while(|t| Some(t.id) != first).map(|t| (t.id, t.kind)).collect();
+    let mut below = below.into_iter();
     let mut placed = Vec::new();
     let group_id = s.alloc();
-    for (li, lane) in file.lanes.into_iter().enumerate() {
-        let audio_lane = lane.iter().any(|c| matches!(c.content, ClipContent::Audio { .. }));
-        let target = start_idx.and_then(|i| s.tracks.get(i + li)).map(|t| t.id);
-        let target = match target {
-            Some(t) => t,
+    for lane in file.lanes {
+        let target = match below.find(|(_, kind)| plays(*kind, &lane)) {
+            Some((t, _)) => t,
             None => {
                 let channels = lane
                     .iter()
@@ -167,9 +184,8 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
                         _ => None,
                     })
                     .unwrap_or(2);
-                let kind = if audio_lane { soundcraft_model::TrackKind::Audio } else { soundcraft_model::TrackKind::Midi };
-                let fmt = if channels == 1 { soundcraft_model::ChannelFormat::Mono } else { soundcraft_model::ChannelFormat::Stereo };
-                let t = s.add_track(kind, fmt, Some("Clip Group"));
+                let kind = if is_audio(&lane) { TrackKind::Audio } else { TrackKind::Midi };
+                let t = s.add_track(kind, crate::io::new_track_format(usize::from(channels)), Some("Clip Group"));
                 crate::no_input::assign_first_input(s, t)
             }
         };
@@ -244,6 +260,77 @@ mod tests {
         e.undo();
         assert_eq!(e.session().tracks.len(), before);
         assert!(e.session().find_clip(soundcraft_model::ClipId(placed[0])).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exports the first clip of each of `tracks` as a group: its folder and its path.
+    fn group_of(e: &mut crate::Engine, name: &str, tracks: &[&str]) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("sc-grp-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("group.scgrp").to_string_lossy().to_string();
+        let clips: Vec<_> = tracks.iter().map(|t| e.session().track_by_name(t).unwrap().clips()[0].id.0).collect();
+        e.execute("file.export_clip_groups", &json!({"path": path, "clips": clips})).unwrap();
+        (dir, path)
+    }
+
+    /// The names of the tracks that the clips of an import are on.
+    fn tracks_of(e: &crate::Engine, imported: &serde_json::Value) -> Vec<String> {
+        let clips = imported["clips"].as_array().unwrap().iter().map(|c| soundcraft_model::ClipId(c.as_u64().unwrap()));
+        clips.map(|c| e.session().track(e.session().find_clip(c).unwrap().0).unwrap().name.clone()).collect()
+    }
+
+    #[test]
+    fn a_group_gets_new_tracks_when_the_selected_track_cannot_play_it() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "selected", &["Kick", "Snare"]);
+        let keys = e.session().track_by_name("Keys").unwrap().clone();
+        e.execute("edit.select", &json!({"tracks": [keys.id.0]})).unwrap();
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Clip Group", "Clip Group 1"]);
+        assert_eq!(e.session().track(keys.id), Some(&keys));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lanes_of_a_group_pass_over_tracks_that_cannot_play_them() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "between", &["Kick", "Snare"]);
+        e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+        e.execute("track.new", &json!({"name": "Between", "kind": "aux"})).unwrap();
+        let names: Vec<_> = e.session().tracks.iter().map(|t| t.name.as_str()).take(3).collect();
+        assert_eq!(names, ["Kick", "Between", "Snare"]);
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Kick"})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Kick", "Snare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_group_is_refused_on_a_named_track_that_cannot_play_it() {
+        let mut e = crate::demo::demo_engine();
+        for (from, to, why) in [("Kick", "Keys", "audio clips go on audio tracks"), ("Keys", "Kick", "MIDI clips go on MIDI and instrument tracks")] {
+            let (dir, path) = group_of(&mut e, from, &[from]);
+            let before = e.session().clone();
+            let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": to}));
+            assert!(r.unwrap_err().to_string().contains(why));
+            assert_eq!(*e.session(), before);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_new_track_is_as_wide_as_the_audio_of_its_lane() {
+        let mut e = crate::Engine::default();
+        let wide = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 100]; 6] };
+        let s = e.session_mut();
+        let source = crate::io::add_source(s, "wide", wide, None, soundcraft_model::FileFormat::Wav);
+        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Surround51, Some("Wide"));
+        let clip = s.new_clip_id();
+        crate::edit::place_clip(s, t, soundcraft_model::Clip::audio(clip, "wide", source, 0, 0, 100));
+        let (dir, path) = group_of(&mut e, "wide", &["Wide"]);
+        e.execute("edit.select", &json!({"tracks": []})).unwrap();
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Clip Group"]);
+        assert_eq!(e.session().track_by_name("Clip Group").unwrap().format, soundcraft_model::ChannelFormat::Surround51);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
