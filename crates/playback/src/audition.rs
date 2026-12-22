@@ -22,7 +22,7 @@ pub(crate) struct AuditionQueue {
     read: AtomicUsize,
     writers: Mutex<()>,
     lost: AtomicBool,
-    /// How many times a Stop or Locate cut the queue ([`Self::cut`]).
+    /// How many times a Play, Stop or Locate cut the queue ([`Self::cut`]).
     cuts: AtomicU64,
 }
 
@@ -82,7 +82,7 @@ impl AuditionQueue {
         self.write.load(Ordering::Acquire)
     }
 
-    /// UI thread, for a Stop or Locate: where the queue ends now, so that the auditions accepted
+    /// UI thread, for a Play, Stop or Locate: where the queue ends now, so that the auditions accepted
     /// before the command never sound after it ([`before`]). Counted ([`Self::cuts`]).
     pub(crate) fn cut(&self) -> usize {
         let _turn = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -90,7 +90,7 @@ impl AuditionQueue {
         self.write.load(Ordering::Relaxed)
     }
 
-    /// How many cuts there have been: a change says a Stop or Locate went out meanwhile.
+    /// How many cuts there have been: a change says a Play, Stop or Locate went out meanwhile.
     pub(crate) fn cuts(&self) -> u64 {
         self.cuts.load(Ordering::Relaxed)
     }

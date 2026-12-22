@@ -1,10 +1,10 @@
 //! Hearing a note from the MIDI Editor: a piano key or a fret pressed with the pointer sounds on
-//! the track's instrument until the button goes up or the pointer leaves it; one played from the
-//! keyboard (Enter) or a clicked note sounds for [`TAP_SECS`]. Everything goes through
-//! `midi.audition`, as an agent's note would.
+//! the track's instrument until the button goes up or the pointer leaves it, and a note pressed in
+//! the roll until the button goes up or a drag begins; one played from the keyboard (Enter) sounds
+//! for [`TAP_SECS`]. Everything goes through `midi.audition`, as an agent's note would.
 //!
 //! Every note sounded is released. A pointer-held note has to be claimed again by its widget on
-//! every UI pass ([`hold`]); [`settle`], at the end of each pass, releases one nobody claimed, so
+//! every UI pass ([`hold`], [`keep`]); [`settle`], at the end of each pass, releases one nobody claimed, so
 //! the note also ends when its widget is no longer drawn: another view, another clip or track, the
 //! editor closed. The window losing focus ends whatever sounds; a key still held then stays silent
 //! until it is pressed again. Sounding a note releases the one
@@ -12,9 +12,10 @@
 
 use crate::SoundApp;
 use serde_json::json;
+use soundcraft_engine::TransportRequest;
 use soundcraft_model::TrackId;
 
-/// How long a note played from the keyboard, or by clicking a note in the roll, sounds.
+/// How long a note played from the keyboard, or by a press and release in one frame, sounds.
 pub(super) const TAP_SECS: f64 = 0.35;
 
 /// The note the editor sounds now.
@@ -26,7 +27,7 @@ struct Held {
     until: Option<f64>,
     /// The pass a pointer last claimed it in.
     claimed: u64,
-    /// A Stop or Locate, or the window losing focus, cut it off while a pointer still holds its key
+    /// A Play, Stop or Locate, or the window losing focus, cut it off while a pointer still holds its key
     /// (egui reports the button as down without the focus too): it no longer sounds, and
     /// the pointer's claims keep it (dark) without striking it again until the key is let go.
     cut: bool,
@@ -58,6 +59,20 @@ pub(super) fn hold(app: &mut SoundApp, track: TrackId, pitch: u8) {
         return;
     }
     sound(app, track, pitch, 100, None);
+}
+
+/// The pointer went down on a note in the roll: it sounds until no pass keeps it ([`keep`]).
+pub(super) fn press(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
+    sound(app, track, pitch, velocity, None);
+}
+
+/// The pointer still holds the note it pressed ([`press`]). It is never struck again here: one that
+/// ended meanwhile, or could not sound, waits for a new press.
+pub(super) fn keep(app: &mut SoundApp, track: TrackId, pitch: u8) {
+    let pass = app.midi.audition.pass;
+    if let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.track == track && h.pitch == pitch && h.until.is_none()) {
+        h.claimed = pass;
+    }
 }
 
 /// A pointer clicked `pitch` on `track`. A press held over a pass already sounded it; a press and
@@ -116,19 +131,15 @@ pub(crate) fn dropped(app: &mut SoundApp) {
     }
 }
 
-/// A Stop or Locate went to the player: it resets the instruments and cancels the auditions
+/// A Play, Stop or Locate went to the player: it resets the instruments and cancels the auditions
 /// still waiting to go, so the note shown as sounding, whether it already sounded or was still
 /// pending, is not heard any more and its key goes dark. Nothing to release. A key the pointer
 /// still holds stays claimed, so it is not struck again until it is let go. Unless its note-on
-/// is among `later`, the requests asked for after that Stop or Locate: it still reaches the
+/// is among `later`, the requests asked for after that command: it still reaches the
 /// player, so it stays held, to be released in its turn.
-pub(crate) fn cancelled(app: &mut SoundApp, later: &[soundcraft_engine::TransportRequest]) {
+pub(crate) fn cancelled(app: &mut SoundApp, later: &[TransportRequest]) {
     let Some(h) = app.midi.audition.held.as_mut() else { return };
-    let still_asked = later.iter().any(|r| {
-        matches!(*r, soundcraft_engine::TransportRequest::Audition { track, note, velocity }
-            if track == h.track && note == Some(h.pitch) && velocity > 0)
-    });
-    if still_asked {
+    if asked_for(h, later) {
         return;
     }
     if h.until.is_none() {
@@ -136,6 +147,24 @@ pub(crate) fn cancelled(app: &mut SoundApp, later: &[soundcraft_engine::Transpor
     } else {
         app.midi.audition.held = None;
     }
+}
+
+/// Whether the note-on of `h` is among `later`, transport requests still to run.
+fn asked_for(h: &Held, later: &[TransportRequest]) -> bool {
+    later.iter().any(|r| {
+        matches!(*r, TransportRequest::Audition { track, note, velocity }
+            if track == h.track && note == Some(h.pitch) && velocity > 0)
+    })
+}
+
+/// A Locate while stopped only moves the insertion point: the player is not told, and resets
+/// nothing. A note a pointer holds ends all the same, as with a Locate while playing. Its release
+/// joins `waiting`, the auditions to send this frame, so it goes after a note-on still waiting
+/// there. A timed note plays on: a fret written with Enter moves the insertion point itself.
+pub(crate) fn located(app: &mut SoundApp, waiting: &mut Vec<TransportRequest>, later: &[TransportRequest]) {
+    let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.until.is_none() && !h.cut && !asked_for(h, later)) else { return };
+    waiting.push(TransportRequest::Audition { track: h.track, note: Some(h.pitch), velocity: 0 });
+    h.cut = true;
 }
 
 /// Release the note that sounds, if any.

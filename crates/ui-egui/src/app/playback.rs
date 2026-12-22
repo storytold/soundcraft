@@ -545,12 +545,12 @@ impl SoundApp {
         all
     }
 
-    /// How many times the player has cancelled the auditions sent before a Stop or Locate.
+    /// How many times the player has cancelled the auditions sent before a Play, Stop or Locate.
     fn audition_cuts(&self) -> Option<u64> {
         self.player.as_ref().map(soundcraft_playback::Player::audition_cuts)
     }
 
-    /// The player cancelled the auditions sent before a Stop or Locate since it had `cuts`, and
+    /// The player cancelled the auditions sent before a Play, Stop or Locate since it had `cuts`, and
     /// reset the instruments: the ones still waiting (asked for before that command) go too, and
     /// the note the editor shows as sounding, sent or pending, is not heard any more, unless its
     /// note-on is among the `later` requests, asked for after that command: that one still
@@ -582,11 +582,12 @@ impl SoundApp {
         self.sync_live_audio();
         let mut reqs = std::mem::take(&mut self.engine.transport_requests).into_iter();
         // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
-        // track they sound on may be new in it. A Stop or Locate the player gets meanwhile
+        // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
         while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
+            let moved_stopped = matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero) && !self.is_playing();
             match r {
                 TransportRequest::ResetSession => {
                     if let Some(p) = &self.player {
@@ -679,6 +680,9 @@ impl SoundApp {
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
             }
             self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
+            if moved_stopped {
+                crate::panels::midi_editor::audition_located(self, &mut auditions, reqs.as_slice());
+            }
         }
         auditions.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = auditions;

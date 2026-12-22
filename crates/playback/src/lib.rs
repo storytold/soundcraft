@@ -152,7 +152,7 @@ enum Cmd {
     Stop,
     Locate(Samples),
     /// Auditions queued before this place in the audition queue never sound
-    /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Stop or Locate, which cancels them.
+    /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
     CutAuditions(usize),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
@@ -608,10 +608,12 @@ impl Player {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
     }
 
-    /// Start playback at `from`, stopping at `end`, or looping `looped`.
+    /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
+    /// resets the instruments and cancels the auditions sent before it.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         self.shared.position.store(from, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         let _ = self.tx.send(Cmd::Play { from, end, looped });
     }
 
@@ -668,8 +670,8 @@ impl Player {
         let _ = self.tx.send(Cmd::Locate(at));
     }
 
-    /// How many Stops and Locates have cancelled the auditions before them: when it changes
-    /// while auditions wait to be sent ([`Player::audition`]), a Stop or Locate went out after
+    /// How many Plays, Stops and Locates have cancelled the auditions before them: when it changes
+    /// while auditions wait to be sent ([`Player::audition`]), one of them went out after
     /// they were asked for, and they are not to sound.
     pub fn audition_cuts(&self) -> u64 {
         self.shared.audition.cuts()

@@ -1019,6 +1019,18 @@ mod tests {
     }
 
     #[test]
+    fn a_held_audition_outlasts_the_ring_cap() {
+        let (mut live, mut log) = (LiveNotes::default(), Log::default());
+        live.audition(&mut log, [AuditionEvent::On { note: 60, velocity: 100 }].into_iter(), false, 512, 1000);
+        // Well past the tail and the cap, also through a sound that has died away.
+        for _ in 0..100 {
+            live.audition(&mut log, std::iter::empty(), false, 512, 1000);
+            assert!(!live.audition_rendered(false, 0.0, 512, (600, 5000)), "a note still held is never reset");
+        }
+        assert!(live.holds(60) && live.auditioning());
+    }
+
+    #[test]
     fn every_auditioned_note_on_gets_its_note_off_unless_something_else_holds_the_pitch() {
         let (mut live, mut log) = (LiveNotes::default(), Log::default());
         let on = |note| AuditionEvent::On { note, velocity: 100 };
