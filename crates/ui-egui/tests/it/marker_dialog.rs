@@ -203,6 +203,21 @@ fn cancelling_by_button_or_escape_adds_nothing_to_undo() {
 }
 
 #[test]
+fn a_text_pasted_into_the_comments_of_a_new_location_ends_where_a_comment_does() {
+    let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+    add_marker_key(&mut h);
+    h.event(Event::Text("Bridge".into()));
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
+    h.run_steps(1);
+    h.event(Event::Paste("é\n".repeat(3_000)));
+    h.run_steps(1);
+    enter_on(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None, "{}", h.state().ui.status);
+    assert_eq!(named(&h, "Bridge").comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+}
+
+#[test]
 fn ok_adds_the_fields_set_through_the_widgets_as_one_undo_step() {
     let mut h = harness(SoundApp::new(engine(), None, Services::default()));
     add_marker_key(&mut h);

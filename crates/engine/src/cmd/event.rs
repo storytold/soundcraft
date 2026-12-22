@@ -1,6 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
 use super::{
-    CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    CommandSpec, always, bad, clip_ids_param, comments_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param,
+    str_param, track_param,
 };
 
 use crate::{Engine, Result, cmd};
@@ -396,6 +397,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let kind = kind_param(p, "markers.add")?.unwrap_or(MarkerKind::Marker);
     let number = number_param(e, p, "number", "markers.add", None)?;
     let color = color_param(p, "markers.add")?;
+    let comments = comments_param("markers.add", p)?;
     let (a, b) = match (at, st, en) {
         (Some(a), _, _) => (a, a),
         (None, Some(a), Some(b)) => (a, b),
@@ -418,7 +420,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
         m.track = track;
         m.number = number;
-        if let Some(c) = str_param(p, "comments") {
+        if let Some(c) = comments {
             m.comments = c.to_string();
         }
         if let Some(c) = color {
@@ -481,7 +483,7 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(n) = str_param(p, "rename").or_else(|| str_param(p, "name")) {
         m.name = n.to_string();
     }
-    if let Some(c) = str_param(p, "comments") {
+    if let Some(c) = comments_param(cmd, p)? {
         m.comments = c.to_string();
     }
     if let Some(n) = number {

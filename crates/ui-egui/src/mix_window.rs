@@ -952,6 +952,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
                 let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
                 let mut out = egui::TextEdit::multiline(&mut c)
                     .id(edit_id)
+                    .char_limit(soundcraft_model::MAX_COMMENT_CHARS)
                     .desired_width(inner_w)
                     .desired_rows(COMMENTS_ROWS)
                     // With Track Color shown the box runs down to meet the colour band.
@@ -989,7 +990,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
             })
             .inner;
         if field.changed() {
-            let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
+            app.store_track_comments(id, &c);
         }
         return Some((field.id, sec));
     }

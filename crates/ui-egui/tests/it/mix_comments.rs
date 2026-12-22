@@ -201,6 +201,20 @@ fn typing_in_the_comments_box_saves_the_track_comments() {
     assert!(h.get_by_label("Comments for Keys").is_focused(), "focus stays in the box");
 }
 
+#[test]
+fn a_text_pasted_into_the_comments_box_ends_where_a_comment_does_and_the_status_line_says_so() {
+    let mut h = mix(Views::Comments);
+    h.get_by_label("Comments for Keys").focus();
+    h.run_steps(2);
+    let text = "Verse, softly é\n".repeat(400);
+    h.event(egui::Event::Paste(text.clone()));
+    h.run_steps(2);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.comments.clone()).unwrap();
+    assert_eq!(keys.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+    assert!(text.starts_with(&keys));
+    assert!(h.query_by_role_and_label(Role::Status, "Comments can hold 4096 characters").is_some());
+}
+
 /// The rect of the focused node, if any.
 fn focused(h: &Harness<'_, SoundApp>) -> Option<Rect> {
     h.query_by(|n| n.is_focused()).map(|n| n.rect())

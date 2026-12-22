@@ -1,7 +1,7 @@
 //! Track menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
-    validate_automation_target,
+    CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
+    tracks_required, validate_automation_target,
 };
 
 use crate::no_input::NewTrackInputs;
@@ -1407,7 +1407,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn comments(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, "track.comments", p, "track")?.ok_or_else(|| bad("track.comments", "`track` required"))?;
-    let c = str_param(p, "comments").unwrap_or_default().to_string();
+    let c = comments_param("track.comments", p)?.unwrap_or_default().to_string();
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.comments = c;
     }
