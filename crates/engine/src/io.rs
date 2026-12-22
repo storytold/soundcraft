@@ -925,7 +925,12 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
-        let audio = render_track_checked(s, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
+        // A muted clip is exported with its audio, not as silence.
+        let mut heard = s.clone();
+        if let Some(c) = heard.find_clip_mut(*id) {
+            c.muted = false;
+        }
+        let audio = render_track_checked(&heard, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);
