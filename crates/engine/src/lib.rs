@@ -299,6 +299,13 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
+    /// Times (ms) of the current tap-tempo series, oldest first (see `event.tap_tempo`).
+    tap_times: Vec<f64>,
+    /// The document the tap series' undo step restores and the one its last change left: later taps join that step
+    /// while it is the last one and the document hasn't changed since, apart from navigation.
+    tap_step: Option<(Arc<Session>, Arc<Session>)>,
+    /// The tick of the tempo change the current tap series sets; a tap that lands on another one starts a new series.
+    tap_event: Option<i64>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
     undo_name: Option<&'static str>,
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
@@ -455,6 +462,9 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
+            tap_times: Vec::new(),
+            tap_step: None,
+            tap_event: None,
             undo_name: None,
             merge_start: None,
             merge_capture: None,
@@ -623,6 +633,9 @@ impl Engine {
         self.state_gens = Arc::default();
         self.merge_start = None;
         self.last_selection = None;
+        self.tap_times.clear();
+        self.tap_step = None;
+        self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
@@ -736,6 +749,8 @@ impl Engine {
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         self.merge_start = None;
+        // The next edit's step can restore this same document, so a later tap must not take it for the series' own.
+        self.tap_step = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.zoom_fit.forget_gone(&cur, &self.doc);
