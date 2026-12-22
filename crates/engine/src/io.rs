@@ -858,6 +858,19 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
     }
 }
 
+/// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
+/// there is no such file. Compare two right away: some disks give a file a new number after a while.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
@@ -873,12 +886,13 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     make_dir(dir)?;
     let ext = opts.format.extension();
     let mut out = Vec::new();
-    // The files written so far, each by the name the disk has for it (the browser has none to ask). Looking that up
-    // follows links, so it comes after the check that refuses one leading out of bounds.
-    let mut written = std::collections::HashSet::new();
-    let on_disk = |p: &Path| -> Result<PathBuf> {
+    let mut written: Vec<PathBuf> = Vec::new();
+    // Whether `p` is a file written so far, by this name or another. Asking the disk follows links, so it comes after
+    // the check that refuses one leading out of bounds; the browser has no disk to ask.
+    let is_written = |written: &[PathBuf], p: &Path| -> Result<bool> {
         crate::file_access::check_write(p).map_err(EngineError::Io)?;
-        Ok(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+        let id = file_id(p);
+        Ok(written.iter().any(|w| w == p || (id.is_some() && file_id(w) == id)))
     };
     let stems: Vec<(TrackId, String)> = s
         .tracks
@@ -917,13 +931,13 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
         // earlier bounce are replaced.
         let mut k = 2u32;
-        while written.contains(&on_disk(&path)?) {
+        while is_written(&written, &path)? {
             path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
             k = k.saturating_add(1);
         }
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
-        written.insert(on_disk(&path)?);
         out.push(path.to_string_lossy().into_owned());
+        written.push(path);
     }
     Ok(out)
 }
