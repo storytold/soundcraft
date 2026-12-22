@@ -293,6 +293,13 @@ pub trait Plugin: Send {
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
+    /// Effects that play an impulse response (the IR Reverb): the recorded response to
+    /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
+    /// transforms the response, so it is for the thread that makes and prepares plugins, never for
+    /// steady-state audio processing. The response is copied: the caller's stays its own.
+    fn load_impulse(&mut self, _impulse: Option<&dyn SampleSource>) -> bool {
+        false
+    }
     /// The plugin's complete internal state as an opaque blob (third-party plugins), as its
     /// [`Plugin::state_reader`] reads it. `None` when the plugin has no state beyond its
     /// parameters (built-ins) or the plugin refused. May allocate: never call it in steady-state
