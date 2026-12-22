@@ -294,6 +294,8 @@ pub struct Engine {
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
     pub(crate) recovered: Option<autosave::Leftover>,
+    /// Project directories created during recovery whose names still need a directory sync.
+    pub(crate) recovery_dirs: std::collections::BTreeSet<std::path::PathBuf>,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -440,6 +442,7 @@ impl Engine {
             defer_catalog: false,
             saved: Arc::clone(&doc),
             recovered: None,
+            recovery_dirs: Default::default(),
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -611,6 +614,7 @@ impl Engine {
     /// ([`folders::normalize_folder_order`]).
     pub fn replace_session(&mut self, mut s: Session) {
         self.recovered = None;
+        self.recovery_dirs.clear();
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);

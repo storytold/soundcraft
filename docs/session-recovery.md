@@ -23,11 +23,16 @@ when power fails.
    An older, unnumbered backup also stays on disk marked as handled.
    A fresh autosave can replace a single fully recovered checkpoint.
 4. Saving an earlier edit leaves the newer work available. If a Media Folder
-   is offline, save your work, reconnect the folder and restart SoundCraft.
-   Choose **Recover** again to place the missing take.
+   is offline, keep your partial recovery with **Save As**, reconnect the
+   folder and restart SoundCraft. Choose **Recover** again to reopen the
+   original checkpoint with the missing take. Edits made after the first
+   recovery stay in your saved copy. Save this second recovery separately
+   and reapply any later edits you want to keep.
    A failed save or incomplete recovery leaves the original history available.
    **Discard** followed by **Delete all recovery versions** removes the whole
-   history. Use it only when you no longer need any version or take.
+   history. Use it only when you no longer need any version or take. If the
+   folder contains a separate project or files SoundCraft cannot identify,
+   it leaves the folder in place. Save recovered projects outside this folder.
 
 The ten-checkpoint limit applies to each folder separately. Multiple abandoned
 sessions and their audio can still use substantial disk space.

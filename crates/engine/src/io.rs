@@ -1109,12 +1109,16 @@ fn write_session(session: &Session, path: &str, overwrite: bool, confirm: Option
         }
         written += usize::from(new);
     }
-    // A previous attempt can have created a matching WAV but failed to
-    // publish its directory entry. Check reused files on a retry as well.
-    if let Some(sync) = confirm
-        && !pending.is_empty()
-    {
-        sync(&audio_dir)?;
+    // A scoped save may have updated the in-memory paths without confirming
+    // publication. Even with nothing queued, those WAVs still need their entry.
+    if let Some(sync) = confirm {
+        let local_audio = |src: &Source| {
+            let path = Path::new(&src.path);
+            !linked(src) && (path.starts_with("Audio Files") || path.starts_with(&audio_dir))
+        };
+        if !pending.is_empty() || s.sources.iter().any(local_audio) {
+            sync(&audio_dir)?;
+        }
     } else if written > 0 {
         sync_dir(&audio_dir);
     }
@@ -1184,14 +1188,7 @@ fn publish_written(tmp: &Path, file: &Path, written: std::io::Result<()>, confir
 
 fn confirm_directory(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    {
-        // Save As can create the project folder and its parents as well.
-        // Confirm their names too, including on a retry after a failed sync.
-        let full = dir.canonicalize().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        for folder in full.ancestors() {
-            std::fs::File::open(folder).and_then(|d| d.sync_all()).map_err(|err| EngineError::Io(format!("{}: {err}", folder.display())))?;
-        }
-    }
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())

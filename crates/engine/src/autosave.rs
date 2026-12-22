@@ -29,6 +29,10 @@ mod history {
         next: u64,
         live: VecDeque<(PathBuf, BTreeSet<String>)>,
         last: Option<String>,
+        // The flat session can outlive its numbered checkpoint. In that case
+        // retain just its copies until the next flat session is durable.
+        mirrored: Option<PathBuf>,
+        held: BTreeSet<String>,
     }
 
     // The original three-field format is accepted only when the fourth file
@@ -93,10 +97,29 @@ mod history {
             Ok(())
         }
 
+        pub(super) fn mirror(&mut self, dir: &Path, text: &str) -> Result<()> {
+            super::write_atomically(&dir.join(SESSION), text.as_bytes())?;
+            // Remember the rename even if the following sync needs a retry.
+            self.mirrored = self.live.back().map(|(path, _)| path.clone());
+            self.finish(dir)
+        }
+
+        fn release(&self, dir: &Path, files: BTreeSet<String>) {
+            for name in files {
+                if !self.held.contains(&name) && !self.live.iter().any(|(_, names)| names.contains(&name)) {
+                    let _ = fs::remove_file(dir.join("Audio Files").join(name));
+                }
+            }
+        }
+
         // Called even for duplicate submissions. A failed sync or removal must
         // leave its owner in the queue until directory changes are durable.
         pub(super) fn finish(&mut self, dir: &Path) -> Result<()> {
             sync(dir)?;
+            if self.mirrored.is_some() && !self.held.is_empty() {
+                let old = std::mem::take(&mut self.held);
+                self.release(dir, old);
+            }
             while self.live.len() > KEEP {
                 let Some((old, _)) = self.live.front() else { break };
                 if let Err(err) = fs::remove_dir_all(old)
@@ -105,11 +128,12 @@ mod history {
                     return Err(io_error(old, err));
                 }
                 sync(dir)?;
-                let Some((_, files)) = self.live.pop_front() else { break };
-                for name in files {
-                    if !self.live.iter().any(|(_, names)| names.contains(&name)) {
-                        let _ = fs::remove_file(dir.join("Audio Files").join(name));
-                    }
+                let Some((path, files)) = self.live.pop_front() else { break };
+                if self.mirrored.as_ref() == Some(&path) {
+                    self.mirrored = None;
+                    self.held = files;
+                } else {
+                    self.release(dir, files);
                 }
             }
             Ok(())
@@ -197,6 +221,34 @@ mod history {
             }
             Ok(())
         }
+        fn version_files(folder: &Path) -> Option<()> {
+            for entry in fs::read_dir(folder).ok()? {
+                let entry = entry.ok()?;
+                if !entry.file_type().ok()?.is_file()
+                    || !matches!(entry.file_name().to_str()?, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | DIGEST | "saved" | ".saved.tmp")
+                {
+                    return None;
+                }
+            }
+            Some(())
+        }
+
+        // A torn checkpoint can leave only its flat mirror usable. Allow an
+        // explicit discard if the mirror accounts for the writer's digest and
+        // the damaged document hasn't been replaced by another project.
+        pub(super) fn owns_damaged_version(&self, folder: &Path) -> Option<()> {
+            let id = folder.file_name()?.to_str()?.strip_prefix("version-")?.parse::<u64>().ok()?;
+            if id == 0 || self.dir.join(format!("version-{id:016}")) != folder {
+                return None;
+            }
+            Self::version_files(folder)?;
+            let text = crate::io::read_session_text(folder.join(SESSION)).ok()?;
+            if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() || read_small(&folder.join(DIGEST))? != snapshot(&self.dir)?.digest {
+                return None;
+            }
+            Some(())
+        }
+
         // A user can Save As inside a backup. Only remove the files the
         // writer owns, including copies referenced by retained checkpoints.
         pub(super) fn owns_children(&self) -> Option<()> {
@@ -208,15 +260,13 @@ mod history {
             let audio = self.dir.join("Audio Files");
             let check_audio = audio.try_exists().ok()?;
             let mut paths = BTreeSet::new();
+            if self.number != 0 && self.digest.as_ref() != Some(&snapshot(&self.dir)?.digest) {
+                return None;
+            }
             for left in std::iter::once(self).chain(&self.earlier) {
                 let folder = left.location();
-                for entry in fs::read_dir(&folder).ok()? {
-                    let entry = entry.ok()?;
-                    if !entry.file_type().ok()?.is_file()
-                        || !matches!(entry.file_name().to_str()?, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | DIGEST | "saved" | ".saved.tmp")
-                    {
-                        return None;
-                    }
+                if left.number != 0 {
+                    Self::version_files(&folder)?;
                 }
                 if check_audio {
                     let text = crate::io::read_session_text(folder.join(SESSION)).ok()?;
@@ -580,7 +630,7 @@ impl Autosave {
         } else if self.recording {
             let _ = std::fs::remove_file(self.dir.join(RECORDING));
         }
-        write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
+        self.history.mirror(&self.dir, &text)?;
         self.recording = recording.is_some();
         Ok(())
     }
@@ -623,9 +673,9 @@ impl Leftover {
         if self.number != 1 || !self.earlier.is_empty() || e.recovered.as_ref() != Some(self) {
             return Ok(());
         }
-        let Some(_lock) = self.lock_current() else { return Ok(()) };
+        let Some(lock) = self.lock_current() else { return Ok(()) };
         if self.independent(None, e.session()) {
-            discard(self)?;
+            discard_locked(self, &lock)?;
         }
         Ok(())
     }
@@ -636,7 +686,7 @@ impl Leftover {
         if matches!(self.dir.try_exists(), Ok(false)) {
             return true;
         }
-        let Some(_lock) = self.lock_current() else { return false };
+        let Some(lock) = self.lock_current() else { return false };
         if !self.independent(Some(saved), session) {
             return false;
         }
@@ -649,17 +699,23 @@ impl Leftover {
             }
             return crate::io::replace_recovery_file(&dir.join(".saved.tmp"), &dir.join("saved"), sum.as_bytes()).is_ok();
         }
-        discard(self).is_ok()
+        discard_locked(self, &lock).is_ok()
     }
 
     // Recheck the published versions under the writer lock. Don't recursively
     // remove a folder with an incomplete write or unrecognized contents.
     fn lock_current(&self) -> Option<std::fs::File> {
-        let marker = if self.number == 0 { "lock" } else { LOCK };
+        let legacy = self.number == 0 && self.latest;
+        let fallback = self.number == 0 && !self.latest;
+        let marker = if legacy { "lock" } else { LOCK };
         let lock = std::fs::OpenOptions::new().write(true).open(self.dir.join(marker)).ok()?;
         lock.try_lock().ok()?;
         let current = Self::newest(self.dir.clone())?;
-        if !self.latest
+        if fallback {
+            if current != *self {
+                return None;
+            }
+        } else if !self.latest
             || !current.latest
             || current.number != self.number
             || current.digest != self.digest
@@ -668,20 +724,32 @@ impl Leftover {
         {
             return None;
         }
-        // Legacy folders are only marked as saved. Never remove their files.
-        if self.number == 0 {
-            return Some(lock);
-        }
+        let mut needs_damaged_version = fallback;
         for entry in std::fs::read_dir(&self.dir).ok()? {
             let entry = entry.ok()?;
             let ty = entry.file_type().ok()?;
-            let name = entry.file_name();
-            if ty.is_file() && matches!(name.to_str()?, LOCK | SESSION | ORIGIN | ORIGIN_LEN | RECORDING) {
+            let filename = entry.file_name();
+            let name = filename.to_str()?;
+            if ty.is_file()
+                && (name == marker || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING) || legacy && matches!(name, "saved" | ".saved.tmp"))
+            {
                 continue;
             }
-            if !ty.is_dir() || (name != "Audio Files" && !std::iter::once(self).chain(&self.earlier).any(|l| l.location() == entry.path())) {
+            if !ty.is_dir() {
                 return None;
             }
+            if name == "Audio Files" {
+                continue;
+            }
+            if needs_damaged_version {
+                self.owns_damaged_version(&entry.path())?;
+                needs_damaged_version = false;
+            } else if !std::iter::once(self).chain(&self.earlier).any(|l| l.location() == entry.path()) {
+                return None;
+            }
+        }
+        if needs_damaged_version {
+            return None;
         }
         self.owns_children()?;
         Some(lock)
@@ -1078,8 +1146,16 @@ fn is_take_header(head: &[u8], block: u64, header: impl Fn(u64) -> std::io::Resu
     data_len.filter(|n| block > 0 && n % block == 0).and_then(|n| header(n / block).ok()).is_some_and(|written| written == head)
 }
 
-/// Delete a leftover autosave.
+/// Delete only the recovery files that still belong to this offer.
 pub fn discard(left: &Leftover) -> Result<()> {
+    if matches!(left.dir.try_exists(), Ok(false)) {
+        return Ok(());
+    }
+    let lock = left.lock_current().ok_or_else(|| EngineError::Io("The backup is in use, has changed, or contains other files.".into()))?;
+    discard_locked(left, &lock)
+}
+
+fn discard_locked(left: &Leftover, _lock: &std::fs::File) -> Result<()> {
     match std::fs::remove_dir_all(&left.dir) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(io_error(&left.dir, err)),
         _ => Ok(()),
@@ -2059,6 +2135,38 @@ mod tests {
     }
 
     #[test]
+    fn rotation_keeps_audio_for_the_flat_session_until_a_successful_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.25);
+        writer.write(e.session(), None, None).unwrap();
+        let flat = writer.dir.join(SESSION);
+        let blocker = flat.with_extension("tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let other = writer.dir.join("Audio Files").join("Other.wav");
+        std::fs::write(&other, "keep").unwrap();
+        e.session_mut().name = "Shared take".into();
+        assert!(writer.write(e.session(), None, None).is_err());
+        assert!(e.undo());
+        for n in 0..15 {
+            e.session_mut().name = format!("New edit {n}");
+            assert!(writer.write(e.session(), None, None).is_err());
+        }
+        assert!(!writer.dir.join("version-0000000000000001").exists());
+        let mut older = Engine::default();
+        assert!(open_session(&mut older, &flat).unwrap().is_empty());
+        assert_eq!(levels(&older), [0.25]);
+        let take = PathBuf::from(&older.session().sources[0].path);
+        assert!(take.is_file());
+        drop(older);
+        std::fs::remove_dir(blocker).unwrap();
+        writer.write(e.session(), None, None).unwrap();
+        assert!(!take.exists());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
+    }
+
+    #[test]
     fn versions_rotate_only_after_publication_and_keep_shared_takes() {
         let root = tempfile::tempdir().unwrap();
         let mut writer = Autosave::create(root.path(), "Song").unwrap();
@@ -2124,10 +2232,20 @@ mod tests {
             std::fs::write(dir.join(SESSION), old.to_json().unwrap()).unwrap();
             assert!(recover(&mut e, &left).is_err());
             let changed = leftovers(root.path()).remove(0);
+            assert!(discard(&left).is_err(), "a stale offer cannot delete changed work");
             recover(&mut e, &changed).unwrap();
             assert_eq!(e.session().name, old.name);
             crate::io::save_session(&mut e, copy.to_str().unwrap()).unwrap();
             assert!(leftovers(root.path()).is_empty());
+            let audio = dir.join("Audio Files");
+            std::fs::create_dir(&audio).unwrap();
+            let extra = audio.join("Other.wav");
+            std::fs::write(&extra, "unrelated audio").unwrap();
+            assert!(discard(&changed).is_err());
+            assert_eq!(std::fs::read_to_string(&extra).unwrap(), "unrelated audio");
+            std::fs::remove_file(extra).unwrap();
+            discard(&changed).unwrap();
+            assert!(!dir.exists());
         }
     }
 
@@ -2292,6 +2410,14 @@ mod tests {
             crate::io::save_session(&mut e, project.to_str().unwrap()).unwrap();
             crate::io::save_session(&mut e, root.path().join("Elsewhere.scraft").to_str().unwrap()).unwrap();
             assert!(project.is_file(), "{location}");
+            assert!(discard(&left).is_err(), "{location}");
+            open_session(&mut e, &project).unwrap();
+            record(&mut e, 0.5);
+            crate::io::save_session(&mut e, project.to_str().unwrap()).unwrap();
+            let offered = leftovers(root.path()).remove(0);
+            assert!(discard(&offered).is_err(), "{location}");
+            assert!(open_session(&mut e, &project).unwrap().is_empty());
+            assert_eq!(levels(&e), [0.5], "{location}");
         }
     }
 

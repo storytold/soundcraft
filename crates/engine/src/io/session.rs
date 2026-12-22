@@ -20,8 +20,19 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
 }
 
 fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirectory) -> Result<usize> {
-    let recovery = e.recovered.is_some() && crate::file_access::current().is_none();
+    let target = if e.recovered.is_some() { Some(track_recovery_dirs(e, path)?) } else { None };
+    let recovery = target.is_some() && crate::file_access::current().is_none();
     let (fresh, written, p) = write_session(e.session(), path, false, recovery.then_some(sync))?;
+    if let Some(dir) = target.filter(|_| recovery) {
+        // Only a directory created by this recovery needs its parent synced.
+        // Leave the entries pending on error, even if a retry finds them on disk.
+        for child in dir.ancestors().filter(|d| e.recovery_dirs.contains(*d)) {
+            if let Some(parent) = child.parent() {
+                sync(parent)?;
+            }
+        }
+        e.recovery_dirs.retain(|d| !dir.starts_with(d));
+    }
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
@@ -34,8 +45,25 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
         && left.retire_saved(&p, e.session())
     {
         e.recovered = None;
+        e.recovery_dirs.clear();
     }
     Ok(written)
+}
+
+// Remember missing directories before create_dir_all can create them. A
+// pre-existing folder can allow traversal without granting read access.
+fn track_recovery_dirs(e: &mut Engine, path: &str) -> Result<PathBuf> {
+    let file = super::session_file(path);
+    crate::file_access::check_write(&file).map_err(EngineError::Io)?;
+    let full = std::path::absolute(file).map_err(|err| EngineError::Io(err.to_string()))?;
+    let dir = full.parent().ok_or_else(|| EngineError::Io("Missing session folder".into()))?;
+    for child in dir.ancestors() {
+        if crate::file_access::check_write(child).is_err() || child.try_exists().map_err(|err| EngineError::Io(err.to_string()))? {
+            break;
+        }
+        e.recovery_dirs.insert(child.to_path_buf());
+    }
+    Ok(dir.to_path_buf())
 }
 
 fn rebind_streams(s: &mut Session, saved: &Path) {
@@ -419,6 +447,59 @@ mod save_tests {
         assert!(e.recovered.is_none() && leftovers(&root).is_empty());
         assert!(open_session(&mut e, &path).unwrap().is_empty());
         assert!(!e.session().sources.is_empty());
+    }
+
+    #[test]
+    fn saving_after_a_scoped_save_confirms_audio_even_when_no_files_need_copying() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        use crate::file_access::{AutomationRoots, confine};
+        let scratch = Scratch::new("recover-existing-audio");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root)[0]).unwrap();
+        let path = scratch.0.join("Song.scraft");
+        let name = path.to_str().unwrap();
+        confine(Some(&AutomationRoots::local()), || save_session(&mut e, name)).unwrap();
+        assert!(!e.is_dirty() && e.recovered.is_some());
+        assert!(
+            save_with_confirmation(&mut e, name, |dir| {
+                if dir.ends_with("Audio Files") { Err(EngineError::Io("audio sync failed".into())) } else { Ok(()) }
+            })
+            .is_err()
+        );
+        assert!(!leftovers(&root).is_empty() && e.recovered.is_some());
+        save_session(&mut e, name).unwrap();
+        assert!(leftovers(&root).is_empty());
+    }
+
+    #[test]
+    fn only_new_project_directories_need_their_parent_confirmed_even_on_retry() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-existing-parent");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root)[0]).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir_all(parent.join("There")).unwrap();
+        let fail_parent = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("parent sync failed".into())) } else { Ok(()) }
+        };
+        let new = parent.join("Created/Nested/Song.scraft");
+        for _ in 0..2 {
+            assert!(save_with_confirmation(&mut e, new.to_str().unwrap(), fail_parent).is_err());
+            assert!(new.is_file() && !leftovers(&root).is_empty());
+        }
+        let existing = parent.join("There/Song.scraft");
+        save_with_confirmation(&mut e, existing.to_str().unwrap(), fail_parent).unwrap();
+        assert!(existing.is_file() && leftovers(&root).is_empty());
     }
 
     fn with_take(level: f32) -> Engine {
