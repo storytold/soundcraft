@@ -4623,7 +4623,7 @@ fn marker_harness() -> (Harness<'static, SoundApp>, [Samples; 3]) {
 
 fn marker_ruler(h: &Harness<SoundApp>) -> Rect {
     use egui_kittest::kittest::NodeT;
-    let b = h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().data().bounds().expect("the marker ruler has bounds");
+    let b = h.get_by_role_and_label(Role::Group, "Markers").accesskit_node().data().bounds().expect("the marker ruler has bounds");
     Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
 }
 
@@ -4642,7 +4642,7 @@ fn marker_ruler_draws_each_marker_as_a_band_to_the_next() {
 fn marker_ruler_describes_the_markers_in_view() {
     use egui_kittest::kittest::NodeT;
     let (h, _) = marker_harness();
-    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let node = h.get_by_role_and_label(Role::Group, "Markers");
     let description = node.accesskit_node().description().unwrap_or_default().to_owned();
     let (verse, chorus) = (description.find("Verse starts at"), description.find("Chorus starts at"));
     assert!(verse.is_some() && chorus.is_some() && verse < chorus, "{description}");
@@ -4741,7 +4741,7 @@ fn markers_at_one_sample_both_show_and_each_answers_a_double_click() {
     for (what, stripes) in [("band", bands), ("pin", pins)] {
         assert_eq!(stripes.len(), 2, "{what}: one stripe per marker: {stripes:?}");
         assert_eq!(stripes.iter().map(|(_, c)| *c).collect::<Vec<_>>(), colours, "{what}: number order, top to bottom");
-        let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
+        let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
         assert!((stripes[0].0.min.y - top).abs() < 0.01 && (stripes[1].0.max.y - bottom).abs() < 0.01, "{what}: the stripes fill the band's height");
         assert!((stripes[0].0.max.y - stripes[1].0.min.y).abs() < 0.01, "{what}: they meet without overlapping");
         assert!((stripes[0].0.height() - stripes[1].0.height()).abs() < 0.01, "{what}: equal shares");
@@ -4782,57 +4782,76 @@ fn a_stored_selection_shows_over_a_band_in_either_order() {
     }
 }
 
-#[test]
-fn a_marker_at_the_session_end_keeps_its_band_at_any_zoom() {
-    let mut h = harness(3);
-    let tl = timeline(&h);
-    let end = h.state().engine.session().content_end();
-    point_marker(h.state_mut().engine.session_mut(), "End", end, 1, [200, 40, 40]);
-    let mut widths = Vec::new();
-    for spp in [200.0, 800.0] {
-        let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
-        zoom.samples_per_px = spp;
-        zoom.scroll = (end - (200.0 * spp) as Samples).max(0);
-        h.run_steps(2);
-        let band = rects_in(&h, rgb([200, 40, 40]), marker_ruler(&h));
-        assert_eq!(band.len(), 1);
-        assert!(band[0].1.max.x < tl.max.x - 100.0, "the band does not run on to the end of the view");
-        assert!((band[0].1.width() - rulers::MIN_BAND_W).abs() < 0.01, "a band past the session's end draws at the minimum width");
-        widths.push(band[0].1.width());
+/// Where `name` is painted: the extent of its glyphs, and what its clip leaves of it.
+fn name_extent(h: &Harness<SoundApp>, name: &str) -> Option<(Rect, Rect)> {
+    h.output().shapes.iter().find_map(|c| match &c.shape {
+        Shape::Text(t) if t.galley.text() == name => {
+            let r = Rect::from_min_size(t.pos, t.galley.size());
+            Some((r, r.intersect(c.clip_rect)))
+        }
+        _ => None,
+    })
+}
+
+/// Asserts that everything from a marker's start to the end of its name shows `colour` over the
+/// full height of its band: one shape, with no gap and no box of another height.
+fn assert_one_shape(h: &Harness<SoundApp>, name: &str, at: Samples, colour: Color32) {
+    let row = marker_ruler(h);
+    let x = x_of(h.state().engine.session(), timeline(h), at);
+    let (text, _) = name_extent(h, name).unwrap_or_else(|| panic!("{name} is painted"));
+    let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
+    let all = h.output().shapes.len();
+    let mut px = x + 0.5;
+    while px < text.max.x {
+        for y in [top + 0.5, row.center().y, bottom - 0.5] {
+            assert_eq!(opaque_under(h, pos2(px, y), all).map(|(_, c)| c), Some(colour), "{name}: at {} px from its start, y {y}", px - x);
+        }
+        for y in [row.min.y + 0.2, row.max.y - 0.2] {
+            assert_ne!(opaque_under(h, pos2(px, y), all).map(|(_, c)| c), Some(colour), "{name}: nothing sticks out of the band at y {y}");
+        }
+        px += 1.0;
     }
-    assert_eq!(widths[0], widths[1], "zooming does not change it");
 }
 
 #[test]
-fn the_last_band_name_is_cut_off_at_the_session_end() {
+fn a_marker_is_one_shape_with_its_name_whether_or_not_a_band_follows() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (first, last) = (at(100.0), at(300.0));
+    assert!(last >= h.state().engine.session().content_end(), "the last marker is past the session end");
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", first, 1, [200, 40, 40]);
+    point_marker(s, "Chorus", last, 1, [40, 40, 200]);
+    h.run_steps(2);
+    assert_one_shape(&h, "Verse", first, rgb([200, 40, 40]));
+    assert_one_shape(&h, "Chorus", last, rgb([40, 40, 200]));
+}
+
+#[test]
+fn a_last_marker_at_or_near_the_session_end_holds_its_whole_name_at_any_zoom() {
+    let name = "A long last marker name";
     let mut h = harness_with(soundcraft_engine::demo::demo_engine());
     h.state_mut().engine.session_mut().markers.clear();
-    let tl = timeline(&h);
     let end = h.state().engine.session().content_end();
-    let spp = h.state().engine.session().edit.zoom.samples_per_px;
-    h.state_mut().engine.session_mut().edit.zoom.scroll = (end - (300.0 * spp) as Samples).max(0);
-    let last = end - (40.0 * spp) as Samples;
-    point_marker(h.state_mut().engine.session_mut(), "A long last marker name that runs on", last, 1, [200, 40, 40]);
-    h.run_steps(2);
-    let end_x = x_of(h.state().engine.session(), tl, end);
-    assert!(end_x < tl.max.x - 100.0, "the session end is in view, with empty ruler after it");
-    let shown = texts(&h, "A long last marker name that runs on");
-    assert!(
-        !shown.is_empty() && shown.iter().all(|(_, _, clip, _)| clip.max.x <= end_x + 0.5),
-        "the name stops at the session end at {end_x}: {shown:?}"
-    );
-    let row = marker_ruler(&h);
-    let red: Vec<Rect> = h
-        .output()
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            Shape::Rect(r) if r.fill == rgb([200, 40, 40]) && row.contains(r.rect.center()) => Some(r.rect.intersect(c.clip_rect)),
-            _ => None,
-        })
-        .filter(|shown| shown.is_positive())
-        .collect();
-    assert!(red.iter().all(|r| r.max.x <= end_x + 0.5), "so do its band and chip, as shown: {red:?}");
+    for before in [0, 4_000] {
+        let s = h.state_mut().engine.session_mut();
+        s.markers.clear();
+        point_marker(s, name, end - before, 1, [200, 40, 40]);
+        for spp in [200.0, 800.0] {
+            let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+            zoom.samples_per_px = spp;
+            zoom.scroll = (end - (200.0 * spp) as Samples).max(0);
+            h.run_steps(2);
+            let tl = timeline(&h);
+            let band = rects_in(&h, rgb([200, 40, 40]), marker_ruler(&h));
+            assert_eq!(band.len(), 1);
+            let (text, shown) = name_extent(&h, name).expect("the name is painted");
+            assert_eq!(text, shown, "{before} before the end at {spp}: none of the name is cut off");
+            assert!(band[0].1.min.x < text.min.x && text.max.x < band[0].1.max.x, "the band holds the whole name");
+            assert!(band[0].1.max.x < tl.max.x - 100.0, "the band does not run on to the end of the view");
+        }
+    }
 }
 
 #[test]
@@ -5030,30 +5049,168 @@ fn a_last_band_scrolled_past_leaves_no_name_and_no_description() {
     h.run_steps(2);
     assert!(texts(&h, "Last").is_empty(), "the name does not follow the view past the band");
     use egui_kittest::kittest::NodeT;
-    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let node = h.get_by_role_and_label(Role::Group, "Markers");
     let description = node.accesskit_node().description().unwrap_or_default().to_owned();
     assert!(!description.contains("Last"), "a marker wholly left of the view is not described: {description}");
 }
 
 #[test]
-fn a_last_marker_name_runs_past_its_stub_only_while_the_stub_shows() {
+fn a_last_marker_past_the_session_end_leaves_the_view_with_its_name() {
     let mut h = harness(3);
     let tl = timeline(&h);
     let at = sample_at(h.state().engine.session(), tl, tl.min.x + 100.0);
     let name = "A last marker with a long name";
     point_marker(h.state_mut().engine.session_mut(), name, at, 1, [200, 40, 40]);
     h.run_steps(2);
-    assert!(at >= h.state().engine.session().content_end(), "the marker sits past the session end, so it has only a stub");
-    scroll_by(&mut h, 103.0);
-    let x = x_of(h.state().engine.session(), tl, at);
-    assert!(x < tl.min.x && x + rulers::MIN_BAND_W > tl.min.x, "the stub still shows at the view's edge");
-    assert!(texts(&h, name).iter().any(|(_, _, clip, _)| clip.is_positive()), "the name runs on past the stub while it shows");
+    let width = rects_in(&h, rgb([200, 40, 40]), marker_ruler(&h))[0].1.width();
+    scroll_by(&mut h, 110.0);
+    assert!(name_extent(&h, name).is_some_and(|(_, shown)| shown.is_positive()), "its name stays while its band shows");
     assert!(description(&h).contains(name));
-    scroll_by(&mut h, 30.0);
-    let x = x_of(h.state().engine.session(), tl, at);
-    assert!(x + rulers::MIN_BAND_W < tl.min.x, "the stub and its pin are out of view");
+    scroll_by(&mut h, width);
     assert!(texts(&h, name).iter().all(|(_, _, clip, _)| !clip.is_positive()), "no tail of the name is left behind");
     assert!(!description(&h).contains(name), "nor is it described: {}", description(&h));
+}
+
+/// Verse, then B close after it, then Chorus: 30 px is room for part of a long name, 12 px for none.
+#[test]
+fn a_name_is_shortened_to_its_band_and_left_out_of_one_too_short() {
+    for (gap, shown) in [(60.0, true), (12.0, false)] {
+        let mut h = harness(3);
+        let tl = timeline(&h);
+        let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+        let (verse, next) = (at(200.0), at(200.0 + gap));
+        let s = h.state_mut().engine.session_mut();
+        point_marker(s, "Verse with a long name", verse, 1, [200, 40, 40]);
+        point_marker(s, "Next", next, 1, [40, 40, 200]);
+        h.run_steps(2);
+        let next_x = x_of(h.state().engine.session(), tl, next);
+        match name_extent(&h, "Verse with a long name") {
+            Some((text, clipped)) => {
+                assert!(shown, "{gap} px is too short for a name");
+                assert!(text.max.x < next_x, "the name ends before the next marker: {text:?} {next_x}");
+                assert_eq!(text, clipped, "it is shortened, not cut through a letter");
+            }
+            None => assert!(!shown, "{gap} px has room for part of the name"),
+        }
+        assert!(description(&h).contains("Verse with a long name"), "the full name is still described");
+        // Hovering the marker tells the whole name.
+        h.hover_at(pos2(x_of(h.state().engine.session(), tl, verse) + 2.0, marker_ruler(&h).center().y));
+        h.run_steps(60);
+        assert!(h.query_all_by_label_contains("Verse with a long name at").count() > 1, "the hover text shows beside the marker's own node");
+    }
+}
+
+fn right_click(h: &mut Harness<SoundApp>, at: Pos2) {
+    h.hover_at(at);
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+/// The marker control of `name` on the ruler.
+fn marker_control<'a>(h: &'a Harness<'static, SoundApp>, name: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by(move |n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(&format!("{name} at "))))
+}
+
+#[test]
+fn a_press_on_a_markers_name_reaches_it_and_the_band_past_the_name_still_adds() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let id = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().id;
+    let (text, _) = name_extent(&h, "Verse").unwrap();
+    double_click(&mut h, text.right_center() - vec2(1.0, 0.0));
+    assert_eq!(renaming(&h), Some(id), "a double-click on the name edits that marker");
+    h.state_mut().dialogs.open = None;
+    h.run_steps(30);
+    click(&mut h, text.center());
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(verse), "a click on the name recalls it");
+    h.run_steps(30);
+    double_click(&mut h, text.right_center() + vec2(60.0, 0.0));
+    assert_eq!(renaming(&h), None);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "further along the band a double-click adds a marker");
+}
+
+#[test]
+fn right_clicking_anywhere_on_a_marker_offers_to_delete_it_in_one_undo_step() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let has_verse = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().any(|m| m.name == "Verse");
+    let (tl, y) = (timeline(&h), marker_ruler(&h).center().y);
+    let (a, b) = (x_of(h.state().engine.session(), tl, verse), x_of(h.state().engine.session(), tl, chorus));
+    let name = name_extent(&h, "Verse").unwrap().0.center().x;
+    for x in [a, name, b - 20.0] {
+        right_click(&mut h, pos2(x, y));
+        assert!(has_verse(&h), "the right-click itself changes nothing");
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        assert!(!has_verse(&h), "Delete at {x} deletes the marker under the right-click");
+        assert_eq!(h.state().engine.session().markers.len(), 3, "and only that one");
+        assert!(!crate::framework::widget_has_keyboard(&h.ctx), "a mouse user keeps the keyboard for the transport");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(has_verse(&h), "one undo brings it back");
+    }
+}
+
+#[test]
+fn right_clicking_the_empty_marker_ruler_opens_no_menu() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let at = pos2(x_of(h.state().engine.session(), timeline(&h), verse) - 60.0, marker_ruler(&h).center().y);
+    right_click(&mut h, at);
+    assert!(h.query_by_role_and_label(Role::Button, "Go To").is_none());
+}
+
+#[test]
+fn the_keyboard_reaches_each_marker_and_its_menu() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let selection = |h: &Harness<SoundApp>| h.state().engine.session().edit.selection;
+    let menu_key = |h: &mut Harness<SoundApp>| {
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+        h.run_steps(4);
+    };
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert!(marker_control(&h, "Chorus").is_focused(), "Tab goes on to the next marker in time order");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(selection(&h), Range::point(chorus), "Enter goes to the focused marker");
+    assert_eq!(h.state().dialogs.open_name(), None, "and does not also run the add-marker shortcut");
+
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    menu_key(&mut h);
+    assert!(h.get_by_role_and_label(Role::Button, "Go To").is_focused(), "the menu takes the focus at its first item");
+    assert_eq!(selection(&h), Range::point(chorus), "opening it recalls nothing");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Go To").is_none() && marker_control(&h, "Verse").is_focused(), "Escape goes back to the marker");
+    menu_key(&mut h);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(selection(&h), Range::point(verse), "Go To goes there");
+
+    menu_key(&mut h);
+    h.get_by_role_and_label(Role::Button, "Edit…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(marker_control(&h, "Verse").is_focused(), "the dialog gives the focus back to the marker");
+
+    menu_key(&mut h);
+    h.get_by_role_and_label(Role::Button, "Delete").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Verse"));
+    assert!(marker_control(&h, "Chorus").is_focused(), "the focus moves on to the marker beside the deleted one");
+    assert_eq!(h.state().ui.announcement, "Deleted Verse.", "a screen reader hears what went");
+    assert_eq!(selection(&h), Range::point(verse), "the Enter that deleted it does not also go to the next marker");
 }
 
 #[test]
@@ -5118,7 +5275,7 @@ fn close_pins_split_where_a_press_switches_between_them() {
 
 fn description(h: &Harness<SoundApp>) -> String {
     use egui_kittest::kittest::NodeT;
-    h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().description().unwrap_or_default().to_owned()
+    h.get_by_role_and_label(Role::Group, "Markers").accesskit_node().description().unwrap_or_default().to_owned()
 }
 
 /// Scroll the Edit window right by `px` at the current zoom.
