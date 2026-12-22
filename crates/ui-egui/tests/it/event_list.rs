@@ -46,6 +46,13 @@ fn press(h: &mut Harness<'_, SoundApp>, n: usize, steps: u8) {
     h.run_steps(3);
 }
 
+fn type_digits(h: &mut Harness<'_, SoundApp>, digits: &str) {
+    for digit in digits.chars() {
+        h.event(Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+}
+
 fn undo(h: &mut Harness<'_, SoundApp>) {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     h.run_steps(2);
@@ -57,12 +64,15 @@ fn a_velocity_dragged_in_the_event_list_is_one_undo_step() {
     press(&mut h, 0, 10);
     let first = velocities(&h);
     assert!(first[0] < 95 && first[1] == 100, "{first:?}");
+    press(&mut h, 0, 10);
+    let second = velocities(&h);
+    assert!(second[0] < first[0], "{second:?}");
     press(&mut h, 1, 10);
     assert!(velocities(&h)[1] < 95, "{:?}", velocities(&h));
-    undo(&mut h);
-    assert_eq!(velocities(&h), first);
-    undo(&mut h);
-    assert_eq!(velocities(&h), [100, 100]);
+    for before in [second, first, vec![100, 100]] {
+        undo(&mut h);
+        assert_eq!(velocities(&h), before);
+    }
 }
 
 #[test]
@@ -70,13 +80,25 @@ fn a_velocity_typed_in_the_event_list_is_one_undo_step() {
     let mut h = event_list();
     // A click opens the field, with its text selected.
     press(&mut h, 0, 0);
-    for digit in ["6", "4"] {
-        h.event(Event::Text(digit.into()));
-        h.run_steps(2);
-    }
+    type_digits(&mut h, "64");
     h.key_press(Key::Enter);
     h.run_steps(2);
     assert_eq!(velocities(&h), [64, 100]);
+    undo(&mut h);
+    assert_eq!(velocities(&h), [100, 100]);
+}
+
+#[test]
+fn text_selected_with_the_mouse_does_not_split_the_undo_step_of_a_typed_velocity() {
+    let mut h = event_list();
+    press(&mut h, 0, 0);
+    type_digits(&mut h, "64");
+    press(&mut h, 0, 10);
+    type_digits(&mut h, "8");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let typed = velocities(&h);
+    assert!(typed[0] != 64 && typed[0] != 100, "{typed:?}");
     undo(&mut h);
     assert_eq!(velocities(&h), [100, 100]);
 }
