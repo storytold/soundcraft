@@ -15,12 +15,16 @@ mod input;
 mod midi;
 mod playback;
 mod plugins;
+#[cfg(any(unix, windows))]
+mod warp;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::LinkEchoes;
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
+#[cfg(any(unix, windows))]
+pub(crate) use warp::WarpCheck;
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
@@ -83,6 +87,17 @@ impl SoundApp {
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
             extra: extra_windows::ExtraState::default(),
+            wave_editor: None,
+            #[cfg(any(unix, windows))]
+            pending_paste: None,
+            #[cfg(any(unix, windows))]
+            pending_warp: None,
+            rack_audition: false,
+            wave_generation: 0,
+            wave_picker: false,
+            wave_transport: 0,
+            wave_origin: None,
+            wave_was_running: false,
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
@@ -289,13 +304,18 @@ impl SoundApp {
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+            if self.wave_origin.is_some() {
+                self.stop_play();
+            }
             self.last_rev = self.engine.revision;
             self.last_gen_count = self.engine.state_generation_count();
             if let Some(p) = &self.player {
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
-        self.open_inserted();
+        if self.wave_origin.is_none() {
+            self.open_inserted();
+        }
         self.autosave_changes();
         self.write_automation();
         self.autosave();
@@ -315,13 +335,21 @@ impl SoundApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
-        if self.synthetic_batch.is_some() {
+        #[cfg(any(unix, windows))]
+        if self.pending_paste.is_some() || self.pending_warp.is_some() {
+            // Only a UI pass outside a scripted input scope can install the result.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+        if self.synthetic_batch.is_some() || ctx.data(|d| d.get_temp::<usize>(egui::Id::unique("audio_spot_delivery"))).is_some() {
             // A batch waiting for a settled pass (or the UI pass that would apply it) needs a real
             // UI paint, not just logic ticks: a hidden window runs no layout otherwise.
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
         if self.synthetic_batch.is_some() || !self.synthetic.is_empty() {
             ctx.request_repaint();
+        }
+        if self.control_rx.is_some() {
+            crate::control::publish_revision(self, ctx);
         }
     }
 
@@ -339,13 +367,6 @@ impl SoundApp {
         let roots = self.agent_input_roots.clone();
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
-            // After every insert slot is drawn: the mouse bypass gesture's path and release. A
-            // cancelled synthetic press's events are not read: like `ui_pass`, wait for the next
-            // input hook to cancel it, so its release is not taken for a click.
-            if !self.cancel_synthetic_pointer {
-                let _language = crate::localization::enter(self.ui.language);
-                crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
-            }
         });
         self.release_agent_input();
     }
@@ -421,6 +442,8 @@ impl SoundApp {
             ctx.request_repaint();
             return;
         }
+        #[cfg(any(unix, windows))]
+        self.poll_paste(&ctx);
         if self.arrange_request {
             self.arrange_request = false;
             ctx.memory_mut(|m| m.reset_areas());
@@ -431,7 +454,23 @@ impl SoundApp {
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
+        if ctx.data(|d| d.get_temp::<(f64, u64, u64)>(egui::Id::unique("audio_spot"))).is_some_and(|(_, id, epoch)| valid_audio_spot(self, id, epoch))
+            && !crate::framework::widget_has_keyboard(&ctx)
+        {
+            // Preserve the indices of other injected events.
+            ctx.input_mut(|input| {
+                for event in &mut input.events {
+                    if matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }) {
+                        *event = egui::Event::MouseMoved(egui::Vec2::ZERO);
+                    }
+                }
+            });
+        }
         shortcuts::handle(self, &ctx);
+        settle_audio_spot(self, &ctx);
+        let spot_key = egui::Id::unique("audio_spot");
+        let ack_key = egui::Id::unique("audio_spot_delivery");
+        let prior_spot = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key));
         self.sample_drop_targets.clear();
         self.impulse_drop_targets.clear();
         self.sample_drop_fronts.clear();
@@ -457,10 +496,16 @@ impl SoundApp {
         video_window::show(self, &ctx);
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
+        crate::wave_editor::show(self, &ctx);
+        if self.wave_editor.is_none() && self.wave_origin.is_some() {
+            self.stop_play();
+        }
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);
         dialogs::show(self, ui);
+        #[cfg(any(unix, windows))]
+        self.poll_remove_warp(&ctx);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
@@ -477,7 +522,13 @@ impl SoundApp {
                 });
             });
         }
+        if !self.cancel_synthetic_pointer {
+            crate::mix_window::finish_bypass_gesture(self, &ctx);
+        }
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
+        if self.control_rx.is_some() {
+            crate::control::publish_revision(self, &ctx);
+        }
         crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget
         // side effects, even when it then asks for another layout pass. `received_synthetic` was
@@ -488,6 +539,9 @@ impl SoundApp {
         // acknowledges, so those batches stay pending.
         if self.synthetic_batch.is_some() && received_synthetic {
             let delivered = self.synthetic_batch.as_ref().map_or(0, Vec::len);
+            let tap = self.synthetic_batch.as_ref().is_some_and(|batch| {
+                batch.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))
+            });
             if self.synthetic_batch.as_ref().is_some_and(|batch| batch.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })))
             {
                 self.synthetic_pointer_active = false;
@@ -502,7 +556,25 @@ impl SoundApp {
                     !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
                 });
             });
-            crate::control::synthetic_delivered(self, delivered);
+            let spot = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key));
+            if tap && spot != prior_spot && spot.is_some() && !self.synthetic.is_empty() {
+                ctx.data_mut(|d| {
+                    let prior = d.get_temp::<usize>(ack_key).unwrap_or_default();
+                    d.insert_temp(ack_key, prior.saturating_add(delivered));
+                });
+            } else {
+                // A scripted click declares its tap count up front. On the last
+                // release there is no second tap to wait for. Commit Spot before
+                // acknowledging the selection, even if the next paint stalls.
+                if tap
+                    && spot != prior_spot
+                    && let Some((_, id, epoch)) = spot
+                {
+                    ctx.data_mut(|d| d.remove::<(f64, u64, u64)>(spot_key));
+                    open_audio_spot(self, id, epoch);
+                }
+                crate::control::synthetic_delivered(self, delivered);
+            }
             // The next control request queued behind this gesture (inspect, engine command or
             // screenshot) needs a logic tick to be drained now that the barrier is gone.
             ctx.request_repaint();
@@ -556,4 +628,47 @@ pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separ
         node.set_live(egui::accesskit::Live::Polite);
         node.set_label(announcement.to_string());
     });
+}
+
+fn valid_audio_spot(app: &SoundApp, id: u64, epoch: u64) -> bool {
+    let session = app.engine.session();
+    epoch == app.doc_epoch
+        && app.dialogs.open.is_none()
+        && !app.ui.show_preferences
+        && (app.ui.mix_separate || matches!(app.ui.window, MainWindow::Edit))
+        && matches!(session.edit.tool, soundcraft_model::Tool::Smart | soundcraft_model::Tool::Grabber)
+        && session.edit.edit_mode == soundcraft_model::EditMode::Spot
+        && session.edit.selected_clips.as_slice() == [soundcraft_model::ClipId(id)]
+        && session.find_clip(soundcraft_model::ClipId(id)).is_some()
+}
+fn open_audio_spot(app: &mut SoundApp, id: u64, epoch: u64) {
+    if valid_audio_spot(app, id, epoch)
+        && let Some(spot) = crate::spot::Spot::clips(app.engine.session(), vec![soundcraft_model::ClipId(id)], None, 0)
+    {
+        app.dialogs.set(crate::dialogs::Dialog::Spot(spot));
+    }
+}
+
+fn settle_audio_spot(app: &mut SoundApp, ctx: &egui::Context) {
+    let spot_key = egui::Id::unique("audio_spot");
+    let ack_key = egui::Id::unique("audio_spot_delivery");
+    if let Some((deadline, id, epoch)) = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)) {
+        let cancel = !valid_audio_spot(app, id, epoch)
+            || crate::framework::escape_pressed(ctx)
+            || ctx.input(|s| s.pointer.any_pressed() || s.key_pressed(egui::Key::Escape));
+        if cancel || ctx.input(|s| s.time) >= deadline {
+            ctx.data_mut(|d| d.remove::<(f64, u64, u64)>(spot_key));
+            if !cancel {
+                open_audio_spot(app, id, epoch);
+            }
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+    }
+    if ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)).is_none()
+        && let Some(n) = ctx.data_mut(|d| d.remove_temp::<usize>(ack_key))
+    {
+        crate::control::synthetic_delivered(app, n);
+        ctx.request_repaint();
+    }
 }

@@ -72,7 +72,7 @@ impl Budget {
 }
 
 fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
-    for family in ["clip_fx", "elastic"] {
+    for family in ["clip_fx", "elastic", "wave_trim"] {
         let prefix = format!("{family}.{}.", id.0);
         if let Some(suffix) = key.strip_prefix(&prefix) {
             return Some(format!("{family}.{{id}}.{suffix}"));
@@ -92,7 +92,7 @@ fn metadata_owner(key: &str) -> Option<u64> {
             return rest.parse().ok();
         }
     }
-    for prefix in ["clip_fx.", "elastic."] {
+    for prefix in ["clip_fx.", "elastic.", "wave_trim."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.split_once('.').and_then(|(id, _)| id.parse().ok());
         }
@@ -217,7 +217,14 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     }
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
     // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
+    let active_trim = cmd::trim_origin(s, c).is_some();
+    if s.midi_originals.contains_key(&c.id.0)
+        || s.edit
+            .values
+            .keys()
+            .chain(s.edit.flags.iter())
+            .any(|key| (!key.starts_with("wave_trim.") || active_trim) && metadata_suffix(key, c.id).is_some())
+    {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
     Ok(())

@@ -283,12 +283,12 @@ fn apply_plugin_compensates_latency() {
     let mut p = create("pitch_shifter").unwrap();
     let mut x = vec![vec![0.0f32; 10_000]];
     x[0][2000] = 1.0;
-    offline::apply_plugin(&mut x, p.as_mut(), sr);
+    offline::apply_plugin(&mut x, p.as_mut(), sr).unwrap();
     let pos = x[0].iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
     assert_eq!(pos, 2000);
 
     let mut r = create("room_reverb").unwrap();
-    let out = offline::apply_plugin_with_tail(&[vec![1.0; 100]], r.as_mut(), sr);
+    let out = offline::apply_plugin_with_tail(&[vec![1.0; 100]], r.as_mut(), sr).unwrap();
     assert!(out[0].len() > 100 + 48_000);
 }
 
