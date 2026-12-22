@@ -262,14 +262,15 @@ fn write_to_all_enabled_writes_every_panner_the_track_has() {
     for (format, panners) in [("mono", 1), ("stereo", 2)] {
         e.execute("track.new", &json!({"format": format})).unwrap();
         let t = e.session().tracks.last().unwrap().id;
-        for index in 0..panners {
-            e.execute("mix.pan", &json!({"track": t.0, "index": index, "pan": 0.25})).unwrap();
+        let pans = &[0.25, -0.5][..panners];
+        for (index, pan) in pans.iter().enumerate() {
+            e.execute("mix.pan", &json!({"track": t.0, "index": index, "pan": pan})).unwrap();
         }
         e.execute("edit.select", &json!({"start": 0, "end": 48_000})).unwrap();
         e.execute("automation.write_to_all", &json!({"track": t.0})).unwrap();
         let tr = e.session().track(t).unwrap();
         let written: Vec<_> = (0..2).map(|i| tr.lane(&AutoParam::Pan(i)).map(|l| l.value_at(24_000, 0.0))).collect();
-        let expected: Vec<_> = (0..2).map(|i| (i < panners).then_some(0.25)).collect();
+        let expected: Vec<_> = (0..2).map(|i| pans.get(i).copied()).collect();
         assert_eq!(written, expected, "{format}");
     }
 }
