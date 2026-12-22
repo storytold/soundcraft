@@ -124,16 +124,16 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "bounce_mix",
             "Bounce Mix",
-            "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
+            "Render the mix to an audio file. Returns peak dBFS and integrated LUFS. Optionally normalizes to a peak (normalize) or to a loudness with a true-peak ceiling (target_lufs, true_peak_ceiling_db).",
             json!({
                 "path": {"type": "string"},
                 "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS},
                 "bit_depth": {"type": "string"},
                 "start": {},
                 "end": {},
-                "normalize": {"type": "boolean"},
-                "target_lufs": {"type": "number"},
-                "true_peak_ceiling_db": {"type": "number"},
+                "normalize": {"type": "boolean", "description": "Peak-normalize to -0.1 dBFS. Cannot be combined with target_lufs."},
+                "target_lufs": {"type": "number", "minimum": -70, "maximum": 0, "description": "Normalize the integrated loudness to this many LUFS. The result adds gain_db, and a warning when the true-peak ceiling kept it short of the target or the loudness could not be measured."},
+                "true_peak_ceiling_db": {"type": "number", "minimum": -30, "maximum": 0, "description": "True-peak ceiling in dBTP (default -1). Requires target_lufs. The gain is lowered to hold it; no limiter is used."},
                 "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
@@ -450,6 +450,11 @@ mod tests {
         assert!(source_description.contains("even if a bus has that name"));
         assert_eq!(properties["dither"]["type"], "boolean");
         assert_eq!(properties["fold_down"]["type"], "string");
+        assert_eq!(properties["target_lufs"]["minimum"], -70);
+        assert_eq!(properties["target_lufs"]["maximum"], 0);
+        assert_eq!(properties["true_peak_ceiling_db"]["minimum"], -30);
+        assert_eq!(properties["true_peak_ceiling_db"]["maximum"], 0);
+        assert!(properties["true_peak_ceiling_db"]["description"].as_str().unwrap().contains("Requires target_lufs"));
     }
 
     #[test]
