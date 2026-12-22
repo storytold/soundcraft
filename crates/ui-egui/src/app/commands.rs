@@ -20,6 +20,24 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
+    /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
+    /// remembers its string for every caller, panel or automation alike (the parameter counts
+    /// strings from 1, high E; the store from 0).
+    fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if !matches!(id, "midi.note_add" | "midi.fret_write") {
+            return;
+        }
+        let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64()) else { return };
+        let key = self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+        if id == "midi.fret_write"
+            && let Some(key) = key
+            && let Some(string) = params["string"].as_u64().and_then(|s| usize::try_from(s).ok()).and_then(|s| s.checked_sub(1))
+        {
+            self.midi.fingering.remember(key, string);
+        }
+    }
+
     fn announce_clip_mute_inversion(&mut self, result: &Value) {
         let count = result["clips"].as_u64().unwrap_or(0);
         if count == 0 {
@@ -122,16 +140,18 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // The piano roll selects notes by index: undo, redo, a fret write and a step edit (from
+        // their view or an agent) can move them.
+        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write" | "midi.step_set");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
-        // The piano roll selects notes by index: an undo, a redo or a step edit (from the grid or an agent) can move them.
-        let before_history =
-            (matches!(id, "edit.undo" | "edit.redo" | "midi.step_set") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 self.dialogs.session_changed(self.engine.session());
+                self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }
@@ -166,7 +186,7 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true || id == "midi.step_set")
+                    && (v["undone"] == true || v["redone"] == true || matches!(id, "midi.fret_write" | "midi.step_set"))
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
