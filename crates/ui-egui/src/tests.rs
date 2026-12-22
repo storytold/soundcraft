@@ -2210,6 +2210,37 @@ fn a_latch_locate_back_into_the_ride_then_stop_keeps_the_ride_flat() {
     assert_eq!(after, before, "two undos put the curve back");
 }
 
+/// The points that close the ride where the playhead leaves belong to the undo step before the
+/// locate: undoing only the step after it leaves the first part's ride ending in a step back, not
+/// sloping into the old curve.
+#[test]
+fn undoing_the_step_after_a_locate_keeps_the_first_rides_ending() {
+    for mode in ["latch", "touch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let steps = app.engine.undo_history().len();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 40); // to 5 s
+        if mode == "latch" {
+            let_go(&mut app);
+        }
+        let left = app.engine.transport.position;
+        app.run("transport.locate", json!({"at": sec * 7})).unwrap();
+        play_frames(&mut app, 10); // the ride goes on from the new place, to 7.5 s
+        let_go(&mut app);
+        play_frames(&mut app, 2);
+        stop_pass(&mut app);
+        assert_eq!(app.engine.undo_history().len(), steps + 2, "{mode}: one undo step each side of the locate");
+        app.run("edit.undo", json!({})).unwrap();
+        let held = kick_volume(&app, left - 1);
+        assert!((held - -30.0).abs() < 0.5, "{mode}: the first ride holds to where the playhead left ({held})");
+        let back = kick_volume(&app, left);
+        assert!((back - -10.0).abs() < 0.5, "{mode}: and steps back there, not into a slope ({back})");
+    }
+}
+
 /// A locate right after a writing frame: the ride holds its value to the sample before the playhead
 /// leaves and steps back there, instead of ramping back from the write before.
 #[test]

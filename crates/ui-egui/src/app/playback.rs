@@ -64,6 +64,9 @@ impl SoundApp {
         if self.is_playing() {
             // The automation pass's lanes end where the playhead leaves (see `leave_pass`).
             self.leave_pass(self.engine.transport.position);
+            // The locate command left a running pass's undo step open (see `Engine::execute`) for
+            // `leave_pass` to close the departed ride in it; the pass goes on in a step of its own.
+            self.engine.end_merge();
             if let Some(p) = &self.player {
                 // One round for both places, so the loop start keeps the destination's cue.
                 match self.play_loop.filter(|looped| looped.start != at) {
@@ -390,7 +393,8 @@ impl SoundApp {
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
     /// dragged during it, its fader included, are one undo step; a locate while playing ends that
-    /// step, so a pass with a locate is one step each side of it.
+    /// step, so a pass with a locate is one step each side of it. The points that close the ride
+    /// where the playhead leaves are in the step before the locate.
     ///
     /// How writing ends: a lane let go of in Touch returns to the curve it had before the pass over
     /// [`TOUCH_RETURN`]; at Stop a Touch or Latch lane steps straight back to that curve just after
