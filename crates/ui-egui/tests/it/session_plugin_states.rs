@@ -34,12 +34,12 @@ fn two_sessions(dir: &std::path::Path) -> (SoundApp, [String; 2]) {
 
 /// What the app does each frame after a document change: hand the session to the player.
 fn next_frame(app: &SoundApp) {
-    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    app.player().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
 }
 
 /// The settings of the live plugin.
 fn live(app: &SoundApp) -> Vec<u8> {
-    let mut states = app.player.as_ref().unwrap().capture_states();
+    let mut states = app.player().unwrap().capture_states();
     assert_eq!(states.len(), 1);
     states.remove(0).2
 }
@@ -101,7 +101,7 @@ fn reverting_a_session_brings_back_its_plugin_settings() {
     next_frame(&app);
     // The plugin's settings were changed in its own editor.
     let vox = app.engine.session().tracks[0].id;
-    app.player.as_ref().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
     app.capture_plugin_states();
     assert_eq!(stored(&app), Some(gain_state(1.5)));
     app.run("session.revert", json!({})).unwrap();
