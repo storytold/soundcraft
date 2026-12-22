@@ -416,6 +416,11 @@ impl SoundApp {
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
         self.pointer_down = ctx.input(|i| i.pointer.any_down());
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
+        // What is typed in a field is one undo step until the field is left. A drag of another control leaves it open,
+        // but that step ends with the drag.
+        if ctx.drag_stopped_id().is_some_and(|id| !ctx.memory(|m| m.has_focus(id))) {
+            self.wants_keyboard = false;
+        }
         // The integration creates this Ui before logic resolves the current frame's palette.
         ui.set_style(ctx.global_style());
         if !self.fonts_ready {
