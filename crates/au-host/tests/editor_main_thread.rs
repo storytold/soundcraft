@@ -24,9 +24,12 @@ fn main() {
         return;
     }
 
-    // A unit without a Cocoa view has no editor: the plugin window keeps the generic sliders.
+    // A unit without a Cocoa view has no editor window: its handle only converts parameter text,
+    // and the plugin window keeps the generic sliders.
     let mut reverb = soundcraft_au_host::instantiate_plugin(REVERB2).expect("AUReverb2");
-    assert!(reverb.editor().is_none(), "AUReverb2 has no view of its own");
+    let mut handle = reverb.editor().expect("parameter handle");
+    assert!(!handle.has_window(), "AUReverb2 has no view of its own");
+    assert!(handle.open().is_err());
     assert!(reverb.open_editor().is_err());
 
     let mut p = soundcraft_au_host::instantiate_plugin(DELAY).expect("AUDelay");

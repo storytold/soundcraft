@@ -38,12 +38,12 @@ impl SoundApp {
             engine.defer_catalog = true;
             engine
         };
-        SoundApp {
+        let mut app = SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
             engine,
-            player,
+            player: None,
             recorder: None,
             record_start: 0,
             record_heard_lag: 0,
@@ -157,6 +157,7 @@ impl SoundApp {
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
             frame_ms: 0.0,
@@ -172,6 +173,48 @@ impl SoundApp {
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
             synthetic_applied_batches: 0,
+        };
+        // Loading a hosted plugin to read parameter text would stall the window: the app reads
+        // text only through the running instance.
+        app.engine.set_temporary_plugins(false);
+        app.set_player(player);
+        app
+    }
+
+    /// The open audio player.
+    pub fn player(&self) -> Option<&Player> {
+        self.player.as_ref()
+    }
+
+    /// The open audio player, to change its fields. Replacing it goes through
+    /// [`Self::set_player`], which keeps the engine's live plugins in step.
+    pub fn player_mut(&mut self) -> Option<&mut Player> {
+        self.player.as_mut()
+    }
+
+    /// Get the player ready to be dropped: the engine lets go of its live plugins, it stops, and its
+    /// plugin editor windows close. That must happen here, on the main thread: the instances may be
+    /// dropped on another one, which can't close a window and would leave it on screen.
+    pub(crate) fn retire_player(&mut self) {
+        self.engine.set_live_plugins(None);
+        if let Some(old) = &self.player {
+            old.stop();
+            old.close_editors();
+        }
+    }
+
+    /// Replace the audio player. The previous live source is cleared before the old player is
+    /// dropped, and the new source is installed before the new player is stored. `None` leaves
+    /// the engine with no live source. A new player starts with the auditions in force: they are not
+    /// in the session it is given.
+    pub fn set_player(&mut self, player: Option<Player>) {
+        self.retire_player();
+        self.player = None;
+        if let Some(player) = player {
+            audio::install_live_plugins(&mut self.engine, &player);
+            player.set_auditions(self.engine.auditions());
+            self.last_audition_rev = self.engine.auditions_rev();
+            self.player = Some(player);
         }
     }
 
@@ -542,14 +585,6 @@ impl SoundApp {
 }
 
 impl SoundApp {
-    /// A new player (opened, or reopened on another device) starts with the auditions in force:
-    /// they are not in the session it is given.
-    pub(crate) fn install_player(&mut self, player: soundcraft_playback::Player) {
-        player.set_auditions(self.engine.auditions());
-        self.last_audition_rev = self.engine.auditions_rev();
-        self.player = Some(player);
-    }
-
     /// Start an audition for a control held down; it stops at [`SoundApp::release_held_auditions`].
     pub(crate) fn hold_audition(&mut self, track: TrackId, slot: usize, band: usize) -> Result<(), String> {
         let r = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": track.0, "insert": slot, "band": band}));
