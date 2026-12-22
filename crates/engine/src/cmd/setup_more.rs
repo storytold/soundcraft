@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, input_offsets?: [{first, last?, samples}]} — output device and buffer, the record offset, and per-input offsets for inputs first..=last (from 1) whose takes are placed samples later, replacing every range (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and both offsets. Headless checks record_offset but keeps only the device and buffer size (not the offsets), and returns applied: false and record_offset: null, with a note saying so when an offset was given; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, input_offsets?: [{first, last?, samples}]} — output device and buffer, the record offset, and per-input offsets for inputs first..=last (from 1) whose takes are placed samples later, replacing every range (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and both offsets. Headless checks record_offset and input_offsets as the desktop app does (refusing a bad one before changing anything) but keeps only the device and buffer size (not the offsets), and returns applied: false and record_offset: null, with a note saying so when an offset was given; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -213,15 +213,27 @@ fn record_offset_param(id: &str, p: &Value) -> Result<()> {
     }
 }
 
+/// `input_offsets` as the desktop app takes it ([`crate::input_offsets::parse`]): ranges of
+/// inputs 1..=1024 that don't overlap, each with whole samples within
+/// ±[`crate::RECORD_OFFSET_LIMIT`], at most 64 of them.
+fn input_offsets_param(id: &str, p: &Value) -> Result<()> {
+    match p.get("input_offsets") {
+        None => Ok(()),
+        Some(v) => crate::input_offsets::parse(v).map(|_| ()).map_err(|err| bad(id, err)),
+    }
+}
+
 /// Headless `setup.hardware` / `setup.playback_engine`. Playback never reads `engine.device` or
 /// `engine.buffer_size` (only this command does); they are kept so a later call can report the
 /// request. The result says `applied: false` and leaves `buffer_size` null until one was stored.
-/// A `record_offset` is checked as the desktop app checks it, but there is no recorder to place
-/// takes with it, so it is not kept and is reported as null.
+/// A `record_offset` and `input_offsets` are checked as the desktop app checks them, before
+/// anything changes, but there is no recorder to place takes with them, so they are not kept and
+/// are reported as null.
 fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let buffer = buffer_param(id, p)?;
     let device = device_param(id, p)?;
     record_offset_param(id, p)?;
+    input_offsets_param(id, p)?;
     if id == "setup.playback_engine"
         && let Some(on) = p.get("delay_compensation").and_then(Value::as_bool)
     {
@@ -1111,6 +1123,31 @@ mod tests {
         assert_eq!(r["applied"], false);
         assert!(r["buffer_size"].is_null());
         assert!(r["device"].is_null());
+    }
+
+    /// Headless refuses `input_offsets` the desktop app refuses, before it changes anything, as it
+    /// does a bad `record_offset`; valid ones get the note that they are not stored.
+    #[test]
+    fn headless_checks_input_offsets_as_the_app_does() {
+        let mut e = Engine::default();
+        let compensation = e.session().edit.delay_compensation;
+        for id in ["setup.hardware", "setup.playback_engine"] {
+            for wrong in [
+                json!(42),
+                json!({"first": 1, "samples": 42}),
+                json!([{"first": 0, "samples": 1}]),
+                json!([{"first": 1, "samples": crate::RECORD_OFFSET_LIMIT + 1}]),
+                json!([{"first": 1, "samples": 1.5}]),
+                json!([{"first": 1, "last": 8, "samples": 1}, {"first": 8, "samples": 2}]),
+            ] {
+                let err = e.execute(id, &json!({"input_offsets": wrong, "buffer_size": 300, "delay_compensation": !compensation})).unwrap_err();
+                assert!(err.to_string().contains("input"), "{id} {wrong}: {err}");
+                assert!(!e.session().edit.values.contains_key("engine.buffer_size"), "{id} {wrong}: a refused offset changes nothing");
+                assert_eq!(e.session().edit.delay_compensation, compensation, "{id} {wrong}");
+            }
+            let r = e.execute(id, &json!({"input_offsets": [{"first": 15, "last": 22, "samples": -crate::RECORD_OFFSET_LIMIT}]})).unwrap();
+            assert!(r["input_offsets"].is_null() && r["note"].as_str().is_some_and(|n| n.starts_with("input_offsets is not stored")), "{id}: {r}");
+        }
     }
 
     #[test]
