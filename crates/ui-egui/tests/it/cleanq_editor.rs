@@ -3,9 +3,10 @@
 //! reached and read by its name.
 
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
+use soundcraft_dsp::plugins::cleanq::dsp as q;
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
@@ -929,6 +930,51 @@ fn a_sweep_restores_a_solo_on_a_band_switched_off_and_on() {
     h.run_steps(3);
     assert!(h.query_by_label("Cut it").is_none(), "the sweep ended");
     assert_eq!(params(&h, track)["solo"], 1.0, "band 1's solo back");
+}
+
+/// How far the summed curve strays from its 0 dB line, in points: the curve as painted, the one
+/// line across the graph wider than the bands' own.
+fn sum_height(h: &Harness<'_, SoundApp>) -> f32 {
+    let graph = graph(h);
+    let sums: Vec<f32> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Path(p) if !p.closed && p.stroke.width > 1.8 => {
+                let r = Rect::from_points(&p.points);
+                (graph.contains_rect(r) && r.width() > graph.width() * 0.8).then(|| r.height())
+            }
+            _ => None,
+        })
+        .collect();
+    let [sum] = sums.as_slice() else { panic!("one summed curve, found {sums:?}") };
+    *sum
+}
+
+/// A Side band plays on a stereo track and changes nothing on a mono one, so it bends the summed
+/// curve the editor draws on the first and leaves it flat on the second.
+#[test]
+fn a_side_band_bends_the_drawn_sum_on_stereo_but_not_on_mono() {
+    let drawn = |format: &str, place: i32| {
+        let (mut h, _) = harness();
+        let e = &mut h.state_mut().engine;
+        e.execute("track.new", &json!({"kind": "audio", "format": format, "name": "Side"})).unwrap();
+        let track = e.session().tracks.iter().find(|t| t.name == "Side").unwrap().id;
+        e.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "cleanq"})).unwrap();
+        let band = json!({"b01_on": q::ON_ACTIVE, "b01_gain": 9.0, "b01_place": place});
+        e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": band})).unwrap();
+        h.state_mut().ui.plugin_windows = vec![(track, SLOT)];
+        h.run_steps(4);
+        sum_height(&h)
+    };
+    let stereo = drawn("stereo", q::PLACE_SIDE);
+    assert!(stereo > 20.0, "the Side band bends the sum on a stereo track ({stereo} points)");
+    let mono = drawn("mono", q::PLACE_SIDE);
+    assert!(mono < 1.0, "the same band leaves the sum flat on a mono track ({mono} points)");
+    // The mono graph still draws what does play there.
+    let heard = drawn("mono", q::PLACE_STEREO);
+    assert!(heard > 20.0, "a Stereo band bends the sum on a mono track ({heard} points)");
 }
 
 /// CleanQ's window is its editor alone: the generic parameter rows other plugins show (Output,
