@@ -20,6 +20,42 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    fn announce_clip_mute_inversion(&mut self, result: &Value) {
+        let count = result["clips"].as_u64().unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        self.ui.status = if count == 1 {
+            crate::localized_format!("Inverted mute on 1 clip")
+        } else {
+            crate::localized_format!("Inverted mute on {count} clips", count = count)
+        };
+        self.ui.announce_status();
+    }
+
+    /// Say on the status line, and through its live region, why Consolidate did nothing when every
+    /// track it was asked for is video.
+    fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
+        if result["consolidated"] == 0
+            && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, "edit.consolidate", params)
+            && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
+        {
+            self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
+            self.ui.announce_status();
+        }
+    }
+
+    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
+    /// still waits in its plan.
+    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+        if replacing {
+            self.release_autosave(keep_take);
+        } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
+            self.release_autosave(false);
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_following(id, params, true)
@@ -72,6 +108,7 @@ impl SoundApp {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let keep_take = replacing && self.preserve_unplaced_take()?;
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -126,9 +163,7 @@ impl SoundApp {
                 if let Some((clip, before)) = notes_before {
                     midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                 }
-                if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
-                    self.release_autosave(false);
-                }
+                self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }
@@ -142,8 +177,11 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                if id == "edit.move_clips" {
-                    self.announce_clip_move(&v);
+                match id {
+                    "edit.move_clips" => self.announce_clip_move(&v),
+                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
+                    _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
