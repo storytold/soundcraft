@@ -152,8 +152,8 @@ fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &e
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
     }
     let drag = ui.ctx().memory(|mem| mem.data.get_temp::<RulerDrag>(key));
-    // Escape stops a drag too, but is not a release: the range stays as it was last shown.
-    let released = resp.drag_stopped_by(primary);
+    // Escape stops a drag too, but is not a release, not even in the frame of one: the range stays as it was last shown.
+    let released = resp.drag_stopped_by(primary) && !ui.input(|i| i.key_pressed(egui::Key::Escape));
     if resp.drag_stopped() {
         ui.ctx().memory_mut(|mem| mem.data.remove::<RulerDrag>(key));
     }

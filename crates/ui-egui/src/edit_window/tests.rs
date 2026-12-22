@@ -3593,6 +3593,32 @@ fn a_press_on_a_timebase_ruler_locates_however_long_it_is_held() {
     }
 }
 
+/// Escape stops a drag along a timebase ruler where it is: a release after it, or in the same frame, changes nothing.
+#[test]
+fn escape_during_a_drag_along_a_timebase_ruler_keeps_the_range_last_shown() {
+    for same_frame in [false, true] {
+        let mut h = harness_with_ruler("min_secs", &[]);
+        let [from, to, beyond] = [110.0, 430.0, 520.0].map(|dx| ruler_point(&h, dx));
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.step();
+        let shown = h.state().engine.session().edit.clone();
+        assert!(shown.selection.start < shown.selection.end, "the drag selects a range");
+        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let release =
+            egui::Event::PointerButton { pos: beyond, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        h.input_mut().events.push(escape);
+        if !same_frame {
+            h.step();
+        }
+        h.input_mut().events.extend([egui::Event::PointerMoved(beyond), release]);
+        h.run_steps(2);
+        let edit = &h.state().engine.session().edit;
+        assert_eq!((edit.selection, edit.playhead), (shown.selection, shown.playhead), "in the frame of the release: {same_frame}");
+    }
+}
+
 /// Unlinked, a drag along a ruler leaves what is selected for editing alone, and the ruler marks the range it set (#1925).
 #[test]
 fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {
