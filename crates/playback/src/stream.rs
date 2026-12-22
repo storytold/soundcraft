@@ -74,16 +74,16 @@ where
     let frame = channels.max(1);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
-    let (failed, guard, gone) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault));
+    let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
+    let hz = config.sample_rate;
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            let t = info.timestamp();
-            guard.output_latency.observe(super::OutputLatency::report_of(host, t.playback.checked_duration_since(t.callback)));
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             for out in data.chunks_mut(chunk) {
@@ -111,6 +111,9 @@ where
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
             gone.note_stream_error(&e);
+            if devices::stream_lost(&e) {
+                lost.output_latency.lose();
+            }
             log::warn!("audio stream error: {e}");
         },
         None,
