@@ -643,8 +643,8 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
         app.dialogs.open_rename_clip(c, &name);
     }
-    // Delete runs Clear, its shortcut, for a range selection. Selected clips it removes by id and deselects, while
-    // Clear clears their span, which can take other material, and leaves the removed clips selected.
+    // Delete runs Clear, its shortcut, for a range selection. Selected clips it removes by id, while Clear clears
+    // their span, which can take other material.
     let delete_as_shortcut = in_selection && app.engine.session().edit.selected_clips.is_empty();
     if menu_button(ui, "Delete", "edit.clear", delete_as_shortcut) {
         let s = app.engine.session();
@@ -682,8 +682,8 @@ fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> b
 /// the selected tracks and the selection range, so they are offered only when that selection reaches the clicked clip
 /// (an insertion point counts when it is inside the clip or on its edge) and, when clips are selected, the clicked
 /// clip is one of them; each only when it would act there. Separate needs a cut point strictly inside a clip and no
-/// more than one clip in the selection on any track; Heal Separation needs a seam it would join; Consolidate needs a
-/// range that covers two or more clips on a track, and no video track selected.
+/// more than one clip in the selection on any track; Heal Separation needs a seam it would join; Consolidate, which
+/// skips video tracks, needs a range that covers two or more clips on another track.
 pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str, &'static str)> {
     let r = s.edit.selection;
     // A selected clip is checked too: clicking a track name moves the track selection but keeps the clip selection.
@@ -705,10 +705,9 @@ pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str
     if ops::can_heal(s, &s.edit.selected_tracks, ops::heal_range(r)) {
         items.push(("Heal Separation", "edit.heal"));
     }
-    // Consolidate refuses a range that holds a locked clip on any selected track. It renders sound only, so on a
-    // selected video track it would put a silent audio clip in place of the picture.
-    let unfit = |t: &&Track| t.kind == soundcraft_model::TrackKind::Video || ops::holds_locked(s, t.id, r);
-    if !r.is_empty() && tracks.iter().any(|t| in_range(t) >= 2) && !tracks.iter().any(unfit) {
+    // Consolidate skips video tracks, and refuses a range that holds a locked clip on any other selected track.
+    let mut joined = tracks.iter().filter(|t| t.kind != soundcraft_model::TrackKind::Video);
+    if !r.is_empty() && joined.clone().any(|t| in_range(t) >= 2) && !joined.any(|t| ops::holds_locked(s, t.id, r)) {
         items.push(("Consolidate", "edit.consolidate"));
     }
     items

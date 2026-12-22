@@ -3770,16 +3770,27 @@ fn clip_menu_offers_split_and_join_by_selection() {
     select(&mut s, 6_000, 6_000);
     assert!(items(&s, d).contains(&"edit.heal"));
     assert!(!items(&s, c).contains(&"edit.consolidate"));
-    // Consolidate renders sound only, so a selected video track keeps it out of the menu even beside an audio track
-    // it would join.
+    // Heal refuses a seam with a fade on it, so the menu does not offer it there.
+    let mut faded = s.clone();
+    faded.find_clip_mut(c).unwrap().fade_out.len = 100;
+    assert!(!items(&faded, d).contains(&"edit.heal"));
+    // Consolidate skips a selected video track, so neither its clips nor their locks count: beside an audio track
+    // with clips to join the menu offers it, beside one with a single clip or on its own it does not.
     let v = s.add_track(TrackKind::Video, ChannelFormat::Mono, None);
     for (src, start) in [(4, 0), (5, 1_000)] {
         let id = s.new_clip_id();
         s.track_mut(v).and_then(Track::playlist_mut).unwrap().clips.push(Clip::video(id, "v", SourceId(src), 0, start, 1_000));
     }
+    s.track_mut(v).and_then(Track::playlist_mut).unwrap().clips[0].time_locked = true;
+    let picture = s.track(v).unwrap().clips()[1].id;
     select(&mut s, 0, 2_000);
     s.edit.selected_tracks.push(v);
+    assert!(items(&s, b).contains(&"edit.consolidate"));
+    s.edit.selection = Range::new(1_000, 2_000);
     assert!(!items(&s, b).contains(&"edit.consolidate"));
+    s.edit.selection = Range::new(0, 2_000);
+    s.edit.selected_tracks = vec![v];
+    assert!(!items(&s, picture).contains(&"edit.consolidate"));
     // A selected clip the selection no longer reaches: clicking another track's name keeps the clip selected, and
     // Separate would cut that track's clip instead.
     let t2 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);

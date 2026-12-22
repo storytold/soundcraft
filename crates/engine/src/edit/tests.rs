@@ -182,7 +182,14 @@ fn can_heal_agrees_with_heal() {
             pl.clips.insert(1, Clip::audio(id, "over", SourceId(501), 0, 3000, 500));
         }
     };
-    let cases: [fn(&mut Session, TrackId); 5] = [split, cut, other_file, louder, layered];
+    // A fade at the seam would be lost by joining, so Heal leaves the pieces apart.
+    let faded = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips[1].fade_in.len = 100;
+        }
+    };
+    let cases: [fn(&mut Session, TrackId); 6] = [split, cut, other_file, louder, layered, faded];
     for (i, setup) in cases.into_iter().enumerate() {
         for range in [Range::new(0, 10_000), heal_range(Range::point(3000)), heal_range(Range::point(2500)), Range::new(6000, 7000)] {
             let (mut s, t) = session_with_clip();
@@ -191,12 +198,15 @@ fn can_heal_agrees_with_heal() {
             assert_eq!(predicted, heal(&mut s, t, range) > 0, "case {i}, range {range:?}");
         }
     }
-    // The check must not be vacuous: a split heals at its seam, another file never does.
+    // The check must not be vacuous: a split heals at its seam, another file or a faded seam never does.
     let (mut s, t) = session_with_clip();
     split(&mut s, t);
     assert!(can_heal(&s, &[t], heal_range(Range::point(3000))));
     let (mut s, t) = session_with_clip();
     other_file(&mut s, t);
+    assert!(!can_heal(&s, &[t], Range::new(0, 10_000)));
+    let (mut s, t) = session_with_clip();
+    faded(&mut s, t);
     assert!(!can_heal(&s, &[t], Range::new(0, 10_000)));
 }
 
