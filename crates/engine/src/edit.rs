@@ -32,37 +32,58 @@ impl<'a> TimeCtx<'a> {
     }
 }
 
-/// A time in samples at another sample rate; `ratio` is the new rate by the old one.
-fn at_rate(at: Samples, ratio: f64) -> Samples {
-    ((at as f64 * ratio).round() as Samples).clamp(-MAX_POSITION, MAX_POSITION)
+/// The time `at` in samples at `from` Hz, in samples at `to` Hz, rounded as the length of converted audio is.
+fn at_rate(at: Samples, from: u32, to: u32) -> Samples {
+    let there = soundcraft_dsp::offline::converted_len(at.unsigned_abs(), from, to);
+    Samples::try_from(there).unwrap_or(MAX_POSITION).min(MAX_POSITION) * at.signum()
 }
 
 /// [`at_rate`] for times in order. Two that fall on one sample at a lower rate, as the two points of a step can, stay
 /// a sample apart.
-pub(crate) fn times_at_rate<'a>(times: impl Iterator<Item = &'a mut Samples>, ratio: f64) {
+pub(crate) fn times_at_rate<'a>(times: impl Iterator<Item = &'a mut Samples>, from: u32, to: u32) {
+    if from == to {
+        return;
+    }
     let mut before: Option<Samples> = None;
     for at in times {
-        *at = at_rate(*at, ratio);
+        *at = at_rate(*at, from, to);
         if let Some(b) = before.filter(|b| *at <= *b) {
-            *at = b.saturating_add(1);
+            *at = b.saturating_add(1).min(MAX_POSITION);
         }
         before = Some(*at);
     }
 }
 
-/// Gives a clip from a session at another sample rate the same place, length and fades at this one; `ratio` is the new
-/// rate by the old one. Clips that touch still do.
-pub(crate) fn clip_at_rate(c: &mut Clip, ratio: f64) {
-    let end = at_rate(c.end(), ratio);
-    c.start = at_rate(c.start, ratio);
+/// Gives a clip from a session at `from` Hz the same place, length and fades in `s`, which has its file already. Clips
+/// that touch still do.
+pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) {
+    let to = s.sample_rate.hz();
+    if from == to {
+        return;
+    }
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    // How far into its file the clip plays, as the mixer reads it.
+    let plays_to = |c: &Clip| c.source_offset().saturating_add((c.length.saturating_sub(1) as f64 / stretch) as Samples).saturating_add(1);
+    let played_to = at_rate(plays_to(c), from, to);
+    let end = at_rate(c.end(), from, to);
+    c.start = at_rate(c.start, from, to);
     c.length = end.saturating_sub(c.start).max(1);
     if let ClipContent::Audio { offset, .. } | ClipContent::Video { offset, .. } = &mut c.content {
-        *offset = at_rate(*offset, ratio);
+        *offset = at_rate(*offset, from, to);
+    }
+    // Both ends are rounded, so a clip that plays its file to the end can come out a sample longer than the file.
+    if let Some(file) = c.source().and_then(|id| s.source(id)) {
+        let frames = at_rate(Samples::try_from(file.frames).unwrap_or(MAX_POSITION), file.sample_rate, to);
+        if played_to <= frames && plays_to(c) > frames {
+            c.length = ((frames.saturating_sub(c.source_offset()) as f64 * stretch) as Samples).max(1);
+        }
     }
     for at in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {
-        *at = at_rate(*at, ratio);
+        *at = at_rate(*at, from, to);
     }
-    times_at_rate(c.gain_env.iter_mut().map(|(at, _)| at), ratio);
+    c.clamp_fades();
+    c.sync_point = c.sync_point.clamp(0, c.length);
+    times_at_rate(c.gain_env.iter_mut().map(|(at, _)| at), from, to);
 }
 
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.

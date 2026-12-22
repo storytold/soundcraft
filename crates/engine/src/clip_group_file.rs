@@ -139,9 +139,7 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
     let rate = e.session().sample_rate.hz();
     let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
-    let src_rate = f64::from(file.sample_rate.max(1));
     let s = e.session_mut();
-    let ratio = f64::from(s.sample_rate.hz()) / src_rate;
     let sources: Vec<SourceId> = decoded
         .into_iter()
         .map(|(rel, buf)| {
@@ -182,7 +180,7 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
             }
             c.id = s.new_clip_id();
             c.start = c.start.max(0);
-            crate::edit::clip_at_rate(&mut c, ratio);
+            crate::edit::clip_at_rate(&mut c, file.sample_rate, s);
             c.start = at.saturating_add(c.start);
             c.group = Some(group_id);
             // The file does not hold the Auto Rename schemes of the session it came from.
@@ -405,6 +403,24 @@ mod tests {
         let c = e.session().find_clip(soundcraft_model::ClipId(r["clips"][0].as_u64().unwrap())).unwrap().1;
         assert_eq!((c.length, c.fade_in.len, c.fade_out.len, c.sync_point), (20_000, 2000, 4000, 1000));
         assert_eq!(c.gain_env.iter().map(|&(at, _)| at).collect::<Vec<_>>(), vec![200, 8000]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The clip plays all 16 samples of its file from sample 1 on: with both ends rounded it would get 18 here, its file 17.
+    #[test]
+    fn a_clip_of_a_whole_file_fits_its_audio_at_another_sample_rate() {
+        let dir = std::env::temp_dir().join(format!("sc-grp-whole-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 16]] };
+        std::fs::write(dir.join("k.wav"), craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let clip = json!({"id": 1, "name": "k", "start": 1, "length": 16, "content": {"Audio": {"source": 1, "offset": 0}}});
+        let audio = json!({"1": "k.wav"});
+        let file = json!({"format": "soundcraft.clipgroup", "version": 1, "sample_rate": 44_100, "length": 17, "lanes": [[clip]], "audio": audio});
+        let p = dir.join("k.scgrp");
+        std::fs::write(&p, file.to_string()).unwrap();
+        let mut e = crate::Engine::default();
+        e.execute("file.import_clip_groups", &json!({"path": p.to_string_lossy()})).unwrap();
+        assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

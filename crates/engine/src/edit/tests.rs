@@ -29,6 +29,57 @@ fn clips(s: &Session, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
     s.track(t).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect()
 }
 
+/// Sessions at `to` Hz, each with a file of `frames` samples at `from` Hz that was converted for it, and `from`.
+fn converted_files(frames: usize) -> impl Iterator<Item = (Session, SourceId, u32)> {
+    [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (22_050, 96_000)].into_iter().map(move |(from, to)| {
+        let mut s = Session { sample_rate: SampleRate::new(to).unwrap(), ..Session::default() };
+        let audio = craft_audio::AudioBuffer { sample_rate: from, channels: vec![vec![0.5; frames]] };
+        let file = crate::io::add_source(&mut s, "a", audio, None, soundcraft_model::FileFormat::Wav);
+        (s, file, from)
+    })
+}
+
+/// Its start and its end are rounded, and so is the length of the file.
+#[test]
+fn a_clip_at_another_sample_rate_plays_no_further_than_its_file() {
+    for (all, (s, file, from)) in (30..50).flat_map(|all| converted_files(all).map(move |f| (all as Samples, f))) {
+        let (frames, to) = (s.source(file).unwrap().frames, s.sample_rate.hz());
+        for (start, offset, stretch) in (0..100).flat_map(|start| [(start, 0, 1.0), (start, 7, 1.0), (start, 0, 0.5), (start, 7, 1.5)]) {
+            let mut c = Clip::audio(ClipId(1), "a", file, offset, start, ((all - offset) as f64 * stretch) as Samples);
+            c.stretch = stretch;
+            clip_at_rate(&mut c, from, &s);
+            let last = c.source_offset() as f64 + (c.length - 1) as f64 / stretch;
+            assert!(last < frames as f64, "{all} samples at {from} Hz, from {offset} at {start}, x{stretch}: {last} of {frames} at {to} Hz");
+        }
+    }
+}
+
+/// No clip gives up a sample where its file goes on.
+#[test]
+fn the_pieces_of_a_clip_still_touch_at_another_sample_rate() {
+    for (s, file, from) in converted_files(100) {
+        for (start, cut) in (0..100).flat_map(|start| (10..90).map(move |cut| (start, cut))) {
+            let mut a = Clip::audio(ClipId(1), "a", file, 0, start, cut);
+            let mut b = Clip::audio(ClipId(2), "b", file, cut, a.end(), 100 - cut);
+            [&mut a, &mut b].into_iter().for_each(|c| clip_at_rate(c, from, &s));
+            assert_eq!(a.end(), b.start, "from {from} Hz to {} Hz, at {start} cut at {cut}", s.sample_rate.hz());
+        }
+    }
+}
+
+#[test]
+fn fades_and_sync_point_stay_within_a_clip_at_another_sample_rate() {
+    for (s, file, from) in converted_files(41) {
+        for start in 0..100 {
+            let mut c = Clip::audio(ClipId(1), "a", file, 0, start, 41);
+            (c.fade_in.len, c.fade_out.len, c.sync_point) = (41, 41, 41);
+            clip_at_rate(&mut c, from, &s);
+            let inside = [c.fade_in.len, c.fade_out.len, c.sync_point].iter().all(|at| *at <= c.length);
+            assert!(inside, "from {from} Hz to {} Hz, at {start}: {c:?}", s.sample_rate.hz());
+        }
+    }
+}
+
 #[test]
 fn copy_range_resets_fades_at_cut_edges() {
     let (mut s, t) = session_with_clip();

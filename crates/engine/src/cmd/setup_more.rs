@@ -695,7 +695,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut out = Vec::new();
     // Times count samples: a session at another rate has other numbers for the same places.
-    let ratio = (other.sample_rate != s.sample_rate).then(|| s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0));
+    let from = other.sample_rate.hz();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
     for mut tr in picked {
@@ -703,10 +703,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
-        if let Some(ratio) = ratio {
-            tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips).for_each(|c| crate::edit::clip_at_rate(c, ratio));
-            tr.automation.iter_mut().for_each(|lane| crate::edit::times_at_rate(lane.points.iter_mut().map(|p| &mut p.at), ratio));
-        }
+        tr.automation.iter_mut().for_each(|lane| crate::edit::times_at_rate(lane.points.iter_mut().map(|p| &mut p.at), from, sr));
         for pl in &mut tr.playlists {
             for c in &mut pl.clips {
                 c.id = s.new_clip_id();
@@ -715,6 +712,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                 {
                     *source = *n;
                 }
+                crate::edit::clip_at_rate(c, from, s);
                 c.auto_name = c.auto_name.and_then(|k| {
                     let scheme = other.auto_names.get(&k)?;
                     Some(*names.entry(k).or_insert_with(|| {
@@ -1169,6 +1167,36 @@ mod tests {
         let volume: Vec<_> = tr.lane(&AutoParam::Volume).unwrap().points.iter().map(|p| (p.at, p.value)).collect();
         assert_eq!(volume, [(96_000, 0.0), (96_001, -6.0), (120_000, -6.0), (120_001, 0.0)]);
         assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The clip plays all 16 samples of its file from sample 1 on: with both ends rounded it would get 18 here, its file 17.
+    /// That goes also for a file that is missing now and may be found later.
+    #[test]
+    fn import_session_data_keeps_a_clip_of_a_whole_file_within_its_audio_at_another_sample_rate() {
+        let dir = std::env::temp_dir().join(format!("sc-import-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = Engine::default();
+        donor.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
+        let s = donor.session_mut();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.5; 16]] };
+        let source = crate::io::add_source(s, "vox", audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "a", source, 0, 1, 16);
+        crate::edit::place_clip(s, t, clip);
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_dir_all(dir.join("Audio Files")).unwrap();
+            }
+            let mut e = Engine::default();
+            e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+            assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], !missing);
+            let clip = &e.session().track_by_name("Vox").unwrap().clips()[0];
+            assert_eq!((clip.start, clip.length), (1, 17), "missing: {missing}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
