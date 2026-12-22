@@ -1268,10 +1268,16 @@ fn a_clip_effect_parameter_that_leaves_the_session_returns_to_its_default() {
 
 /// Clip effects that were all removed during playback start again like new ones when a parameter
 /// comes back: neither the old values nor the audio they held is heard. The clip need not play
-/// while they are gone: a loop comes back to it.
+/// while they are gone.
 #[test]
 fn clip_effects_that_were_all_removed_start_again_like_new_ones() {
-    for gone_at in [2560, 9600] {
+    let cases: [(&str, i64, fn(&mut soundcraft_model::Track, bool)); 4] = [
+        ("the clip played", 2560, |_, _| {}),
+        ("the playhead was past the clip", 9600, |_, _| {}),
+        ("the track heard its input", 2560, |t, on| t.mixer.input_monitor = on),
+        ("the track was inactive", 2560, |t, on| t.inactive = on),
+    ];
+    for (meanwhile, gone_at, switch) in cases {
         let (mut s, t) = session_with_dc(0.1, 9600);
         s.edit.click = false;
         let cid = s.track(t).unwrap().clips()[0].id.0;
@@ -1286,14 +1292,17 @@ fn clip_effects_that_were_all_removed_start_again_like_new_ones() {
         }
         assert!(out[0][511] > 1.5 * plain, "the effects should be heard");
         s.edit.values.retain(|k, _| !k.starts_with("clip_fx."));
+        eng.input = vec![vec![0.0; 512]];
+        switch(s.track_mut(t).unwrap(), true);
         eng.render(&s, gone_at, 512, &mut out);
+        switch(s.track_mut(t).unwrap(), false);
         s.edit.values.insert(format!("clip_fx.{cid}.comp.lookahead"), 5.0);
         eng.render(&s, 3072, 512, &mut out);
         let mut fresh = MixEngine::new(48_000.0, 512);
         let mut expect = vec![vec![0.0f32; 512]; 2];
         fresh.render(&s, 3072, 512, &mut expect);
         assert!(expect[0][511] > 0.01, "the clip should sound");
-        assert_eq!(out, expect, "the effects removed while the playhead was at {gone_at} came back");
+        assert_eq!(out, expect, "the effects removed while {meanwhile} came back");
     }
 }
 

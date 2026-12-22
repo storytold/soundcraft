@@ -660,6 +660,12 @@ impl MixEngine {
             self.last_end = pos.saturating_add(frames as i64);
         }
         self.ensure_synced(s);
+        // Clip effects that were all removed must not come back with their old state when one is set again,
+        // so they go at once, whatever their track does: its clip may not play, or it may hear its input.
+        // Bypassed ones stay, so switching them on again makes no plugins.
+        for st in self.strips.values_mut() {
+            st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
+        }
         for b in self.busses.values_mut() {
             b.age = send_automation::SignalAge::Empty;
             for c in b.buf.iter_mut() {

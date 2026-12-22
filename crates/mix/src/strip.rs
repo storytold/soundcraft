@@ -1,5 +1,5 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
-use super::clips::{ClipFx, clip_fx_params, render_clip, stored_clip_fx_params};
+use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
@@ -351,10 +351,6 @@ fn silence_span(strip: &mut Strip, from: usize, to: usize) {
 fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
-    // Effects that were all removed must not come back with their old state when one is set again, so
-    // they go at once, also while their clip doesn't play. Bypassed ones stay, so switching them on
-    // again makes no plugins.
-    strip.clip_fx.retain(|&clip, _| stored_clip_fx_params(s, clip).is_some());
     for clip in t.clips() {
         if clip.muted || !clip.is_audio() {
             continue;
