@@ -261,7 +261,7 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// `pass` (loop recording), a take becomes one clip per pass (at most 1000), each pass after the
 /// first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, Shift { all: 0, record_offset: 0, inputs: &[] }, takes, pass, None, &[]).clips
+    add_recording_in(e, start, Shift { all: 0, record_offset: 0, inputs: &[], tail: 0 }, takes, pass, None, &[]).clips
 }
 
 /// How far [`add_recording_in`] moves the takes of a pass from where they were recorded: `all`
@@ -273,11 +273,16 @@ struct Shift<'a> {
     /// The record offset `all` includes ([`Recording::record_offset`]).
     record_offset: Samples,
     inputs: &'a [(TrackId, Samples)],
+    /// How much longer a punch's input took in after the punch-out for the offsets: the record
+    /// offset with the input offset that places a take earliest, when that is negative.
+    tail: Samples,
 }
 
 impl<'a> Shift<'a> {
     fn of(plan: &Recording, inputs: &'a [(TrackId, Samples)]) -> Self {
-        Shift { all: plan.placement_offset, record_offset: plan.record_offset, inputs }
+        let earliest = plan.takes.iter().map(|t| t.input_offset).min().unwrap_or(0);
+        let tail = plan.record_offset.saturating_add(earliest).min(0).saturating_neg();
+        Shift { all: plan.placement_offset, record_offset: plan.record_offset, inputs, tail }
     }
 }
 
@@ -338,6 +343,7 @@ fn add_recording_in(
     let mut retry = Vec::new();
     for (tid, paths) in tracks {
         let later = shift.inputs.iter().find(|(t, _)| *t == tid).map_or(0, |(_, n)| *n);
+        let tail = shift.tail;
         // Both offsets the user set for this take: the record offset and its input's.
         let user_offset = shift.record_offset.saturating_add(later);
         let shift = shift.all.saturating_sub(later);
@@ -393,7 +399,12 @@ fn add_recording_in(
         let held = files.iter().fold(0, |n: Samples, f| n.saturating_add(f.len));
         let first = files.first().map(|f| f.path.clone());
         let unshifted = shift.saturating_add(user_offset);
-        let kept_without_offset = user_offset != 0 && held > 0 && !kept_spans(start, unshifted, held, pass, punch).is_empty();
+        // A negative record offset, with the input offset that places a take earliest, kept a
+        // punch's input open that much longer after the punch-out (its tail): without the offsets
+        // every take would have ended that much sooner.
+        let tail = if punch.is_some() { tail } else { 0 };
+        let held_without = held.saturating_sub(tail);
+        let kept_without_offset = user_offset != 0 && held > 0 && !kept_spans(start, unshifted, held_without, pass, punch).is_empty();
         let kept_without_offset = kept_without_offset && all_read && e.session().track(tid).is_some();
         let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
@@ -1036,11 +1047,15 @@ mod record_tests {
         assert_eq!(done.kept_for_offset, [punch.clone()]);
         assert!(punch.exists(), "the offset moved it out: the recording stays on disk");
 
-        // The other way, -96,000 moves the same punch wholly before the punch-in.
+        // Stopped 0.5 s before the punch-in (at 24,000, after a pre-roll from 0) with -96,000:
+        // the punch tail kept the input open 96,000 samples longer for that offset, so the file
+        // holds 120,000. Without the offset there would have been no such tail, and the take
+        // would end before the punch-in too: a pre-roll stop, removed, not kept for the offset.
         let before = dir.join("Audio Files/Vox_02.wav");
-        write_take(&before, 48_000);
-        let done = finish_recording(&mut e, &plan(48_000, -96_000, &before), vec![(vox, before.clone())]);
-        assert!(done.clips.is_empty() && done.kept_for_offset == [before.clone()] && before.exists());
+        write_take(&before, 120_000);
+        let done = finish_recording(&mut e, &plan(0, -96_000, &before), vec![(vox, before.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset.is_empty(), "the tail the offset added is not counted");
+        assert!(!before.exists(), "a pre-roll stop with a negative offset still cleans up");
 
         // Stopped 20,000 samples into a pre-roll from 0: before the punch-in with the offset or
         // without it, so the file is removed as before.
@@ -1095,6 +1110,15 @@ mod record_tests {
         let done = finish_recording(&mut e, &plan(0, 5_000, vec![take(vox, &preroll, 5_000)]), vec![(vox, preroll.clone())]);
         assert!(done.clips.is_empty() && done.kept_for_offset.is_empty());
         assert!(!preroll.exists(), "a pre-roll stop still cleans up");
+
+        // Stopped 0.5 s before the punch-in with the input at -96,000: the tail kept the input
+        // open 96,000 samples longer for that offset, which doesn't count as audio the take would
+        // have kept without it.
+        let tailed = dir.join("Audio Files/Vox_04.wav");
+        write_take(&tailed, 120_000);
+        let done = finish_recording(&mut e, &plan(0, 0, vec![take(vox, &tailed, -96_000)]), vec![(vox, tailed.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset.is_empty());
+        assert!(!tailed.exists(), "a pre-roll stop with a negative input offset still cleans up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
