@@ -228,6 +228,26 @@ fn a_click_on_the_map_edits_the_block_under_it_even_a_thin_one() {
 }
 
 #[test]
+fn a_long_pattern_is_clicked_past_the_short_one_over_it() {
+    let (mut h, ids) = harness_sized(1600.0, "step_grid", &[(0, 40, "Pad"), (60, 4, "Fill")]);
+    // Placed over the time-locked pad, the fill leaves it whole.
+    h.state_mut().run("clip.time_lock", json!({"clips": [ids[0]]})).unwrap();
+    h.state_mut().run("edit.move_clips", json!({"clips": [ids[1]], "to": 8 * BAR})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [ids[1]]})).unwrap();
+    h.run_steps(5);
+    let fill = block(&h, "Fill, bars 9 to 12").rect();
+    let at = fill.right_center() + vec2(2.0 * fill.width(), 0.0);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    assert_eq!(edited(&h), Some(ids[0]), "the pad shows there, after the fill");
+}
+
+#[test]
 fn the_map_is_one_tab_stop_walked_with_the_arrows() {
     let (mut h, ids) = harness("step_grid");
     block(&h, "Intro, bars 1 to 8").focus();

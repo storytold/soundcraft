@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Pattern",
             [],
             None,
-            "{clip?, name?}: an independent copy of `clip` (default: the clip the MIDI Editor edits), in the first free space after it",
+            "{clip?, name?}: an independent copy of `clip` (default: the clip the MIDI Editor edits), in the first free space after it; `replaced_automation` is true when Automation Follows Edit put the copy's automation in place of some that was there",
             always,
             |e, p| add(e, p, true)
         ),
@@ -175,9 +175,10 @@ fn free_name(all: &[Pattern], base: &str) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    let stem = base.rsplit_once(' ').filter(|(stem, n)| !stem.is_empty() && n.parse::<u32>().is_ok()).map_or(base, |(stem, _)| stem);
+    let numbered = base.rsplit_once(' ').filter(|(stem, _)| !stem.is_empty()).and_then(|(stem, n)| Some((stem, u64::from(n.parse::<u32>().ok()?))));
+    let (stem, last) = numbered.unwrap_or((base, 1));
     // One more number than there are patterns, so one of them is free.
-    (2..=all.len().saturating_add(2)).map(|n| format!("{stem} {n}")).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
+    (last + 1..).take(all.len().saturating_add(1)).map(|n| format!("{stem} {n}")).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
 }
 
 fn add(e: &mut Engine, p: &Value, copy: bool) -> Result<Value> {
@@ -196,6 +197,7 @@ fn add(e: &mut Engine, p: &Value, copy: bool) -> Result<Value> {
     });
     let s = e.session_mut();
     let id = s.new_clip_id();
+    let mut replaced = false;
     if copy {
         let mut clip = from.clone();
         // On its own from here: no loop or clip group ties it to the original, and a lock on the
@@ -207,9 +209,13 @@ fn add(e: &mut Engine, p: &Value, copy: bool) -> Result<Value> {
         } else {
             clip.length = to.len();
         }
-        crate::edit::place_copy(s, track, from.range(), clip);
+        replaced = crate::edit::place_copy(s, track, from.range(), clip);
     } else {
         crate::edit::place_clip(s, track, Clip::midi(id, name, to.start, to.len(), Sequence::default()));
     }
-    choose(e, cmd, id)
+    let mut reply = choose(e, cmd, id)?;
+    if copy {
+        reply["replaced_automation"] = Value::Bool(replaced);
+    }
+    Ok(reply)
 }
