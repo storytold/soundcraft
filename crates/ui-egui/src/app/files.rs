@@ -84,7 +84,7 @@ impl SoundApp {
     }
 
     /// Autosave now, if the app has an autosave folder.
-    fn write_autosave(&mut self) -> bool {
+    pub(super) fn write_autosave(&mut self) -> bool {
         self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
     }
 

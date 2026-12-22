@@ -354,11 +354,12 @@ impl SoundApp {
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
-        self.ui.status = if waiting && ids.is_empty() && midi_clips == 0 {
+        let before_punch = plan.pass.is_none() && plan.punch.is_some_and(|p| stopped_at < p.start);
+        self.ui.status = if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
             crate::localization::text("Nothing could be placed in the session").to_string()
         } else if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
-        } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
+        } else if ids.is_empty() && midi_clips == 0 && before_punch {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
@@ -374,14 +375,24 @@ impl SoundApp {
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
         if waiting {
+            let recorded = std::mem::take(&mut self.ui.status);
             let unread = crate::localization::text("A take couldn't be read from its Media Folder.");
             let next = unkept.unwrap_or_else(|| {
-                crate::localization::text(
-                    "It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.",
-                )
-                .into()
+                // Quitting only helps once the plan is on disk for the next launch.
+                self.capture_plugin_states();
+                if self.write_autosave() {
+                    crate::localization::text(
+                        "It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.",
+                    )
+                    .into()
+                } else {
+                    crate::localization::text(
+                        "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.",
+                    )
+                    .into()
+                }
             });
-            self.ui.status = format!("{}. {unread} {next}", self.ui.status);
+            self.ui.status = format!("{recorded}. {unread} {next}");
         }
     }
 
@@ -781,15 +792,26 @@ mod tests {
     #[test]
     fn stop_says_a_take_it_cant_read_is_waiting() {
         use soundcraft_engine::io::{Recording, Take};
-        for (pass, other, placed) in
-            [(None, false, "Nothing could be placed"), (Some(500), false, "Nothing could be placed"), (None, true, "Recorded 1 clip")]
+        let punch = Some(Range::new(5_000, 6_000));
+        for (case, (pass, punch, other, autosaves, placed)) in [
+            (None, None, false, true, "Nothing could be placed"),
+            (Some(500), None, false, true, "Nothing could be placed"),
+            (None, None, true, true, "Recorded 1 clip"),
+            (None, punch, false, true, "Stopped before the punch-in point"),
+            (None, None, false, false, "Nothing could be placed"),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let dir = std::env::temp_dir().join(format!("soundcraft-stop-status-{}-{other}-{}", pass.is_some(), std::process::id()));
+            let dir = std::env::temp_dir().join(format!("soundcraft-stop-status-{case}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let media = dir.join("Stage");
             std::fs::create_dir_all(&media).unwrap();
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = Some(dir.join("Autosave"));
+            if !autosaves {
+                std::fs::write(dir.join("Autosave"), b"a file where the folder goes").unwrap();
+            }
             app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
             app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
             // The first track's file isn't there to be read; the second's is, when there is one.
@@ -801,14 +823,16 @@ mod tests {
                 let header = soundcraft_engine::io::take_header(&take.path, 48_000, 1, 1_000).unwrap();
                 std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
             }
-            app.take_plan = Some(Recording { start: 0, pass, punch: None, rate: 48_000, takes });
+            app.take_plan = Some(Recording { start: 0, pass, punch, rate: 48_000, takes });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.stop_play();
             let status = app.ui.status.clone();
             app.close_autosave();
             let _ = std::fs::remove_dir_all(&dir);
-            assert!(status.starts_with(placed) && status.contains("waiting to be placed"), "{status}");
+            assert!(status.starts_with(placed), "{status}");
+            assert_eq!(status.contains("open it again to recover the take"), autosaves, "quitting is only advised once the plan is saved: {status}");
+            assert_eq!(status.contains("before you quit"), !autosaves, "{status}");
         }
     }
 
