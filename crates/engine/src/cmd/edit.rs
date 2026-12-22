@@ -983,7 +983,8 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Nudge the material in `range` on the selected tracks by `step`: the clips it only partly covers
 /// are separated at its edges, then every clip inside it moves, over whatever it lands on, and
-/// leaves a gap where it was. Locked clips stay put. The material stops at 0.
+/// leaves a gap where it was. Locked clips stay put. The material stops at 0, and the selection
+/// moves with it.
 fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> Result<Value> {
     let tracks: Vec<TrackId> = e.session().edit.selected_tracks.clone();
     // Separate on a copy, so a nudge that moves nothing leaves the clips whole.
@@ -1003,7 +1004,10 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
     let s = e.session_mut();
     s.edit.selection = range.shifted(step);
     if s.edit.selection.start < 0 {
-        s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
+        // The selection moves by the material's step and stops at 0, so its end stays on the
+        // material. With no material it moves whole, as a selection does.
+        s.edit.selection =
+            if ids.is_empty() { s.edit.selection.shifted(-s.edit.selection.start) } else { soundcraft_time::Range::new(0, s.edit.selection.end) };
     }
     if s.edit.link_timeline_edit {
         s.edit.timeline_selection = s.edit.selection;
@@ -1422,6 +1426,58 @@ mod tests {
         assert_eq!(bounds(&e, t), [(0, 22_000, 0), (19_000, 27_000, 22_000), (30_000, 60_000, 30_000)], "the locked clip stays whole");
         assert_eq!(bounds(&e, empty), [(40_000, 50_000, 0)]);
         assert_eq!(bounds(&e, part), [(22_000, 27_000, 0), (30_000, 35_000, 5_000)]);
+    }
+
+    /// Near 0 the selection keeps to the material: the step is limited by where the material
+    /// starts, the selection moves by that step and stops at 0, so its end stays on the material
+    /// and the next press moves only what moved before.
+    #[test]
+    fn a_range_nudge_near_0_keeps_the_selection_on_the_material() {
+        let (mut e, t, _) = trim_session(&[(20_000, 40_000, 20_000)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 0, "end": 30_000})).unwrap();
+        let sel = |e: &Engine| (e.session().edit.selection.start, e.session().edit.selection.end);
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t), [(15_000, 25_000, 20_000), (30_000, 60_000, 30_000)]);
+        assert_eq!(sel(&e), (0, 25_000), "the selection ends where the moved material ends");
+        for (k, at) in [(2, 10_000), (3, 5_000), (4, 0), (5, 0), (6, 0)] {
+            e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+            assert_eq!(bounds(&e, t), [(at, at + 10_000, 20_000), (30_000, 60_000, 30_000)], "press {k}");
+            assert_eq!(sel(&e), (0, at + 10_000), "press {k}");
+        }
+        for k in 1..=4 {
+            e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+            assert_eq!(bounds(&e, t), [(5_000 * k, 5_000 * k + 10_000, 20_000), (30_000, 60_000, 30_000)], "forward {k}");
+            assert_eq!(sel(&e), (5_000 * k, 5_000 * k + 10_000), "forward {k}");
+        }
+        while e.undo() {}
+        assert_eq!(bounds(&e, t), [(20_000, 60_000, 20_000)]);
+
+        // A step longer than the room before the material, on two tracks: the material stops at
+        // 0 on the track where it starts first, and the other track's material moves as far.
+        let (mut e, t, _) = trim_session(&[(20_000, 40_000, 20_000)]);
+        let src = e.session().track(t).unwrap().clips()[0].clone();
+        let s = e.session_mut();
+        let t2 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut c = src.clone();
+        c.id = s.new_clip_id();
+        c.start = 12_000;
+        c.length = 10_000;
+        ops::place_clip(s, t2, c);
+        e.execute("view.nudge", &json!({"value": {"samples": 50_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0, t2.0], "start": 8_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t), [(8_000, 18_000, 20_000), (30_000, 60_000, 30_000)]);
+        assert_eq!(bounds(&e, t2), [(0, 10_000, 20_000)]);
+        assert_eq!(sel(&e), (0, 18_000));
+
+        // With no material to move the selection still moves whole and stops at 0.
+        let (mut e, t, _) = trim_session(&[(40_000, 10_000, 0)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 2_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(sel(&e), (0, 28_000));
+        assert_eq!(bounds(&e, t), [(40_000, 50_000, 0)]);
     }
 
     #[test]
