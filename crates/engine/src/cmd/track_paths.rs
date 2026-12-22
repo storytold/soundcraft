@@ -105,7 +105,7 @@ impl PathRef {
 /// Whether the sound of `t` goes to its output: a track with an audio path does, and a MIDI track with an instrument of
 /// its own. Any other track (video, VCA, MIDI) has the default output `Main` without using it.
 pub fn feeds_output(t: &Track) -> bool {
-    t.kind.is_audio_path() || t.instrument.is_some()
+    t.kind.is_audio_path() || (t.kind.is_midi() && t.instrument.is_some())
 }
 
 /// Every track using `path`, in session order: a bus on either side, a hardware input on the
@@ -574,10 +574,11 @@ mod tests {
     }
 
     /// Video and VCA tracks carry the default output `Main` but have no audio path: they use
-    /// neither Main nor a bus through a send, and Show only hides them.
+    /// neither Main nor a bus through a send, and Show only hides them. An instrument that a session
+    /// file gives them makes no sound.
     #[test]
     fn tracks_without_an_audio_path_do_not_use_the_main_output() {
-        use soundcraft_model::{ChannelFormat, SendSlot, TrackKind};
+        use soundcraft_model::{ChannelFormat, Insert, SendSlot, TrackKind};
         let (mut e, [_, _, verb, vox, pad]) = engine();
         let bus = e.session().bus_by_name("Drums").unwrap().id;
         let extra = [TrackKind::Video, TrackKind::Vca].map(|kind| e.session_mut().add_track(kind, ChannelFormat::Mono, None));
@@ -585,6 +586,7 @@ mod tests {
             let t = e.session_mut().track_mut(id).unwrap();
             t.mixer.output = Route::Main;
             t.mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+            t.instrument = Some(Insert::new("drum_synth"));
         }
         assert_eq!(users(&mut e, json!({"kind": "main"})), [verb, vox, pad]);
         assert!(users(&mut e, json!({"kind": "bus", "id": bus.0})).iter().all(|u| !extra.iter().any(|x| x.0 == *u)));
