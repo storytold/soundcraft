@@ -1259,11 +1259,12 @@ fn device_round_trip(output: Option<std::time::Duration>, input: Option<std::tim
 
 /// The punch range `punch` ended by a punch-out or Stop while the output had rendered up to
 /// `rendered`, `behind` samples ahead of what was heard then: it ends where it was heard, empty
-/// when that was before the punch-in. `None` when the output had not reached the range or was
-/// heard past its end.
+/// when that was before the punch-in, also when the output had not reached the punch-in yet (a
+/// Stop in the pre-roll: no record offset may then move pre-roll audio, or what the input took in
+/// after the Stop, into the range). `None` when it was heard past its end.
 fn punch_cut(punch: Range, rendered: Samples, behind: Samples) -> Option<Range> {
     let heard = rendered.saturating_sub(behind.max(0)).max(punch.start);
-    (punch.start < rendered && heard < punch.end).then(|| Range::new(punch.start, heard))
+    (heard < punch.end).then(|| Range::new(punch.start, heard))
 }
 
 /// How long the input keeps recording after a punch-out: the devices' reported round trip plus
@@ -1734,6 +1735,49 @@ mod tests {
         assert!(app.engine.session().track(vox).unwrap().clips().is_empty(), "the Record step");
         assert_eq!(points(&app), [500], "undoing the take leaves the pass's earlier writes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Stop in the pre-roll, before the output reached the punch-in, records nothing whatever the
+    /// record offset: +50,000 would move pre-roll audio into the punch range, and -96,000 keeps the
+    /// input open 2 s past the Stop, but the punch range ends at the punch-in, so neither places a
+    /// clip, the file is removed, and the status says the pass stopped before the punch-in.
+    #[test]
+    fn a_pre_roll_stop_records_nothing_whatever_the_offset() {
+        for record_offset in [50_000_i64, -96_000] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-pre-roll-stop-{record_offset}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            // Stopped at 24,000, half a second into a pre-roll from 0; the take holds that, and a
+            // negative offset's tail after it.
+            let take = dir.join("Audio Files/Audio 1_01.wav");
+            write_wav(&take, 24_000 + usize::try_from(record_offset.min(0).unsigned_abs()).unwrap());
+            let punch = Some(Range::new(48_000, 96_000));
+            app.ui.record_offset = record_offset;
+            app.record_start = 0;
+            app.punch = punch;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch,
+                placement_offset: -record_offset,
+                record_offset,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, input_offset: 0 }],
+            });
+            app.advance_test_clock(std::time::Duration::ZERO);
+            app.engine.transport.playing = true;
+            app.engine.transport.recording = true;
+            app.engine.transport.position = 24_000;
+            app.stop_play();
+            app.advance_test_clock(std::time::Duration::from_secs(3));
+            app.settle_take_tail();
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "{record_offset}: nothing placed");
+            assert!(!take.exists(), "{record_offset}: the pre-roll take is removed");
+            assert!(app.ui.status.contains("before the punch-in"), "{record_offset}: {}", app.ui.status);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -2207,7 +2251,8 @@ mod tests {
         assert_eq!(punch_cut(punch, 48_500, 960), Some(Range::new(48_000, 48_000)), "heard before the punch-in");
         assert_eq!(punch_cut(punch, 96_480, 960), Some(Range::new(48_000, 95_520)), "rendered past the punch-out, heard before it");
         assert_eq!(punch_cut(punch, 96_960, 960), None, "heard at the punch-out");
-        assert_eq!(punch_cut(punch, 48_000, 0), None, "not yet in the range");
+        assert_eq!(punch_cut(punch, 48_000, 0), Some(Range::new(48_000, 48_000)), "not yet in the range");
+        assert_eq!(punch_cut(punch, 24_000, 960), Some(Range::new(48_000, 48_000)), "stopped in the pre-roll");
     }
 
     /// After a jump during the pass the transport position no longer tells where the take is: the
@@ -2492,6 +2537,8 @@ mod tests {
         app.advance_test_clock(std::time::Duration::ZERO);
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
+        // Punched out at the end of the range.
+        app.engine.transport.position = 96_000;
         app.stop_play();
         assert!(app.take_tail.is_some(), "the punch takes in its tail");
         app.ui.record_offset = -24_000;
