@@ -3,6 +3,7 @@
 
 mod audition;
 mod fretboard;
+pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};

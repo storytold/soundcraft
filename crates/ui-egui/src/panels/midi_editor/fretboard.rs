@@ -10,8 +10,9 @@
 //! Keyboard model: the neck is one stop in the Tab order, the cell under the cursor; the arrow keys
 //! move the cursor across strings and frets (Home and End go to the open string and the last fret)
 //! and move egui's focus with it, so screen readers and magnifiers follow, and the neck scrolls the
-//! focused fret into view when the panel is too narrow for all of it. Enter or Space writes the
-//! note, and what was written is announced through the editor's live region.
+//! focused fret into view when the panel is too narrow for all of it. Enter writes the
+//! note, and what was written is announced through the editor's live region. Space stays Play/Stop,
+//! and Undo and Redo work, as from a step of the Step Sequencer (see [`has_keyboard`]).
 //!
 //! Frets sound on the track's instrument ([`super::audition`]): a fret pressed with the pointer
 //! sounds while the button is down on it, and one written from the keyboard sounds for a moment.
@@ -216,6 +217,17 @@ impl Neck {
 /// The number of strings, as a length.
 const STRING_COUNT: f32 = STANDARD_TUNING.len() as f32;
 
+/// Where the id of the cursor's fret is kept: the one fret that can have the keyboard.
+fn cursor_cell_key() -> Id {
+    Id::unique("midi_fretboard_cursor_cell")
+}
+
+/// Whether a fret has the keyboard, which leaves Space, Undo and Redo to the shortcuts.
+pub(crate) fn has_keyboard(ctx: &egui::Context) -> bool {
+    let cell = ctx.data(|d| d.get_temp::<Id>(cursor_cell_key()));
+    cell.is_some() && ctx.memory(|m| m.focused()) == cell
+}
+
 /// Draw the Fretboard view in `body` and write a fret into `cid` when one is clicked or chosen by keyboard.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (TrackId, ClipId), notes: &[Note], at: i64) {
     let base = ui.scope_id().with("midi_fretboard");
@@ -251,28 +263,25 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (T
         ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
         choose(app, (track, cid), at, by_keyboard);
     }
+    // Kept now, so the next frame's shortcuts already see a clicked fret as the neck's.
+    let cell = cell_id(base, app.midi.fret);
+    ui.data_mut(|d| d.insert_temp(cursor_cell_key(), cell));
 }
 
-/// Write the fret chosen with a click or, `by_keyboard`, with Enter or Space, then sound it.
+/// Sound the fret chosen with a click or, `by_keyboard`, with Enter, and write it.
 fn choose(app: &mut SoundApp, (track, cid): (TrackId, ClipId), at: FretCursor, by_keyboard: bool) {
-    let mut refused = None;
-    if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
-        refused = write(app, cid, at).err();
-    } else {
-        // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
-        announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
-    }
-    // After the write: while playing, its Locate resets the instruments and cancels every note
-    // asked for before it. A pointer heard the fret while it held it, unless it pressed and let go
-    // in one frame; Enter or Space hears it now.
+    // A pointer heard the fret while it held it, unless it pressed and let go in one frame; Enter
+    // hears it now.
     if by_keyboard {
         audition::tap(app, track, at.pitch(), 100);
     } else {
         audition::clicked(app, track, at.pitch());
     }
-    // Why the fret was not written matters more than a note that could not sound.
-    if let Some(status) = refused {
-        app.ui.status = status;
+    if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
+        write(app, cid, at);
+    } else {
+        // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
+        announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
     }
 }
 
@@ -367,19 +376,12 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 ///
 /// `SoundApp::run` carries the piano roll's selection over the new note and remembers its string,
 /// for every caller.
-///
-/// A refusal gives the status line `run` left, which says why.
-fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) -> Result<(), String> {
-    match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
-        Ok(_) => {
-            announce(app, crate::localized_format!("Wrote {fret}", fret = fret_name(at, None)));
-            Ok(())
-        }
-        Err(e) => {
-            announce(app, e);
-            Err(app.ui.status.clone())
-        }
-    }
+fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
+    let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
+        Ok(_) => crate::localized_format!("Wrote {fret}", fret = fret_name(at, None)),
+        Err(e) => e,
+    };
+    announce(app, words);
 }
 
 /// The wood, nut, fret wires, inlays, strings and fret numbers.
@@ -570,8 +572,8 @@ fn status_line(app: &SoundApp, ui: &Ui, at: Rect, shown: FretCursor, written: Op
 mod tests {
     use super::*;
 
-    /// While playing, the write moves the insertion point, whose Locate resets the instruments and
-    /// cancels the auditions before it: the fret's note has to come after it to be heard.
+    /// A Locate resets the instruments and cancels the notes sounding: the write moves the
+    /// insertion point without one while playing, so the fret's own note is heard in full.
     #[test]
     fn a_fret_written_during_playback_still_sounds() {
         for by_keyboard in [true, false] {
@@ -589,7 +591,6 @@ mod tests {
             app.engine.transport.playing = true;
             let at = FretCursor { string: 1, fret: 2 };
             choose(&mut app, (track, clip), at, by_keyboard);
-            assert!(app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Locate(_))), "the write locates");
             // The rest of the frame: the transport, the session update, then the auditions.
             app.handle_transport(0.0);
             app.last_rev = app.engine.revision;
