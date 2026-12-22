@@ -47,27 +47,52 @@ const HANGUL: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", 0),
     ("/usr/share/fonts/naver-nanum/NanumGothic.ttf", 0),
 ];
+/// Georgian fallback, appended after every family so Georgian session, track and clip names draw
+/// whatever the interface language. Noto Sans Georgian first, DejaVu Sans last: it draws
+/// Mkhedruli, the everyday letters, but not the Mtavruli capitals (U+1C90–U+1CBF). On Linux and
+/// FreeBSD these paths are used only after fontconfig finds no face with the capitals and its
+/// plain Georgian match fails (see `load_georgian`).
+#[cfg(not(target_arch = "wasm32"))]
+const GEORGIAN: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/SFGeorgian.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/NotoSansGeorgian-Regular.otf", 0),
+    ("C:\\Windows\\Fonts\\sylfaen.ttf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansGeorgian-Regular.ttf", 0),
+    ("/usr/share/fonts/noto/NotoSansGeorgian-Regular.ttf", 0),
+    ("/usr/share/fonts/google-noto/NotoSansGeorgian-Regular.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    ("/usr/share/fonts/TTF/DejaVuSans.ttf", 0),
+    ("/usr/share/fonts/dejavu/DejaVuSans.ttf", 0),
+    ("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 0),
+];
 /// Han fallback (Simplified Chinese first), placed before [`HANGUL`] for every interface language
 /// except Korean, so a Chinese interface and Chinese session, track and clip names draw in Chinese
 /// shapes instead of boxes. On Linux the first resolvable CJK face is often Noto Sans CJK's Korean
 /// face, whose Han glyphs are Korean-styled; the first face with a glyph wins, so Han must come
 /// first. Face 2 of the Noto Sans CJK collection is its Simplified Chinese face (face 0 is
 /// Japanese, 1 Korean), and `Source Han Sans SC` / `Noto Sans CJK SC` ship as single-face files.
+/// The macOS collections list Traditional faces first and PingFang may be an on-demand asset, so
+/// the unambiguously Simplified Hiragino Sans GB leads and STHeiti is read at its Heiti SC face,
+/// index 1 (face 0 is Heiti TC).
 #[cfg(not(target_arch = "wasm32"))]
 const HAN: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
     ("/System/Library/Fonts/PingFang.ttc", 0),
+    ("/System/Library/Fonts/STHeiti Light.ttc", 1),
     ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
-    ("/System/Library/Fonts/STHeiti Light.ttc", 0),
     ("C:\\Windows\\Fonts\\msyh.ttc", 0),
     ("C:\\Windows\\Fonts\\msyh.ttf", 0),
+    ("C:\\Windows\\Fonts\\simsun.ttc", 0),
     ("C:\\Windows\\Fonts\\simhei.ttf", 0),
     ("/usr/share/fonts/opentype/source-han-cjk/SourceHanSansSC-Regular.otf", 0),
     ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf", 0),
     ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", 0),
+    ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
 /// Font files larger than this are skipped: egui keeps the whole file in memory.
@@ -85,10 +110,12 @@ const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
 /// used: egui cannot read Type 1 or bitmap fonts, which `fc-match` may return on minimal systems.
 /// With `lang`, the match must support that language (`fc-match` always returns its best match,
-/// which is a Latin face when no Korean font is installed).
+/// which is a Latin face when no font for the language is installed). With `covers`, the match
+/// must also have a glyph for that code point (`fc-match` ranks by coverage but still returns a
+/// face without it).
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn load_from_fontconfig(pattern: &str, lang: Option<&str>) -> Option<FontData> {
-    let output = std::process::Command::new("fc-match").args(["--format=%{file}\\n%{index}\\n%{lang}\\n", pattern]).output().ok()?;
+fn load_from_fontconfig(pattern: &str, lang: Option<&str>, covers: Option<u32>) -> Option<FontData> {
+    let output = std::process::Command::new("fc-match").args(["--format=%{file}\\n%{index}\\n%{lang}\\n%{charset}\\n", pattern]).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -97,8 +124,14 @@ fn load_from_fontconfig(pattern: &str, lang: Option<&str>) -> Option<FontData> {
     let path = lines.next()?.trim();
     // The upper 16 bits carry a variable font's named instance; the face index is the lower 16.
     let index = lines.next()?.trim().parse::<u32>().ok()? & 0xFFFF;
+    let langs = lines.next().unwrap_or_default();
     if let Some(lang) = lang
-        && !lines.next().unwrap_or_default().split('|').any(|l| l.trim() == lang)
+        && !langs.split('|').any(|l| l.trim() == lang)
+    {
+        return None;
+    }
+    if let Some(code_point) = covers
+        && !charset_covers(lines.next().unwrap_or_default(), code_point)
     {
         return None;
     }
@@ -115,13 +148,40 @@ fn load_from_fontconfig(pattern: &str, lang: Option<&str>) -> Option<FontData> {
     Some(font)
 }
 
+/// Whether fontconfig's `%{charset}` listing (space-separated hexadecimal code points and
+/// `first-last` ranges) holds `code_point`. Only the fontconfig platforms call it; `test` keeps it
+/// available to the unit test everywhere.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn charset_covers(charset: &str, code_point: u32) -> bool {
+    charset.split_whitespace().any(|item| {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        match (u32::from_str_radix(first, 16), u32::from_str_radix(last, 16)) {
+            (Ok(first), Ok(last)) => (first..=last).contains(&code_point),
+            _ => false,
+        }
+    })
+}
+
+/// The Georgian fallback. On Linux and FreeBSD fontconfig is first asked for a face that draws the
+/// Mtavruli capitals (U+1C90), which DejaVu Sans lacks and `fc-match "sans-serif:lang=ka"` may
+/// still pick over an installed Noto Sans Georgian; when none is found the plain Georgian match
+/// and the candidate list apply, so a system with only DejaVu Sans keeps drawing Mkhedruli.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_georgian(system_fonts: bool) -> Option<FontData> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if system_fonts && let Some(font) = load_from_fontconfig("sans-serif:lang=ka:charset=1c90", Some("ka"), Some(0x1C90)) {
+        return Some(font);
+    }
+    load(GEORGIAN, "sans-serif:lang=ka", Some("ka"), system_fonts)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: bool) -> Option<FontData> {
     if !system_fonts {
         return None;
     }
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(font) = load_from_fontconfig(pattern, lang) {
+    if let Some(font) = load_from_fontconfig(pattern, lang, None) {
         return Some(font);
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -213,6 +273,10 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         fonts.families.insert(FontFamily::Name("bold".into()), base);
         add_fallback(&mut fonts, "web-han", bundled_han());
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(g) = load_georgian(system_fonts) {
+        add_fallback(&mut fonts, "system-georgian", g);
+    }
     fonts
 }
 
@@ -241,6 +305,26 @@ mod tests {
         }
         // Face 0 of the Noto Sans CJK collection is Japanese; the Korean face is 1.
         assert!(HANGUL.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 1));
+    }
+
+    #[test]
+    fn han_candidates_cover_every_desktop_platform() {
+        for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
+            assert!(HAN.iter().any(|(p, _)| p.starts_with(prefix)), "no Han candidate under {prefix}");
+        }
+        // Face 0 of the Noto Sans CJK collection is Japanese; the Simplified-Chinese face is 2.
+        assert!(HAN.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 2));
+    }
+
+    /// The macOS collections list Traditional faces first and PingFang may be an on-demand asset,
+    /// so the unambiguously Simplified Hiragino Sans GB must lead and STHeiti must be read at its
+    /// Heiti SC face, index 1 (face 0 is Heiti TC).
+    #[test]
+    fn han_candidates_pick_simplified_chinese_faces_on_macos() {
+        let index = |suffix: &str| HAN.iter().position(|(p, _)| p.ends_with(suffix)).unwrap();
+        let hiragino = index("Hiragino Sans GB.ttc");
+        assert!(hiragino < index("PingFang.ttc") && hiragino < index("STHeiti Light.ttc"));
+        assert!(HAN.iter().filter(|(p, _)| p.ends_with("STHeiti Light.ttc")).all(|(_, i)| *i == 1));
     }
 
     /// Every literal glyph the UI fixtures paint is covered by the bundled faces in every family,
@@ -400,6 +484,37 @@ mod tests {
                 eprintln!("skipping: cannot read {path}: {err}");
                 None
             }
+        }
+    }
+
+    /// fontconfig's charset listing decides whether a face has the Mtavruli capitals.
+    #[test]
+    fn charset_listing_tells_whether_mtavruli_is_covered() {
+        let noto = "20 2d a0 301-302 10a0-10c5 10d0-10ff 1c90-1cba 1cbd-1cbf 2010";
+        let dejavu = "20-7e a0-377 10a0-10c5 10d0-10fc 1d00-1dbf";
+        assert!(charset_covers(noto, 0x1C90));
+        assert!(charset_covers("1c90", 0x1C90));
+        assert!(!charset_covers(dejavu, 0x1C90));
+        assert!(!charset_covers("", 0x1C90));
+        assert!(!charset_covers("zz-1cbf 1c91-", 0x1C90));
+    }
+
+    /// Georgian names draw in every family, not as boxes; skipped when the system has no Georgian font.
+    #[test]
+    fn every_family_draws_georgian_with_a_system_georgian_font() {
+        let defs = definitions(true);
+        if !defs.font_data.contains_key("system-georgian") {
+            eprintln!("skipping: no Georgian system font");
+            return;
+        }
+        let families: Vec<FontFamily> = defs.families.keys().cloned().collect();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for family in families {
+            let font = egui::FontId::new(13.0, family.clone());
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "ქართული სესია")), "{family:?} has no Georgian");
         }
     }
 }

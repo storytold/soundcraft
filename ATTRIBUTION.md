@@ -19,6 +19,11 @@ The demo session's audio (drums, bass, pad) and its MIDI parts are synthesised i
 `crates/engine/src/demo.rs` by the SoundCraft contributors (MIT OR Apache-2.0). No sample files
 are bundled.
 
+The CLI test `run_imports_a_midi_file_and_bounces_audible_wav` in
+`apps/soundcraft-cli/tests/it/behaviour.rs` writes an original Standard MIDI File fixture at
+runtime. The SoundCraft contributors encoded a single quarter-note middle C by hand in format 0
+(MIT OR Apache-2.0).
+
 ## Fonts
 
 SoundCraft ships one font file, for the web build only. Everything else is the default fonts

@@ -50,6 +50,7 @@ pub enum Dialog {
         path: String,
         format: EncodeFormat,
         bit_depth: String,
+        sample_rate: u32,
         normalize: bool,
         dither: bool,
     },
@@ -586,6 +587,7 @@ impl Dialogs {
                     path: format!("{dir}/{name} Bounce.wav"),
                     format: EncodeFormat::Wav,
                     bit_depth: "24".into(),
+                    sample_rate: e.session().sample_rate.hz(),
                     normalize: false,
                     dither: false,
                 }
@@ -943,6 +945,31 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+/// Puts what a dialog's command did on the status line, where its result says more than "done".
+fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
+    let names = |key: &str| {
+        let names = v[key].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        (!names.is_empty()).then_some(names)
+    };
+    if cmd == "file.export_clips" {
+        app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+    } else if let Some(names) = names("incomplete_samples") {
+        // A preset saved without its sampler's audio says so, rather than look complete.
+        app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
+    } else if v["unverified_sample"] == true {
+        // A preset older than its sample's description can't say which audio it was.
+        app.ui.say(
+            crate::localization::text(
+                "This preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again",
+            )
+            .to_string(),
+        );
+    } else if let Some(names) = names("missing_samples") {
+        // A preset whose sampler sample isn't in this session says which to load again.
+        app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
+    }
+}
+
 pub(crate) fn audio_clip(session: &Session, id: ClipId) -> Option<&Clip> {
     session.find_clip(id).map(|(_, clip)| clip).filter(|clip| matches!(clip.content, ClipContent::Audio { .. }))
 }
@@ -1181,7 +1208,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("track.new".into(), params));
                     }
                 }
-                Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
+                Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
@@ -1195,6 +1222,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             }
                         });
                     });
+                    ui.horizontal(|ui| {
+                        let label = ui.label(crate::localization::text("Sample Rate"));
+                        let presets = egui::ComboBox::from_id_salt("bounce_sample_rate").selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+                            for rate in soundcraft_time::SampleRate::COMMON {
+                                ui.selectable_value(sample_rate, rate, format!("{rate} Hz"));
+                            }
+                        });
+                        presets.response.labelled_by(label.id);
+                        let custom = ui.label(crate::localization::text("Custom"));
+                        ui.add(egui::DragValue::new(sample_rate).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
+                    });
                     crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
                     // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
                     // scope of its own, so a drag from Normalize still reaches it.
@@ -1207,9 +1245,11 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     );
                     if buttons(ui, "Bounce", enter) {
                         let p = bounce_path(path, *format);
-                        bounce_params = Some(
-                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
-                        );
+                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"});
+                        if *sample_rate != app.engine.session().sample_rate.hz() {
+                            params["sample_rate"] = json!(sample_rate);
+                        }
+                        bounce_params = Some(params);
                     }
                 }
                 Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
@@ -1447,7 +1487,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         && !app.engine.is_dirty()
         && let Err(e) = run_then(app, &then, params)
     {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1466,12 +1506,9 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         return d.floats();
     }
     match run_then(app, cmd, params) {
-        Ok(v) if cmd == "file.export_clips" => {
-            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
-        }
-        Ok(_) => {}
+        Ok(v) => report(app, cmd, &v),
         Err(e) => {
-            app.ui.status = e;
+            app.ui.status = crate::localization::error_text(&e);
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.

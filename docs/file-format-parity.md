@@ -72,6 +72,7 @@ complete MIDI or XG playback parity.
 | Format | Pro Tools | Read | Write | Tests / notes |
 |---|---|---|---|---|
 | QuickTime / MP4, H.264 | import, bounce | ✅ | ❌ | Own pure-Rust decoder (Baseline/Main/High); mutated-movie fuzzing |
+| Matroska (.mkv), H.264 | — | ✅ | ❌ | File → Import → Video and session reopen for supported 8-bit H.264. If audio is present, every populated audio track must start with the picture and use no codec delay. Unsupported picture configurations and staggered starts fall back to audio when readable. |
 | ProRes (all flavours) | import | ✅ | ❌ | Own decoder |
 | Motion JPEG | import | ✅ | ❌ | |
 | HEVC, AV1 | import | ❌ | ❌ | G-17 |

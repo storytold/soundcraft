@@ -141,6 +141,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn matroska_video_import_preserves_audio_and_reopens_picture() {
+        let dir = std::env::temp_dir().join(format!("sc-matroska-video-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("picture.mkv");
+        std::fs::write(&path, soundcraft_video::synth::h264_mkv(20_000_000, Some(20_000_000)).unwrap()).unwrap();
+
+        let mut engine = Engine::default();
+        let at = 4800;
+        let result = engine.execute("file.import_video", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
+        assert!(result["video"].is_object() && result["audio"].is_object(), "{result}");
+        assert_eq!(engine.session().tracks.len(), 2);
+        for track in &engine.session().tracks {
+            let clip = &track.clips()[0];
+            assert_eq!((clip.start, clip.length), (at, 5760));
+        }
+
+        let session = dir.join("picture.scraft");
+        engine.execute("session.save_as", &json!({"path": session.to_string_lossy()})).unwrap();
+        let mut reopened = Engine::default();
+        assert!(crate::io::open_session(&mut reopened, &session).unwrap().is_empty());
+        let videos = &reopened.session().videos;
+        assert_eq!(videos, &engine.session().videos);
+        let source = std::sync::Arc::new(std::fs::File::open(&videos[0].path).unwrap());
+        let mut movie = soundcraft_video::Movie::open_source(source).unwrap();
+        assert_eq!(movie.frame_at(0.081).unwrap().index, 2);
+
+        let staggered = soundcraft_video::synth::h264_mkv(0, Some(20_000_000)).unwrap();
+        let mut audio_only = Engine::default();
+        let result = crate::io::import_video_bytes(&mut audio_only, &path.to_string_lossy(), staggered, at).unwrap();
+        assert!(result["audio"].is_object() && result["video"].is_null(), "{result}");
+        assert!(result["video_error"].as_str().is_some_and(|error| error.contains("start together")), "{result}");
+        assert!(audio_only.session().videos.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn import_video_adds_a_video_track_and_survives_save_and_open() {
         let dir = std::env::temp_dir().join(format!("sc-video-import-{}", std::process::id()));

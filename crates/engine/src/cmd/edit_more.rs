@@ -560,6 +560,17 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         None => None,
     };
     let cb = e.clipboard.clone();
+    // Refuse a plugin parameter the plugin marks as not automatable (whether forced or taken
+    // from a track's current view) before any lane is written.
+    for (i, t) in tracks.iter().enumerate() {
+        let Some(lanes) = cb.automation.get(i % cb.automation.len().max(1)) else { continue };
+        if lanes.iter().all(|l| l.points.is_empty()) {
+            continue;
+        }
+        let Some(tr) = e.session().track(*t) else { continue };
+        let dst = forced.clone().unwrap_or_else(|| AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume));
+        super::validate_automation_target(e, id, &[*t], &dst)?;
+    }
     let s = e.session_mut();
     let mut written = 0;
     for (i, t) in tracks.iter().enumerate() {

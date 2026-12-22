@@ -33,6 +33,18 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say on the status line, and through its live region, why Consolidate did nothing when every
+    /// track it was asked for is video.
+    fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
+        if result["consolidated"] == 0
+            && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, "edit.consolidate", params)
+            && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
+        {
+            self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
+            self.ui.announce_status();
+        }
+    }
+
     /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
@@ -44,6 +56,19 @@ impl SoundApp {
         }
     }
 
+    /// Puts a command's error on the status line, and keeps its text when a session replacement should clear it.
+    fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
+        self.ui.status = crate::localization::error_text(&e.to_string());
+        // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
+        let document_error =
+            matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
+        self.document_command_status = document_error.then(|| self.ui.status.clone());
+        if id == "edit.move_clips" {
+            // A refused drop is heard, like one that lands.
+            self.ui.announce_status();
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -52,6 +77,9 @@ impl SoundApp {
             return Err(self.ui.status.clone());
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
+                self.document_command_status = None;
+            }
             return r;
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
@@ -159,6 +187,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -167,11 +196,7 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
-                self.ui.status = crate::localization::error_text(&e.to_string());
-                if id == "edit.move_clips" {
-                    // A refused drop is heard, like one that lands.
-                    self.ui.announce_status();
-                }
+                self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }

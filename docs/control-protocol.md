@@ -136,6 +136,8 @@ computer's own disks:
 
 Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection.
 
+The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4, 8, 16, 32 or 64, including whole-number JSON values such as `4.0`. The command rejects unsupported denominators and non-boolean `dotted` values before changing any setting. For example, `{"note_value":4,"dotted":true}` selects a dotted-quarter click, giving two clicks per 6/8 bar. Omit `note_value` to keep the stored denominator or pass `null` to restore the meter-denominator click. The separate `dotted` flag remains stored and is used when an explicit note value is selected again. When a session contains an unsupported stored denominator, readback reports `null` to match the meter-based playback fallback.
+
 ## Positions and references
 
 - Tracks: id (number) or name (`"Kick"`).
@@ -175,6 +177,21 @@ track) brings the track to the top of the Edit window and the left of the Mix wi
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown. With `"reveal":true`, a hidden track, or one in a closed folder, is
 shown first (`track.reveal`), as the Groups list's Tracks submenu does.
 
+`meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
+master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
+`max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
+readings cover. A value is `null` until it has been measured; `momentary_lufs` and `short_term_lufs` are
+also `null` while the transport is stopped. `available` is `false` when the app has no audio output to
+measure with, and then every value is `null`. `meters.loudness_reset` starts the measurement again and
+answers the cleared reading, so "reset, play the range, read" measures that range.
+`window.loudness {"value"?: bool}` shows or hides the Loudness window, which shows the same readings.
+Hide All Floating Windows (`window.hide_floating`) hides it too.
+Without the app there is no playing mix to measure: `file.bounce` reports the `lufs` of the range it
+renders. The two can differ a little: a bounce of a range also renders the tail that plugin latency
+leaves after the range's end, which playback of the range stops before; and for a main of 7.1 or wider
+the bounce does not yet weight the speakers as this meter does (#2257), so there the readings agree
+exactly only for stereo and 5.1.
+
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
 reply's `replaced`), and opens that window if none is open. With `"keep": true` (Shift-click) it
@@ -187,7 +204,8 @@ slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windo
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
 the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
-insert opens both, and the editor closes when the slot leaves the window (Hide All Floating
+insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
+editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it.
 
 ## Panel docking

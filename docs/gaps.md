@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-03: export selected audio tracks as AAF with linked or embedded audio; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-22 · **Change:** minor (G-03: export selected audio tracks as AAF with linked or embedded audio; previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -16,10 +16,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** No channel routing or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
-| G-02 | **Alpha blocker.** MIDI devices: input works (checked on Linux only); no output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
+| G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain. No output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import and a first AAF export, not yet tried in another DAW; no OMF or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
-| G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build; AU editors missing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 10–15 |
+| G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build | Ecosystem | [plugin-parity.md](plugin-parity.md) | 5–10 |
 | G-06 | Sources decoded whole into RAM (recording to disk is done: #84, #888) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Nothing is compared against Pro Tools' output (no fidelity harness) | Features | this file | 20–30 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
@@ -52,6 +52,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   not rounded onto the window's power-of-two list. Headless (CLI, no app) still stores the request
   and returns `applied: false`, with `buffer_size` null when unset; playback does not read those
   session values.
+- **Done (2026-10-25):** Window › System Usage shows the audio callback's load (render time over
+  buffer duration, average and peak) and counts late callbacks (dropouts); `ui.audio_load` for agents.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close
@@ -66,8 +68,20 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   stream), and a device that reports one size (shared-mode WASAPI reports its period, 480 frames at
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
+- **Done (2026-12-08):** latency reporting: the Playback Engine, `ui.audio_device` and
+  `setup.playback_engine` show the input and output latency cpal reports per stream. ASIO reports
+  the driver's figures; WASAPI shared under-reports (an RME UFX reported 49 ms for a measured 79 ms
+  round trip), and its output figure counts the stream latency twice, so the output reads "not
+  reported" on WASAPI (as for recorded MIDI, see [midi-input.md](midi-input.md)); Core Audio reports the buffer plus the device latency and safety offset each way (an RME
+  UFX through a cable: 622 samples measured, 623 reported at 256 frames); ALSA through PipeWire
+  reports figures (48 kHz, 256 frames: 767 samples out, 257 in), not yet compared with a measured
+  round trip. WASAPI's input report varies from one callback to the next (a TASCAM Model 12 input in
+  shared mode, 480-frame period: runs at 482–498 samples, runs at 0–116, now and then 48 or 96
+  more), so the figure shown is the typical full-period report of the last half to one second:
+  the median of the reports at least half a period long (the median of all when there are none). A zero report (a Windows virtual input) reads "not reported", no
+  input stream yet reads "not open", and a stream that failed stops showing its figures.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
-  output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
+  output are still separate cpal streams), record-offset compensation, ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
   verification on Linux. The mix still runs in fixed 512-sample blocks.
 - **Evidence:** code above; Playback Engine window says "Mix block size: 512 samples"; issue #42
@@ -87,8 +101,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   full input queue releases the notes of its device and marks the take incomplete. The device
   switches (Setup › Playback Engine, also opened by Setup › MIDI › MIDI Input Devices) are app
   preferences. User guide: [midi-input.md](midi-input.md). On Linux, live play was checked with
-  a hardware keyboard (Akai MPK mini 3) and recording with a virtual one;
-  **not yet on macOS or Windows** (type-checked only).
+  a hardware keyboard (Akai MPK mini 3) and recording with a virtual one. macOS virtual
+  recording and saved-clip playback passed on main; earlier Windows virtual recording was
+  measured. See [MIDI input verification](midi-input.md#midi-input-verification). Current hardware checks and
+  Windows record-and-playback verification are still needed.
 - **Done (2026-11-25):** in the app, `setup.midi_input_devices` switches the devices themselves, as
   the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
   still only stores the names in the session and replies `applied: false`.
@@ -185,10 +201,10 @@ launch #142; Linux #45, #107.
   `com.apple.security.cs.allow-unsigned-executable-memory` entitlements are now in
   `entitlements.plist` and applied to the app and the CLI (#153, #149); verify on a signed build
   with `codesign -d --entitlements - SoundCraft.app` and a third-party VST3.
-- **Missing:** AU editor views
-  (`crates/au-host/src/lib.rs` header: "Not hosted yet: Audio Unit editor views"). Embedded CLAP
-  GUIs on macOS (#485). VST3 and embedded CLAP editors are hosted on Windows and Linux/X11.
-- **Estimate:** ≈ 9–14 h (AU Cocoa views and embedded CLAP on macOS).
+- **Missing:** Embedded CLAP
+  GUIs on macOS (#485). VST3 and embedded CLAP editors are hosted on Windows and Linux/X11. (AU
+  Cocoa views are hosted since #501; AUv3 view controllers wait for AUv3 loading.)
+- **Estimate:** ≈ 4–9 h (embedded CLAP on macOS).
 
 ### G-06. Memory-bound media
 
@@ -283,24 +299,26 @@ settings command only. Needs an openly licensed local speech model. ≈ 30–50 
 
 See [`ui-parity.md`](ui-parity.md). ≈ 60–100 h.
 
-- **Shared craft-libs UI layer.** Part of it is shared already: the craft-ui runtime and shell
+- **Shared craft-libs UI layer.** Shared already: the craft-ui runtime and shell
   (`framework.rs`: commands, focus, keys, overlays, window embedding), panel docking through
-  `DockArea` (`docking.rs`), the framework dialog host, font loading, the Preferences draft, and
-  from `craft-keymap` and `craft-theme` the chord types, shortcut overrides and the light or dark
-  mode. Still SoundCraft's own: the menu bar (`menus.rs`; `craft-menu` is not a dependency yet),
-  the shortcut table (`shortcuts.rs`), the app's dialog windows, most of the `Tokens` colours
-  (`theme.rs`; sixteen of them already resolve from a `craft-theme` definition), the toolbar
-  and the generic widgets (`widgets.rs`). Moving those onto
-  `craft-menu`, `craft-keymap`, `craft-ui-panels`/`-patterns` and `craft-theme` takes six
-  phases, each one PR or a short series that keeps behaviour: repin craft-libs, egui and winit
-  (≈ 2 h, measured); shell and window (3–6 h); menus and keymap (18–28 h); dialogs (20–30 h);
-  theme tokens (10–16 h); generic widgets (20–35 h); ≈ 70–115 h in all. These are our own
-  estimates, from the size of each file and the open PRs that touch it (#2162 lists the steps).
-  None blocks the alpha: the repin may land any time, the other phases follow the G-01, G-02,
-  G-03 and G-06 PRs.
-  - **How this relates to the ≈ 60–100 h above:** Phases 0–2 (≈ 25–35 h) are the first part of
+  `DockArea` (`docking.rs`), the framework dialog host, font loading, the Preferences draft, the
+  command palette (#2160), the chord types and shortcut overrides from `craft-keymap`, sixteen
+  of the `Tokens` colours resolved from a `craft-theme` definition and SoundCraft's theme given to
+  craft-ui's runtime (#2349, #2425), the close buttons (#2404), the Undo History list (#2428), and four groups of
+  dialogs on the shared parameter dialog (#2364, #2408, #2431, #2592). Still SoundCraft's own: the
+  menu bar (`menus.rs`; #2860 moves it onto `craft-menu`), the shortcut table (`shortcuts.rs`),
+  the other dialogs (new tracks, Strip Silence, Spot, recent sessions, recovery, files, the
+  operation windows, AudioSuite; #2798 is the next group), the other `Tokens` colours
+  (`theme.rs`), the toolbar, most of the generic widgets (`widgets.rs`) and the clips, memory, tracks and windows panels. The six phases
+  (#2162 lists them): repin (done); shell and window (3–6 h, waits on storytold/craft-libs#350);
+  menus and keymap (16–24 h left); dialogs (about half done, 12–18 h left); theme tokens (about
+  half done, 6–10 h left); generic widgets, toolbar and list panels (26–44 h left); ≈ 65–100 h
+  left of ≈ 70–115 h. These are our own estimates, from the size of each file and the open PRs
+  that touch it. None blocks the alpha. The sequence in #2162 still puts Phases 1–5 after
+  the G-01, G-02, G-03 and G-06 PRs; Phase 3–5 PRs have merged since 2026-12-14.
+  - **How this relates to the ≈ 60–100 h above:** Phases 0–2 (≈ 25–35 h in all, ≈ 19–30 h left) are the first part of
     the UI feel pass and also answer its shortcut part, so they are inside G-19's estimate.
-    Phases 3–5 (≈ 50–80 h) move existing dialogs, colours and widgets without new parity, so
+    Phases 3–5 move existing dialogs, colours and widgets without new parity, so
     they come on top of it and are not counted in the 60–100 h.
 
 ### G-20. MIDI and instrument depth
@@ -322,9 +340,12 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-21 | trivial | G-19: the shared UI layer's state: palette, sixteen theme colours, close buttons, Undo History and four dialog groups are shared; menu bar (#2860), shortcuts, toolbar, the other dialogs and most widgets are still own; ≈ 65–100 h left; G-19 estimate unchanged |
 | 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |
 | 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |
+| 2026-12-10 | minor | G-05 shrunk: AU editors (Cocoa views) hosted (#501); estimate ≈ 4–9 h |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
+| 2026-12-08 | minor | G-01: latency reporting (Playback Engine, `ui.audio_device`, `setup.playback_engine`); record-offset compensation remains; estimates unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |
@@ -336,6 +357,7 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-10-30 | minor | G-05: VST3 and embedded CLAP editors on Linux/X11 (#527) |
 | 2026-10-25 | trivial | G-04: Clip Looping (#1030) lacks the loop crossfade option, and Number of Loops stops at 512 while length and fill make up to 1000 loops |
 | 2026-10-25 | trivial | G-01: `setup.playback_engine` and `setup.hardware` apply the device and buffer in the desktop app; headless returns `applied: false` |
+| 2026-10-25 | trivial | G-01: Window › System Usage shows the audio callback load and late callbacks (dropouts); `ui.audio_load` |
 | 2026-10-24 | trivial | G-08: 27 processors + 3 instruments, as the plugin registry holds; G-20: the sampler shipped (#108), so it is no longer listed as missing |
 | 2026-10-19 | trivial | G-04: Float32 encoding retains finite headroom (#791); integer clipping and non-finite handling retained |
 | 2026-10-18 | trivial | G-04: mono device stereo/surround fold-down fixed and regression-tested; estimates unchanged |
