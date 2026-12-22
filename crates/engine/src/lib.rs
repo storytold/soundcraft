@@ -608,12 +608,16 @@ impl Engine {
     /// Replace the whole document (open / new); clears history. A session saved before "no
     /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]), and one whose folder
     /// members don't directly follow their folder is put back in order
-    /// ([`folders::normalize_folder_order`]).
+    /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
+    /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
+        if s.edit.link_timeline_edit {
+            s.edit.timeline_selection = s.edit.selection;
+        }
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.stopped_step_revision = None;
         self.transport_requests.clear();

@@ -261,16 +261,19 @@ fn play_selection_plays_on_from_an_insertion_point() {
     assert_eq!(app.sim, Some((12_000, Some(24_000), None)), "a range plays once to its end");
 }
 
-/// Play Timeline plays the timeline selection, not the edit selection, while the two are not linked (#1925).
+/// Play Timeline plays the timeline selection, or on from its insertion point, and not the edit selection while the two
+/// are not linked (#1925).
 #[test]
 fn play_timeline_plays_the_timeline_selection() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
-    app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
-    app.run("edit.select", json!({"start": 12_000, "end": 24_000})).unwrap();
-    app.run("edit.play_timeline", json!({})).unwrap();
-    app.handle_transport(0.0);
-    assert_eq!(app.sim, Some((48_000, Some(96_000), None)));
+    for (timeline, end) in [(json!({"start": 48_000, "end": 96_000}), Some(96_000)), (json!({"start": 48_000}), None)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("edit.select", timeline).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        app.run("edit.select", json!({"start": 12_000, "end": 24_000})).unwrap();
+        app.run("edit.play_timeline", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.sim, Some((48_000, end, None)));
+    }
 }
 
 #[test]
