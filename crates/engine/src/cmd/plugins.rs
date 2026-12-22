@@ -883,6 +883,49 @@ mod tests {
             assert_eq!(v["saved"], false, "the list doesn't claim it is on disk");
         });
         assert!(!dir.join(crate::plugin_catalog::PREFS_FILE).exists());
+        let saved = e.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        assert_eq!(saved["saved"], true, "a later authorized settings change is saved");
+        assert!(list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()), "the run-only mark remains visible in this engine");
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        assert!(list(&mut later, json!({"hidden": true})).contains(&"room_reverb".to_string()));
+        assert!(list(&mut later, json!({"favorites": true})).is_empty(), "the denied run-only mark is never persisted by a later save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_settings_baseline_stays_run_only_after_later_saves() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("transient-write");
+        let prefs = dir.join(crate::plugin_catalog::PREFS_FILE);
+        // A directory at the file path makes the first read/write fail without changing
+        // automation roots or simulating access outside the user's settings folder.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&prefs).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let first = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(first["saved"], false);
+        assert!(list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()));
+
+        std::fs::remove_dir(&prefs).unwrap();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let read_only = AutomationRoots::denying_writes_in(&roots, &dir);
+        confine(Some(&read_only), || {
+            let override_result = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": false})).unwrap();
+            assert_eq!(override_result["saved"], false);
+            assert!(
+                !list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()),
+                "the denied newer value controls this engine's view"
+            );
+        });
+        let second = e.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        assert_eq!(second["saved"], true);
+        assert!(!list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()), "the run-only override remains visible");
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        assert!(list(&mut later, json!({"favorites": true})).is_empty(), "unreadable settings never establish retry authority");
+        assert!(list(&mut later, json!({"hidden": true})).contains(&"room_reverb".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
