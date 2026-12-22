@@ -137,7 +137,8 @@ fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
 
 #[test]
 fn a_damaged_recording_start_is_recovered_onto_the_timeline() {
-    for start in [i64::MIN, i64::MAX] {
+    // The session is recovered; a take whose start is off the timeline is reported, not placed.
+    for start in [i64::MIN, -MAX_POSITION - 1, MAX_POSITION + 1, i64::MAX] {
         let base = scratch("start");
         let root = base.path().join("Autosave");
         let (dir, mut plan, take, take_bytes) = crashed_recording(&root);
@@ -146,10 +147,28 @@ fn a_damaged_recording_start_is_recovered_onto_the_timeline() {
         std::fs::write(dir.join("recording.json"), plan.to_string()).unwrap();
         std::fs::write(&take, &take_bytes).unwrap();
         let mut e = Engine::default();
-        autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
-        let starts: Vec<i64> = e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.start).collect();
-        assert!(!starts.is_empty() && starts.iter().all(|at| (-MAX_POSITION..=MAX_POSITION).contains(at)), "{starts:?}");
+        let skipped = autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
+        assert!(skipped.iter().any(|s| s.contains("Vox_01.wav")), "{start}: the skipped take is reported: {skipped:?}");
+        assert!(clip_ids(&e).is_empty(), "{start}: nothing is placed");
+        assert_eq!(std::fs::read(&take).unwrap(), take_bytes, "{start}");
         assert!(renders_finite(&e, &HashSet::new()));
+    }
+}
+
+#[test]
+fn a_recording_start_at_either_end_of_the_timeline_is_still_placed() {
+    for start in [-MAX_POSITION, MAX_POSITION] {
+        let base = scratch("end");
+        let root = base.path().join("Autosave");
+        let (dir, mut plan, take, take_bytes) = crashed_recording(&root);
+        plan["start"] = json!(start);
+        plan["punch"] = Value::Null;
+        std::fs::write(dir.join("recording.json"), plan.to_string()).unwrap();
+        std::fs::write(&take, &take_bytes).unwrap();
+        let mut e = Engine::default();
+        let skipped = autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
+        let starts: Vec<i64> = e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.start).collect();
+        assert_eq!(starts, [start], "{start}: {skipped:?}");
     }
 }
 
