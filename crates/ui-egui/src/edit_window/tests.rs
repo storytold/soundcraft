@@ -3594,6 +3594,19 @@ fn dragging_a_marker_on_its_ruler_moves_it() {
     h.step();
     assert_eq!(start_of(&h), Some(48_000), "a drag cancelled with Escape leaves the marker where it was");
 
+    // Only the primary button drags a marker: a right-button drag leaves it where it was.
+    let button = |h: &mut Harness<SoundApp>, pos: Pos2, pressed: bool| {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    };
+    h.hover_at(pos2(x, y));
+    button(&mut h, pos2(x, y), true);
+    for k in 1..=8 {
+        h.hover_at(pos2(x + 15.0 * k as f32, y));
+    }
+    button(&mut h, pos2(x + 120.0, y), false);
+    assert_eq!(start_of(&h), Some(48_000), "a right-button drag leaves the marker where it was");
+
     drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
     let moved = start_of(&h).unwrap();
     assert!(moved > 48_000, "the marker follows the drag to the right: {moved}");
@@ -3623,9 +3636,9 @@ fn dragging_between_close_markers_moves_the_nearest() {
     assert_eq!(start_of(&h, "Earlier"), Some(48_000), "the other marker in reach stays put");
 }
 
-/// In Grid mode a drag that never moves sideways leaves an off-grid marker where it was.
+/// In Grid mode a drag that slides only a pixel or two sideways leaves an off-grid marker where it was.
 #[test]
-fn a_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
+fn a_nearly_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
     let mut engine = soundcraft_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["markers".into()];
     engine.session_mut().edit.edit_mode = soundcraft_model::EditMode::Grid;
@@ -3637,9 +3650,9 @@ fn a_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
     let x = x_of(&s, timeline(&h), at);
     let y = timeline(&h).min.y - 11.5;
 
-    drag(&mut h, pos2(x, y), pos2(x, y + 40.0));
+    drag(&mut h, pos2(x, y), pos2(x + 2.0, y + 40.0));
     let start = h.state().engine.session().markers.iter().find(|m| m.name == "Off grid").map(|m| m.start);
-    assert_eq!(start, Some(at), "a drag with no sideways movement does not snap the marker");
+    assert_eq!(start, Some(at), "a drag that wobbles a little on its way down does not snap the marker");
 }
 
 /// An Alt-click deletes the marker; it doesn't pick it for the Color Palette, so the one picked before stays picked.

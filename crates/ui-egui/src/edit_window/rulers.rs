@@ -74,35 +74,42 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     }
 }
 
-/// A marker held on its ruler: which one, where it and the pointer started, and where it would land.
+/// A marker held on its ruler: which one, where it and the pointer started, where it would land,
+/// and whether the pointer has slid far enough sideways for it to follow.
 #[derive(Clone, Copy)]
 struct MarkerGrab {
     id: u64,
     start: Samples,
     from: Samples,
+    origin_x: f32,
+    slid: bool,
     at: Samples,
 }
+
+/// How far the pointer moves sideways before a dragged marker follows it in time.
+const MARKER_SLIDE: f32 = 3.0;
 
 /// Dragging a marker on its ruler: a line shows where it lands (snapped to the grid), and the
 /// release moves it there with `markers.edit`. The marker keeps its offset from the pointer, so
 /// grabbing it off-centre does not jump it. The press picks the marker a click there would, the
-/// nearest one in reach.
+/// nearest one in reach. Only the primary button drags a marker.
 fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[MarkerStop<'_>], place: &RulerRow, lane: u8, resp: &egui::Response) {
     let RulerRow { tl, row, .. } = *place;
     let key = ui.scope_id().with(("marker_drag", lane));
-    if resp.drag_started()
+    if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && let Some(m) = marker_hit(stops, |at| x_of(s, tl, at), origin, row.min.y + 2.0, row.max.y - 2.0)
     {
-        ui.ctx()
-            .memory_mut(|mem| mem.data.insert_temp(key, MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, origin.x), at: m.start }));
+        let grab = MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: m.start };
+        ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
     }
     let Some(mut grab) = ui.ctx().memory(|mem| mem.data.get_temp::<MarkerGrab>(key)) else { return };
     // The release frame may carry no pointer position: the marker lands where it was last shown.
     if let Some(p) = resp.interact_pointer_pos() {
-        let offset = sample_at(s, tl, p.x) - grab.from;
-        // With no sideways movement the marker stays put, even off the grid: only a move snaps it.
-        grab.at = if offset == 0 { grab.start } else { snap(s, (grab.start + offset).max(0)) };
+        // Until the pointer slides a few px sideways the marker stays put, even off the grid, so a
+        // drag that wobbles on its way down does not snap it.
+        grab.slid |= (p.x - grab.origin_x).abs() >= MARKER_SLIDE;
+        grab.at = if grab.slid { snap(s, (grab.start + sample_at(s, tl, p.x) - grab.from).max(0)) } else { grab.start };
     }
     let MarkerGrab { id, start, at, .. } = grab;
     if resp.drag_stopped() || !resp.dragged() {
