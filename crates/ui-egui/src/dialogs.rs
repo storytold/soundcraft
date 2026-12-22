@@ -49,6 +49,7 @@ pub enum Dialog {
         path: String,
         format: EncodeFormat,
         bit_depth: String,
+        sample_rate: u32,
         normalize: bool,
         dither: bool,
     },
@@ -580,6 +581,7 @@ impl Dialogs {
                     path: format!("{dir}/{name} Bounce.wav"),
                     format: EncodeFormat::Wav,
                     bit_depth: "24".into(),
+                    sample_rate: e.session().sample_rate.hz(),
                     normalize: false,
                     dither: false,
                 }
@@ -1199,7 +1201,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("track.new".into(), params));
                     }
                 }
-                Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
+                Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
@@ -1213,6 +1215,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             }
                         });
                     });
+                    ui.horizontal(|ui| {
+                        let label = ui.label(crate::localization::text("Sample Rate"));
+                        let presets = egui::ComboBox::from_id_salt("bounce_sample_rate").selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+                            for rate in soundcraft_time::SampleRate::COMMON {
+                                ui.selectable_value(sample_rate, rate, format!("{rate} Hz"));
+                            }
+                        });
+                        presets.response.labelled_by(label.id);
+                        let custom = ui.label(crate::localization::text("Custom"));
+                        ui.add(egui::DragValue::new(sample_rate).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
+                    });
                     crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
                     // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
                     // scope of its own, so a drag from Normalize still reaches it.
@@ -1225,9 +1238,11 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     );
                     if buttons(ui, "Bounce", enter) {
                         let p = bounce_path(path, *format);
-                        bounce_params = Some(
-                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
-                        );
+                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"});
+                        if *sample_rate != app.engine.session().sample_rate.hz() {
+                            params["sample_rate"] = json!(sample_rate);
+                        }
+                        bounce_params = Some(params);
                     }
                 }
                 Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
