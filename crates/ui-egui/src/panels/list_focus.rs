@@ -20,8 +20,9 @@ impl List {
         }
     }
 
-    fn shown_key(self) -> egui::Id {
-        egui::Id::unique(("list_focus.shown", self.id()))
+    /// Where a window keeps when it last drew this list: each has its own pass count and focus.
+    fn shown_key(self, ctx: &egui::Context) -> egui::Id {
+        egui::Id::unique(("list_focus.shown", self.id(), ctx.viewport_id()))
     }
 }
 
@@ -40,7 +41,8 @@ pub(super) fn button(app: &mut SoundApp, ui: &mut Ui, r: Rect, list: List) {
     let resp = crate::widgets::text_toggle(ui, r.size(), "a-z", on, t.accent, tip);
     // `focused_list` only answers for a list on screen, and needs to know this button.
     let pass = ui.ctx().cumulative_pass_nr();
-    ui.data_mut(|d| d.insert_temp(list.shown_key(), (pass, resp.id)));
+    let key = list.shown_key(ui.ctx());
+    ui.data_mut(|d| d.insert_temp(key, (pass, resp.id, app.ui.window)));
     if on {
         // A bar as well as the colour.
         let bar = Rect::from_center_size(r.center_bottom() - vec2(0.0, 2.5), vec2(r.width() - 8.0, 2.0));
@@ -65,9 +67,11 @@ fn typed_key() -> egui::Id {
 /// a row of another panel may have single keys of its own.
 pub(crate) fn focused_list(app: &SoundApp, ctx: &egui::Context) -> Option<List> {
     let list = [List::Clips, List::Groups].into_iter().find(|l| app.engine.session().edit.keyboard_focus == l.id())?;
-    let (shown, button) = ctx.data(|d| d.get_temp::<(u64, egui::Id)>(list.shown_key()))?;
+    let key = list.shown_key(ctx);
+    let (shown, button, window) = ctx.data(|d| d.get_temp::<(u64, egui::Id, crate::MainWindow)>(key))?;
     let free = !crate::framework::widget_has_keyboard(ctx) || ctx.memory(|m| m.focused()) == Some(button);
-    (free && shown.saturating_add(1) >= ctx.cumulative_pass_nr()).then_some(list)
+    // A key just before this one may have changed the window.
+    (free && window == app.ui.window && shown.saturating_add(1) >= ctx.cumulative_pass_nr()).then_some(list)
 }
 
 /// The character `key` types into a list, if it is a letter or a digit pressed alone or with Shift.

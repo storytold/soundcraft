@@ -140,3 +140,18 @@ fn the_find_field_keeps_its_letters() {
     assert!(drums(&h));
     assert_eq!(h.get_by_role_and_label(Role::TextInput, "Find clips").value().as_deref(), Some("a"));
 }
+
+#[test]
+fn a_letter_right_after_a_change_of_window_leaves_the_hidden_list_alone() {
+    let mut h = harness();
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "clips"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(selected(&h), Vec::<String>::new());
+    // Both presses in one pass.
+    for (key, modifiers) in [(Key::Equals, Modifiers::COMMAND), (Key::S, Modifiers::NONE)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(selected(&h), Vec::<String>::new());
+}
