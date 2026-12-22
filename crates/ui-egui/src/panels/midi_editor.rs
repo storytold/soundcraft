@@ -671,6 +671,11 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                 op = Some((label, id, params));
             }
         }
+        ui.separator();
+        let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+        if ui.checkbox(&mut names, crate::localization::text("Show Note Names")).changed() {
+            let _ = app.run("midi.editor_note_names", json!({"value": names}));
+        }
     });
     widths.push(actions.response.rect.width());
     widths.push(grid_menu(app, &mut tb));
@@ -874,6 +879,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     let Roll { sequence, grid_ticks, .. } = *g;
     // Notes.
     let drag = app.midi.drag.clone();
+    let names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         if let Some(d) = &drag
@@ -896,6 +902,28 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
         painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+        if names && let Ok(pitch) = u8::try_from(p) {
+            draw_note_name(painter, r, pitch, fill);
+        }
+    }
+}
+
+/// Smallest text of a note's name, in points, and the space at each end of it.
+const NAME_SIZE: f32 = 8.0;
+const NAME_PAD: f32 = 3.0;
+
+/// The pitch name of a note at the left of what is seen of it, in black or white, whichever reads on
+/// `fill`. A note too low or too narrow for the whole name shows none, so close notes stay clear.
+fn draw_note_name(painter: &egui::Painter, note: Rect, pitch: u8, fill: Color32) {
+    let size = note.height() + 1.0;
+    let seen = note.intersect(painter.clip_rect());
+    if size < NAME_SIZE || seen.width() < NAME_PAD * 2.0 || !seen.is_positive() {
+        return;
+    }
+    let ink = crate::mix_window::ink_on(fill);
+    let name = painter.layout_no_wrap(soundcraft_midi::note_name(pitch), regular(size.min(12.0)), ink);
+    if name.size().x + NAME_PAD * 2.0 <= seen.width() {
+        painter.with_clip_rect(seen).galley(pos2(seen.min.x + NAME_PAD, note.center().y - name.size().y / 2.0), name, ink);
     }
 }
 

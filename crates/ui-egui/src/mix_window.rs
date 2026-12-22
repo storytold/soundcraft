@@ -462,9 +462,9 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// The text colour for a folder's or a MIDI note's colour fill: black or white, whichever reads better. One of the two always
 /// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
-fn ink_on(fill: Color32) -> Color32 {
+pub(crate) fn ink_on(fill: Color32) -> Color32 {
     if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
