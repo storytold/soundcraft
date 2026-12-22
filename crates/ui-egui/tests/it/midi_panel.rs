@@ -284,7 +284,14 @@ fn an_undo_that_changes_the_notes_ends_the_velocity_drag() {
     let grabbed = notes(h.state(), clip)[1];
     let st = &mut h.state_mut().midi;
     st.selected = vec![1];
-    st.vel_drag = Some(midi_editor::VelocityDrag { targets: vec![1], start: vec![grabbed.velocity], press_y: 0.0, notes: 3, expect: vec![grabbed] });
+    st.vel_drag = Some(midi_editor::VelocityDrag {
+        targets: vec![1],
+        start: vec![grabbed.velocity],
+        press_y: 0.0,
+        notes: 3,
+        expect: vec![grabbed],
+        ..Default::default()
+    });
     // The control channel undoes an edit to another note while the button is held.
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert!(h.state().midi.vel_drag.as_ref().is_some_and(|d| d.targets.is_empty()), "the drag ends but stays until the button comes up");
@@ -507,4 +514,104 @@ fn a_slow_velocity_drag_that_ends_where_it_began_restores_the_velocity() {
     let (after, steps) = velocities_and_history(&h, clip);
     assert_eq!(after, before, "the release lands the drag where it ended: back at the starting velocity");
     assert!(steps.len() <= history.len() + 1, "the drag is at most one Undo step: {steps:?}");
+}
+
+/// Presses the velocity lane on the stem of the notes starting at `start` and drags 30 points up,
+/// leaving the button down. Returns where the pointer ended.
+fn drag_stem_up(h: &mut Harness<'_, SoundApp>, start: i64) -> Pos2 {
+    let rect = panel(&h.ctx);
+    let press = pos2(rect.left() + 48.0 + start as f32 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    for dy in [10.0, 20.0, 30.0] {
+        h.event(Event::PointerMoved(press - vec2(0.0, dy)));
+    }
+    h.step();
+    press - vec2(0.0, 30.0)
+}
+
+#[test]
+fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
+    // egui is given the Escape while the session view has the focus. While one of the framework's own widgets has it,
+    // here the panel's tab, the Escape is the window's cancel instead.
+    for tab_focused in [false, true] {
+        let (mut h, clip) = midi_history_harness();
+        // In the second note's place and louder: the drag raises the second past it, so the two change places.
+        h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":62, "start_ticks":300, "length_ticks":140, "velocity":110})).unwrap();
+        // Something to redo.
+        h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":70, "start_ticks":900})).unwrap();
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.state_mut().midi.selected = vec![0, 1, 3];
+        h.step();
+        let state = |h: &Harness<'_, SoundApp>| (notes(h.state(), clip).to_vec(), h.state().midi.selected.clone(), h.state().engine.undo_history());
+        let before = state(&h);
+
+        let at = drag_stem_up(&mut h, 500);
+        let raised = state(&h);
+        assert!(raised.0 != before.0 && raised.1 != before.1, "the drag raises the selected notes and one passes its neighbour");
+        if tab_focused {
+            h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
+            h.step();
+        }
+        let on_view = h.ctx.memory(|m| m.focused()) == Some(soundcraft_ui_egui::framework::session_view_id(true));
+        assert_ne!(on_view, tab_focused, "the press gave the session view the focus, and the tab took it");
+        history_key(&mut h, Key::Escape, Modifiers::NONE);
+        assert_eq!(state(&h), before, "Escape puts every velocity, the selection and the history back (tab focused: {tab_focused})");
+        for dy in [10.0, -20.0] {
+            h.event(Event::PointerMoved(at - vec2(0.0, dy)));
+            h.step();
+        }
+        h.event(button(at, false));
+        h.step();
+        assert_eq!(state(&h), before, "and nothing more happens until the button comes up (tab focused: {tab_focused})");
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        assert!(note_order(h.state(), clip).contains(&(70, 900)), "Redo still has its step");
+    }
+}
+
+#[test]
+fn escape_takes_a_velocity_drag_back_when_the_button_comes_up_in_the_same_frame() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    let before = velocities_and_history(&h, clip);
+    let at = drag_stem_up(&mut h, 300);
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    one_frame(&mut h, vec![escape, button(at, false)]);
+    assert_eq!(velocities_and_history(&h, clip), before);
+}
+
+#[test]
+fn escape_leaves_an_earlier_velocity_drag_on_the_clip_alone() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    // While a widget has the keyboard the app does not end the first drag's merge.
+    h.get_by_label("Quantize").focus();
+    h.step();
+    let at = drag_stem_up(&mut h, 300);
+    h.event(button(at, false));
+    h.step();
+    let first = velocities_and_history(&h, clip);
+    h.state_mut().midi.selected = vec![2];
+    drag_stem_up(&mut h, 500);
+    assert_ne!(velocities_and_history(&h, clip).0, first.0, "the second drag raises its note");
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!(velocities_and_history(&h, clip), first, "only the second drag is taken back");
+}
+
+#[test]
+fn escape_during_a_velocity_drag_leaves_a_floating_window_open() {
+    let (mut h, clip) = midi_history_harness();
+    let track = h.state().engine.session().find_clip(clip).unwrap().0;
+    h.state_mut().midi.selected = vec![1];
+    h.state_mut().ui.output_window = Some(track);
+    h.run_steps(2);
+    let at = drag_stem_up(&mut h, 300);
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().ui.output_window.is_some(), "this Escape was the drag's");
+    h.event(button(at, false));
+    h.step();
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().ui.output_window.is_none(), "the next one closes the window");
 }
