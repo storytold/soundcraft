@@ -86,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.current_feet_frames", "Current Feet+Frames Position...", ["Setup"], None, "{feet_frames: 'F+FF'} — the feet+frames reading at the insertion point", always, current_feet_frames),
         cmd!(noundo "setup.external_timecode_offset", "External Timecode Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset applied to incoming timecode", always, |e, p| offset_setting(e, p, "sync.external_offset")),
         cmd!(noundo "setup.video_sync_offset", "Video Sync Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset between audio and video playback", always, |e, p| offset_setting(e, p, "video.sync_offset")),
-        cmd!(noundo "setup.click_countoff", "Click/Countoff...", ["Setup"], None, "{volume_db?: -60..12, accent_note?: 0..127, normal_note?: 0..127, accent_velocity?, normal_velocity?, countoff?: bool, countoff_bars?: 1..16, only_during_record?: bool}", always, click_countoff),
+        cmd!(noundo "setup.click_countoff", "Click/Countoff...", ["Setup"], None, "{volume_db?: -60..12, accent_note?: 0..127, normal_note?: 0..127, accent_velocity?, normal_velocity?, note_value?: null|1|2|4|8|16|32|64, dotted?: bool, countoff?: bool, countoff_bars?: 1..16, only_during_record?: bool}", always, click_countoff),
         cmd!(query "setup.keyboard_shortcuts", "Keyboard Shortcuts...", ["Setup"], None, "{filter?} — every command shortcut", always, |_, p| {
             let f = str_param(p, "filter").map(str::to_ascii_lowercase);
             let rows: Vec<Value> = command_specs()
@@ -473,27 +473,86 @@ fn offset_setting(e: &mut Engine, p: &Value, key: &str) -> Result<Value> {
 }
 
 fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
-    let s = e.session_mut();
-    store_value(&mut s.edit, p, "volume_db", "click.volume_db", -60.0, 12.0);
-    store_value(&mut s.edit, p, "accent_note", "click.accent_note", 0.0, 127.0);
-    store_value(&mut s.edit, p, "normal_note", "click.normal_note", 0.0, 127.0);
-    store_value(&mut s.edit, p, "accent_velocity", "click.accent_velocity", 1.0, 127.0);
-    store_value(&mut s.edit, p, "normal_velocity", "click.normal_velocity", 1.0, 127.0);
-    if let Some(v) = p.get("countoff").and_then(Value::as_bool) {
-        s.edit.countoff = v;
+    let note_value = match p.get("note_value") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => {
+            let denominator = value
+                .as_f64()
+                .filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value))
+                .ok_or_else(|| bad("setup.click_countoff", "`note_value` must be 1, 2, 4, 8, 16, 32, 64 or null"))?;
+            Some(Some(denominator))
+        }
+    };
+    const VOLUME_DB: f64 = -6.0;
+    const ACCENT_NOTE: f64 = 84.0;
+    const NORMAL_NOTE: f64 = 72.0;
+    const ACCENT_VELOCITY: f64 = 127.0;
+    const NORMAL_VELOCITY: f64 = 100.0;
+
+    let edit = &e.session().edit;
+    let numeric_updates = [
+        ("volume_db", "click.volume_db", VOLUME_DB, -60.0, 12.0),
+        ("accent_note", "click.accent_note", ACCENT_NOTE, 0.0, 127.0),
+        ("normal_note", "click.normal_note", NORMAL_NOTE, 0.0, 127.0),
+        ("accent_velocity", "click.accent_velocity", ACCENT_VELOCITY, 1.0, 127.0),
+        ("normal_velocity", "click.normal_velocity", NORMAL_VELOCITY, 1.0, 127.0),
+    ]
+    .map(|(key, setting, default, low, high)| {
+        let value = p.get(key)?.as_f64().filter(|v| v.is_finite())?.clamp(low, high);
+        (edit.value(setting, default) != value).then_some((setting, value))
+    });
+    let note_value = note_value.filter(|value| edit.values.get("click.note_value").copied() != *value);
+    let dotted = p
+        .get("dotted")
+        .map(|value| value.as_bool().ok_or_else(|| bad("setup.click_countoff", "`dotted` must be true or false")))
+        .transpose()?
+        .filter(|&value| value != edit.flag("click.dotted"));
+    let countoff = p.get("countoff").and_then(Value::as_bool).filter(|&value| value != edit.countoff);
+    let bars = p.get("countoff_bars").and_then(Value::as_u64).map(|value| value.clamp(1, 16) as u32).filter(|&value| value != edit.countoff_bars);
+    let only_during_record = p.get("only_during_record").and_then(Value::as_bool).filter(|&value| value != edit.flag("click.only_during_record"));
+    if numeric_updates.iter().any(Option::is_some)
+        || note_value.is_some()
+        || dotted.is_some()
+        || countoff.is_some()
+        || bars.is_some()
+        || only_during_record.is_some()
+    {
+        let edit = &mut e.session_mut().edit;
+        for (setting, value) in numeric_updates.into_iter().flatten() {
+            edit.values.insert(setting.to_string(), value);
+        }
+        match note_value {
+            Some(Some(value)) => {
+                edit.values.insert("click.note_value".to_string(), value);
+            }
+            Some(None) => {
+                edit.values.remove("click.note_value");
+            }
+            None => {}
+        }
+        if let Some(value) = dotted {
+            edit.set_flag("click.dotted", value);
+        }
+        if let Some(value) = countoff {
+            edit.countoff = value;
+        }
+        if let Some(value) = bars {
+            edit.countoff_bars = value;
+        }
+        if let Some(value) = only_during_record {
+            edit.set_flag("click.only_during_record", value);
+        }
     }
-    if let Some(b) = p.get("countoff_bars").and_then(Value::as_u64) {
-        s.edit.countoff_bars = b.clamp(1, 16) as u32;
-    }
-    if let Some(v) = p.get("only_during_record").and_then(Value::as_bool) {
-        s.edit.set_flag("click.only_during_record", v);
-    }
+    let s = e.session();
     Ok(json!({
-        "volume_db": s.edit.value("click.volume_db", -6.0),
-        "accent_note": s.edit.value("click.accent_note", 84.0),
-        "normal_note": s.edit.value("click.normal_note", 72.0),
-        "accent_velocity": s.edit.value("click.accent_velocity", 127.0),
-        "normal_velocity": s.edit.value("click.normal_velocity", 100.0),
+        "volume_db": s.edit.value("click.volume_db", VOLUME_DB),
+        "accent_note": s.edit.value("click.accent_note", ACCENT_NOTE),
+        "normal_note": s.edit.value("click.normal_note", NORMAL_NOTE),
+        "accent_velocity": s.edit.value("click.accent_velocity", ACCENT_VELOCITY),
+        "normal_velocity": s.edit.value("click.normal_velocity", NORMAL_VELOCITY),
+        "note_value": s.edit.values.get("click.note_value").copied().filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value)),
+        "dotted": s.edit.flag("click.dotted"),
         "countoff": s.edit.countoff,
         "countoff_bars": s.edit.countoff_bars,
         "only_during_record": s.edit.flag("click.only_during_record"),
@@ -601,9 +660,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
-    // A Sampler's sample is session audio too.
-    needed.extend(picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)));
-    let samples: Vec<SourceId> = picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
+    // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
+    let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
+    needed.extend(samples.iter().copied());
     needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
@@ -660,9 +719,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                 });
             }
         }
-        // The donor's source ids mean nothing here: remap the sample, or drop it when it didn't come along.
-        if let Some(ins) = tr.instrument.as_mut() {
-            ins.sample = ins.sample.and_then(|sid| map.get(&sid.0).copied());
+        // The donor's source ids mean nothing here: remap what each plugin plays, or drop it when it didn't come along.
+        for plugin in crate::track_plugins_mut(&mut tr) {
+            plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
         }
         // Busses are matched by name (created when missing).
         let remap = |s: &mut Session, r: &Route| -> Route {
@@ -831,6 +890,90 @@ mod tests {
         assert_eq!(r["volume_db"], -12.0);
         assert_eq!(e.session().edit.countoff_bars, 4);
         assert!(e.session().edit.countoff);
+    }
+
+    #[test]
+    fn reading_or_reapplying_click_settings_does_not_change_the_session() {
+        let mut e = Engine::default();
+        let initial_revision = e.revision;
+        let defaults = e.execute("setup.click_countoff", &json!({})).unwrap();
+        assert_eq!(defaults["note_value"], Value::Null);
+        assert_eq!(e.revision, initial_revision);
+        let initial_session = e.session_arc();
+        assert_eq!(e.execute("setup.click_countoff", &defaults).unwrap(), defaults);
+        assert_eq!(e.revision, initial_revision);
+        assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &initial_session));
+        assert!(!e.is_dirty());
+
+        let params = json!({"note_value": 4.0, "volume_db": -12.0, "dotted": true, "countoff_bars": 3});
+        let settings = e.execute("setup.click_countoff", &params).unwrap();
+        assert!(e.is_dirty());
+        e.mark_clean();
+        let revision = e.revision;
+        let session = e.session_arc();
+        for request in [json!({}), params, settings.clone(), json!({"unrelated": true, "volume_db": "ignored"})] {
+            assert_eq!(e.execute("setup.click_countoff", &request).unwrap(), settings);
+            assert_eq!(e.revision, revision);
+            assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &session));
+            assert!(!e.is_dirty());
+            assert!(!e.can_undo());
+        }
+    }
+
+    #[test]
+    fn click_note_value_settings_round_trip_and_reject_invalid_denominators() {
+        let mut e = Engine::default();
+        let configured = e.execute("setup.click_countoff", &json!({"note_value": 4, "dotted": true})).unwrap();
+        assert_eq!(configured["note_value"].as_f64(), Some(4.0));
+        assert_eq!(configured["dotted"], true);
+        let saved = e.session().to_json().unwrap();
+        let mut restored = Engine::new(soundcraft_model::Session::from_json(&saved).unwrap());
+        let readback = restored.execute("setup.click_countoff", &json!({})).unwrap();
+        assert_eq!(readback["note_value"].as_f64(), Some(4.0));
+        assert_eq!(readback["dotted"], true);
+        let changed = restored.execute("setup.click_countoff", &json!({"note_value": 8, "dotted": false})).unwrap();
+        assert_eq!(changed["note_value"].as_f64(), Some(8.0));
+        assert_eq!(restored.execute("setup.click_countoff", &readback).unwrap(), readback);
+
+        for bad_value in [json!(3), json!(4.5), json!("4"), json!(true), json!([]), json!(-4), json!(128)] {
+            let error = restored.execute("setup.click_countoff", &json!({"note_value": bad_value, "dotted": false, "volume_db": -21.0})).unwrap_err();
+            assert!(error.to_string().contains("note_value"), "{error}");
+            assert_eq!(restored.execute("setup.click_countoff", &json!({})).unwrap(), readback);
+        }
+
+        let before_revision = restored.revision;
+        let before_session = restored.session_arc();
+        for bad_value in [json!("true"), json!(1), json!(null), json!({})] {
+            let error = restored.execute("setup.click_countoff", &json!({"dotted": bad_value, "note_value": 8, "volume_db": -21.0})).unwrap_err();
+            assert!(error.to_string().contains("dotted"), "{error}");
+            assert_eq!(restored.revision, before_revision);
+            assert!(std::sync::Arc::ptr_eq(&restored.session_arc(), &before_session));
+            assert_eq!(restored.execute("setup.click_countoff", &json!({})).unwrap(), readback);
+        }
+
+        let reset = restored.execute("setup.click_countoff", &json!({"note_value": null})).unwrap();
+        assert!(reset["note_value"].is_null());
+        assert_eq!(reset["dotted"], true, "resetting the denominator keeps the separate dotted setting");
+    }
+
+    #[test]
+    fn click_countoff_reports_the_meter_fallback_for_an_unsupported_saved_note_value() {
+        let mut session = soundcraft_model::Session::default();
+        session.edit.values.insert("click.note_value".into(), 3.0);
+        session.edit.set_flag("click.dotted", true);
+        let serialized = session.to_json().unwrap();
+        let mut e = Engine::new(soundcraft_model::Session::from_json(&serialized).unwrap());
+        let before = e.session_arc();
+        let revision = e.revision;
+        let settings = e.execute("setup.click_countoff", &json!({})).unwrap();
+        assert!(settings["note_value"].is_null(), "readback reports the effective meter fallback");
+        assert_eq!(settings["dotted"], true, "the independent preference remains stored");
+        assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &before));
+        assert_eq!(e.revision, revision);
+        assert_eq!(e.session().edit.values.get("click.note_value"), Some(&3.0));
+
+        assert_eq!(e.execute("setup.click_countoff", &settings).unwrap(), settings, "the full response is valid input");
+        assert!(!e.session().edit.values.contains_key("click.note_value"), "the explicit reset removes the unsupported stored value");
     }
 
     #[test]

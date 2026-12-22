@@ -1,4 +1,4 @@
-//! Dragging an instrument track's instrument onto another instrument track's instrument slot moves
+//! Dragging an instrument or MIDI track's instrument onto another such track's instrument slot moves
 //! it there; Alt (Option) at the drop copies it (#2000). An instrument goes on no insert slot, and
 //! the instrument slot takes no insert.
 
@@ -44,6 +44,14 @@ fn instrument_slot(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
 
 fn insert_slot(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
     h.get_by_label(&format!("Insert A for {track}")).rect()
+}
+
+/// The notice under a slot that says `why`: an alert. The Mix window's status line says it too.
+fn notice_saying<'h>(h: &'h Harness<'_, SoundApp>, why: &'h str) -> Option<egui_kittest::Node<'h>> {
+    let mut alerts = h.query_all_by_label_contains(why).filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Alert);
+    let first = alerts.next();
+    assert!(alerts.next().is_none(), "one notice says {why:?}");
+    first
 }
 
 /// Drags from `from` to `to` and drops there, `alt` held at the drop.
@@ -93,12 +101,12 @@ fn an_instrument_and_an_insert_do_not_trade_slots() {
     let (synth, comp) = (instrument(&h, "Keys"), h.state().engine.session().track_by_name("Vox").unwrap().mixer.inserts[0].clone());
     let (keys, vox) = (instrument_slot(&h, "Keys"), insert_slot(&h, "Vox"));
     drag_and_drop::<InstrumentDrag>(&mut h, keys, vox, false);
-    let notice = h.get_by_label_contains("instrument slot");
+    let notice = notice_saying(&h, "instrument slot").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= vox.bottom(), "the reason shows under the slot it was dropped on");
     let (vox, bass) = (insert_slot(&h, "Vox"), instrument_slot(&h, "Bass"));
     drag_and_drop::<InsertDrag>(&mut h, vox, bass, false);
-    assert!(h.query_by_label_contains("can't go in the instrument slot").is_some());
+    assert!(notice_saying(&h, "can't go in the instrument slot").is_some());
     assert_eq!(instrument(&h, "Keys"), synth, "the instrument stayed");
     assert_eq!(h.state().engine.session().track_by_name("Vox").unwrap().mixer.inserts[0], comp, "the insert stayed");
     assert_ne!(instrument(&h, "Bass").map(|i| i.plugin).as_deref(), Some("compressor"));
@@ -123,6 +131,30 @@ fn the_instrument_menu_moves_and_copies_without_a_drag() {
             h.run_steps(2);
         }
     }
+}
+
+/// A MIDI strip has the same instrument slot (#2886): the menu offers the MIDI track, and what it
+/// put there drags on to an instrument track.
+#[test]
+fn an_instrument_goes_to_a_midi_strip_and_back() {
+    let mut h = mix();
+    h.state_mut().run("track.new", json!({"count": 1, "name": "Seq", "kind": "midi"})).unwrap();
+    h.run_steps(4);
+    let synth = instrument(&h, "Keys");
+    h.get_by_label("Instrument for Keys").click_secondary();
+    h.run_steps(2);
+    let named = |h: &Harness<'_, SoundApp>, track: &str| h.query_all_by_label(track).count();
+    let audio_before = named(&h, "Vox");
+    h.get_by_label("Move to").hover();
+    h.run_steps(2);
+    let menu = h.get_by_label("Move to").rect();
+    assert_eq!(named(&h, "Vox"), audio_before, "the submenu doesn't offer an audio track");
+    h.query_all_by_label("Seq").find(|n| n.rect().left() >= menu.right() - 1.0).expect("Seq in the submenu").click();
+    h.run_steps(3);
+    assert_eq!((instrument(&h, "Keys"), instrument(&h, "Seq")), (None, synth.clone()), "the menu moved it to the MIDI track");
+    let (from, to) = (instrument_slot(&h, "Seq"), instrument_slot(&h, "Bass"));
+    drag_and_drop::<InstrumentDrag>(&mut h, from, to, false);
+    assert_eq!((instrument(&h, "Seq"), instrument(&h, "Bass")), (None, synth), "and a drag moved it on, settings and all");
 }
 
 fn gain_state(gain: f64) -> Vec<u8> {
