@@ -14,6 +14,7 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        self.release_scripted_modifiers(ctx, &mut raw.events);
         self.host_keys_down = None;
         // An expired key/scroll batch was already stripped from the retained input above. A UI
         // pass that received it before the deadline crossed has consumed these flags; a hidden
@@ -75,18 +76,44 @@ impl SoundApp {
         }
         let mut injected = Vec::with_capacity(batch.len() * 2);
         for e in &batch {
-            if matches!(e, egui::Event::PointerButton { pressed: true, .. }) {
+            if let egui::Event::PointerButton { pressed: true, modifiers, .. } = e {
                 self.synthetic_pointer_active = true;
+                self.synthetic_modifiers = Some(*modifiers).filter(egui::Modifiers::any);
             }
             if let egui::Event::PointerButton { pos, .. } | egui::Event::PointerMoved(pos) = e {
                 // Keep the hover position current for widgets that check it.
                 injected.push(egui::Event::PointerMoved(*pos));
             }
         }
+        if let Some(modifiers) = self.synthetic_modifiers {
+            // Widgets read the input state's modifiers, which a pointer event's own never reach.
+            // Every pass of the gesture sets them, so a key the person presses meanwhile can't.
+            injected.push(egui::Event::ModifiersChanged(modifiers));
+        }
         injected.extend(batch);
         self.injected_at = raw.events.len();
         raw.events.extend(injected.iter().cloned());
         self.injected_events = injected;
+    }
+
+    /// Once no scripted press is held (its release was applied, or it expired), put the host's modifiers back,
+    /// before `events`, the host's own for this pass, change them.
+    fn release_scripted_modifiers(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        if !self.synthetic_pointer_active && self.synthetic_modifiers.take().is_some() {
+            let host = self.host_modifiers;
+            // An event too: the framework follows the modifiers by their events. The state itself, for a
+            // hidden tick whose events no pass reads.
+            ctx.input_mut(|i| i.modifiers = host);
+            events.insert(0, egui::Event::ModifiersChanged(host));
+        }
+        for event in events {
+            match event {
+                egui::Event::ModifiersChanged(modifiers) => self.host_modifiers = *modifiers,
+                // egui clears the modifiers when the window loses focus.
+                egui::Event::WindowFocused(false) => self.host_modifiers = egui::Modifiers::NONE,
+                _ => {}
+            }
+        }
     }
 
     /// The physical key state after the host's own events, ignoring any synthetic batch appended

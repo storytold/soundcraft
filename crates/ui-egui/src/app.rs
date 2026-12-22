@@ -92,6 +92,8 @@ impl SoundApp {
             synthetic: Vec::new(),
             synthetic_batch: None,
             synthetic_pointer_active: false,
+            synthetic_modifiers: None,
+            host_modifiers: egui::Modifiers::NONE,
             cancel_synthetic_pointer: false,
             injected_acks: VecDeque::new(),
             cancel_synthetic_keys: false,

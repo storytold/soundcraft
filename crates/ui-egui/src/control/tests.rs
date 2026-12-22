@@ -537,6 +537,65 @@ fn a_timed_out_consumed_press_cancels_without_clicking_and_the_next_click_works(
     }
 }
 
+/// A scripted click's modifiers reach the widgets, which read them from egui's input state, and end with the
+/// click: the next pass has the modifiers the host reported, also when the click expired half way.
+#[test]
+fn a_scripted_click_holds_its_modifiers_until_its_release_and_no_longer() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let row = a.edit_layout.rows[0].1;
+    let pos = pos2(row[0] + 109.0, row[1] + 28.0);
+    let click = json!({"x": pos.x, "y": pos.y, "alt": true});
+    let muted = |a: &SoundApp| a.engine.session().tracks.iter().filter(|t| t.mixer.mute).count();
+
+    let mut held = raw_input(800.0, 600.0, 8192);
+    held.events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+    let _ = frame(&mut a, &ctx, held);
+    let (req, reply) = ControlRequest::new("ui.click", click.clone());
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    deliver_gestures(&mut a, &ctx);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(muted(&a) > 1, "Alt-click on Mute mutes every track, a plain click one");
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let (now, told) = ctx.input(|i| (i.modifiers, i.events.contains(&egui::Event::ModifiersChanged(egui::Modifiers::SHIFT))));
+    assert_eq!((now, told), (egui::Modifiers::SHIFT, true), "after the click, as an event for those who follow events");
+
+    let (req, reply) = ControlRequest::new("ui.click", click);
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)); // move
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)); // press
+    assert!(ctx.input(|i| i.pointer.primary_down() && i.modifiers.alt), "the press holds Alt");
+    a.advance_test_clock(Duration::from_secs(16));
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert_eq!(reply.try_recv().unwrap()["ok"], false, "the click expired before its release");
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert_eq!(ctx.input(|i| i.modifiers), egui::Modifiers::SHIFT, "after the expired click");
+}
+
+/// Every pass of a scripted drag has its modifiers, not only the press and the release.
+#[test]
+fn a_scripted_drag_holds_its_modifiers_while_it_moves() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let (req, _reply) = ControlRequest::new("ui.drag", json!({"x": 300.0, "y": 300.0, "to_x": 400.0, "to_y": 320.0, "steps": 4, "shift": true}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let mut down = 0;
+    while gesture_pending(&a) {
+        // The person's own keys, pressed meanwhile, don't take the drag's modifiers away.
+        let mut raw = raw_input(800.0, 600.0, 8192);
+        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        let _ = frame(&mut a, &ctx, raw);
+        if ctx.input(|i| i.pointer.primary_down()) {
+            down += 1;
+            assert!(ctx.input(|i| i.modifiers.shift), "pass {down} of the drag");
+        }
+    }
+    assert!(down > 1, "the drag spans passes");
+}
+
 /// An expired scripted shortcut never reaches widgets or end-of-pass handling, while a simultaneous host shortcut
 /// still runs and a later script succeeds.
 #[test]
