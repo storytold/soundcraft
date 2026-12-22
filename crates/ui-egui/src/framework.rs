@@ -174,6 +174,7 @@ impl SoundApp {
         crate::dialogs::setup_forms::release_turned_down(self, ui.ctx());
         // A setup form's OK runs its command in the pass that pressed it.
         crate::dialogs::setup_forms::finish(self);
+        crate::panels::keyboard_shortcuts::finish(self);
     }
 }
 

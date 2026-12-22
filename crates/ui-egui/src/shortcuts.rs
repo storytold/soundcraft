@@ -177,12 +177,13 @@ const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zo
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_shortcuts
 }
 
-/// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
+/// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or Keyboard Shortcuts, where
+/// keys pressed are keys to give.
 fn shortcuts_held(app: &SoundApp) -> bool {
-    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts
 }
 
 /// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
@@ -194,10 +195,6 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     crate::keymap::sync(&app.ui.shortcuts);
-    // The Keyboard Shortcuts window is waiting for a command's new keys: they run nothing.
-    if crate::keymap::listen(app, ctx) || crate::keymap::search_key(app, ctx) {
-        return;
-    }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);

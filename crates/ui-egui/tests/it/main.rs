@@ -97,7 +97,6 @@ mod session_view_focus;
 mod setup_forms;
 mod shared_controls;
 mod shortcuts;
-mod shortcuts_own_window;
 mod side_lists_access;
 mod side_lists_text;
 mod solo_mute_clicks;

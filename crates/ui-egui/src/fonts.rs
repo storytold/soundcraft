@@ -95,13 +95,9 @@ const HAN: &[(&str, u32)] = &[
     ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
-/// Key symbols: the Shift, Control and Option signs a Mac writes its shortcuts with, which the
-/// faces above do not all have. The first is the bold face of the font the Mac's own menus wrote
-/// them in for years: its signs are as heavy as the text beside them.
-#[cfg(not(target_arch = "wasm32"))]
-const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/LucidaGrande.ttc", 1), ("/System/Library/Fonts/Apple Symbols.ttf", 0)];
-/// The name of the family a shortcut's modifier keys are written in.
-pub const SIGNS: &str = "signs";
+/// Key signs: the Control and Option signs a Mac writes its shortcuts with, which the faces above do not all have.
+#[cfg(target_os = "macos")]
+const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/LucidaGrande.ttc", 0), ("/System/Library/Fonts/Apple Symbols.ttf", 0)];
 /// Font files larger than this are skipped: egui keeps the whole file in memory.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FONT_BYTES: u64 = 64 << 20;
@@ -284,15 +280,10 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
     if let Some(g) = load_georgian(system_fonts) {
         add_fallback(&mut fonts, "system-georgian", g);
     }
-    // The family the keys of a shortcut are written in: the proportional one, with the Mac's key
-    // signs first where that face is present.
-    let mut signs = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(symbols) = load(SYMBOLS, "", None, system_fonts && cfg!(target_os = "macos")) {
-        fonts.font_data.insert("system-symbols".into(), Arc::new(symbols));
-        signs.insert(0, "system-symbols".into());
+    #[cfg(target_os = "macos")]
+    if let Some(symbols) = load(SYMBOLS, "", None, system_fonts) {
+        add_fallback(&mut fonts, "system-symbols", symbols);
     }
-    fonts.families.insert(FontFamily::Name(SIGNS.into()), signs);
     fonts
 }
 

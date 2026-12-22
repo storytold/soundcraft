@@ -10,8 +10,13 @@
 //! The changes live in the saved UI state ([`crate::UiState::shortcuts`]), so `ui.set` and
 //! `ui.inspect` reach them. Drawing code that has only a command id asks [`shortcut_of`], which
 //! reads the copy [`sync`] keeps for this thread.
+//!
+//! The shared Keyboard Shortcuts dialog edits a [`Keymap`]: [`Rebinds::shared`] makes one of the
+//! commands and the changes, and [`Rebinds::follow`] takes the edited one back.
 
+use crate::localization::text;
 use crate::shortcuts::parse;
+use craft_keymap::{Binding, Chord, CommandDef, Keymap, Mods, Overrides, Platform, Scope, Scopes};
 use egui::{Key, Modifiers};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -158,6 +163,50 @@ impl Rebinds {
         self.0.contains_key(id)
     }
 
+    /// The changes as the shared keymap's overrides. A command whose default keys another one was
+    /// given has none there, as it has none here.
+    fn overrides(&self, mac: bool) -> Overrides {
+        let mut overrides = Overrides::new();
+        for (id, _, _, default) in commands() {
+            let chords = match self.0.get(id) {
+                Some(chords) => chords.as_slice(),
+                None if default.is_some_and(|d| self.taker_of(d, id).is_some()) => &[],
+                None => continue,
+            };
+            overrides.insert(id, chords.iter().filter_map(|c| shared_binding(c, mac)).map(|b| b.to_string()).collect());
+        }
+        overrides
+    }
+
+    /// The commands and their shortcuts as the shared Keyboard Shortcuts dialog edits them.
+    pub fn shared(&self, mac: bool) -> Keymap {
+        let platform = if mac { Platform::Mac } else { Platform::Windows };
+        Keymap::new(catalog(mac), Scopes::new(), platform).with_overrides(self.overrides(mac))
+    }
+
+    /// Take over what was changed in `keymap`, which [`Rebinds::shared`] made. A command that lost
+    /// its default keys to another is not itself a change: it has them again once the other lets
+    /// them go.
+    pub fn follow(&mut self, keymap: &Keymap) {
+        let mac = keymap.platform().is_mac();
+        let (was, now) = (self.overrides(mac), keymap.overrides());
+        let ids = || keymap.catalog().iter().map(|c| c.command.id.as_ref());
+        for id in ids().filter(|id| was.get(id) != now.get(id)) {
+            let chords = now.get(id).unwrap_or_default().iter().filter_map(|c| Binding::parse(c).ok());
+            let chords: Vec<String> = chords.map(|b| registry_chord(&b.trigger.chord)).collect();
+            if chords.is_empty() {
+                self.0.remove(id);
+            } else {
+                self.0.insert(id.to_owned(), chords);
+            }
+        }
+        // A command cleared in the dialog, and not only by another one being given its keys.
+        let is = self.overrides(mac);
+        for id in ids().filter(|id| now.get(id).is_some_and(<[String]>::is_empty) && is.get(id).is_none()) {
+            self.0.insert(id.to_owned(), Vec::new());
+        }
+    }
+
     /// The command a changed chord runs for this key press.
     fn rebound_command(&self, matches: impl Fn(Modifiers, Key) -> bool) -> Option<&'static str> {
         self.0.iter().find(|(_, chords)| chords.iter().filter_map(|c| parse(c)).any(|(m, k)| matches(m, k))).and_then(|(id, _)| known(id))
@@ -212,184 +261,60 @@ pub fn chord_text(mods: Modifiers, key: Key) -> String {
     parts.join("+")
 }
 
-/// The chord a key press stands for in the registry's form. Off macOS the Ctrl key is the
-/// shortcut's Cmd (egui reports it as both), and there is no second key for a shortcut's Ctrl.
-pub fn pressed_chord(mods: Modifiers, key: Key, mac: bool) -> String {
-    let mods = if mac { mods } else { Modifiers { ctrl: false, ..mods } };
-    chord_text(Modifiers { mac_cmd: false, ..mods }, key)
+/// A shortcut of the registry's form as the shared keymap writes it. `None` for a string that names
+/// no single chord ("F1-F4") and for a key this system has no like of (the Mac Control key).
+fn shared_binding(shortcut: &str, mac: bool) -> Option<Binding> {
+    if crate::shortcuts::shortcut_label(shortcut, mac).is_empty() {
+        return None;
+    }
+    let (m, key) = parse(shortcut)?;
+    let mods = Mods { cmd: m.command, ctrl: m.ctrl, alt: m.alt, shift: m.shift };
+    Some(Binding::new(Chord::new(mods, craft_keymap::Key::from_egui(key)?)))
 }
 
-/// The modifier keys of a chord, as the registry writes them, in the order the window's modifier
-/// filters are kept in.
-pub const MODS: [&str; 4] = ["Shift", "Ctrl", "Alt", "Cmd"];
-
-/// A column the Keyboard Shortcuts window's list can be sorted by.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Column {
-    /// The menus, in the menu bar's order: the commands of one menu are together.
-    Tags,
-    /// By name, which is how the list opens.
-    #[default]
-    Command,
-    Keys,
+/// A chord of the shared keymap in the registry's form.
+pub(crate) fn registry_chord(chord: &Chord) -> String {
+    let m = chord.mods;
+    chord_text(Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd }, chord.key.to_egui())
 }
 
-/// How the list is sorted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Sort {
-    pub column: Column,
-    pub descending: bool,
+/// The commands that can be given a shortcut, for the shared dialog: named and filed in the
+/// interface language, found by their English name too.
+fn catalog(mac: bool) -> Vec<CommandDef> {
+    let mut seen = std::collections::HashSet::new();
+    commands()
+        .filter(|(id, ..)| takes_keys(id) && seen.insert(*id))
+        .map(|(id, label, menu, default)| {
+            let name = text(label);
+            let mut def = CommandDef::new(id, name, Scope::app());
+            if !menu.is_empty() {
+                def = def.with_path(menu.split(" > ").map(text).chain([name]).map(str::to_owned).collect());
+            }
+            if name != label {
+                def = def.with_alias(label);
+            }
+            match default.and_then(|s| shared_binding(s, mac)) {
+                Some(binding) => def.with_default(binding),
+                None => def,
+            }
+        })
+        .collect()
 }
 
-/// What the Keyboard Shortcuts window is in the middle of. Not saved.
-#[derive(Debug, Clone, Default)]
+/// What the Keyboard Shortcuts dialog was opened with. Not saved.
+#[derive(Debug, Clone)]
 pub struct Editing {
-    /// What the search field holds: part of a command's name, its tags or its keys.
-    pub search: String,
-    /// Search by Key: the next key press is the key to list the shortcuts of.
-    pub by_key: bool,
-    /// The key Search by Key was given, as the registry names it.
-    pub key: Option<String>,
-    /// The modifier keys a listed shortcut must have, in the order of [`MODS`].
-    pub mods: [bool; 4],
-    /// The command whose next key press becomes its shortcut.
-    pub listening: Option<&'static str>,
-    /// Keys pressed for a command while another command has them, until the person decides.
-    pub conflict: Option<Conflict>,
-    /// The question about a conflict was just put: its first answer takes the keyboard.
-    pub conflict_asked: bool,
-    /// Only the commands in a conflict are listed.
-    pub conflicts_only: bool,
-    /// Only the commands whose shortcut was changed are listed.
-    pub changed_only: bool,
-    /// The tag whose commands are listed, as it is shown; empty for every tag.
-    pub tag: String,
-    pub sort: Sort,
-    /// The changes as they were when the window opened, which Cancel goes back to.
-    pub before: Option<Rebinds>,
-}
-
-/// Keys offered to `command` that `holder` runs now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Conflict {
-    pub command: &'static str,
-    pub chord: String,
-    pub holder: &'static str,
+    /// The changes as they were when it opened, which Cancel goes back to.
+    pub before: Rebinds,
+    /// The changes as the dialog has them. Others in [`crate::UiState::shortcuts`] were made while
+    /// it was open, by a command: it opens again with those.
+    pub shown: Rebinds,
 }
 
 /// The label of a command, in the interface language.
 pub fn label_of(id: &str) -> String {
     let label = soundcraft_engine::find_command(id).map(|c| c.label).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1));
     crate::localization::text(label.unwrap_or(id)).to_owned()
-}
-
-/// Tell the person what a change did: on the status line and to a screen reader.
-pub(crate) fn say(app: &mut crate::SoundApp, words: String) {
-    app.ui.status.clone_from(&words);
-    app.ui.announcement = words;
-    app.ui.announcements += 1;
-}
-
-/// Give `id` the shortcut `chord` (or none) from the window, and say so.
-pub fn give(app: &mut crate::SoundApp, id: &'static str, chord: Option<&str>, mac: bool) {
-    app.ui.shortcut_edit.conflict = None;
-    match app.ui.shortcuts.set(id, chord) {
-        Ok(()) => {
-            let command = label_of(id);
-            let words = match app.ui.shortcuts.shortcut_of(id) {
-                Some(keys) => {
-                    crate::localized_format!("{command}: shortcut {keys}", command = command, keys = crate::shortcuts::display_shortcut(&keys, mac))
-                }
-                None => crate::localized_format!("{command}: no shortcut", command = command),
-            };
-            say(app, words);
-        }
-        Err(e) => say(app, e),
-    }
-    sync(&app.ui.shortcuts);
-}
-
-/// Give `id` its default back from the window, or every command when `id` is `None`.
-pub fn restore(app: &mut crate::SoundApp, id: Option<&'static str>, mac: bool) {
-    app.ui.shortcut_edit.conflict = None;
-    app.ui.shortcuts.reset(id);
-    sync(&app.ui.shortcuts);
-    let words = match id {
-        None => crate::localized_format!("All shortcuts are the defaults again"),
-        Some(id) => match app.ui.shortcuts.shortcut_of(id) {
-            Some(keys) => {
-                crate::localized_format!("{command}: shortcut {keys}", command = label_of(id), keys = crate::shortcuts::display_shortcut(&keys, mac))
-            }
-            None => crate::localized_format!("{command}: no shortcut", command = label_of(id)),
-        },
-    };
-    say(app, words);
-}
-
-/// This pass's first key press, with every key and text event taken out of the input so that none
-/// reaches a shortcut or a control.
-fn take_press(ctx: &egui::Context) -> Option<(Key, Option<Key>, Modifiers)> {
-    ctx.input_mut(|i| {
-        let press = i.events.iter().find_map(|e| match e {
-            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => Some((*key, *physical_key, *modifiers)),
-            _ => None,
-        });
-        i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
-        press
-    })
-}
-
-/// While Search by Key is on in the Keyboard Shortcuts window, take this pass's key presses: a
-/// press is the key, with the modifier keys held, whose shortcuts are listed. Escape alone turns
-/// Search by Key off. Returns whether the presses were taken.
-pub fn search_key(app: &mut crate::SoundApp, ctx: &egui::Context) -> bool {
-    if !app.ui.show_shortcuts || !app.ui.shortcut_edit.by_key {
-        return false;
-    }
-    let Some((key, physical, mods)) = take_press(ctx) else { return true };
-    let edit = &mut app.ui.shortcut_edit;
-    if key == Key::Escape && !mods.any() {
-        edit.by_key = false;
-        edit.key = None;
-        return true;
-    }
-    let key = crate::shortcuts::shifted_symbol_base(key, physical, mods).unwrap_or(key);
-    let chord = pressed_chord(mods, key, ctx.os().is_mac());
-    edit.mods = MODS.map(|m| chord.split('+').any(|part| part == m));
-    edit.key = Some(key_text(key).to_owned());
-    true
-}
-
-/// While the Keyboard Shortcuts window waits for a command's new keys, take this pass's key
-/// presses: the first becomes the shortcut (Escape alone cancels), and none of them reaches a
-/// shortcut or a control. Keys another command has are held as a [`Conflict`] until the person
-/// decides. Returns whether the window was waiting.
-pub fn listen(app: &mut crate::SoundApp, ctx: &egui::Context) -> bool {
-    let Some(id) = app.ui.shortcut_edit.listening else { return false };
-    let mac = ctx.os().is_mac();
-    let press = take_press(ctx);
-    let Some((key, physical, mods)) = press else { return true };
-    app.ui.shortcut_edit.listening = None;
-    if key == Key::Escape && !mods.any() {
-        return true;
-    }
-    // Shift+/ arrives as "?": the shortcut is written with the key that was pressed.
-    let key = crate::shortcuts::shifted_symbol_base(key, physical, mods).unwrap_or(key);
-    let chord = pressed_chord(mods, key, mac);
-    match app.ui.shortcuts.holder_of(&chord, id) {
-        Some(holder) => {
-            let words = crate::localized_format!(
-                "{keys} is the shortcut of {holder}",
-                keys = crate::shortcuts::display_shortcut(&chord, mac),
-                holder = label_of(holder)
-            );
-            app.ui.shortcut_edit.conflict = Some(Conflict { command: id, chord, holder });
-            app.ui.shortcut_edit.conflict_asked = true;
-            say(app, words);
-        }
-        None => give(app, id, Some(&chord), mac),
-    }
-    true
 }
 
 /// `ui.shortcut`: `{command}` reads a command's shortcut; with `shortcut` (a chord such as
@@ -447,16 +372,6 @@ mod tests {
             let (m, k) = chord(s);
             assert_eq!(chord_text(m, k), s);
         }
-    }
-
-    #[test]
-    fn a_ctrl_press_off_macos_is_the_shortcuts_cmd() {
-        let held = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-        assert_eq!(pressed_chord(held, Key::K, false), "Cmd+K");
-        let mac = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
-        assert_eq!(pressed_chord(mac, Key::K, true), "Cmd+K");
-        let both = Modifiers { mac_cmd: true, command: true, ctrl: true, ..Modifiers::NONE };
-        assert_eq!(pressed_chord(both, Key::K, true), "Cmd+Ctrl+K");
     }
 
     #[test]
@@ -535,6 +450,54 @@ mod tests {
         }
         assert!(takes_keys("session.save") && takes_keys("window.shortcuts"));
         assert_eq!(r, Rebinds::default());
+    }
+
+    #[test]
+    fn every_default_shortcut_reads_back_from_the_shared_keymap() {
+        for mac in [true, false] {
+            let shared = Rebinds::default().shared(mac);
+            for (id, _, _, default) in commands().filter(|c| takes_keys(c.0)) {
+                let Some(default) = default.filter(|d| !crate::shortcuts::shortcut_label(d, mac).is_empty()) else { continue };
+                let bindings = shared.bindings(&id.into());
+                let [binding] = bindings.as_slice() else { panic!("{id}: {default} is {bindings:?}") };
+                assert!(same_chord(&registry_chord(&binding.trigger.chord), default), "{id}: {default} came back as {binding}");
+            }
+        }
+    }
+
+    #[test]
+    fn changes_go_to_the_shared_keymap_and_back() {
+        let save = default_of("session.save").unwrap();
+        let mut r = Rebinds::default();
+        r.set("window.shortcuts", Some(save)).unwrap();
+        r.set("session.save_as", None).unwrap();
+        // What no command of this build has stays as it was saved.
+        r.0.insert("a.later_command".into(), vec!["Cmd+Alt+F9".into()]);
+        let before = r.clone();
+
+        let mut shared = r.shared(true);
+        assert_eq!(shared.shown_chord(&"session.save".into()), None, "its keys were given away");
+        r.follow(&shared);
+        assert_eq!(r, before, "nothing was edited");
+
+        // The command that took the keys lets them go; Save As has its default again.
+        shared.clear(&"window.shortcuts".into());
+        shared.reset(&"session.save_as".into());
+        r.follow(&shared);
+        assert_eq!(r.shortcut_of("window.shortcuts"), None);
+        assert!(!r.is_changed("session.save_as"));
+        assert_eq!(r.shortcut_of("session.save"), None, "as the dialog shows it, until it is given its default back");
+        shared.reset(&"session.save".into());
+        r.follow(&shared);
+        assert_eq!(r.shortcut_of("session.save").as_deref(), Some(save));
+        assert!(r.0.contains_key("a.later_command"));
+    }
+
+    #[test]
+    fn a_command_that_needs_a_choice_is_not_offered_keys() {
+        let shared = Rebinds::default().shared(true);
+        assert!(shared.bindable(&"edit.tool".into()).is_none());
+        assert!(shared.bindable(&"session.save".into()).is_some());
     }
 
     #[test]
