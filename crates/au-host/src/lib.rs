@@ -25,6 +25,9 @@
 //!
 //! Host callbacks report the session's tempo, meter, position and play state.
 //!
+//! Parameter text and the current value are available on the UI thread through the editor handle
+//! while the unit renders.
+//!
 //! Editors: a unit that names a Cocoa view (`kAudioUnitProperty_CocoaUI`) has one. The view
 //! comes from its `AUCocoaUIBase` factory and only ever lives inside a host `NSWindow` (titled and
 //! closable, floating above the app); the window follows the view's size. [`Plugin::editor`]
