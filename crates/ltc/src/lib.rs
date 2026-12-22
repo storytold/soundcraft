@@ -406,6 +406,14 @@ impl Decoder {
                 }
             }
             self.total = self.total.saturating_add(1);
+            if self.status.locked
+                && let Some(last_frame) = self.last_frame_at
+            {
+                let limit = self.half * (BITS_PER_FRAME as f64 * 2.0) * LOCK_TIMEOUT_FRAMES;
+                if self.total.saturating_sub(last_frame) as f64 > limit {
+                    self.status.locked = false;
+                }
+            }
         }
     }
 
@@ -415,14 +423,6 @@ impl Decoder {
     }
 
     fn edge(&mut self, now: u64, on_frame: &mut impl FnMut(Frame)) {
-        if self.status.locked
-            && let Some(last_frame) = self.last_frame_at
-        {
-            let limit = self.sample_rate / (fps_of(self.hint) * self.speed) * LOCK_TIMEOUT_FRAMES;
-            if now.saturating_sub(last_frame) as f64 > limit {
-                self.status.locked = false;
-            }
-        }
         let Some(last) = self.last_edge else {
             self.last_edge = Some(now);
             return;
@@ -505,7 +505,7 @@ impl Decoder {
         }
         let mut data = [false; 64];
         data.copy_from_slice(&frame_bits[..64]);
-        let Some(timecode) = decode_timecode(&data, self.hint) else {
+        let Some(timecode) = parse_timecode(&data) else {
             self.status.errors = self.status.errors.saturating_add(1);
             self.len = 0;
             return;
@@ -513,6 +513,11 @@ impl Decoder {
         let drop = data[10];
         let start = self.times[0];
         let rate = self.frame_rate(drop, start);
+        if !timecode_fits_rate(timecode, rate, drop) {
+            self.status.errors = self.status.errors.saturating_add(1);
+            self.len = 0;
+            return;
+        }
         let parity_ok = parity_ok(&frame_bits, rate);
         if !parity_ok {
             self.status.parity_errors = self.status.parity_errors.saturating_add(1);
@@ -573,16 +578,20 @@ fn nearest_rate(measured: f64, hint: FrameRate, drop: bool) -> FrameRate {
             best = rate;
         }
     }
-    if best_error > 0.002 {
-        return hint;
-    }
+    let mut numeric = if best_error > 0.002 { hint } else { best };
     // Pull-down siblings differ by only 0.1%; keep the hint unless the measurement clearly
     // prefers another rate.
-    let hint_error = ((measured - fps_of(hint)) / fps_of(hint)).abs();
-    if hint_error <= best_error + 0.0005 {
-        best = hint;
+    if best_error <= 0.002 {
+        let hint_error = ((measured - fps_of(hint)) / fps_of(hint)).abs();
+        if hint_error <= best_error + 0.0005 {
+            numeric = hint;
+        }
     }
-    if drop && matches!(best, FrameRate::Fps29_97 | FrameRate::Fps30) { FrameRate::Fps29_97Drop } else { best }
+    match (numeric, drop) {
+        (FrameRate::Fps29_97 | FrameRate::Fps29_97Drop | FrameRate::Fps30, true) => FrameRate::Fps29_97Drop,
+        (FrameRate::Fps29_97Drop, false) => FrameRate::Fps29_97,
+        _ => numeric,
+    }
 }
 
 fn bits_to_u16(bits: &[bool]) -> u16 {
@@ -605,7 +614,7 @@ fn bcd(bits: &[bool; 64], offset: usize, width: usize) -> i64 {
     value
 }
 
-fn decode_timecode(data: &[bool; 64], hint: FrameRate) -> Option<Timecode> {
+fn parse_timecode(data: &[bool; 64]) -> Option<Timecode> {
     let frame_units = bcd(data, 0, 4);
     let frame_tens = bcd(data, 8, 2);
     if !(0..=9).contains(&frame_units) || !(0..=2).contains(&frame_tens) {
@@ -630,14 +639,26 @@ fn decode_timecode(data: &[bool; 64], hint: FrameRate) -> Option<Timecode> {
         return None;
     }
     let hours = hour_units + 10 * hour_tens;
-    if frames >= hint.nominal().max(1) || seconds >= 60 || minutes >= 60 || hours >= 24 {
-        return None;
-    }
-    let drop = data[10];
-    if drop && minutes % 10 != 0 && seconds == 0 && frames < 2 {
+    if seconds >= 60 || minutes >= 60 || hours >= 24 {
         return None;
     }
     Some(Timecode { negative: false, hours, minutes, seconds, frames })
+}
+
+fn timecode_fits_rate(timecode: Timecode, rate: FrameRate, drop: bool) -> bool {
+    if timecode.frames >= rate.nominal().max(1) {
+        return false;
+    }
+    if drop && timecode.minutes % 10 != 0 && timecode.seconds == 0 && timecode.frames < 2 {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+fn decode_timecode(data: &[bool; 64], hint: FrameRate) -> Option<Timecode> {
+    let timecode = parse_timecode(data)?;
+    timecode_fits_rate(timecode, hint, data[10]).then_some(timecode)
 }
 
 fn parity_ok(frame: &[bool; BITS_PER_FRAME], hint: FrameRate) -> bool {

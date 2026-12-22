@@ -1442,6 +1442,20 @@ fn read_ltc_rejects_an_invalid_channel() {
 }
 
 #[test]
+fn read_ltc_rejects_an_invalid_speed() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-speed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    for speed in [json!("2"), json!(null)] {
+        let err = e.execute("file.read_ltc", &json!({"path": wav, "speed": speed})).unwrap_err();
+        assert!(format!("{err}").contains("speed"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn read_ltc_finds_no_frames_in_plain_audio() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-tone-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

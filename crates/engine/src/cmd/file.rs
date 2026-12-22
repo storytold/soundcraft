@@ -1,7 +1,7 @@
 //! File menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, clip_ids_param, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param,
-    track_param, tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, clip_ids_param, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    tracks_param, tracks_required,
 };
 
 use crate::io::ImportTo;
@@ -316,10 +316,10 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
         .get(channel_index)
         .ok_or_else(|| bad(id, format!("channel {channel_index} is outside the file's {} channels", buffer.num_channels())))?;
     let sample_rate = SampleRate::new(info.sample_rate).map_err(|_| bad(id, "the file's sample rate is out of range"))?;
-    let speed = f64_or(p, "speed", 1.0);
-    if !speed.is_finite() {
-        return Err(bad(id, "`speed` must be a finite number"));
-    }
+    let speed = match p.get("speed") {
+        None => 1.0,
+        Some(value) => value.as_f64().filter(|speed| speed.is_finite()).ok_or_else(|| bad(id, "`speed` must be a finite number"))?,
+    };
     let speed = speed.clamp(0.25, 4.0);
     let rate = if p.get("rate").is_some() {
         ltc_rate(e, p, id)?
@@ -338,8 +338,8 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut directions = std::collections::BTreeSet::new();
     decoder.push(channel, |frame| {
         count = count.saturating_add(1);
-        first.get_or_insert(frame.timecode);
-        last = Some(frame.timecode);
+        first.get_or_insert((frame.timecode, frame.rate));
+        last = Some((frame.timecode, frame.rate));
         directions.insert(frame.direction.as_str());
         if frames.len() < max_frames {
             frames.push(json!({
@@ -353,14 +353,13 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     });
     let status = decoder.status();
-    let label_rate = status.rate.unwrap_or(rate);
     Ok(json!({
         "path": path,
         "sample_rate": info.sample_rate,
         "channels": info.channels,
         "frames_seen": count,
-        "first": first.map(|timecode| timecode.format(label_rate)),
-        "last": last.map(|timecode| timecode.format(label_rate)),
+        "first": first.map(|(timecode, rate)| timecode.format(rate)),
+        "last": last.map(|(timecode, rate)| timecode.format(rate)),
         "rate": status.rate.map(|rate| rate.label()),
         "directions": directions.into_iter().collect::<Vec<_>>(),
         "parity_errors": status.parity_errors,

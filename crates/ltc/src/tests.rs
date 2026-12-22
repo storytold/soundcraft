@@ -270,6 +270,38 @@ fn silence_does_not_keep_the_old_rate() {
 }
 
 #[test]
+fn lock_expires_without_edges_at_shuttle_speed() {
+    let samples = encode(FrameRate::Fps30, SR, start(), 1.0);
+    let fast: Vec<f32> = samples.iter().step_by(4).copied().collect();
+    let mut decoder = Decoder::new(SR, FrameRate::Fps30);
+    decoder.set_speed(4.0);
+    let mut frames = 0usize;
+    decoder.push(&fast, |_| frames += 1);
+    assert!(frames > 20, "{}", frames);
+    assert!(decoder.status().locked);
+    let zeros = vec![0.0; (SR.as_f64() * 0.04) as usize];
+    decoder.push(&zeros, |_| {});
+    assert!(!decoder.status().locked, "lock outlived three frames at 4x speed");
+}
+
+#[test]
+fn a_wrong_hint_still_decodes_frames_above_the_hint_nominal() {
+    let samples = encode(FrameRate::Fps30, SR, start(), 2.0);
+    let frames = decode(&samples, SR, FrameRate::Fps24, 1.0);
+    assert!(frames.len() > 40, "{}", frames.len());
+    assert!(frames.iter().any(|frame| frame.timecode.frames >= 24));
+    assert!(frames.iter().skip(5).all(|frame| frame.rate == FrameRate::Fps30));
+}
+
+#[test]
+fn non_drop_frames_ignore_a_drop_frame_hint() {
+    let samples = encode(FrameRate::Fps29_97, SR, start(), 1.0);
+    let frames = decode(&samples, SR, FrameRate::Fps29_97Drop, 1.0);
+    assert!(frames.len() > 20, "{}", frames.len());
+    assert!(frames.iter().all(|frame| frame.rate == FrameRate::Fps29_97), "{:?}", frames.iter().map(|f| f.rate).collect::<Vec<_>>());
+}
+
+#[test]
 fn measured_rate_distinguishes_pull_down() {
     let cases = [(FrameRate::Fps23_976, FrameRate::Fps24), (FrameRate::Fps29_97, FrameRate::Fps30), (FrameRate::Fps29_97Drop, FrameRate::Fps30)];
     for (actual, hint) in cases {
