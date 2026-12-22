@@ -10,8 +10,9 @@
 //! Keyboard model: the neck is one stop in the Tab order, the cell under the cursor; the arrow keys
 //! move the cursor across strings and frets (Home and End go to the open string and the last fret)
 //! and move egui's focus with it, so screen readers and magnifiers follow, and the neck scrolls the
-//! focused fret into view when the panel is too narrow for all of it. Enter or Space writes the
-//! note, and what was written is announced through the editor's live region.
+//! focused fret into view when the panel is too narrow for all of it. Enter writes the
+//! note, and what was written is announced through the editor's live region. Space stays Play/Stop,
+//! and Undo and Redo work, as from a step of the Step Sequencer (see [`has_keyboard`]).
 
 use super::announce;
 use crate::SoundApp;
@@ -213,6 +214,17 @@ impl Neck {
 /// The number of strings, as a length.
 const STRING_COUNT: f32 = STANDARD_TUNING.len() as f32;
 
+/// Where the id of the cursor's fret is kept: the one fret that can have the keyboard.
+fn cursor_cell_key() -> Id {
+    Id::unique("midi_fretboard_cursor_cell")
+}
+
+/// Whether a fret has the keyboard, which leaves Space, Undo and Redo to the shortcuts.
+pub(crate) fn has_keyboard(ctx: &egui::Context) -> bool {
+    let cell = ctx.data(|d| d.get_temp::<Id>(cursor_cell_key()));
+    cell.is_some() && ctx.memory(|m| m.focused()) == cell
+}
+
 /// Draw the Fretboard view in `body` and write a fret into `cid` when one is clicked or chosen by keyboard.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, notes: &[Note], at: i64) {
     let base = ui.scope_id().with("midi_fretboard");
@@ -250,6 +262,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
             announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
         }
     }
+    // Kept now, so the next frame's shortcuts already see a clicked fret as the neck's.
+    let cell = cell_id(base, app.midi.fret);
+    ui.data_mut(|d| d.insert_temp(cursor_cell_key(), cell));
 }
 
 /// Draw the neck, the keyboard and the status line in `body`; returns the fret clicked, if any,

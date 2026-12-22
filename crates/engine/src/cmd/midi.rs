@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Write Fret Note",
             [],
             None,
-            "{clip, string: 1-6 (1 = high E, standard tuning), fret: 0-24, start_ticks? (default: the insertion point, which then moves on by the length), length_ticks? (default: the grid), velocity?: 100}",
+            "{clip, string: 1-6 (1 = high E, standard tuning), fret: 0-24, start_ticks? (default: the insertion point, which then moves on by the length; playback goes on where it is), length_ticks? (default: the grid), velocity?: 100}",
             always,
             fret_write
         ),
@@ -205,10 +205,22 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
     }
 }
 
+/// Whether the transport plays once the requests already waiting for the host have run.
+fn plays_on(e: &Engine) -> bool {
+    use crate::TransportRequest as R;
+    e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
+        R::Play | R::PlayFrom(_) | R::PlaySelection => true,
+        R::Stop | R::Pause | R::ResetSession => false,
+        R::TogglePlay => !playing,
+        _ => playing,
+    })
+}
+
 /// Write the note a fret plays into a MIDI clip. Without `start_ticks` the note goes at the
 /// insertion point, which must be inside the clip, and the insertion point then moves on by the
-/// note's length, so successive frets write a line of notes. While recording, moving the insertion
-/// point would seek the running take, so only a write with `start_ticks` is taken then.
+/// note's length, so successive frets write a line of notes. While playing, only the insertion point
+/// moves and playback goes on where it is; stopped, the transport goes with it. While recording, the
+/// insertion point stays where it is, so only a write with `start_ticks` is taken then.
 fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.fret_write";
     let id = clip_id(p, CMD)?;
@@ -226,8 +238,7 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
-        // Also a Record still waiting in this pass: it starts the take before the Locate this
-        // write would queue.
+        // Also a Record still waiting in this pass: it starts the take before this write is done.
         if e.transport.recording || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record)) {
             return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
         }
@@ -253,11 +264,14 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let added = note_add(e, &json!({"clip": id.0, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))?;
     let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": scientific_note_name(pitch), "start_ticks": start, "length_ticks": length});
     if at_insertion {
+        let playing = plays_on(e);
         let s = e.session_mut();
         let next = s.tempo.tick_to_samples(base.saturating_add(start).saturating_add(length), sr);
-        s.edit.playhead = next;
         s.edit.selection = soundcraft_time::Range::point(next);
-        e.transport_requests.push(crate::TransportRequest::Locate(next));
+        if !playing {
+            s.edit.playhead = next;
+            e.transport_requests.push(crate::TransportRequest::Locate(next));
+        }
         reply["next"] = json!(next);
     }
     Ok(reply)
@@ -580,6 +594,33 @@ mod tests {
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
         assert_eq!((e.session().edit.selection, e.session().edit.playhead), (at, playhead));
         assert!(!e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_))), "nothing seeks the take");
+    }
+
+    #[test]
+    fn a_fret_write_while_playing_moves_only_the_insertion_point() {
+        let locates = |e: &Engine| e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_)));
+        // Playing, or about to play once the requests before the write have run.
+        for pending in [false, true] {
+            let mut e = Engine::default();
+            let clip = guitar_clip(&mut e);
+            e.transport_requests.clear();
+            if pending {
+                e.execute("transport.play", &json!({})).unwrap();
+            } else {
+                e.transport.playing = true;
+            }
+            for _ in 0..2 {
+                let before = e.session().edit.selection.start;
+                let wrote = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
+                assert!(e.session().edit.selection.start > before, "the insertion point moves on: {wrote}");
+                assert!(!locates(&e), "pending {pending}: playback goes on where it is");
+            }
+            // Stopped, the transport goes with the insertion point, as after a click in the timeline.
+            e.transport.playing = false;
+            e.transport_requests.clear();
+            e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
+            assert!(locates(&e));
+        }
     }
 
     #[test]

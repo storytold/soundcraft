@@ -95,6 +95,31 @@ fn a_click_on_a_fret_writes_its_note() {
     assert_eq!(pitches(&h, clip), [fret_pitch(6, 3).unwrap()]);
 }
 
+/// A clicked fret keeps the focus, but Space stays Play/Stop and Undo and Redo work, as from a step
+/// of the Step Sequencer; Enter writes the focused fret.
+#[test]
+fn after_a_click_on_a_fret_space_plays_and_undo_takes_the_note_back() {
+    let (mut h, clip) = harness();
+    fret_button(&h, 2, 3).click();
+    // The very next frame already gives Space to Play/Stop.
+    h.run_steps(1);
+    assert_eq!(pitches(&h, clip).len(), 1, "the click writes the note");
+    press(&mut h, Key::Space);
+    assert!(h.state().is_playing(), "Space starts playback");
+    press(&mut h, Key::Space);
+    assert!(!h.state().is_playing(), "and stops it");
+    assert_eq!(pitches(&h, clip).len(), 1, "and writes nothing");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert!(pitches(&h, clip).is_empty(), "Undo takes the note back");
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    h.run_steps(2);
+    assert_eq!(pitches(&h, clip).len(), 1, "Redo brings it again");
+    assert!(focused_fret(&h).contains("string 2 "), "the fret keeps the focus: {}", focused_fret(&h));
+    press(&mut h, Key::Enter);
+    assert_eq!(pitches(&h, clip).len(), 2, "Enter writes the focused fret");
+}
+
 #[test]
 fn written_notes_are_named_on_the_frets_that_play_them() {
     let (mut h, clip) = harness();
