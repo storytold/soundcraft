@@ -39,6 +39,7 @@ mod lfe_lowpass;
 mod long_menu_scroll;
 mod loudness_window;
 mod marker_dialog;
+mod master_and_vca_strips;
 mod media_catalog;
 mod menu_search;
 mod midi_double_click;

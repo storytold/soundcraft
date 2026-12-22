@@ -462,7 +462,12 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.pan", p)?;
+    let mut tracks = tracks_required(e, "mix.pan", p)?;
+    // A track without a pan is passed over among others.
+    tracks.retain(|t| e.session().track(*t).is_some_and(|tr| soundcraft_mix::has_pan_and_sends(tr.kind)));
+    if tracks.is_empty() {
+        return Err(bad("mix.pan", "no pan on this kind of track"));
+    }
     let v = (p.get("pan").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.pan", "`pan` (number) required"))? as f32)
         .clamp(-1.0, 1.0);
     // A stereo track has one panner per channel, so it must say which: moving only the left one
@@ -1110,12 +1115,17 @@ pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>
     Ok((t, optional_slot(p, "mix.send", SEND_SLOTS)?))
 }
 
+const NO_SENDS: &str = "no sends on this kind of track";
+
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").ok_or_else(|| bad("mix.send", "`bus` required"))?.to_string();
     let (t, explicit) = send_slot_target(e, p)?;
     let s = e.session_mut();
     let bid = s.bus_by_name(&bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?;
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
+    if !soundcraft_mix::has_pan_and_sends(tr.kind) {
+        return Err(bad("mix.send", NO_SENDS));
+    }
     let slot = explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?;
     // Re-targeting an existing send keeps its level, pan, mute and pre/post setting.
     let old_level = tr.mixer.sends.get(slot).and_then(Option::as_ref).map(|old| old.level_db);

@@ -792,13 +792,14 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
-        let pan = m.pan.first().map_or("-".into(), |p| crate::widgets::pan_text(*p));
+        let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
+        let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
         // The readout is black in both themes, so it takes the dark palette's green.
         let ink = Tokens::DARK.counter_text;
         // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
-        // The Mix window's strip has no stereo pan for a VCA or for a track on a multichannel output (it shows a surround panner), so the pan stays text.
+        // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
-        let pannable = !m.pan.is_empty() && track.kind != TrackKind::Vca && !crate::mix_window::surround_panned(app, track);
+        let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
         let vol_text = crate::widgets::db_text(m.volume_db);
@@ -970,6 +971,9 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
         if rows > 0 && track.kind == TrackKind::Instrument {
             crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
         }
+        return;
+    }
+    if col.starts_with("sends") && !soundcraft_mix::has_pan_and_sends(track.kind) {
         return;
     }
     let off = if col.ends_with("ae") { 0 } else { 5 };

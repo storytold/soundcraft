@@ -1818,6 +1818,44 @@ fn an_insert_on_a_track_without_inserts_is_refused() {
     assert_eq!(e.session(), &before, "nothing changed");
 }
 
+#[test]
+fn a_send_only_goes_to_a_track_that_has_sends() {
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "master", "name": "Main"})).unwrap();
+    e.session_mut().add_bus("Verb", ChannelFormat::Stereo);
+    e.execute("mix.send", &json!({"track": "A", "slot": 0, "bus": "Verb"})).unwrap();
+    let before = e.session().clone();
+    for track in ["Main", "V"] {
+        for (command, p) in [
+            ("mix.send", json!({"track": track, "slot": 0, "bus": "Verb"})),
+            ("mix.send_transfer", json!({"track": "A", "slot": 0, "to_track": track, "to_slot": 0, "copy": true})),
+        ] {
+            let err = e.execute(command, &p).unwrap_err().to_string();
+            assert!(err.contains("no sends on this kind of track"), "{command} to {track}: {err}");
+        }
+    }
+    assert_eq!(e.session(), &before, "nothing changed");
+}
+
+/// Among other tracks a master or a VCA is passed over, so a stereo master asks for no `index`.
+#[test]
+fn a_pan_only_goes_to_a_track_that_has_one() {
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "master", "name": "Main", "format": "stereo"})).unwrap();
+    let before = e.session().clone();
+    for track in ["Main", "V"] {
+        let err = e.execute("mix.pan", &json!({"track": track, "pan": 0.5, "index": 0})).unwrap_err().to_string();
+        assert!(err.contains("no pan on this kind of track"), "{track}: {err}");
+    }
+    assert_eq!(e.session(), &before, "nothing changed");
+    e.execute("mix.pan", &json!({"tracks": ["A", "Main", "V"], "pan": 0.5})).unwrap();
+    let pan = |s: &Session, name: &str| s.track_by_name(name).unwrap().mixer.pan.clone();
+    assert_eq!(pan(e.session(), "A"), [0.5]);
+    for track in ["Main", "V"] {
+        assert_eq!(pan(e.session(), track), pan(&before, track), "{track}");
+    }
+}
+
 /// The reply gives the width the strip processes: a mono instrument track renders in stereo, a
 /// mono audio track in mono.
 #[test]

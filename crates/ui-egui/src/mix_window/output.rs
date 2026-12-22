@@ -64,7 +64,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 // The stereo knobs, as on the track's strip; a surround panner stays in the Mix window.
-                if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca && !surround_panned(app, &track) {
+                if !track.mixer.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind) && !surround_panned(app, &track) {
                     ui.horizontal(|ui| {
                         let n = track.mixer.pan.len().min(2);
                         ui.add_space(((ui.available_width() - 36.0 * n as f32) / 2.0).max(0.0));

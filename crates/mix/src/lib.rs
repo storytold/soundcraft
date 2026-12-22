@@ -1020,8 +1020,14 @@ std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is, and a VCA
+/// passes no audio at all.
+pub fn has_pan_and_sends(kind: TrackKind) -> bool {
+    !matches!(kind, TrackKind::Master | TrackKind::Vca)
+}
+
 fn is_live(t: &Track) -> bool {
-    !(t.kind == TrackKind::Master || t.inactive || t.kind == TrackKind::Vca)
+    !t.inactive && has_pan_and_sends(t.kind)
 }
 
 fn is_aux(t: &Track) -> bool {

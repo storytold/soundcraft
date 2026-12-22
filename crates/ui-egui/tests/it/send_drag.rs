@@ -132,6 +132,27 @@ fn the_send_menu_moves_and_copies_without_a_drag() {
     assert_eq!(send(&h, "Vox", 0), None, "Move to empties the slot it came from");
 }
 
+/// A master fader has no sends, so the send's menu doesn't offer one.
+#[test]
+fn the_send_menu_offers_no_master() {
+    let mut h = mix();
+    h.state_mut().run("track.new", json!({"name": "Main", "kind": "master"})).unwrap();
+    h.run_steps(3);
+    for item in ["Copy to", "Move to"] {
+        h.get_by_label("Verb, Send A level for Vox").click_secondary();
+        h.run_steps(3);
+        let menu = h.get_by_label(item).rect();
+        h.get_by_label(item).hover();
+        h.run_steps(3);
+        let offered =
+            |name: &str| h.query_all_by_label(name).any(|n| n.rect().left() >= menu.right() - 1.0 && n.rect().top() <= menu.bottom() + 200.0);
+        assert!(offered("Gtr"), "{item} offers Gtr");
+        assert!(!offered("Main"), "{item} offers the master");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+    }
+}
+
 /// The slot a drag picked a send up from holds something else by the drop (an Undo made
 /// mid-drag): nothing moves, and the drop says why.
 #[test]

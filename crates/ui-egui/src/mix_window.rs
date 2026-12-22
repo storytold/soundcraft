@@ -822,7 +822,12 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
             continue;
         }
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 5.0 * 17.0));
+        y = sec.max.y + 4.0;
         inset(ui.painter(), sec, t.strip_section);
+        // An empty panel keeps the sections of all strips level.
+        if is_send && !soundcraft_mix::has_pan_and_sends(track.kind) {
+            continue;
+        }
         section_label(ui, sec, title, narrow);
         for k in 0..5 {
             let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + k as f32 * 17.0), vec2(inner_w - 4.0, 15.0));
@@ -832,7 +837,6 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
                 insert_slot(app, ui, track, off + k, sr);
             }
         }
-        y = sec.max.y + 4.0;
     }
     y
 }
@@ -1158,7 +1162,8 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         }
         y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
-        let n = track.mixer.pan.len().min(2);
+        // A master fader has nothing to pan. The room for the knobs stays, so its fader is level with the others.
+        let n = if soundcraft_mix::has_pan_and_sends(track.kind) { track.mixer.pan.len().min(2) } else { 0 };
         let ks = if n == 2 { (inner_w / 2.0 - 6.0).min(32.0) } else { 34.0 };
         for i in 0..n {
             let cx = if n == 2 { x0 + inner_w * (0.25 + 0.5 * i as f32) } else { x0 + inner_w * 0.5 };
