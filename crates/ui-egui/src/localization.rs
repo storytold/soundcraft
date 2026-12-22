@@ -482,6 +482,8 @@ mod tests {
         }
     }
 
+    /// The template has no translation yet (rule 16), so it shows in English, but the number
+    /// still takes the language's decimal separator.
     #[test]
     fn reported_latency_uses_the_language_decimal_separator() {
         let ms = 6.8_f64;

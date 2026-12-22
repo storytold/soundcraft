@@ -38,12 +38,12 @@ impl SoundApp {
             engine.defer_catalog = true;
             engine
         };
-        SoundApp {
+        let mut app = SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
             engine,
-            player,
+            player: None,
             recorder: None,
             record_start: 0,
             record_heard_lag: 0,
@@ -62,6 +62,7 @@ impl SoundApp {
             take_plan: None,
             take_tail: None,
             ui: UiState::default(),
+            document_command_status: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,
@@ -129,6 +130,7 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            pending_editors: Vec::new(),
             drag_origin: None,
             last_rev: 0,
             last_gen_count: 0,
@@ -149,12 +151,14 @@ impl SoundApp {
             touched: std::collections::HashSet::new(),
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
+            write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
             frame_ms: 0.0,
@@ -172,6 +176,45 @@ impl SoundApp {
             synthetic_applied_batches: 0,
             #[cfg(test)]
             take_finished_at_speed: None,
+        };
+        // Loading a hosted plugin to read parameter text would stall the window: the app reads
+        // text only through the running instance.
+        app.engine.set_temporary_plugins(false);
+        app.set_player(player);
+        app
+    }
+
+    /// The open audio player.
+    pub fn player(&self) -> Option<&Player> {
+        self.player.as_ref()
+    }
+
+    /// The open audio player, to change its fields. Replacing it goes through
+    /// [`Self::set_player`], which keeps the engine's live plugins in step.
+    pub fn player_mut(&mut self) -> Option<&mut Player> {
+        self.player.as_mut()
+    }
+
+    /// Get the player ready to be dropped: the engine lets go of its live plugins, it stops, and its
+    /// plugin editor windows close. That must happen here, on the main thread: the instances may be
+    /// dropped on another one, which can't close a window and would leave it on screen.
+    pub(crate) fn retire_player(&mut self) {
+        self.engine.set_live_plugins(None);
+        if let Some(old) = &self.player {
+            old.stop();
+            old.close_editors();
+        }
+    }
+
+    /// Replace the audio player. The previous live source is cleared before the old player is
+    /// dropped, and the new source is installed before the new player is stored. `None` leaves
+    /// the engine with no live source.
+    pub fn set_player(&mut self, player: Option<Player>) {
+        self.retire_player();
+        self.player = None;
+        if let Some(player) = player {
+            audio::install_live_plugins(&mut self.engine, &player);
+            self.player = Some(player);
         }
     }
 
@@ -283,16 +326,7 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard
-                && self.touched.is_empty()
-                && self.touched_sends.is_empty()
-                // A gesture in the separate Mix window has a pointer of its own; once that window
-                // is gone, nothing else will end its merge.
-                && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
-            {
-                self.engine.end_merge();
-            }
+            self.end_idle_merge();
         }
         // A punch's tail ends on a frame of its own: the input took in all the punch needs.
         if let Some(left) = self.poll_take_tail() {

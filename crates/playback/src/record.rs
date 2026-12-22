@@ -250,11 +250,12 @@ where
     // Set by the error callback when cpal moves the stream to another default device.
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_by = Arc::clone(&moved);
+    let hz = config.sample_rate;
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
-            sh.input_latency.observe(crate::latency::input_report(info));
+            sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.period.store((data.len() / frame) as u64, Ordering::Relaxed);
             let called = std::time::Instant::now();
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
@@ -382,6 +383,7 @@ impl Recorder {
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
     /// captured to the callback. `None` before the stream reported one, or after it was lost.
+    /// The last callback's report, for timing; the window shows [`Recorder::recent_input_latency`].
     pub fn input_latency(&self) -> Option<std::time::Duration> {
         self.shared.input_latency.get()
     }
@@ -400,6 +402,12 @@ impl Recorder {
     /// does not change. `None` with no capture moment.
     pub fn first_capture_latency(&self) -> Option<std::time::Duration> {
         self.shared.first_capture_latency()
+    }
+
+    /// The typical full-period input latency reported over the last half to one second of audio,
+    /// for display: WASAPI's report varies from one callback to the next (see [`crate::latency`]).
+    pub fn recent_input_latency(&self) -> Option<std::time::Duration> {
+        self.shared.input_latency.recent()
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
@@ -749,7 +757,7 @@ mod tests {
     fn a_first_capture_keeps_the_input_latency_it_was_latched_with() {
         let shared = Shared::new(CaptureRing::new(8));
         let ms = std::time::Duration::from_millis;
-        shared.input_latency.observe(Some(ms(6)));
+        shared.input_latency.observe(Some(ms(6)), 480, 48_000);
         shared.latch_first_capture(std::time::Instant::now(), None, shared.input_latency.get());
         shared.input_latency.lose();
         assert_eq!(shared.input_latency.get(), None);

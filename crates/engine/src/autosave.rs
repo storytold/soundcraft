@@ -5,6 +5,7 @@ use crate::io::{Recording, open_session_linked, sanitize_name, take_file, take_h
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
+use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -434,7 +435,8 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
 /// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
 /// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
-/// stays empty when none can.
+/// stays empty when none can. When the plan's start lies beyond ±[`MAX_POSITION`], none of its
+/// takes is placed: each is added to `skipped`, its file untouched, and `None` is returned.
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
@@ -443,6 +445,16 @@ fn unfinished_takes(
     keep_plan: &mut Option<PlanKept>,
 ) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
     let plan = unfinished_plan(left)?;
+    // A start off the timeline is a damaged plan: placing the takes at the nearest end instead
+    // would overwrite what is there, so they are left where they are and reported.
+    if !(-MAX_POSITION..=MAX_POSITION).contains(&plan.start) {
+        for t in &plan.takes {
+            let err = format!("{}: the recording's start {} is outside the timeline", t.path.display(), plan.start);
+            log::warn!("recovery skipped the take {err}");
+            skipped.push(err);
+        }
+        return None;
+    }
     let known: Vec<PathBuf> =
         s.sources.iter().filter(|src| s.pool.get(src.id).is_some()).filter_map(|src| std::fs::canonicalize(&src.path).ok()).collect();
     let (folders, media) = (take_folders(left), media_folders(e));
@@ -620,8 +632,10 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     if !folder.is_some_and(|d| folders.contains(&d)) {
         return Err(refuse("not in a folder SoundCraft records into"));
     }
-    let header = |frames| take_header(path, rate, u16::try_from(channels).unwrap_or(u16::MAX), frames);
-    let block = channels.max(1) as u64 * 4;
+    // A WAV header holds no more channels than this: the plan is damaged.
+    let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
+    let header = |frames| take_header(path, rate, channels, frames);
+    let block = u64::from(channels.max(1)) * 4;
     let expected = header(0)?;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
     let mut head = vec![0u8; expected.len()];

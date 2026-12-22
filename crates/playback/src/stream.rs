@@ -1,4 +1,5 @@
 use super::callback::{AudioState, Fault, guarded_block};
+use super::load::{LoadMeter, LoadWindow};
 use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
@@ -25,6 +26,7 @@ pub(crate) struct Opened {
     pub(crate) tx: Sender<Cmd>,
     pub(crate) grx: Receiver<Vec<Box<dyn Plugin>>>,
     pub(crate) fault: Arc<Fault>,
+    pub(crate) load: Arc<LoadMeter>,
 }
 
 /// Build and start the attempts in order; the first that builds and starts wins. A build error or
@@ -45,39 +47,50 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// What an output stream's callback shares with the player.
+pub(crate) struct Output<'a> {
+    pub(crate) channels: usize,
+    /// Device frames per second.
+    pub(crate) rate: f64,
+    pub(crate) fault: &'a Arc<Fault>,
+    pub(crate) shared: &'a Arc<Shared>,
+    pub(crate) load: &'a Arc<LoadMeter>,
+}
+
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
-/// never allocates), converted to the device's sample type.
+/// never allocates), converted to the device's sample type. Each callback is timed for the load
+/// meter.
 pub(crate) fn build_output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut state: AudioState,
-    channels: usize,
-    fault: &Arc<Fault>,
-    shared: &Arc<Shared>,
+    out: &Output,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     use cpal::traits::DeviceTrait;
+    let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
-    let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
+    let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
+    let meter = Arc::clone(out.load);
+    let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
     let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
     // Set by the error callback when cpal moves the stream to another default device.
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_by = Arc::clone(&moved);
-    #[cfg(not(target_arch = "wasm32"))]
-    let rate = f64::from(config.sample_rate);
+    let hz = config.sample_rate;
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)));
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
             // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
             // callback is not timed, so no heard moment is stamped and takes are placed by the
             // record offset alone.
@@ -96,7 +109,13 @@ where
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            failed.note_callback(started.elapsed(), data.len() / frame, rate);
+            {
+                let took = started.elapsed();
+                meter.record(&mut window, took.as_secs_f64(), (data.len() / frame) as f64 / rate);
+                failed.note_callback(took, data.len() / frame, rate);
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = (&meter, &mut window, rate);
         },
         // cpal may call this on the audio thread (on ALSA in a loop while the device stays
         // broken): marked, so the logger hands the record off instead of writing it.
