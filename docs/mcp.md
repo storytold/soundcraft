@@ -137,7 +137,8 @@ works across the suite) keep the agent to the folders you give it:
   the temp folder, which is outside the write roots unless you made it one, so it is refused.
 - `file.export_midi`, `file.export_session_text`, `file.export_sibelius`, `file.send_to_sibelius`,
   `file.print_score`, `file.export_clip_groups` and `track.save_preset` won't write over an existing
-  file unless `replace` is true, just as the commands that save a session don't.
+  file unless `replace` is true, just as the commands that save a session don't. For a clip group that
+  includes the folder its audio goes to. A score command given no `path` writes over its last file.
 - Each flag may be given more than once (#874): a path inside any of the read roots may be read,
   one inside any of the write roots written, so one session can read a project folder and a shared
   samples folder, or write to an output folder and a scratch folder, without widening a root to

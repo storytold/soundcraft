@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "scgrp";
+/// Ends the name of the folder a group file's audio goes to.
+const AUDIO_DIR: &str = " Audio";
 const FORMAT: &str = "soundcraft.clipgroup";
 /// Refuse files that would place absurd numbers of clips, tracks or audio files.
 const MAX_CLIPS: usize = 10_000;
@@ -51,8 +53,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     };
     let n = clips.len();
     lanes.sort_by_key(|(i, _)| *i);
-    let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
-    let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
+    let audio_dir_name = audio_dir_name(&p);
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut audio = BTreeMap::new();
     let mut out_lanes = Vec::new();
@@ -207,6 +208,17 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
         }
     }
     Ok(placed)
+}
+
+/// The folder next to the group file `p` that its audio goes to. Another group's can be there already: `Take.scgrp`
+/// and `Take.out` share one.
+pub(crate) fn audio_dir_name(p: &Path) -> String {
+    let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group");
+    format!("{}{AUDIO_DIR}", crate::io::sanitize_name(stem))
+}
+
+pub(crate) fn names_audio_dir(p: &Path) -> bool {
+    p.to_str().is_some_and(|name| name.ends_with(AUDIO_DIR))
 }
 
 pub(crate) fn with_extension(path: &str) -> PathBuf {

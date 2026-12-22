@@ -1367,10 +1367,16 @@ pub fn session_file(path: &str) -> PathBuf {
 }
 
 /// The file `command` writes when given `path`: a session and a clip group file get their extension
-/// when it has none.
+/// when it has none. For a new clip group file it is the audio folder, when that is there already.
 pub fn written_file(command: &str, path: &str) -> PathBuf {
     match command {
-        "file.export_clip_groups" => crate::clip_group_file::with_extension(path),
+        "file.export_clip_groups" => {
+            let file = crate::clip_group_file::with_extension(path);
+            let audio = file.with_file_name(crate::clip_group_file::audio_dir_name(&file));
+            // As in `session_file`, only a path the write root allows is probed.
+            let new = crate::file_access::check_write(&file).is_ok() && !file.is_file();
+            if new && audio.is_dir() { audio } else { file }
+        }
         c if c.starts_with("session.") || c == "file.export_selected_tracks_as_session" => session_file(path),
         _ => PathBuf::from(path),
     }
@@ -1390,8 +1396,8 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.export_sibelius"
         | "file.send_to_sibelius"
         | "file.print_score"
-        | "file.export_clip_groups"
         | "track.save_preset" => file.is_file(),
+        "file.export_clip_groups" => file.is_file() || (crate::clip_group_file::names_audio_dir(file) && file.is_dir()),
         _ => false,
     }
 }
