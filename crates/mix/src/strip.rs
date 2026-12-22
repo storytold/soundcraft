@@ -652,10 +652,12 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
 
 /// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
 /// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
-/// recording. A punch-out does not change it, so the input heard up to there plays out.
+/// recording, and an aux or folder on a hardware input always. A punch-out does not change it, so
+/// the input heard up to there plays out.
 pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
-    t.kind == TrackKind::Audio
-        && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+    crate::plays_live_input(t)
+        || t.kind == TrackKind::Audio
+            && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
@@ -708,6 +710,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // doing so, to release its notes).
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
+        TrackKind::Aux | TrackKind::Folder if crate::plays_live_input(t) => {
+            monitor_input(t, strip, live, frames);
+            ends_on_input = !live.input.is_empty();
+        }
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
         }

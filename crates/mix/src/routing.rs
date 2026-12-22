@@ -9,6 +9,20 @@ pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
 }
 
+/// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
+/// aux or folder track that has one as its input.
+pub fn plays_live_input(t: &Track) -> bool {
+    reads_bus(t) && !t.inactive && matches!(t.mixer.input, Route::Hardware(_))
+}
+
+/// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
+/// (#42): only the input-monitor switch, or Options > Monitor Input on Record-Enabled Tracks. An aux or folder on a
+/// hardware input plays it all the time.
+pub fn hears_audio_input(s: &Session) -> bool {
+    let armed_heard = crate::monitors_armed_input(s);
+    s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard) || plays_live_input(t))
+}
+
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
