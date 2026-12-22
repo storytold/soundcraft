@@ -57,6 +57,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
     ("window.event_list", "MIDI Event List", "Window > MIDI Event List", Some("Alt+=")),
     ("window.midi_keyboard", "MIDI Keyboard", "Window > MIDI Keyboard", Some("Shift+K")),
+    ("window.step_grid", "Step Sequencer", "", None),
     ("window.workspace", "Workspace", "Window > New Workspace > Default", Some("Alt+I")),
     ("window.workspace_presets", "Workspace", "Window > New Workspace > Track Presets", None),
     ("window.workspace_sounds", "Workspace", "Window > New Workspace > Soundbase", None),
@@ -67,6 +68,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.config_update", "Update Active Configuration", "Window > Configurations > Update Active Configuration", None),
     ("window.config_auto_update", "Auto-Update Active Configuration", "Window > Configurations > Auto-Update Active Configuration", None),
     ("window.renderer", "Renderer", "Window > Renderer", None),
+    ("window.loudness", "Loudness", "", None),
+    ("meters.loudness", "Read Loudness", "", None),
+    ("meters.loudness_reset", "Reset Loudness", "", None),
     ("window.ui_customization", "UI Customization", "Window > UI Customization", None),
     ("window.arrange_tile", "Tile", "Window > Arrange > Tile", None),
     ("window.arrange_tile_h", "Tile Horizontal", "Window > Arrange > Tile Horizontal", None),
@@ -86,6 +90,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.import_aaf", "Import Session Data (AAF)", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
+    ("ui.audio_load", "Audio Load", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("view.mix_section", "Mix Window View", "", None),
@@ -646,6 +651,7 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
+    ("Event > Step Sequencer", "window.step_grid"),
 ];
 
 /// The shortcut of an engine or window command.
@@ -808,6 +814,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
     }
+    if id == "ui.audio_load" {
+        return Some(crate::windows::audio_load_command(app, p));
+    }
     // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
     // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
     if matches!(id, "setup.playback_engine" | "setup.hardware") {
@@ -903,6 +912,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
+            app.ui.reveal_midi_editor = true;
+            // The editor lives in the Edit layout, as for `window.step_grid`.
+            if !app.ui.mix_separate {
+                app.ui.window = MainWindow::Edit;
+            }
             json!({"value": true})
         }
         "window.midi_back" => {
@@ -946,6 +960,23 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.metadata" => toggle(&mut app.ui.show_metadata),
         "window.event_list" => toggle(&mut app.ui.show_event_list),
         "window.midi_keyboard" => toggle(&mut app.ui.show_midi_keyboard),
+        // The Step Sequencer is a view of the MIDI Editor: open the editor on it (or, with `value: false`, go back to the piano roll).
+        "window.step_grid" => {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(true);
+            if let Err(error) = app.run("midi.editor_view", json!({"view": if on { "step_grid" } else { "piano_roll" }})) {
+                return Some(Err(error));
+            }
+            if on {
+                app.ui.show_midi_editor = true;
+                app.ui.reveal_midi_editor = true;
+                app.ui.focus_step_grid = true;
+                // The editor lives in the Edit layout; a separate Mix window leaves the Edit window as it is.
+                if !app.ui.mix_separate {
+                    app.ui.window = MainWindow::Edit;
+                }
+            }
+            json!({"value": on})
+        }
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
             json!({"value": true})
@@ -996,6 +1027,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_preferences = false;
             crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
+            app.extra.show_loudness = false;
             app.close_all_plugin_windows();
             app.ui.output_window = None;
             app.ui.audiosuite = None;

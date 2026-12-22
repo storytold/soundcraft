@@ -1,6 +1,7 @@
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, file_access};
+use soundcraft_interchange::aaf::{AafOptions, MediaError, MediaInfo, MediaResolver, read_aaf, read_turnover_from};
 use soundcraft_model::{ChannelFormat, Session, TrackKind};
 use soundcraft_time::SampleRate;
 use std::{
@@ -2030,4 +2031,72 @@ fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
         assert!(reader.session().pool.contains(src.id), "{:?}", src.reference.location);
         assert_eq!(src.reference.digest, Some(*blake3::hash(&correct).as_bytes()));
     }
+}
+
+/// Takes every locator as a stereo WAV, so a damaged copy is read as far as it goes.
+struct AnyMedia;
+impl MediaResolver for AnyMedia {
+    fn resolve(&mut self, locator: &std::path::Path) -> Result<MediaInfo, MediaError> {
+        Ok(MediaInfo { path: locator.to_string_lossy().into(), relinked_from: None, channels: 2, frames: 384_000, sample_rate: 48_000 })
+    }
+}
+
+/// An AAF is a file people are sent: cut short anywhere or with bytes changed, both readers give
+/// a plan or an error, never a panic. The damaged copies come from the synthetic fixture with a
+/// fixed seed, so a failure names a case that reruns the same way.
+#[test]
+fn damaged_aaf_files_are_read_as_plans_or_errors_never_panics() {
+    let good = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/synthetic-two-tracks.aaf")).unwrap();
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for len in (0..good.len()).step_by(4096).chain([1, 75, 76, 511, 513, 1023, 1025]) {
+        cases.push((format!("cut to {len} bytes"), good[..len].to_vec()));
+    }
+    let mut x: u64 = 0x2779;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for case in 0..400 {
+        let mut bytes = good.clone();
+        let kind = next() % 4;
+        for _ in 0..1 + next() % 6 {
+            // Most changes land in the first sectors (the header, allocation tables and
+            // directory), where a wrong value changes how the rest of the file is read.
+            let span = [4096, 64 * 1024, bytes.len()][(next() % 3) as usize].min(bytes.len());
+            let at = (next() % span as u64) as usize;
+            match kind {
+                0 => bytes[at] = next() as u8,
+                1 => {
+                    let at = (at & !3).min(bytes.len() - 4);
+                    let edge = [0, 1, 0xFFFF_FFFF, 0xFFFF_FFFE, 0x7FFF_FFFF, 0x8000_0000, 0x1_0000][(next() % 7) as usize];
+                    bytes[at..at + 4].copy_from_slice(&u32::to_le_bytes(edge));
+                }
+                2 => {
+                    let to = (at + (next() % 64) as usize).min(bytes.len());
+                    bytes.drain(at..to);
+                }
+                _ => {
+                    let extra: Vec<u8> = (0..next() % 64).map(|_| next() as u8).collect();
+                    bytes.splice(at..at, extra);
+                }
+            }
+        }
+        cases.push((format!("case {case} (kind {kind})"), bytes));
+    }
+    let options = AafOptions { composition: None, base_dir: std::path::Path::new("."), default_name: "Damaged" };
+    let (mut read, mut panics) = (0, Vec::new());
+    for (what, bytes) in &cases {
+        let turnover = std::panic::catch_unwind(|| read_turnover_from(Cursor::new(bytes.clone()), &options, &mut AnyMedia).is_ok());
+        let strict = std::panic::catch_unwind(|| read_aaf(Cursor::new(bytes), &options, &mut AnyMedia).is_ok());
+        for (reader, outcome) in [("turnover reader", turnover), ("read_aaf", strict)] {
+            match outcome {
+                Ok(plan) => read += usize::from(plan),
+                Err(_) => panics.push(format!("{reader}, {what}")),
+            }
+        }
+    }
+    assert!(panics.is_empty(), "{} of {} damaged files panicked:\n{}", panics.len(), cases.len(), panics.join("\n"));
+    assert!(read > 0, "some damaged copies still read, so the sweep reaches past the file's header");
 }
