@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use craft_behavior::DockSide;
 use craft_behavior::dock::{
-    Action, Column, DockEdge, DockError, DockPlacement, Floating, Group, Layout, Location, Node, Permissions, SplitSize, Target,
+    Action, Column, DockEdge, DockError, DockPlacement, Floating, Group, Layout, Location, Node, PanelState, Permissions, SplitSize, Target,
 };
 use craft_behavior::flow::Axis;
 use craft_ui::contract::{Bind, BodyCx, PlainData, SizeLimits, Tracked};
@@ -28,10 +28,14 @@ pub enum Panel {
     Midi,
     Memory,
     History,
+    Plugins,
+    PluginBrowser,
+    PluginSlot,
 }
 
 impl Panel {
-    pub const ALL: &[Self] = &[Self::Canvas, Self::Tracks, Self::Clips, Self::Midi, Self::Memory, Self::History];
+    pub const ALL: &[Self] =
+        &[Self::Canvas, Self::Tracks, Self::Clips, Self::Midi, Self::Memory, Self::History, Self::Plugins, Self::PluginBrowser, Self::PluginSlot];
     fn label(self) -> &'static str {
         match self {
             Self::Canvas => "Session",
@@ -40,6 +44,9 @@ impl Panel {
             Self::Midi => "MIDI Editor",
             Self::Memory => "Memory Locations",
             Self::History => "Undo History",
+            Self::Plugins => "Plugin Manager",
+            Self::PluginBrowser => "Plugin Browser",
+            Self::PluginSlot => "Insert Plugin",
         }
     }
 }
@@ -78,6 +85,8 @@ fn dock(side: DockEdge, panel: Panel, width: f32) -> Node<Panel> {
 
 const MEMORY_RECT: Rect = Rect::from_min_max(pos2(160.0, 120.0), pos2(640.0, 400.0));
 const HISTORY_RECT: Rect = Rect::from_min_max(pos2(680.0, 120.0), pos2(940.0, 420.0));
+const PLUGINS_RECT: Rect = Rect::from_min_max(pos2(220.0, 100.0), pos2(1140.0, 700.0));
+const BROWSER_RECT: Rect = Rect::from_min_max(pos2(240.0, 110.0), pos2(1240.0, 760.0));
 
 /// The floating windows both windows start with. Fixed ids: the default is rebuilt every frame
 /// and must stay the same windows.
@@ -90,6 +99,8 @@ fn default_float(panel: Panel) -> Option<Rect> {
     match panel {
         Panel::Memory => Some(MEMORY_RECT),
         Panel::History => Some(HISTORY_RECT),
+        Panel::Plugins => Some(PLUGINS_RECT),
+        Panel::PluginBrowser => Some(BROWSER_RECT),
         _ => None,
     }
 }
@@ -98,7 +109,8 @@ fn default_float(panel: Panel) -> Option<Rect> {
 fn default_dock(panel: Panel) -> Option<(DockEdge, f32)> {
     match panel {
         Panel::Tracks => Some((DockEdge::Start, TRACKS_WIDTH)),
-        Panel::Clips => Some((DockEdge::End, CLIPS_WIDTH)),
+        // The slot panel opens as a tab beside Clips, in the end dock.
+        Panel::Clips | Panel::PluginSlot => Some((DockEdge::End, CLIPS_WIDTH)),
         _ => None,
     }
 }
@@ -443,25 +455,113 @@ fn run(workspace: &mut Workspace, command: &DockCommand) -> Result<(), String> {
     apply(workspace, action)
 }
 
-fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool) -> Result<(), String> {
+/// Whether a reveal request is for the window drawing now (`here`; `None` for a command, which takes only a request
+/// with no window).
+fn reveal_here(request: Option<Option<egui::ViewportId>>, here: Option<egui::ViewportId>) -> bool {
+    match request {
+        Some(None) => true,
+        Some(Some(v)) => here == Some(v),
+        None => false,
+    }
+}
+
+/// Whether `edit`'s layout is on screen: both are with Mix in its own window, else only the main window's.
+fn layout_shown(app: &crate::SoundApp, edit: bool) -> bool {
+    app.ui.mix_separate || (app.ui.window == crate::MainWindow::Edit) == edit
+}
+
+/// The Slot panel lives in one layout at a time: when the other window's layout holds it and is on screen, this one
+/// neither opens a second copy nor reports it closed.
+fn slot_panel_elsewhere(app: &crate::SoundApp, workspace: &Workspace, edit: bool) -> bool {
+    let other = if edit { &app.ui.mix_docking } else { &app.ui.docking };
+    !workspace.layout().contains(&Panel::PluginSlot) && other.layout().contains(&Panel::PluginSlot) && layout_shown(app, !edit)
+}
+
+/// The Slot panel is open but held by the other layout while that one is off screen: it moves to `edit`'s layout, the
+/// one being shown, rather than staying behind to come back as a second copy when both windows show.
+fn claim_slot_panel(app: &mut crate::SoundApp, edit: bool) {
+    if !app.ui.show_plugin_slot || layout_shown(app, !edit) {
+        return;
+    }
+    let other = if edit { &mut app.ui.mix_docking } else { &mut app.ui.docking };
+    if other.layout().contains(&Panel::PluginSlot) {
+        let _ = set_visible(other, Panel::PluginSlot, false);
+    }
+}
+
+fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Option<egui::ViewportId>) -> Result<(), String> {
     set_visible(workspace, Panel::Tracks, app.ui.show_tracks_list)?;
     set_visible(workspace, Panel::Memory, app.ui.show_memory_locations)?;
     set_visible(workspace, Panel::History, app.ui.show_undo_history)?;
+    set_visible(workspace, Panel::Plugins, app.ui.show_plugins)?;
+    set_visible(workspace, Panel::PluginBrowser, app.ui.show_plugin_browser)?;
+    if !slot_panel_elsewhere(app, workspace, edit) {
+        set_visible(workspace, Panel::PluginSlot, app.ui.show_plugin_slot)?;
+    }
+    // Aimed at a slot while it was a tab behind another: brought to the front.
+    if reveal_here(app.plugin_slot.reveal, here) && workspace.layout().panel_state(&Panel::PluginSlot) == PanelState::Open {
+        // Revealed, not only activated: a column collapsed to icons opens too.
+        checked(workspace, |next| next.apply(Action::reveal(Panel::PluginSlot), false, permissions).map(drop))?;
+    }
+    // Opened on request (the menu, Full browser) while a tab behind another: brought to the front.
+    if app.plugin_browser.reveal && workspace.layout().panel_state(&Panel::PluginBrowser) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::reveal(Panel::PluginBrowser), false, permissions).map(drop))?;
+    }
     if edit {
         set_visible(workspace, Panel::Clips, app.ui.show_clip_list)?;
         set_visible(workspace, Panel::Midi, app.ui.show_midi_editor)?;
+        // Asked for (Step Sequencer, Bring to Front) while a tab behind another: brought to the front.
+        if app.ui.reveal_midi_editor && workspace.layout().panel_state(&Panel::Midi) == PanelState::Open {
+            checked(workspace, |next| next.apply(Action::reveal(Panel::Midi), false, permissions).map(drop))?;
+        }
     }
     Ok(())
 }
 
-fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bool) {
+fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bool, here: Option<egui::ViewportId>) {
     let layout = workspace.layout();
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
+    // A plugin window put back by docking reads the marks again, as opening it from the menu does.
+    let shown = |p: Panel| layout.contains(&p);
+    if shown(Panel::Plugins) && !app.ui.show_plugins {
+        app.plugin_manager.reopened();
+    }
+    if shown(Panel::PluginBrowser) && !app.ui.show_plugin_browser {
+        // Put back on its own, not from a slot: a pick goes to the selected track, as opening it from the menu does.
+        app.plugin_browser.target = None;
+        app.plugin_browser.empty_only = false;
+        app.plugin_browser.opened();
+    }
+    if shown(Panel::PluginSlot) && !app.ui.show_plugin_slot {
+        // Put back on its own (closed with the dock's close, or restored from a saved layout): aimed at no slot, with
+        // the user's saved grouping and view, as opening it from the menu does.
+        crate::plugin_slot::SlotPanel::put_back(app);
+    }
+    app.ui.show_plugins = layout.contains(&Panel::Plugins);
+    app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
+    if !slot_panel_elsewhere(app, workspace, edit) {
+        app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
+    }
+    // Brought to the front once; a tab picked over it afterwards stays picked.
+    // Brought forward by the window it was meant for; a window without the panel hands the request to any that has it.
+    if reveal_here(app.plugin_slot.reveal, here) {
+        app.plugin_slot.reveal = if layout.contains(&Panel::PluginSlot) {
+            None
+        } else if here.is_some() {
+            Some(None)
+        } else {
+            app.plugin_slot.reveal
+        };
+    }
+    if app.ui.show_plugin_browser {
+        app.plugin_browser.reveal = false;
+    }
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
         app.ui.show_midi_editor = layout.contains(&Panel::Midi);
+        app.ui.reveal_midi_editor = false;
     }
 }
 
@@ -533,21 +633,22 @@ pub(crate) fn cancel_replaced_state(app: &crate::SoundApp, next: &crate::UiState
 }
 
 fn command_for(app: &mut crate::SoundApp, command: &DockCommand, edit: bool) -> Result<Value, String> {
+    claim_slot_panel(app, edit);
     let mut workspace = if edit { app.ui.docking.clone() } else { app.ui.mix_docking.clone() };
     if *command == DockCommand::Reset {
         workspace = if edit { edit_default() } else { mix_default() };
-        sync(&mut workspace, app, edit)?;
+        sync(&mut workspace, app, edit, None)?;
     } else {
         if !edit {
             validate_mix(&workspace)?;
         }
-        sync(&mut workspace, app, edit)?;
+        sync(&mut workspace, app, edit, None)?;
         run(&mut workspace, command)?;
         if !edit {
             validate_mix(&workspace)?;
         }
     }
-    publish_visibility(app, &workspace, edit);
+    publish_visibility(app, &workspace, edit, None);
     let result = json!({"docking": workspace});
     store(app, workspace, edit);
     Ok(result)
@@ -700,7 +801,10 @@ impl DockPanels<Panel> for Panels<'_> {
         match panel {
             // The session view is its group's `group_view`.
             Panel::Canvas => {}
-            Panel::Tracks => crate::panels::tracks_and_groups(app, ui),
+            Panel::Tracks => {
+                let window = if self.edit { crate::MainWindow::Edit } else { crate::MainWindow::Mix };
+                crate::panels::tracks_and_groups(app, ui, window);
+            }
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
                 ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
@@ -708,6 +812,9 @@ impl DockPanels<Panel> for Panels<'_> {
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),
             Panel::History => crate::panels::undo_history(app, ui),
+            Panel::Plugins => crate::plugin_manager::show(app, ui),
+            Panel::PluginBrowser => crate::plugin_browser::show(app, ui),
+            Panel::PluginSlot => crate::plugin_slot::show(app, ui),
         }
     }
 
@@ -747,13 +854,15 @@ impl DockPanels<Panel> for Panels<'_> {
 pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWindow) {
     app.docking_context = Some(ui.ctx().clone());
     let edit = window == crate::MainWindow::Edit;
+    let here = Some(ui.ctx().viewport_id());
+    claim_slot_panel(app, edit);
     let mut workspace =
         if edit { std::mem::replace(&mut app.ui.docking, edit_default()) } else { std::mem::replace(&mut app.ui.mix_docking, mix_default()) };
     let before_sync = workspace.clone();
-    if let Err(error) = (if edit { validate(&workspace) } else { validate_mix(&workspace) }).and_then(|()| sync(&mut workspace, app, edit)) {
+    if let Err(error) = (if edit { validate(&workspace) } else { validate_mix(&workspace) }).and_then(|()| sync(&mut workspace, app, edit, here)) {
         app.ui.status = crate::localized_format!("Panel layout could not be restored: {error}", error = error);
         workspace = if edit { edit_default() } else { mix_default() };
-        let _ = sync(&mut workspace, app, edit);
+        let _ = sync(&mut workspace, app, edit, here);
     }
     cancel_replaced_workspace(app, &before_sync, &workspace);
     // The MIDI body's rect stands for a piano roll on screen (the arrow keys go to it), so only a
@@ -775,8 +884,8 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         })
         .inner;
     app.docks.specs = specs;
-    let _ = sync(&mut workspace, app, edit);
-    publish_visibility(app, &workspace, edit);
+    let _ = sync(&mut workspace, app, edit, here);
+    publish_visibility(app, &workspace, edit, here);
     store(app, workspace, edit);
     for action in output.actions.into_iter().chain(output.requested) {
         if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {
@@ -810,6 +919,60 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
         Panel::Midi => (vec2(420.0, 260.0), SizeLimits::BOUND),
         Panel::Memory => (vec2(260.0, 160.0), SizeLimits::BOUND),
         Panel::History => (vec2(200.0, 160.0), 720.0),
+        Panel::Plugins => (vec2(320.0, 240.0), SizeLimits::BOUND),
+        Panel::PluginBrowser => (vec2(720.0, 360.0), SizeLimits::BOUND),
+        Panel::PluginSlot => (vec2(340.0, 360.0), SizeLimits::BOUND),
     };
     SizeLimits::new(min, vec2(max_width, SizeLimits::BOUND))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Panel::PluginSlot;
+
+    fn sync_both(app: &mut crate::SoundApp) {
+        for edit in [true, false] {
+            let mut w = if edit { app.ui.docking.clone() } else { app.ui.mix_docking.clone() };
+            super::claim_slot_panel(app, edit);
+            super::sync(&mut w, app, edit, None).unwrap();
+            super::publish_visibility(app, &w, edit, None);
+            if edit { app.ui.docking = w } else { app.ui.mix_docking = w }
+        }
+    }
+
+    /// The Slot panel lives in one layout at a time: with Mix in its own window holding it, resetting Edit's layout
+    /// adds no second copy, and neither does turning the separate window on after it was opened in Mix.
+    #[test]
+    fn the_slot_panel_lives_in_one_layout_at_a_time() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.window = crate::MainWindow::Mix;
+        app.ui.show_plugin_slot = true;
+        let mut mix = app.ui.mix_docking.clone();
+        super::sync(&mut mix, &app, false, None).unwrap();
+        app.ui.mix_docking = mix;
+        // Opened in Mix in the main window, then Mix moves to its own window: Edit, now on screen, opens no copy.
+        app.ui.mix_separate = true;
+        sync_both(&mut app);
+        assert!(app.ui.mix_docking.layout().contains(&PluginSlot), "Mix keeps it");
+        assert!(!app.ui.docking.layout().contains(&PluginSlot), "Edit opens no second copy");
+        assert!(app.ui.show_plugin_slot, "and doesn't report it closed");
+        // Window > Reset Panel Layout in Edit, with no window to go by.
+        super::command_for(&mut app, &super::DockCommand::Reset, true).unwrap();
+        assert!(!app.ui.docking.layout().contains(&PluginSlot), "a reset Edit layout opens no copy either");
+        assert!(app.ui.mix_docking.layout().contains(&PluginSlot) && app.ui.show_plugin_slot);
+    }
+
+    /// With one main window, the panel follows to the layout on screen instead of staying in the hidden one.
+    #[test]
+    fn the_slot_panel_moves_to_the_layout_on_screen() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.window = crate::MainWindow::Mix;
+        app.ui.show_plugin_slot = true;
+        sync_both(&mut app);
+        assert!(app.ui.mix_docking.layout().contains(&PluginSlot));
+        app.ui.window = crate::MainWindow::Edit;
+        sync_both(&mut app);
+        assert!(app.ui.docking.layout().contains(&PluginSlot), "Edit, on screen, shows it");
+        assert!(!app.ui.mix_docking.layout().contains(&PluginSlot), "the hidden Mix layout gave it up");
+    }
 }

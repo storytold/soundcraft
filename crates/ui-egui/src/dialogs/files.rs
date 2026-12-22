@@ -96,9 +96,13 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
+    let Ok(keep_take) = app.preserve_unplaced_take() else { return };
     app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
+            if keep_take {
+                app.release_autosave(true);
+            }
             app.document_replaced();
             if missing.is_empty() {
                 crate::localized_format!("Opened {name}", name = name)
@@ -145,6 +149,18 @@ pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
     let path = if importing || key == "dir" { format!("{home}/") } else { format!("{home}/{name}{ext}") };
     let title = format!("{} — {}", spec.menu.last().copied().unwrap_or("File"), spec.label.trim_end_matches("..."));
     Some(Dialog::PathPrompt { cmd: id.into(), title, path, key: key.into() })
+}
+
+/// The templates folder `dir` as text, made when it isn't there yet and the write root allows it; `None` when it can't
+/// be made or its name isn't Unicode, so Save As Template starts where it did before.
+pub(super) fn templates_folder(dir: &std::path::Path) -> Option<String> {
+    // Before making it: a folder whose name isn't Unicode would be made and then not used.
+    let text = dir.to_str()?.to_owned();
+    if !soundcraft_engine::io::folder_found(dir) {
+        soundcraft_engine::file_access::check_write(dir).ok()?;
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    Some(text)
 }
 
 pub(super) fn default_dir() -> String {
