@@ -1215,9 +1215,10 @@ pub(crate) struct Side {
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
-    /// Instances that refused their stored state: saves keep that state until the plugin's editor
-    /// is opened.
-    pub(crate) refused: HashSet<(TrackId, usize)>,
+    /// Instances that refused their stored state, each with the state it had when its editor first
+    /// opened (`None` until then). Saves keep the stored state until the instance has another than
+    /// that one: from then on, what it holds is the user's work.
+    pub(crate) refused: HashMap<(TrackId, usize), Option<Vec<u8>>>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
@@ -1236,7 +1237,7 @@ impl Side {
             rate,
             editors: HashMap::new(),
             states: BTreeMap::new(),
-            refused: HashSet::new(),
+            refused: HashMap::new(),
             garbage,
             old_sessions: None,
             tracks: HashSet::new(),
@@ -1313,13 +1314,27 @@ impl Side {
     /// Every live instance's state, and the slots whose instance failed to give one.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
+        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| self.refused.get(*k) != Some(&None)) {
             match r.save_state() {
                 Some(data) => read.push((t, slot, data)),
                 None => failed.push((t, slot)),
             }
         }
+        self.leave_out_refused(&mut read);
         (read, failed)
+    }
+
+    /// Takes the states out of `read` that instances which refused their stored state still have
+    /// from before their editor opened. The first other state of such an instance ends that.
+    fn leave_out_refused(&mut self, read: &mut PluginStates) {
+        read.retain(|(t, slot, state)| {
+            let key = (*t, *slot);
+            let unchanged = self.refused.get(&key).is_some_and(|opened| opened.as_ref() == Some(state));
+            if !unchanged {
+                self.refused.remove(&key);
+            }
+            !unchanged
+        });
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
@@ -1327,11 +1342,14 @@ impl Side {
     }
 
     pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.states
+        let mut read = self
+            .states
             .iter_mut()
-            .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
+            .filter(|(k, _)| self.refused.get(*k) != Some(&None) && slots.contains(k))
             .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
-            .collect()
+            .collect();
+        self.leave_out_refused(&mut read);
+        read
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
@@ -1351,7 +1369,10 @@ impl Side {
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
         e.open()?;
-        self.refused.remove(&key);
+        // Not every plugin says when its state changes, so a later state is compared with this one.
+        if let Some(opened @ None) = self.refused.get_mut(&key) {
+            *opened = self.states.get_mut(&key).and_then(|r| r.save_state());
+        }
         Ok(())
     }
 
@@ -1436,7 +1457,7 @@ impl Side {
                     self.states.insert(key, r);
                 }
                 if refused_state {
-                    self.refused.insert(key);
+                    self.refused.insert(key, None);
                 }
                 out.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
             }

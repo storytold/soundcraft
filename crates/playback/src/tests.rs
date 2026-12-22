@@ -772,16 +772,26 @@ fn an_instance_is_held_only_for_the_plugin_channels_and_generation_it_was_made_f
     assert!(!side.holds(k, None), "a slot that needs none drops it");
 }
 
+/// Its editor opens by itself with the plugin's window, so having been open says nothing (#3034).
 #[test]
-fn a_refused_state_is_kept_until_the_editor_opens() {
+fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     let mut side = Side::new(48_000.0, channel().1);
     let k = (TrackId(1), 0);
-    side.states.insert(k, Box::new(|| Some(b"defaults".to_vec())));
+    let state = Arc::new(Mutex::new(b"defaults".to_vec()));
+    let live = Arc::clone(&state);
+    side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
     side.editors.insert(k, Box::new(Window));
-    side.refused.insert(k);
+    side.refused.insert(k, None);
     assert!(side.capture_states().is_empty());
-    side.open_editor(k).unwrap();
-    assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"defaults".to_vec())]);
+    for _ in 0..2 {
+        side.open_editor(k).unwrap();
+        assert!(side.capture_states().is_empty() && side.capture_states_of(&[k]).is_empty(), "only opened");
+    }
+    for made in ["the user's", "defaults"] {
+        *state.lock().unwrap() = made.as_bytes().to_vec();
+        side.open_editor(k).unwrap();
+        assert_eq!(side.capture_states(), vec![(TrackId(1), 0, made.as_bytes().to_vec())]);
+    }
 }
 
 /// An editor whose plugin said its state changed (CLAP `state.mark_dirty`).
@@ -815,7 +825,7 @@ fn changed_states_are_reported_once_and_read_for_the_session() {
     side.editors.insert((a, 0), Box::new(Dirty(true)));
     side.editors.insert((a, 1), Box::new(Dirty(false)));
     side.editors.insert((b, 0), Box::new(Dirty(true)));
-    side.refused.insert((b, 0));
+    side.refused.insert((b, 0), None);
     let mut changed = side.changed_states();
     changed.sort();
     assert_eq!(changed, vec![(a, 0), (b, 0)]);
