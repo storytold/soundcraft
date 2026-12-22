@@ -85,6 +85,11 @@ pub enum Dialog {
     Unloop {
         clips: Vec<ClipId>,
     },
+    RecoverWarp {
+        clip: ClipId,
+        frames: [Samples; 2],
+        snapshot: std::sync::Weak<Session>,
+    },
     // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
     DeleteTracks {
         tracks: Vec<TrackId>,
@@ -321,6 +326,7 @@ impl Dialogs {
             Dialog::RenamePath { .. } => "rename_path",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
+            Dialog::RecoverWarp { .. } => "recover_warp",
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
@@ -367,6 +373,7 @@ impl Dialogs {
                     | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
+                    | Dialog::RecoverWarp { .. }
                     | Dialog::DeleteTracks { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
@@ -542,6 +549,14 @@ impl Dialogs {
 
     /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        if id == "clip.remove_warp" {
+            let ids = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
+            let [clip] = ids.as_slice() else { return false };
+            let Some(frames) = e.warp_recovery_choices(*clip) else { return false };
+            self.after_save = None;
+            self.set(Dialog::RecoverWarp { clip: *clip, frames, snapshot: Arc::downgrade(&e.session_arc()) });
+            return true;
+        }
         // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
@@ -1090,6 +1105,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::RenamePath { bus: false, .. } => "Rename Output",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
+        Dialog::RecoverWarp { .. } => "Remove Warp",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
@@ -1251,6 +1267,30 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             keep = false;
                             app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
                         }
+                    }
+                }
+                Dialog::RecoverWarp { clip, frames, snapshot } => {
+                    if !snapshot.ptr_eq(&Arc::downgrade(&app.engine.session_arc())) {
+                        keep = false;
+                        app.ui.status = crate::localization::text("The session changed. Choose Remove Warp again.").to_owned();
+                        announce(ctx, app.ui.status.clone(), Politeness::Polite);
+                        return;
+                    }
+                    let question = crate::localization::text("This older session has two possible original clip lengths. Choose the length before any trims.");
+                    ui.label(question);
+                    for &n in frames.iter() {
+                        let label = crate::localized_format!("Restore from {n} original frames", n = n);
+                        if ui.button(label).clicked() && !first_frame {
+                            action = Some(("clip.remove_warp".into(), json!({"clip":clip.0,"original_frames":n})));
+                        }
+                    }
+                    let cancel = ui.button(crate::localization::text("Cancel"));
+                    if first_frame {
+                        cancel.request_focus();
+                        announce(ctx, question.to_owned(), Politeness::Polite);
+                    } else if cancel.clicked() {
+                        keep = false;
+                        action = None;
                     }
                 }
                 Dialog::Unloop { clips } => {
@@ -2218,6 +2258,33 @@ mod tests {
         assert!(!takes_path("edit.copy"));
         assert!(d.open_for_command(&e, "file.score_setup"));
         assert!(matches!(d.open, Some(Dialog::ScoreSetup { bars_per_system: 4, .. })));
+    }
+
+    #[test]
+    fn waveform_remove_warp_never_defaults_to_a_length_or_accepts_a_stale_question() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let id = app.engine.session().track_by_name("Hats").unwrap().clips()[0].id;
+        app.engine.execute("edit.select", &json!({"clips":[id.0]})).unwrap();
+        assert!(!app.dialogs.open_for_command(&app.engine, "clip.remove_warp"));
+        let s = app.engine.session_mut();
+        let original = s.track_by_name("Kick").unwrap().clips()[0].source().unwrap();
+        let clip = s.find_clip_mut(id).unwrap();
+        clip.length = 24000;
+        let rendered = clip.clone();
+        for (field, value) in [("src", original.0 as f64), ("len", 12000.), ("off", 0.), ("ratio", 2.)] {
+            s.edit.values.insert(format!("elastic.{}.{field}", id.0), value);
+        }
+        s.edit.values.insert(format!("clip.bpm.{}", id.0), 120.);
+        s.edit.values.insert(format!("clip.len0.{}", id.0), 24000.);
+        assert!(app.dialogs.open_for_command(&app.engine, "clip.remove_warp"));
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_some());
+        app.engine.session_mut().edit.values.remove(&format!("clip.len0.{}", id.0));
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert!(app.dialogs.open.is_none());
+        assert_eq!(app.engine.session().find_clip(id).unwrap().1, &rendered);
     }
 
     #[test]
