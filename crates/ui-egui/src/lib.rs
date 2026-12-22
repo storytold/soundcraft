@@ -246,6 +246,13 @@ impl UiState {
         self.announcement.clone_from(&self.status);
         self.announcements += 1;
     }
+
+    /// Puts `message` on the status line and has screen readers hear it ([`Self::announce_status`]);
+    /// the same message again is heard again.
+    pub fn say(&mut self, message: String) {
+        self.status = message;
+        self.announce_status();
+    }
 }
 
 impl Default for UiState {
@@ -370,6 +377,27 @@ impl MeterDisplay {
     pub fn is_moving(&self) -> bool {
         self.level.iter().chain(&self.hold).any(|v| *v > 0.0001)
     }
+}
+
+/// What an automation pass needs to end a stretch of writing: the curve each lane had before the
+/// pass wrote it, to step or glide back to, and the levels the pass started with.
+#[derive(Default)]
+pub(crate) struct WritePass {
+    /// Lanes being written now, by track and lane id, with the curve they had before.
+    pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
+    /// Each track's fader and send levels when the pass started: what a lane with no points played.
+    pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
+    /// Where each lane being written started: its pin to the old curve sits one sample before.
+    pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
+    pub(crate) held_over_wrap: bool,
+    /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
+    /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
+    /// returns to that same curve.
+    pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    /// The pass has written a point: the pass and what is dragged during it stay one undo step
+    /// until Stop, through rounds where nothing is touched.
+    pub(crate) wrote: bool,
 }
 
 /// An in-progress mouse gesture in the Edit window.
@@ -521,6 +549,10 @@ pub struct SoundApp {
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
+    /// The status text of the last invalid-parameter error from a document edit command, which
+    /// a session replacement should clear. A later command error, an explicit status or a
+    /// replacement resets it.
+    document_command_status: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -602,8 +634,14 @@ pub struct SoundApp {
     /// on the previous pass's stale input.
     pointer_down: bool,
     wants_keyboard: bool,
+    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
+    /// their order: of targets that overlap, the one in front takes a drop.
+    pub(crate) sample_drop_fronts: Vec<usize>,
+    pub(crate) impulse_drop_fronts: Vec<usize>,
     /// Files dropped on the window, captured at the start of the UI pass before the font gate.
     pending_drops: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)>,
     /// Dropped files the side panels did not claim, for the native/browser shell to open or import.
@@ -643,6 +681,9 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Slots whose window was shown before the audio engine had their plugin's instance: the
+    /// plugin's own editor opens once it does, if the window is still open.
+    pub(crate) pending_editors: Vec<(TrackId, usize)>,
     /// The document epoch, and what the source held, when the current insert drag
     /// started: a drop after either changed (another session opened, an Undo
     /// mid-drag) moves nothing.
@@ -680,6 +721,8 @@ pub struct SoundApp {
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
+    /// How the lanes an automation pass writes end: the curve each had before it was written.
+    write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).

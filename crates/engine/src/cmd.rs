@@ -22,6 +22,7 @@ mod event;
 mod event_more;
 mod file;
 mod health;
+pub(crate) mod impulse;
 mod instrument;
 mod midi;
 mod mix;
@@ -39,7 +40,7 @@ mod strip_silence;
 mod surround;
 mod tab;
 pub(crate) mod track;
-mod track_more;
+pub(crate) mod track_more;
 mod track_paths;
 mod transport;
 mod video;
@@ -80,7 +81,8 @@ pub use clip_more::is_looped;
 pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
-pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
+pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_reference_tracks, scientific_note_name};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 pub use patterns::{Pattern, edited_midi_clip, patterns};
 
@@ -187,6 +189,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
+        v.extend(impulse::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
@@ -251,6 +254,20 @@ pub fn has_clipboard(e: &Engine) -> std::result::Result<(), String> {
 
 pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams(cmd.to_string(), msg.into())
+}
+
+pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
+    for t in tracks {
+        let Some(tr) = e.session().track(*t) else { continue };
+        let Some(ins) = tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref) else { continue };
+        let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
+        let Some(pi) = info.param(param) else { continue };
+        if !pi.automatable {
+            return Err(bad(cmd, format!("{} parameter `{param}` is not automatable", info.name)));
+        }
+    }
+    Ok(())
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
