@@ -259,7 +259,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && key != Key::Space || chords_only && !passes_focus(key, mods) {
+        // Nor does a chord reach the session once the one before it opened Search over it.
+        if transport_only && key != Key::Space || chords_only && (!passes_focus(key, mods) || crate::framework::overlay_open(app, ctx)) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
