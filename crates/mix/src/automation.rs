@@ -210,6 +210,32 @@ pub(crate) fn pan_segment(t: &Track, pos: Samples, start: usize, frames: usize) 
     (at, start.saturating_add(left).min(frames))
 }
 
+/// The gain of a send for the block of `frames` at `pos`. Automation that moves within the block comes along instead,
+/// for [`with_level`]: the gain is 1 then.
+pub(crate) fn send_gain(t: &Track, i: usize, base: f32, pos: Samples, frames: usize) -> (f32, Option<Level<'_>>) {
+    match send_level_ramp(t, i, pos, frames) {
+        Some(level) => (1.0, Some(level)),
+        None => (db_to_gain(send_level(t, i, base, pos)), None),
+    }
+}
+
+/// What a send taps, with a level that moves within the block on a copy of it in `buf`.
+pub(crate) fn with_level<'a>(level: Option<Level<'_>>, pos: Samples, frames: usize, tap: &'a [Vec<f32>], buf: &'a mut [Vec<f32>]) -> &'a [Vec<f32>] {
+    let Some(level) = level else { return tap };
+    copy_with_gain(&[level], pos, frames, crate::SEND_LEVEL_MAX_DB, tap, buf);
+    buf.get(..tap.len()).unwrap_or_default()
+}
+
+/// The automation of a send's level, when it moves within the block of `frames` at `pos`. Otherwise [`send_level`]
+/// holds for the whole block.
+fn send_level_ramp(t: &Track, i: usize, pos: Samples, frames: usize) -> Option<Level<'_>> {
+    let lane = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).filter(|_| t.mixer.automation_mode.reads())?;
+    let level = Level::Lane(lane, 0.0);
+    let last = pos.saturating_add(i64::try_from(frames.saturating_sub(1)).unwrap_or(i64::MAX));
+    let steady = level.next_point(pos).is_none_or(|at| at > last) && level.at(pos) == level.at(last);
+    (!steady).then_some(level)
+}
+
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0)))

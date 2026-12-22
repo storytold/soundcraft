@@ -3,6 +3,7 @@
 //! adopts a fake under a clap:test.* id via MixEngine::adopt.
 
 use super::*;
+use crate::automation::send_level;
 use craft_audio::AudioBuffer;
 use soundcraft_model::{Insert, Mixer, SourceAudio, SourceId};
 use std::sync::Arc;
