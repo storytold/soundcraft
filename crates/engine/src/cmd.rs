@@ -26,7 +26,7 @@ pub(crate) mod impulse;
 mod instrument;
 mod midi;
 mod mix;
-mod more_util;
+pub(crate) mod more_util;
 mod options;
 mod param_key;
 mod plugin_params;
