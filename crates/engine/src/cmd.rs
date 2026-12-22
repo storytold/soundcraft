@@ -254,17 +254,21 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
 }
 
 pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
-    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
     for t in tracks {
-        let Some(tr) = e.session().track(*t) else { continue };
-        let Some(ins) = tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref) else { continue };
-        let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
-        let Some(pi) = info.param(param) else { continue };
-        if !pi.automatable {
-            return Err(bad(cmd, format!("{} parameter `{param}` is not automatable", info.name)));
+        if let Some((plugin, id)) = e.session().track(*t).and_then(|tr| not_automatable(tr, param)) {
+            return Err(bad(cmd, format!("{plugin} parameter `{id}` is not automatable")));
         }
     }
     Ok(())
+}
+
+/// The name of the plug-in in `param`'s slot on `track` and the parameter's id, when that plug-in
+/// marks the parameter as not automatable.
+pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a soundcraft_model::AutoParam) -> Option<(&'static str, &'a str)> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return None };
+    let ins = track.mixer.inserts.get(usize::from(*slot))?.as_ref()?;
+    let info = clap::plugin_info(&ins.plugin)?;
+    (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {

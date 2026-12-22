@@ -18,7 +18,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "edit.restore_last_selection", "Restore Last Selection", ["Edit"], Some("Cmd+Alt+Z"), "{}", has_last_selection, restore_selection),
         cmd!("edit.cut", "Cut", ["Edit"], Some("Cmd+X"), "{tracks?, start?, end?}", has_range, |e, p| cut_copy(e, p, true, "edit.cut")),
         cmd!(noundo "edit.copy", "Copy", ["Edit"], Some("Cmd+C"), "{tracks?, start?, end?}", has_range, |e, p| cut_copy(e, p, false, "edit.copy")),
-        cmd!("edit.paste", "Paste", ["Edit"], Some("Cmd+V"), "{tracks?, at?}", has_clipboard, paste),
+        cmd!(
+            "edit.paste",
+            "Paste",
+            ["Edit"],
+            Some("Cmd+V"),
+            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated}",
+            has_clipboard,
+            paste
+        ),
         cmd!("edit.clear", "Clear", ["Edit"], Some("Cmd+B"), "{tracks?, start?, end?}", has_range, clear),
         cmd!("edit.cut_clip_gain", "Clip Gain", ["Edit", "Cut Special"], Some("Cmd+Ctrl+X"), "{}", has_range, |e, p| {
             super::edit_more::copy_clip_gain(e, p)?;
@@ -368,7 +376,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let follow = s.edit.automation_follows_edit;
     let replace = Some(s.edit.selection).filter(|r| sh && given.is_none() && !r.is_empty());
     let s = e.session_mut();
-    let mut pasted = 0;
+    let (mut pasted, mut skipped_lanes) = (0, 0);
     for (i, t) in tracks.iter().enumerate() {
         let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) else { continue };
         if let Some(r) = replace {
@@ -377,6 +385,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
         if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i % cb.automation.len().max(1)), s.track_mut(*t)) {
             for l in lanes {
+                if super::not_automatable(tr, &l.param).is_some() {
+                    skipped_lanes += usize::from(!l.points.is_empty());
+                    continue;
+                }
                 let dst = tr.lane_mut(&l.param);
                 if !l.points.is_empty() {
                     dst.clear_range(at, at + cb.length);
@@ -393,7 +405,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
-    Ok(json!({"pasted": pasted}))
+    Ok(json!({"pasted": pasted, "skipped_lanes": skipped_lanes}))
 }
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {

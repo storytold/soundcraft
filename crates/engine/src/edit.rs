@@ -474,10 +474,16 @@ fn take_automation(s: &mut Session, track: TrackId, start: Samples, end: Samples
     out
 }
 
+/// Puts `points` on a track, timed from `origin`. The plug-in there can have another parameter
+/// under the same id than the one on the track they come from: none go on one that it marks as
+/// not automatable.
 fn put_automation(s: &mut Session, track: TrackId, origin: Samples, points: &[(AutoParam, AutomationPoint)]) {
     let Some(t) = s.track_mut(track) else { return };
-    for (param, p) in points {
-        t.lane_mut(param).set_point(origin.saturating_add(p.at), p.value);
+    for lane in points.chunk_by(|a, b| a.0 == b.0) {
+        let Some((param, _)) = lane.first().filter(|(param, _)| crate::cmd::not_automatable(t, param).is_none()) else { continue };
+        for (_, p) in lane {
+            t.lane_mut(param).set_point(origin.saturating_add(p.at), p.value);
+        }
     }
 }
 
@@ -893,7 +899,9 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
         if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
             let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
             for param in params {
-                t.lane_mut(param).clear_range(c.start, c.end());
+                if crate::cmd::not_automatable(t, param).is_none() {
+                    t.lane_mut(param).clear_range(c.start, c.end());
+                }
             }
         }
         put_automation(s, *d, c.start, pts);

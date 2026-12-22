@@ -123,6 +123,48 @@ fn non_automatable_clap_params_are_not_written_by_the_other_lane_commands() {
     assert!(e.session().track(t).unwrap().lane(&mode).is_none());
 }
 
+/// Two audio tracks with Automation Follows Edit on. The first has a clip from 0 to 1000 and automation for the parameters
+/// 3 and 7 of a plugin in slot A that isn't there; the second holds the fixture, which automates 7 (Gain) but not 3 (Mode).
+fn a_clip_with_plugin_automation_beside_the_fixture() -> (Engine, [soundcraft_model::TrackId; 2], soundcraft_model::ClipId) {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let [from, to] = [0; 2].map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+    let clip = s.new_clip_id();
+    s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "dc", SourceId(77), 0, 0, 1000));
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    e.execute("mix.insert", &json!({"track": to.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    for param in ["plugin:a:3", "plugin:a:7"] {
+        e.execute("automation.set_point", &json!({"track": from.0, "param": param, "at": 500, "value": 1.0})).unwrap();
+    }
+    (e, [from, to], clip)
+}
+
+/// How many breakpoints the parameters 3 and 7 of the plugin in slot A have.
+fn mode_and_gain_points(e: &Engine, track: soundcraft_model::TrackId) -> [Option<usize>; 2] {
+    ["3", "7"].map(|id| e.session().track(track).unwrap().lane(&AutoParam::Plugin { slot: 0, param: id.into() }).map(|l| l.points.len()))
+}
+
+#[test]
+fn a_paste_leaves_out_automation_of_a_parameter_the_plugin_there_does_not_automate() {
+    let (mut e, [from, to], _) = a_clip_with_plugin_automation_beside_the_fixture();
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
+    let r = e.execute("edit.paste", &json!({"tracks": [to.0], "at": 2000})).unwrap();
+    assert_eq!(mode_and_gain_points(&e, to), [None, Some(1)]);
+    assert_eq!(r, json!({"pasted": 1, "skipped_lanes": 1}));
+}
+
+#[test]
+fn clips_moved_to_another_track_bring_no_automation_of_a_parameter_the_plugin_there_does_not_automate() {
+    for (mode, copy) in [("slip", true), ("shuffle", true), ("shuffle", false)] {
+        let (mut e, [_, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0, "copy": copy})).unwrap();
+        assert_eq!(r["moved"], 1, "{mode}, copy: {copy}");
+        assert_eq!(mode_and_gain_points(&e, to), [None, Some(1)], "{mode}, copy: {copy}");
+    }
+}
+
 #[test]
 fn a_refused_state_is_reported() {
     install_fixture();
