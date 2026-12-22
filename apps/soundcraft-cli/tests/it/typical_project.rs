@@ -78,6 +78,8 @@ fn seconds(s: u32) -> Value {
     json!({"seconds": s})
 }
 
+/// Slow on purpose (a few seconds in a debug build): the project is the 2-minute, 10-track one of #2880.
+///
 /// Builds the typical project in `dir` (which also receives the generated source files): one audio
 /// track per entry of `audio_tracks` (at least 2; 6 gives the 10-track project of #2880), two MIDI
 /// tracks, an aux with a plate reverb, and a folder holding the last two audio tracks.
@@ -136,9 +138,12 @@ fn build(dir: &Path, audio_tracks: usize) -> Engine {
     e
 }
 
-/// The full inspection, without what saving and opening change on purpose.
+/// The full inspection plus every clip's own inspection (the session view counts a MIDI clip's notes,
+/// the clip view lists them), without what saving and opening change on purpose.
 fn inspect(e: &mut Engine) -> Value {
     let mut v = run(e, "session.inspect", json!({"detail": "full"}));
+    let clips: Vec<u64> = v["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap()).map(|c| id_at(c, "/id")).collect();
+    v["clip_details"] = Value::Array(clips.iter().map(|clip| run(e, "clip.inspect", json!({"clip": clip}))).collect());
     for key in ["path", "dirty", "undo", "redo"] {
         v.as_object_mut().unwrap().remove(key);
     }
@@ -155,6 +160,12 @@ fn save(e: &mut Engine, path: &Path) {
     run(e, "session.save", json!({"path": path, "replace": true}));
 }
 
+/// True for a command that returned an error. `Engine::execute` turns a panic into `Internal`, which
+/// is a crash, not an error the user can act on.
+fn is_refused<T>(result: &Result<T, soundcraft_engine::EngineError>) -> bool {
+    matches!(result, Err(err) if !matches!(err, soundcraft_engine::EngineError::Internal(..)))
+}
+
 fn bounce(e: &mut Engine, path: &Path, end: u32) -> Result<Value, soundcraft_engine::EngineError> {
     e.execute("file.bounce_mix", &json!({"path": path, "bit_depth": "32f", "dither": false, "start": 0, "end": seconds(end)}))
 }
@@ -164,16 +175,25 @@ fn bounce(e: &mut Engine, path: &Path, end: u32) -> Result<Value, soundcraft_eng
 fn step1_build_save_and_reopen_keeps_every_edit() {
     let dir = scratch("step1");
     let mut e = build(&dir, 6);
-    let built = inspect(&mut e);
+    let mut built = inspect(&mut e);
     assert_eq!(built["tracks"].as_array().unwrap().len(), 10);
     assert_eq!(built["sample_rate"], RATE);
     let file = dir.join("typical.scraft");
     save(&mut e, &file);
     let saved = inspect(&mut e);
+    // Saving names the session after its file and moves the sources into `Audio Files`; nothing else changes.
+    let mut kept = saved.clone();
+    for key in ["name", "sources"] {
+        built.as_object_mut().unwrap().remove(key);
+        kept.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(kept, built, "saving changed the session");
     let (mut reopened, result) = open(&file);
     let missing = result.unwrap();
     assert_eq!(missing["missing"], json!([]));
     assert_eq!(inspect(&mut reopened), saved);
+    // Long audio is streamed from its file; on Windows the folder cannot go while it is open.
+    drop((e, reopened));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -218,7 +238,7 @@ fn step3_damaged_session_and_audio_file_report_an_error() {
     let flipped = |bytes: &[u8]| -> Vec<u8> { bytes.iter().enumerate().map(|(i, b)| if i < 64 { !b } else { *b }).collect() };
     for (name, damaged) in [("cut short", session[..session.len() / 2].to_vec()), ("flipped", flipped(&session))] {
         let (_, result) = with_bytes(&file, &damaged, || open(&file));
-        assert!(result.is_err(), "session {name}: opened without an error");
+        assert!(is_refused(&result), "session {name}: expected an error, got {result:?}");
     }
     // Inside the header, so the decoder cannot read the cut file as a shorter one.
     for (name, damaged) in [("cut short", wav[..20].to_vec()), ("flipped", flipped(&wav))] {
@@ -254,7 +274,7 @@ fn step4_failed_save_over_a_read_only_file_keeps_the_old_file() {
     run(&mut e, "markers.add", json!({"name": "Late edit", "at": seconds(1)}));
     let before = std::fs::read(&file).unwrap();
     let result = read_only(&file, || e.execute("session.save", &json!({"path": file, "replace": true})));
-    assert!(result.is_err(), "saved over a read-only session file");
+    assert!(is_refused(&result), "saving over a read-only session file: expected an error, got {result:?}");
     assert!(std::fs::read(&file).unwrap() == before, "the read-only session file changed");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -270,7 +290,7 @@ fn step4_failed_export_over_a_read_only_file_keeps_the_old_file() {
     bounce(&mut e, &wav, 1).unwrap();
     let before = std::fs::read(&wav).unwrap();
     let result = read_only(&wav, || bounce(&mut e, &wav, 2));
-    assert!(result.is_err(), "bounced over a read-only file");
+    assert!(is_refused(&result), "bouncing over a read-only file: expected an error, got {result:?}");
     assert!(std::fs::read(&wav).unwrap() == before, "the read-only bounce file changed");
     let _ = std::fs::remove_dir_all(&dir);
 }
