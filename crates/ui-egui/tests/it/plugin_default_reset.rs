@@ -490,6 +490,48 @@ fn a_value_typed_in_a_clip_effects_box_is_one_undo_step_also_with_digits_selecte
     assert_eq!(stored(&h, &key), before);
 }
 
+/// A fast click presses and lets go within one frame.
+#[test]
+fn a_value_typed_in_a_clip_effects_box_is_one_undo_step_also_with_a_fast_click_in_it() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let open = value_box(&h, rail);
+    let before = stored(&h, &key);
+    plain_click(&mut h, open);
+    h.event(Event::Text("-1".into()));
+    h.run_steps(2);
+    let button = |pressed| Event::PointerButton { pos: open, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(1);
+    h.key_press(egui::Key::End);
+    h.event(Event::Text("2".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-12.0));
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), before);
+}
+
+#[test]
+fn a_drag_of_a_clip_effects_slider_is_one_undo_step_also_with_another_button_pressed_during_it() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let before = stored(&h, &key);
+    let at = |x: f32| rail.left_center() + vec2(x, 0.0);
+    let secondary = |pressed| Event::PointerButton { pos: at(40.0), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    move_to(&mut h, at(20.0));
+    press(&mut h, at(20.0), true, Modifiers::NONE);
+    move_to(&mut h, at(40.0));
+    let halfway = stored(&h, &key);
+    h.event(secondary(true));
+    move_to(&mut h, at(60.0));
+    assert!(halfway != before && stored(&h, &key) != halfway, "the drag goes on");
+    press(&mut h, at(60.0), false, Modifiers::NONE);
+    h.event(secondary(false));
+    h.run_steps(2);
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), before);
+}
+
 /// An Alt-click on a clip effects slider during an automation pass joins the pass's undo step:
 /// the automation written before and after the reset, and the reset, undo together.
 #[test]

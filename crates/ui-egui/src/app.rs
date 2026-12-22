@@ -409,12 +409,13 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        self.pointer_down = ctx.input(|i| i.pointer.any_down());
+        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()));
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
-        // drag. A drag of anything else leaves the field open, but is a step of its own.
+        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
         let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        if ctx.drag_started_id().is_some_and(|id| Some(id) != typed_in) {
+        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
+        if !was_down && !over_it && ctx.input(|i| i.pointer.any_pressed()) {
             self.end_idle_merge();
         }
         if ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in) {
