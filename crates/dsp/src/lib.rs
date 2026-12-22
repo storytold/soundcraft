@@ -389,8 +389,8 @@ pub trait PluginEditor: Send {
     fn param(&self, _id: &str) -> Option<f32> {
         None
     }
-    /// Whether this handle can open a window. Parameter-only handles (Audio Units, whose Cocoa
-    /// views are not hosted) return false so the UI does not offer an editor button.
+    /// Whether this handle can open a window. Parameter-only handles (an Audio Unit without a
+    /// Cocoa view) return false so the UI does not offer an editor button.
     fn has_window(&self) -> bool {
         true
     }

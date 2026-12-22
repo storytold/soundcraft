@@ -118,10 +118,9 @@ fn parameter_text_round_trips_through_an_apple_unit() {
     let tolerance = (max - min).abs().max(1.0) * 1e-4;
     assert!((parsed - value).abs() <= tolerance, "{value} -> {text:?} -> {parsed}");
     assert_eq!(p.value_from_text(id, &"x".repeat(257)), None);
-    // The editor handle is parameter-only: it converts text on this thread and cannot open a view.
-    let mut ed = p.editor().expect("parameter handle");
-    assert!(!ed.has_window());
-    assert!(ed.open().is_err());
+    // The editor handle converts text on this thread; opening its view is main-thread only.
+    let mut ed = p.editor().expect("editor handle");
+    assert!(ed.open().is_err(), "test threads are not the main thread");
     assert_eq!(ed.value_text(id, value).as_deref(), Some(text.as_str()));
     let live = ed.value_from_text(id, &text).expect("editor parses");
     assert!((live - value).abs() <= tolerance, "{value} -> {text:?} -> {live}");
