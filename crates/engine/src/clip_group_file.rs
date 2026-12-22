@@ -142,7 +142,6 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
     let src_rate = f64::from(file.sample_rate.max(1));
     let s = e.session_mut();
     let ratio = f64::from(s.sample_rate.hz()) / src_rate;
-    let scale = |v: Samples| -> Samples { (v as f64 * ratio).round() as Samples };
     let sources: Vec<SourceId> = decoded
         .into_iter()
         .map(|(rel, buf)| {
@@ -175,20 +174,16 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
         };
         let mut prepared = Vec::new();
         for mut c in lane {
-            if let ClipContent::Audio { source, offset } = &mut c.content {
+            if let ClipContent::Audio { source, .. } = &mut c.content {
                 let Some(n) = map.get(&source.0) else { continue };
                 *source = *n;
-                *offset = scale(*offset);
             } else if !matches!(c.content, ClipContent::Midi { .. }) {
                 continue;
             }
             c.id = s.new_clip_id();
-            c.start = at.saturating_add(scale(c.start.max(0)));
-            c.length = scale(c.length);
-            c.fade_in.len = scale(c.fade_in.len);
-            c.fade_out.len = scale(c.fade_out.len);
-            c.sync_point = scale(c.sync_point);
-            c.gain_env.iter_mut().for_each(|(at, _)| *at = scale(*at));
+            c.start = c.start.max(0);
+            crate::edit::clip_at_rate(&mut c, ratio);
+            c.start = at.saturating_add(c.start);
             c.group = Some(group_id);
             // The file does not hold the Auto Rename schemes of the session it came from.
             c.auto_name = None;

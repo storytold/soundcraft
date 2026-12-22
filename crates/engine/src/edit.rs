@@ -6,7 +6,7 @@
 //! mode also ripples later clips.
 
 use soundcraft_model::{AutoParam, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
-use soundcraft_time::{Range, SampleRate, Samples, TempoMap};
+use soundcraft_time::{MAX_POSITION, Range, SampleRate, Samples, TempoMap};
 use std::collections::{HashMap, HashSet};
 
 /// Edit-state flag: the Edit cursor and selections snap to the grid in Shuffle, Slip and Spot.
@@ -30,6 +30,39 @@ impl<'a> TimeCtx<'a> {
     fn ticks(&self, s: Samples) -> i64 {
         self.tempo.samples_to_ticks(s, self.sr)
     }
+}
+
+/// A time in samples at another sample rate; `ratio` is the new rate by the old one.
+fn at_rate(at: Samples, ratio: f64) -> Samples {
+    ((at as f64 * ratio).round() as Samples).clamp(-MAX_POSITION, MAX_POSITION)
+}
+
+/// [`at_rate`] for times in order. Two that fall on one sample at a lower rate, as the two points of a step can, stay
+/// a sample apart.
+pub(crate) fn times_at_rate<'a>(times: impl Iterator<Item = &'a mut Samples>, ratio: f64) {
+    let mut before: Option<Samples> = None;
+    for at in times {
+        *at = at_rate(*at, ratio);
+        if let Some(b) = before.filter(|b| *at <= *b) {
+            *at = b.saturating_add(1);
+        }
+        before = Some(*at);
+    }
+}
+
+/// Gives a clip from a session at another sample rate the same place, length and fades at this one; `ratio` is the new
+/// rate by the old one. Clips that touch still do.
+pub(crate) fn clip_at_rate(c: &mut Clip, ratio: f64) {
+    let end = at_rate(c.end(), ratio);
+    c.start = at_rate(c.start, ratio);
+    c.length = end.saturating_sub(c.start).max(1);
+    if let ClipContent::Audio { offset, .. } | ClipContent::Video { offset, .. } = &mut c.content {
+        *offset = at_rate(*offset, ratio);
+    }
+    for at in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {
+        *at = at_rate(*at, ratio);
+    }
+    times_at_rate(c.gain_env.iter_mut().map(|(at, _)| at), ratio);
 }
 
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.
