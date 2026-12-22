@@ -752,6 +752,48 @@ fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
 }
 
 #[test]
+fn side_makes_a_reverb_again_for_each_response_it_is_given() {
+    use soundcraft_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = || std::sync::Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; 8]] }));
+    s.pool.insert(SourceId(1), audio());
+    s.pool.insert(SourceId(2), audio());
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("ir_reverb"));
+    let made = side.prepare(&s, &Default::default());
+    assert_eq!(
+        made.iter().map(|p| (p.track, p.slot, p.id.as_str())).collect::<Vec<_>>(),
+        vec![(t, 0, "ir_reverb")],
+        "made here even without a response"
+    );
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    let respond = |s: &mut soundcraft_model::Session, id| s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = id;
+    respond(&mut s, Some(SourceId(1)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty(), "the same response is not worked out twice");
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    // Other audio under the same source id (another session opened): made again.
+    s.pool.insert(SourceId(2), audio());
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    // A response whose audio is not there: a reverb with none, which passes the track.
+    respond(&mut s, Some(SourceId(3)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1, "given a response again, it is made again");
+    // Cleared: a reverb without a response is made here too, so the one that goes is freed here.
+    respond(&mut s, None);
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    s.track_mut(t).unwrap().mixer.inserts[0] = None;
+    side.prepare(&s, &Default::default());
+    assert!(side.shadow.is_empty());
+}
+
+#[test]
 fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),

@@ -36,6 +36,23 @@ use std::sync::Arc;
 
 use dirty::same_document;
 
+/// The plugins of a track: its instrument, then what is in its insert slots.
+pub(crate) fn track_plugins(t: &Track) -> impl Iterator<Item = &soundcraft_model::Insert> {
+    t.instrument.iter().chain(t.mixer.inserts.iter().flatten())
+}
+
+/// [`track_plugins`], to change them.
+pub(crate) fn track_plugins_mut(t: &mut Track) -> impl Iterator<Item = &mut soundcraft_model::Insert> {
+    t.instrument.iter_mut().chain(t.mixer.inserts.iter_mut().flatten())
+}
+
+/// Every source a track's plugins play: a Sampler's sample, an IR Reverb's impulse response. What
+/// copies, strips or reads a track's audio goes by this, so no plugin is left naming a source of
+/// another session.
+pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model::SourceId> + '_ {
+    track_plugins(t).filter_map(|plugin| plugin.sample)
+}
+
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use soundcraft_model as model;
 

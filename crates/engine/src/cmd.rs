@@ -22,6 +22,7 @@ mod event;
 mod event_more;
 mod file;
 mod health;
+pub(crate) mod impulse;
 mod instrument;
 mod midi;
 mod mix;
@@ -184,6 +185,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
+        v.extend(impulse::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());

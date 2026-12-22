@@ -131,18 +131,31 @@ impl SoundApp {
         self.injected_events.clear();
     }
 
-    /// Load dropped audio into the sampler track under the drop point; leave everything else for
-    /// the native/browser shell to open or import.
+    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point;
+    /// leave everything else for the native/browser shell to open or import.
     pub(super) fn route_dropped_files(&mut self) {
         if self.pending_drops.is_empty() {
             return;
         }
         let mut claimed = false;
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
-            // As before, one dropped audio file goes to the sampler under the pointer; the rest
-            // are left to the shell.
+            // As before, one dropped audio file goes to the window or track under the pointer;
+            // the rest are left to the shell.
             let claim = !claimed && sampler_window::is_audio_name(file.path());
-            let Some(track) = self.drop_track(pos).filter(|_| claim) else {
+            let sampler = self.drop_track_in_front(pos).filter(|_| claim);
+            // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
+            // Where an IR Reverb window and a sampler target are both under the pointer, the one
+            // drawn in front takes the drop.
+            let reverb = self
+                .drop_reverb_in_front(pos)
+                .filter(|(.., front)| claim && file.path().is_absolute() && sampler.is_none_or(|(_, sampler_front)| *front > sampler_front));
+            let sampler = sampler.map(|(track, _)| track);
+            if let Some((track, slot, _)) = reverb {
+                claimed = true;
+                self.drop_response(track, slot, file.path());
+                continue;
+            }
+            let Some(track) = sampler else {
                 self.host_drops.push(file);
                 continue;
             };
@@ -158,6 +171,17 @@ impl SoundApp {
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
             }
+        }
+    }
+
+    /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one
+    /// undo step; a refusal goes to the status line.
+    fn drop_response(&mut self, track: soundcraft_model::TrackId, slot: usize, path: &std::path::Path) {
+        match crate::dialogs::unicode(path) {
+            Ok(path) => {
+                let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));
+            }
+            Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
         }
     }
 }
