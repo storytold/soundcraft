@@ -720,7 +720,8 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
             };
             let every = [1i64, 2, 4, 8, 16, 32, 64, 128].into_iter().find(|n| bar_px * *n as f64 >= 60.0).unwrap_or(256);
             let first = s.tempo.bar_beat_at(view.start.max(0), sr).bar;
-            let mut bar = first - (first - 1).rem_euclid(every);
+            // A session can number its first bar anything, up to the ends of the range.
+            let mut bar = first.saturating_sub(first.saturating_sub(1).rem_euclid(every));
             let mut guard = 0;
             loop {
                 let at = s.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar, beat: 1, tick: 0 }, sr);
@@ -734,7 +735,8 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
                         marks.push((s.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar, beat, tick: 0 }, sr), false));
                     }
                 }
-                bar += every;
+                let Some(next) = bar.checked_add(every) else { break };
+                bar = next;
                 guard += 1;
             }
         }

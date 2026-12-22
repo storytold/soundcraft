@@ -99,7 +99,7 @@ fn every_number_at_the_ends_of_its_range_loads_and_renders() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-    assert!(loaded > paths.len() / 2, "most damaged sessions should still load: {loaded} of {}", paths.len() * 2);
+    assert!(loaded > paths.len(), "most damaged sessions should still load: {loaded} of {}", paths.len() * 2);
 }
 
 proptest! {

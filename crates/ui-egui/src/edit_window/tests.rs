@@ -4743,6 +4743,24 @@ fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
     assert_eq!(&super::clips::visible_grid(&s, view, width as usize)[..2], [bar(0), bar(2)]);
 }
 
+/// A session file can number its first bar anything; the ruler and the bar lines must still draw.
+#[test]
+fn first_bar_numbers_at_the_ends_of_the_range_draw() {
+    for first_bar in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let mut v = serde_json::to_value(engine.session()).unwrap();
+        *v.pointer_mut("/tempo/first_bar").unwrap() = json!(first_bar);
+        let mut s = Session::from_json(&v.to_string()).unwrap();
+        s.pool = engine.session().pool.clone();
+        // Zoomed out, so the ruler labels every nth bar.
+        s.edit.zoom.samples_per_px = 20_000.0;
+        assert_eq!(s.tempo.first_bar(), first_bar);
+        engine = soundcraft_engine::Engine::new(s);
+        let mut h = harness_with(engine);
+        h.run();
+    }
+}
+
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {
     let id = s.add_marker(name, soundcraft_model::MarkerKind::Marker, at, at);
     let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
