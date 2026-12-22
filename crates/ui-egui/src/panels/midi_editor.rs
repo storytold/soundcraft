@@ -253,14 +253,37 @@ impl Fingerings {
         Self::key(clip, notes, at)
     }
 
-    /// A note was added outside the Fretboard view (the piano roll, a command): it does not take
-    /// the string of a note that was in its place before (taken back by Undo, deleted).
-    pub(crate) fn note_added(&mut self, s: &Session, clip: ClipId, index: u64) {
-        if let Some(key) = Self::added_key(s, clip, index)
-            && self.strings.remove(&key).is_some()
-        {
+    /// A note was added to `clip` (by the piano roll, a command or a fret write): the sequence is
+    /// sorted again, so a note that sorts ahead of same-pitch notes at its tick moves them one
+    /// place on, and their strings move with them. The new note's own place is left without a
+    /// string, so it does not take that of a note that was there before (taken back by Undo,
+    /// deleted). Returns the new note's key.
+    pub(crate) fn note_added(&mut self, s: &Session, clip: ClipId, index: u64) -> Option<FingerKey> {
+        let key = Self::added_key(s, clip, index)?;
+        let (c, start, pitch, at) = key;
+        let notes = clip_notes(s, clip)?;
+        let now = notes.iter().filter(|m| (m.start, m.pitch) == (start, pitch)).count();
+        // The notes at this tick and pitch before the add; the strings at their places and past
+        // are the ones of notes now gone, which stay where they are for Redo.
+        let before = u32::try_from(now.saturating_sub(1)).unwrap_or(u32::MAX);
+        let mut moving: Vec<u32> =
+            self.order.iter().filter(|k| (k.0, k.1, k.2) == (c, start, pitch) && (at..before).contains(&k.3)).map(|k| k.3).collect();
+        // Highest first, so a string never lands on one that has not moved yet.
+        moving.sort_unstable_by(|a, b| b.cmp(a));
+        for place in moving {
+            let (from, to) = ((c, start, pitch, place), (c, start, pitch, place + 1));
+            let Some(string) = self.strings.remove(&from) else { continue };
+            if self.strings.insert(to, string).is_some() {
+                self.order.retain(|k| *k != to);
+            }
+            if let Some(i) = self.order.iter().position(|k| *k == from) {
+                self.order[i] = to;
+            }
+        }
+        if self.strings.remove(&key).is_some() {
             self.order.retain(|k| *k != key);
         }
+        Some(key)
     }
 
     /// Remember `string` for `key`, as the newest entry.

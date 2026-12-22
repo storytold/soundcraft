@@ -21,19 +21,18 @@ impl SoundApp {
     }
 
     /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
-    /// shifts the stored fingerings after it, and a fret write remembers its string for every
-    /// caller, panel or automation alike (the parameter counts strings from 1, high E; the store
-    /// from 0).
+    /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
+    /// remembers its string for every caller, panel or automation alike (the parameter counts
+    /// strings from 1, high E; the store from 0).
     fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
-        if id == "midi.note_add"
-            && let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64())
-        {
-            self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+        if !matches!(id, "midi.note_add" | "midi.fret_write") {
+            return;
         }
+        let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64()) else { return };
+        let key = self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
         if id == "midi.fret_write"
-            && let (Some(clip), Some(string), Some(index)) = (params["clip"].as_u64(), params["string"].as_u64(), v["index"].as_u64())
-            && let Some(key) = crate::panels::midi_editor::Fingerings::added_key(self.engine.session(), soundcraft_model::ClipId(clip), index)
-            && let Some(string) = usize::try_from(string).ok().and_then(|s| s.checked_sub(1))
+            && let Some(key) = key
+            && let Some(string) = params["string"].as_u64().and_then(|s| usize::try_from(s).ok()).and_then(|s| s.checked_sub(1))
         {
             self.midi.fingering.remember(key, string);
         }

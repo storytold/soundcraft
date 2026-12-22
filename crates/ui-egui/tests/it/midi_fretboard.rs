@@ -294,6 +294,22 @@ fn two_equal_fret_notes_keep_their_own_strings_when_one_is_undone() {
 }
 
 #[test]
+fn a_note_that_sorts_ahead_of_a_fret_note_leaves_it_on_its_string() {
+    let (mut h, clip) = harness();
+    // E4 on string 2, fret 5, then the same pitch at the same tick that sorts before it (a shorter
+    // note), written on the open high E and then added without a string.
+    h.state_mut().run("midi.fret_write", json!({"clip": clip, "string": 2, "fret": 5, "start_ticks": 0, "length_ticks": 480})).unwrap();
+    h.state_mut().run("midi.fret_write", json!({"clip": clip, "string": 1, "fret": 0, "start_ticks": 0, "length_ticks": 240})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5), "the first note stays on its string");
+    assert!(written(&h, 1, 0), "the second is on its own");
+    let pitch = fret_pitch(1, 0).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": 120})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5) && written(&h, 1, 0), "a note added another way, ahead of both, takes neither string");
+}
+
+#[test]
 fn near_the_insertion_point_reaches_back_a_bar_of_the_meter() {
     let (mut h, clip) = harness();
     let pitch = fret_pitch(6, 3).unwrap();
