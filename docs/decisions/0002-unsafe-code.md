@@ -1,7 +1,7 @@
 # 0002. Unsafe code
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16 and twice on 2026-12-17)
+- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16 and twice on 2026-12-17; facts and compliance brought up to date on 2026-12-22)
 - **Cites:** [0001](0001-decision-records.md)
 
 ## Context
@@ -24,7 +24,7 @@ C-compatible object model:
 
 None of these can be called from safe Rust.
 
-### Facts today (upstream `main` at a68624b1)
+### Facts today (upstream `main` at aec3bee1, 2026-12-22)
 
 - The workspace sets `unsafe_code = "forbid"` in `[workspace.lints.rust]`. Every workspace
   crate and app inherits it with `[lints] workspace = true`, except the three plugin-host crates.
@@ -35,28 +35,34 @@ None of these can be called from safe Rust.
   `unsafe` outside `ffi`, each with `#[allow(unsafe_code)]` on the single `let` statement that
   makes the call, inside two functions: `wait_readable` (`poll` on Unix, `PeekNamedPipe` on
   Windows) and `reaped` (`waitpid` on Unix), used to supervise the out-of-process plugin
-  scanner. The `Cargo.toml` comments in both crates say `unsafe` is allowed "solely on the FFI
-  module", which is no longer accurate.
+  scanner. The `Cargo.toml` comments in both crates name these places (corrected in
+  [#2579](https://github.com/storytold/soundcraft/pull/2579)).
 - `crates/vst3-host/tests/common/mod.rs` allows `unsafe` on three test helpers that look up
   symbols in the test fixture plugin.
 - The test fixture plugins (`crates/clap-host/tests/fixture`, `crates/vst3-host/tests/fixture`)
   are separate cargo workspaces, not members of SoundCraft's, so no workspace lint applies to
   them. They implement the plugin side of each ABI, are built only by tests and are never shipped.
 - No other workspace crate contains `unsafe` code.
-- Nothing checks where `#[allow(unsafe_code)]` appears inside an excepted crate: `deny` can be
-  overridden by an `allow` or `expect` on any module or function (or lowered by a `warn`), and
-  no lint, structural rule or shared house rule looks for it.
-- In the three crates' `src` trees, all 366 `unsafe { }` blocks and all 12 `unsafe impl`s have
-  a `// SAFETY:` comment above them. The 9 `unsafe { }` blocks in the three test helpers in
+- `deny` alone does not say where `#[allow(unsafe_code)]` may appear inside an excepted crate: an
+  `allow` or `expect` on any module or function overrides it, and a `warn` lowers it. `cargo xtask
+  unsafe-locations` ([#2594](https://github.com/storytold/soundcraft/pull/2594), part of
+  `cargo xtask ci`) now checks the locations. What it covers and what it does not is under
+  Verification and Compliance.
+- The three crates' `src` trees hold 454 `unsafe { }` blocks (70 in `au-host`, 166 in `clap-host`,
+  218 in `vst3-host`) and 16 `unsafe impl`s. All have a `// SAFETY:` comment above them except two
+  `KillTimer` calls in Windows unit tests (`crates/clap-host/src/ffi/hostwin/windows.rs` and
+  `crates/vst3-host/src/ffi/window/windows.rs`), where the nearest comment is about the call
+  before. The 9 `unsafe { }` blocks in the three test helpers in
   `crates/vst3-host/tests/common/mod.rs` have none. No lint requires one. (Counted by a text
   search for the `unsafe` keyword followed by `{`, with comments and string literals ignored,
-  each hit checked for a `SAFETY` comment on the lines above it; the fixture plugins are not
-  counted.)
+  counting every block on a line that holds more than one, each hit checked for a `SAFETY` comment
+  on the lines above it; the fixture plugins are not counted.)
 - CLAP and VST3 types come from binding crates (`clap-sys`, `vst3`). The Audio Unit host
-  declares ten `#[repr(C)]` structs of its own in `crates/au-host/src/ffi.rs`. The unit test
-  `struct_layouts_match_the_c_headers` checks the size of eight of them and five field offsets
-  against the C headers. It runs on macOS only, at test time, and does not check alignment or
-  every field.
+  declares eleven `#[repr(C)]` structs of its own in `crates/au-host/src/ffi.rs`. For ten of them,
+  compile-time assertions ([#2580](https://github.com/storytold/soundcraft/pull/2580)) check the
+  size, the alignment and the offset of every field. The eleventh, `AudioUnitParameter`, has only
+  its size checked, by the unit test `struct_layouts_match_the_c_headers`. The module compiles on
+  macOS only, so both kinds of check run only in macOS builds and tests.
 
 ## Guarantees and assumptions
 
@@ -185,9 +191,19 @@ Enforced today:
 - In the three host crates, `deny` makes `unsafe` a compile error wherever no lint-level
   attribute (`allow` or `expect`, or a `warn` that lowers the level) covers it.
 - `cargo xtask layers` keeps the host crates at L1, below the engine and UI.
-- On macOS, `struct_layouts_match_the_c_headers` checks part of the Audio Unit layouts.
+- `cargo xtask unsafe-locations`, a step of `cargo xtask ci`, checks most of the location check
+  described below. In manifests, the root `forbid`, the three host crates' `deny` and every other
+  member's inheritance must be in place. In source, an `allow`, `expect` or `warn` of `unsafe_code`
+  (also through `cfg_attr`, an inner attribute or a macro body) fails outside the listed locations.
+  In `isolated.rs` it accepts the attribute only on the `let` statements that make the listed OS
+  calls, compared call by call. It also rejects `include!` in the three host crates and
+  `#[path]` modules that lead outside the scanned sources or the `ffi` trees.
+- In macOS builds, compile-time assertions check the size, alignment and every field offset of ten
+  of the eleven Audio Unit structs. `struct_layouts_match_the_c_headers` checks the size of the
+  eleventh, in macOS tests.
 
-Required by this record (tooling may follow in later PRs, each citing this record):
+Required by this record (tooling may follow in later PRs, each citing this record). Parts of this
+exist now, as listed above; Compliance lists what is missing:
 
 - **Location check.** A check with two parts, matching decision 3, over the crates that are
   members of the SoundCraft workspace (`members` in the root `Cargo.toml`). The fixture plugins
@@ -224,18 +240,22 @@ Required by this record (tooling may follow in later PRs, each citing this recor
 
 ## Compliance
 
-Known gaps against this record. Each has an issue, linked here:
+Known gaps against this record, with their issues. Each gap marked "no issue yet" needs one filed
+and linked here before this record is accepted (0001, decision 10):
 
 - No crate has an interface contract yet ([#2564](https://github.com/storytold/soundcraft/issues/2564)).
-- No location check exists, for `allow` or for any other override of `unsafe_code`
-  ([#2565](https://github.com/storytold/soundcraft/issues/2565)).
-- `clippy::undocumented_unsafe_blocks` is not enabled, and the 9 `unsafe` blocks in the three
-  test helpers in `crates/vst3-host/tests/common/mod.rs` have no `// SAFETY:` comment
+- At a listed location, `cargo xtask unsafe-locations` accepts any form of override, where
+  decision 3 permits only an outer `allow`. An `expect`, a `warn` or a `cfg_attr` on a listed item
+  or statement passes, and so does an inner `#![allow(unsafe_code)]` in a listed `ffi` file. The
+  negative controls above that cover these cases would not fail (no issue yet; left over from
+  [#2565](https://github.com/storytold/soundcraft/issues/2565), closed by #2594).
+- `clippy::undocumented_unsafe_blocks` is not enabled. The 9 `unsafe` blocks in the three test
+  helpers in `crates/vst3-host/tests/common/mod.rs` and the two `KillTimer` calls in the Windows
+  unit tests have no `// SAFETY:` comment of their own
   ([#2566](https://github.com/storytold/soundcraft/issues/2566)).
-- Audio Unit layout checks are test-time, macOS-only, and cover sizes and some offsets, not
-  alignment or every field ([#2567](https://github.com/storytold/soundcraft/issues/2567)).
-- The `Cargo.toml` comments in `clap-host` and `vst3-host` describe the allowed locations
-  wrongly ([#2568](https://github.com/storytold/soundcraft/issues/2568)).
+- `AudioUnitParameter` in `crates/au-host/src/ffi.rs` has no compile-time layout assertion, and
+  nothing checks its alignment or field offsets (no issue yet; left over from
+  [#2567](https://github.com/storytold/soundcraft/issues/2567), closed by #2580).
 
 ## Amendments
 
