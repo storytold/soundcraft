@@ -1,5 +1,7 @@
 use super::automation::draw_automation;
-use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{
+    ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, crossfade_partners, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview,
+};
 use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
@@ -335,9 +337,11 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let c = drawn.remove(i);
         drawn.push(c);
     }
+    let overlay = s.edit.flag("waveform.overlapped_crossfades") && track.view != "blocks";
+    let partner = crossfade_partners(&clips, sorted, overlay);
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane, backdrop: lane_bg };
     for clip in &drawn {
-        draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+        draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some(), partner(clip.start));
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
@@ -349,10 +353,11 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let mut ghost = painter.clone();
         ghost.multiply_opacity(MOVE_PREVIEW_OPACITY);
         let moving_refs: Vec<&Clip> = moving.iter().collect();
+        let partner = crossfade_partners(&moving_refs, true, overlay);
         let ghost_lane =
             ClipLane { app, painter: &ghost, s: &s, track, clips: &moving_refs, on_top: None, sorted: true, tl, lane, backdrop: lane_bg };
         for clip in &moving {
-            draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some());
+            draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some(), partner(clip.start));
         }
     }
     if s.edit.grid_lines {
@@ -493,12 +498,14 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             );
         }
         let clips: Vec<&Clip> = pl.clips.iter().collect();
+        let partner = crossfade_partners(&clips, sorted, s.edit.flag("waveform.overlapped_crossfades") && track.view != "blocks");
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
             draw_clip(
                 &ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane },
                 c,
                 cut_of(c),
                 false,
+                partner(c.start),
             );
         }
         if let Some(span) = span {

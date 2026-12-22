@@ -3,6 +3,59 @@ use soundcraft_engine::cmd::{send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 impl SoundApp {
+    #[cfg(any(unix, windows))]
+    fn start_paste(&mut self, id: &str, params: &Value) -> Option<Result<Value, String>> {
+        // Scoped commands run synchronously under the caller's file authority.
+        // Only local background verification competes for this slot.
+        if !matches!(id, "edit.paste" | "edit.paste_merge_midi" | "edit.paste_repeat_to_fill") || soundcraft_engine::file_access::current().is_some()
+        {
+            return None;
+        }
+        let result = if self.pending_paste.is_some() {
+            Err(crate::localization::text("Paste already in progress").to_owned())
+        } else {
+            match soundcraft_engine::cmd::waveform::PendingPaste::start(&self.engine, id, params) {
+                Ok(Some(rx)) => {
+                    self.pending_paste = Some(rx);
+                    Ok(serde_json::json!({"pending":true}))
+                }
+                Ok(None) => return None,
+                Err(err) => Err(err),
+            }
+        };
+        self.ui.status = match &result {
+            Ok(_) => crate::localization::text("Checking clipboard audio…").to_owned(),
+            Err(err) => err.clone(),
+        };
+        self.ui.announce_status();
+        Some(result)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(super) fn poll_paste(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.pending_paste else { return };
+        if soundcraft_engine::file_access::current().is_some() {
+            ctx.request_repaint();
+            return;
+        }
+        let message = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            Err(_) => crate::localization::text("Paste interrupted").to_owned(),
+            Ok(job) => match job.install(&mut self.engine) {
+                Ok(_) => {
+                    self.dialogs.session_changed(self.engine.session());
+                    crate::localization::text("Paste complete").to_owned()
+                }
+                Err(err) => err.to_string(),
+            },
+        };
+        self.pending_paste = None;
+        self.ui.status = message;
+        self.ui.announce_status();
+    }
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -60,6 +113,17 @@ impl SoundApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         self.add_timeline_width(id, &mut params);
+        #[cfg(any(unix, windows))]
+        if let Some(result) = self.start_paste(id, &params) {
+            return result;
+        }
+        #[cfg(any(unix, windows))]
+        if id == "clip.remove_warp"
+            && let Some(result) = self.start_remove_warp(&params)
+        {
+            return result;
+        }
+
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
