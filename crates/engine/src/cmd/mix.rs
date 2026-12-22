@@ -6,7 +6,9 @@ use super::{
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
+use soundcraft_model::{
+    AutoParam, AutomationKind, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind,
+};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -200,9 +202,24 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("automation.write_to_current", "Write to Current", ["Edit", "Automation"], Some("Cmd+/"), "{tracks?}", has_range, |e, p| write_current(
             e, p, false
         )),
-        cmd!("automation.write_to_all", "Write to All Enabled", ["Edit", "Automation"], Some("Cmd+Alt+/"), "{tracks?}", has_range, |e, p| {
-            write_current(e, p, true)
-        }),
+        cmd!(
+            "automation.write_to_all",
+            "Write to All Enabled",
+            ["Edit", "Automation"],
+            Some("Cmd+Alt+/"),
+            "{tracks?} (skips the parameters automation.enable switched off)",
+            has_range,
+            |e, p| { write_current(e, p, true) }
+        ),
+        cmd!(
+            noundo "automation.enable",
+            "Enable Automation Parameter",
+            [],
+            None,
+            "{param: volume|pan|mute|send level|send pan|send mute|plugin, value?: bool} (toggles when omitted) — whether automation.write_to_all, edit.automation_trim_to_all and edit.automation_glide_to_all change the parameter's lanes, and for volume and send level whether a Write, Touch or Latch pass does; saved with the session",
+            always,
+            enable
+        ),
         cmd!(
             "automation.volume_to_clip_gain",
             "Convert Volume Automation to Clip Gain",
@@ -1305,15 +1322,40 @@ fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     Ok(json!({"removed": n}))
 }
 
+/// Switches a parameter under "Enabled parameters" in the Automation window.
+fn enable(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "automation.enable";
+    let kind = str_param(p, "param")
+        .and_then(|s| AutomationKind::ALL.into_iter().find(|k| k.label() == s))
+        .ok_or_else(|| bad(id, format!("`param` must be one of: {}", AutomationKind::ALL.map(AutomationKind::label).join(", "))))?;
+    let on = match p.get("value") {
+        None => !kind.enabled(&e.session().edit),
+        Some(v) => v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false, or left out to toggle"))?,
+    };
+    e.session_mut().edit.set_flag(kind.off_flag(), !on);
+    Ok(json!({"param": kind.label(), "value": on}))
+}
+
+/// What a "to All Enabled" command answers when the switches leave it nothing to change.
+pub(super) const ALL_SWITCHED_OFF: &str = "every parameter it could change is switched off in the Automation window (automation.enable)";
+
+/// The parameters a "to All Enabled" command may change.
+pub(super) fn enabled_kinds(s: &Session) -> Vec<AutomationKind> {
+    AutomationKind::ALL.into_iter().filter(|k| k.enabled(&s.edit)).collect()
+}
+
 fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_to_current", p)?;
     let r = range_param(e, "automation.write_to_current", p)?;
+    let enabled = enabled_kinds(e.session());
+    let mut written = false;
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let params: Vec<AutoParam> = if all {
                 let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
                 v.extend(tr.automation.iter().map(|l| l.param.clone()));
+                v.retain(|param| enabled.contains(&AutomationKind::of(param)));
                 v.sort();
                 v.dedup();
                 v
@@ -1323,8 +1365,12 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             for param in params {
                 let v = current_value(tr, &param);
                 tr.lane_mut(&param).write_range(r.start, r.end, v, v);
+                written = true;
             }
         }
+    }
+    if all && !written {
+        return Err(bad("automation.write_to_all", ALL_SWITCHED_OFF));
     }
     Ok(json!({}))
 }

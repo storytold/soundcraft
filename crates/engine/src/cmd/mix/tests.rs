@@ -1861,3 +1861,100 @@ fn a_malformed_copy_flag_moves_and_copies_nothing() {
         assert_eq!(e.undo_history(), undo_before);
     }
 }
+
+/// The commands that change every enabled parameter, and whether they change mute lanes.
+const TO_ALL_ENABLED: [(&str, bool); 3] =
+    [("automation.write_to_all", true), ("edit.automation_trim_to_all", false), ("edit.automation_glide_to_all", false)];
+
+/// A mono audio track with a lane of every kind, and the lanes.
+fn track_with_every_kind_of_lane() -> (Engine, TrackId, [(AutomationKind, &'static str); 8]) {
+    let lanes = [
+        (AutomationKind::Volume, "volume"),
+        // Track trim: an offset to the volume.
+        (AutomationKind::Volume, "plugin:255:trim"),
+        (AutomationKind::Pan, "pan"),
+        (AutomationKind::Mute, "mute"),
+        (AutomationKind::SendLevel, "send_a_level"),
+        (AutomationKind::SendPan, "send_a_pan"),
+        (AutomationKind::SendMute, "send_a_mute"),
+        (AutomationKind::Plugin, "plugin:a:gain"),
+    ];
+    assert_eq!(AutoParam::parse(lanes[1].1), Some(crate::cmd::track_more::trim_param()));
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for (_, id) in lanes {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": id, "at": 1500, "value": 0.5})).unwrap();
+    }
+    (e, t, lanes)
+}
+
+fn lane_of(e: &Engine, t: TrackId, id: &str) -> Option<AutomationLane> {
+    e.session().track(t).unwrap().lane(&AutoParam::parse(id).unwrap()).cloned()
+}
+
+/// *Write*, *Trim* and *Glide to All Enabled* leave the lanes of a parameter switched off in the
+/// Automation window as they are and change the others.
+#[test]
+fn to_all_enabled_leaves_the_lanes_of_a_parameter_switched_off_alone() {
+    for (command, mutes) in TO_ALL_ENABLED {
+        for off in AutomationKind::ALL {
+            let (mut e, t, lanes) = track_with_every_kind_of_lane();
+            let before = lanes.map(|(_, id)| lane_of(&e, t, id));
+            e.execute("automation.enable", &json!({"param": off.label(), "value": false})).unwrap();
+            e.execute(command, &json!({"tracks": [t.0], "start": 1000, "end": 2000})).unwrap();
+            for ((kind, id), before) in lanes.into_iter().zip(before) {
+                let changes = kind != off && (mutes || !matches!(kind, AutomationKind::Mute | AutomationKind::SendMute));
+                assert_eq!(lane_of(&e, t, id) != before, changes, "{command}, {off:?} off: {id}");
+            }
+        }
+    }
+}
+
+/// *Write to Current* writes the lane shown and *Glide Pan Only* the pan, whatever the switches say:
+/// both name what they write.
+#[test]
+fn a_command_that_names_its_parameter_writes_it_although_it_is_switched_off() {
+    let (mut e, t, lanes) = track_with_every_kind_of_lane();
+    for kind in AutomationKind::ALL {
+        e.execute("automation.enable", &json!({"param": kind.label(), "value": false})).unwrap();
+    }
+    let range = json!({"tracks": [t.0], "start": 1000, "end": 2000});
+    let glided = lane_of(&e, t, "pan");
+    e.execute("edit.automation_glide_pan", &range).unwrap();
+    assert_ne!(lane_of(&e, t, "pan"), glided);
+    for (kind, id) in lanes {
+        let before = lane_of(&e, t, id);
+        e.session_mut().track_mut(t).unwrap().view = id.into();
+        e.execute("automation.write_to_current", &range).unwrap();
+        assert_ne!(lane_of(&e, t, id), before, "{kind:?}: {id}");
+    }
+}
+
+/// With everything it could change switched off, a command says so instead of reporting success and
+/// leaving an Undo step that undoes nothing.
+#[test]
+fn to_all_enabled_with_every_parameter_switched_off_is_refused() {
+    let (mut e, t, lanes) = track_with_every_kind_of_lane();
+    for kind in AutomationKind::ALL {
+        e.execute("automation.enable", &json!({"param": kind.label(), "value": false})).unwrap();
+    }
+    let (steps, before) = (e.undo_history().len(), lanes.map(|(_, id)| lane_of(&e, t, id)));
+    for (command, _) in TO_ALL_ENABLED {
+        assert!(e.execute(command, &json!({"tracks": [t.0], "start": 1000, "end": 2000})).is_err(), "{command}");
+        assert_eq!(e.undo_history().len(), steps, "{command}");
+        assert_eq!(lanes.map(|(_, id)| lane_of(&e, t, id)), before, "{command}");
+    }
+}
+
+/// A misspelled parameter, or a `value` that isn't true or false, switches nothing, and the error
+/// names the parameters there are.
+#[test]
+fn automation_enable_refuses_an_unknown_parameter_and_a_malformed_value() {
+    let mut e = Engine::default();
+    let err = e.execute("automation.enable", &json!({"param": "volumes"})).unwrap_err().to_string();
+    for kind in AutomationKind::ALL {
+        assert!(err.contains(kind.label()), "{err}");
+    }
+    assert!(e.execute("automation.enable", &json!({"param": "volume", "value": "false"})).is_err());
+    assert!(AutomationKind::ALL.into_iter().all(|k| k.enabled(&e.session().edit)));
+}

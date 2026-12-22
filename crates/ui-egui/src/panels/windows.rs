@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, mono};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
-use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
+use soundcraft_model::{AutomationKind, AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
 use soundcraft_playback::devices::{AudioSystem, DeviceInfo};
 use std::sync::Arc;
@@ -113,11 +113,10 @@ fn automation(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.separator();
         ui.label(crate::localization::text("Enabled parameters"));
-        for f in ["volume", "pan", "mute", "send level", "send pan", "send mute", "plugin"] {
-            let id = format!("automation.enable.{}", f.replace(' ', "_"));
-            let mut on = !app.engine.session().edit.flag(&format!("{id}.off"));
-            if crate::widgets::checkbox(ui, &mut on, f).changed() {
-                app.engine.session_mut().edit.set_flag(&format!("{id}.off"), !on);
+        for kind in AutomationKind::ALL {
+            let mut on = kind.enabled(&app.engine.session().edit);
+            if crate::widgets::checkbox(ui, &mut on, kind.label()).changed() {
+                let _ = app.run("automation.enable", json!({"param": kind.label(), "value": on}));
             }
         }
         ui.separator();

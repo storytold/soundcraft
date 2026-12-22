@@ -793,9 +793,9 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
-    /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
-    /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
+    /// The `options.*` commands and `automation.enable` make no undo step, so Undo and Redo keep each
+    /// setting as it is now, unless the step itself changed it (Create Click Track turns Click on) and
+    /// it is still as the step left it: then it moves with the step. The step goes from `from` to `to`.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(

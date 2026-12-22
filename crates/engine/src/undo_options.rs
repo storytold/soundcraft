@@ -1,11 +1,11 @@
 //! The Options settings an undo step keeps from each of its ends, so Undo and Redo move only the
 //! settings the step itself changed.
 
-use soundcraft_model::EditState;
+use soundcraft_model::{AutomationKind, EditState};
 use soundcraft_time::Samples;
 
-/// The flags of the `options.*` toggles in `cmd/setup_more.rs`.
-const FLAGS: [&str; 10] = [
+/// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and of `automation.enable`.
+const FLAGS: [&str; 17] = [
     "options.destructive_punch",
     "options.transport_online",
     "options.dynamic_transport",
@@ -16,6 +16,13 @@ const FLAGS: [&str; 10] = [
     "options.calibration_mode",
     "options.midi_live_mode",
     "options.low_latency_monitoring",
+    AutomationKind::Volume.off_flag(),
+    AutomationKind::Pan.off_flag(),
+    AutomationKind::Mute.off_flag(),
+    AutomationKind::SendLevel.off_flag(),
+    AutomationKind::SendPan.off_flag(),
+    AutomationKind::SendMute.off_flag(),
+    AutomationKind::Plugin.off_flag(),
 ];
 
 /// `to` when the step changed the setting (`from` → `to`) and it is still as the step left it,
@@ -37,7 +44,7 @@ fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, aft
 
 macro_rules! options {
     ($($field:ident: $ty:ty),* $(,)?) => {
-        /// The settings the `options.*` commands change.
+        /// The settings the `options.*` commands and `automation.enable` change.
         #[derive(Debug, Clone, PartialEq)]
         pub(crate) struct Options {
             $($field: $ty,)*

@@ -8,7 +8,7 @@ use super::more_util::{clip_db, render_stretched, replace_clip, set_clip_env, ta
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
+use soundcraft_model::{AutoParam, AutomationKind, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
 use soundcraft_time::{Range, Samples};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -253,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value",
+            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value (skips the parameters automation.enable switched off)",
             has_range,
             |e, p| trim_glide(e, p, false, false, "edit.automation_trim_to_all")
         ),
@@ -262,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glide to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end",
+            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end (skips the parameters automation.enable switched off)",
             has_range,
             |e, p| trim_glide(e, p, true, false, "edit.automation_glide_to_all")
         ),
@@ -917,14 +917,23 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
 fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
+    let enabled = super::mix::enabled_kinds(e.session());
     let s = e.session_mut();
-    let mut lanes = 0;
+    let (mut lanes, mut skipped) = (0, 0);
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
         for param in trim_params(tr, pan_only) {
+            // Glide Pan Only names its parameter, so the switches are not for it.
+            if !pan_only && !enabled.contains(&AutomationKind::of(&param)) {
+                skipped += 1;
+                continue;
+            }
             trim_lane(tr, &param, r, glide);
             lanes += 1;
         }
+    }
+    if lanes == 0 && skipped > 0 {
+        return Err(bad(id, super::mix::ALL_SWITCHED_OFF));
     }
     Ok(json!({"lanes": lanes}))
 }

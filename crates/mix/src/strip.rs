@@ -543,12 +543,12 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     if let Some(vid) = t.mixer.vca
         && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca)
     {
-        vca_level = volume_level(vca);
+        vca_level = volume_level(s, vca);
         if vca.mixer.mute {
             strip.muted = true;
         }
     }
-    let mut volume = volume_level(t);
+    let mut volume = volume_level(s, t);
     // An empty block renders nothing, so it must not consume a pending ramp.
     if frames > 0 {
         if let Level::Fixed(db) = volume {

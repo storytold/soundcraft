@@ -1,6 +1,6 @@
 use super::{AutoParam, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
-use soundcraft_model::AutomationLane;
+use soundcraft_model::{AutomationKind, AutomationLane, AutomationMode};
 
 pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool) -> Transport {
     let sr = s.sample_rate;
@@ -64,10 +64,12 @@ impl Level<'_> {
     }
 }
 
-/// A track's volume: its automation lane when the mode reads it, else the fader.
-pub(crate) fn volume_level(t: &Track) -> Level<'_> {
+/// A track's volume: its automation lane when the mode reads it, else the fader. Write mode writes
+/// over the lane, so the fader is heard, unless volume is switched off in the Automation window:
+/// then the lane is kept, and heard.
+pub(crate) fn volume_level<'a>(s: &Session, t: &'a Track) -> Level<'a> {
     if t.mixer.automation_mode.reads()
-        && t.mixer.automation_mode != soundcraft_model::AutomationMode::Write
+        && (t.mixer.automation_mode != AutomationMode::Write || !AutomationKind::Volume.enabled(&s.edit))
         && let Some(l) = t.lane(&AutoParam::Volume)
         && !l.points.is_empty()
     {

@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::edit::SHUFFLE_LOCK;
-use soundcraft_model::{AutoParam, Clip, ClipId, EditMode, Session, Source, SourceId, TrackHeight, TrackId, ZoomToggle};
+use soundcraft_model::{AutoParam, AutomationKind, Clip, ClipId, EditMode, Session, Source, SourceId, TrackHeight, TrackId, ZoomToggle};
 
 fn source(id: u64, frames: u64) -> Source {
     Source {
@@ -686,6 +686,29 @@ fn undo_and_redo_leave_the_options_settings_alone() {
         for k in &changed {
             assert_eq!(now[k.as_str()], set[k.as_str()], "{k} stays as set (round {round})");
         }
+    }
+}
+
+/// The switches under "Enabled parameters" in the Automation window are settings as well: they make
+/// no undo step, and Undo and Redo of an earlier edit leave them as set.
+#[test]
+fn undo_and_redo_leave_the_enabled_automation_parameters_alone() {
+    let (mut e, t, _) = engine("slip");
+    let before = clips(&e, t);
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    let cut = clips(&e, t);
+    let switches = |e: &Engine| AutomationKind::ALL.map(|k| k.enabled(&e.session().edit));
+    // All off before the Undo, all on again before the Redo.
+    for (step, clips_now) in [(Engine::undo as fn(&mut Engine) -> bool, &before), (Engine::redo, &cut)] {
+        let was = switches(&e);
+        for kind in AutomationKind::ALL {
+            run(&mut e, "automation.enable", json!({"param": kind.label()}));
+        }
+        let set = switches(&e);
+        assert_eq!(set, was.map(|on| !on));
+        assert!(step(&mut e));
+        assert_eq!(&clips(&e, t), clips_now, "the cut moves");
+        assert_eq!(switches(&e), set);
     }
 }
 

@@ -371,6 +371,26 @@ fn volume_automation_ramps() {
     assert!(out[0][30_000].abs() < 1e-4);
 }
 
+/// A Write pass writes nothing for a parameter switched off in the Automation window, so its lane
+/// stays and is heard as in Read mode, not the fader: what is heard is what is kept.
+#[test]
+fn a_write_track_plays_the_lane_of_a_parameter_switched_off() {
+    use soundcraft_model::{AutomationKind, AutomationMode};
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    tr.lane_mut(&AutoParam::Volume).set_point(0, -20.0);
+    tr.lane_mut(&AutoParam::SendLevel(0)).set_point(0, -30.0);
+    let heard = |s: &Session| (render_range(s, Range::new(0, 4800), 512), render_bus(s, bus, Range::new(0, 4800), 512));
+    let read = heard(&s);
+    s.track_mut(t).unwrap().mixer.automation_mode = AutomationMode::Write;
+    assert_ne!(heard(&s).0, read.0, "the fader is heard while its lane is written over");
+    s.edit.set_flag(AutomationKind::Volume.off_flag(), true);
+    s.edit.set_flag(AutomationKind::SendLevel.off_flag(), true);
+    assert_eq!(heard(&s), read);
+}
+
 #[test]
 fn master_volume_breakpoint_does_not_ramp_the_previous_block() {
     for block in [1, 2, 37, 512, 1024] {

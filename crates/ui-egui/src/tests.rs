@@ -496,6 +496,77 @@ fn a_dragged_send_level_writes_send_automation() {
     }
 }
 
+/// A pass writes nothing to the lane of a parameter switched off in the Automation window, not even
+/// while its fader is dragged; the other parameter is written as before.
+#[test]
+fn a_pass_leaves_the_lane_of_a_parameter_switched_off_alone() {
+    use soundcraft_model::AutoParam;
+    for mode in ["write", "touch", "latch"] {
+        for (off, kept, other) in [("volume", AutoParam::Volume, AutoParam::SendLevel(0)), ("send level", AutoParam::SendLevel(0), AutoParam::Volume)]
+        {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+            app.run("automation.enable", json!({"param": off, "value": false})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": mode})).unwrap();
+            let lane = |app: &SoundApp, param: &AutoParam| app.engine.session().track(lead).unwrap().lane(param).cloned();
+            let before = [lane(&app, &kept), lane(&app, &other)];
+            app.run("transport.play", json!({})).unwrap();
+            // The control that is switched off is held down through the whole pass.
+            app.pointer_down = true;
+            app.gesture = Some(match kept {
+                AutoParam::Volume => super::Gesture::Fader { track: lead, start_db: app.engine.session().track(lead).unwrap().mixer.volume_db },
+                _ => super::Gesture::SendFader { track: lead, slot: 0 },
+            });
+            for _ in 0..4 {
+                app.handle_transport(0.1);
+                app.write_automation();
+            }
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.write_automation();
+            assert_eq!(lane(&app, &kept), before[0], "{mode}: {off} is off");
+            if mode == "write" {
+                assert_ne!(lane(&app, &other), before[1], "{mode}: {other:?} is written while {off} is off");
+            }
+        }
+    }
+}
+
+/// A box under "Enabled parameters" in the Automation window switches its parameter off and on, and
+/// shows what a command set.
+#[test]
+fn the_automation_windows_boxes_switch_the_parameters_that_are_written() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use soundcraft_model::AutomationKind;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("window.automation", json!({})).unwrap();
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let shown = |h: &egui_kittest::Harness<'_, SoundApp>, kind: AutomationKind| {
+        h.get_by_role_and_label(Role::CheckBox, kind.label()).accesskit_node().toggled() == Some(Toggled::True)
+    };
+    for kind in AutomationKind::ALL {
+        assert!(shown(&h, kind), "{kind:?} starts switched on");
+        h.get_by_role_and_label(Role::CheckBox, kind.label()).click();
+        h.run_steps(2);
+        assert_eq!(AutomationKind::ALL.map(|k| k.enabled(&h.state().engine.session().edit)), AutomationKind::ALL.map(|k| k != kind));
+        assert_eq!(h.state().engine.journal.back().map(|(id, _)| id.as_str()), Some("automation.enable"), "the box runs the command");
+        assert!(!shown(&h, kind), "{kind:?}");
+        h.state_mut().run("automation.enable", json!({"param": kind.label(), "value": true})).unwrap();
+        h.run_steps(2);
+        assert!(shown(&h, kind), "{kind:?}");
+    }
+}
+
 #[test]
 fn plugin_states_read_during_a_drag_keep_it_one_undo_step() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());

@@ -379,9 +379,10 @@ impl SoundApp {
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
-    /// dragged during it, its fader included, are one undo step.
+    /// dragged during it, its fader included, are one undo step. Volume or send levels switched off
+    /// in the Automation window are not written.
     pub(crate) fn write_automation(&mut self) {
-        use soundcraft_model::AutomationMode as M;
+        use soundcraft_model::{AutomationKind, AutomationMode as M};
         const PASS: &str = "automation_pass";
         let playing = self.is_playing();
         let may_write =
@@ -407,6 +408,8 @@ impl SoundApp {
             Some(Gesture::SendFader { track, slot }) => Some((*track, *slot)),
             _ => None,
         };
+        let edit = &self.engine.session().edit;
+        let (volume_on, send_level_on) = (AutomationKind::Volume.enabled(edit), AutomationKind::SendLevel.enabled(edit));
         let writes: Vec<(TrackId, f32)> = self
             .engine
             .session()
@@ -421,7 +424,7 @@ impl SoundApp {
                     M::Latch | M::TouchLatch => touched_now || self.touched.contains(&t.id),
                     _ => false,
                 };
-                write.then_some((t.id, t.mixer.volume_db))
+                (write && volume_on).then_some((t.id, t.mixer.volume_db))
             })
             .collect();
         let send_writes: Vec<(TrackId, usize, f32)> = self
@@ -435,12 +438,13 @@ impl SoundApp {
             })
             .filter(|&(t, m, slot, _)| {
                 let touched_now = dragging && send_fader == Some((t, slot));
-                match m {
+                let write = match m {
                     M::Write => true,
                     M::Touch => touched_now,
                     M::Latch | M::TouchLatch => touched_now || self.touched_sends.contains(&(t, slot)),
                     _ => false,
-                }
+                };
+                write && send_level_on
             })
             .map(|(t, _, slot, db)| (t, slot, db))
             .collect();
