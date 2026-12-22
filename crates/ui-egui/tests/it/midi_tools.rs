@@ -233,6 +233,19 @@ fn an_erase_drag_ends_when_a_command_replaces_or_adds_a_note() {
     frame(&ctx, &mut app, vec![button(at(530.0), false)]);
     assert_eq!(notes(&app, clip), 4, "nothing is erased after the nudge");
     assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
+
+    // Undo (here of the nudge) ends the drag with the same notice.
+    app.ui.status.clear();
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(270.0))]);
+    frame(&ctx, &mut app, vec![button(at(270.0), true)]);
+    for x in [290.0, 310.0, 330.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty()), "the drag crossed a note");
+    app.run("edit.undo", json!({})).unwrap();
+    frame(&ctx, &mut app, vec![button(at(330.0), false)]);
+    assert_eq!(notes(&app, clip), 4, "nothing is erased after the Undo");
+    assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
 }
 
 #[test]

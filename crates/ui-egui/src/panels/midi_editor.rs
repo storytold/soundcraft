@@ -216,21 +216,21 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
         }
         return;
     }
-    app.midi.erasing = None;
-    if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
+    if old.is_sorted_by_key(note_position) && new.is_sorted_by_key(note_position) {
+        app.midi.selected.retain_mut(|index| {
+            let Some(note) = old.get(*index) else { return false };
+            if unique_note_index(old, note) != Some(*index) {
+                return false;
+            }
+            let Some(current) = unique_note_index(new, note) else { return false };
+            *index = current;
+            true
+        });
+        app.midi.selected.sort_unstable();
+    } else {
         app.midi.selected.clear();
-        return;
     }
-    app.midi.selected.retain_mut(|index| {
-        let Some(note) = old.get(*index) else { return false };
-        if unique_note_index(old, note) != Some(*index) {
-            return false;
-        }
-        let Some(current) = unique_note_index(new, note) else { return false };
-        *index = current;
-        true
-    });
-    app.midi.selected.sort_unstable();
+    drop_erase(app);
 }
 
 /// End an Erase drag without erasing anything, and say so: the notes changed under it.
