@@ -32,6 +32,8 @@ struct EndedPass {
 pub(crate) struct FinishingPass {
     ended: EndedPass,
     rx: std::sync::mpsc::Receiver<soundcraft_engine::io::PublishedTakes>,
+    /// The file scope Stop ran in.
+    roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
 }
 
 impl SoundApp {
@@ -372,7 +374,7 @@ impl SoundApp {
             };
             if std::thread::Builder::new().name("finish-takes".into()).spawn(work).is_ok() {
                 self.take_plan = Some(ended.plan.clone());
-                self.finishing = Some(FinishingPass { ended, rx });
+                self.finishing = Some(FinishingPass { ended, rx, roots: soundcraft_engine::file_access::current() });
                 self.ui.status = crate::localization::text("Finishing the recording…").into();
                 return;
             }
@@ -383,6 +385,10 @@ impl SoundApp {
     /// Place the pass Stop ended once its files are finished. Called once a frame.
     fn place_finished_pass(&mut self) {
         use std::sync::mpsc::TryRecvError;
+        // A drag holds the session as it was when it began, for Undo: let it end first.
+        if self.gesture.is_some() {
+            return;
+        }
         let Some(finishing) = &self.finishing else { return };
         let published = match finishing.rx.try_recv() {
             Ok(published) => published,
@@ -391,7 +397,7 @@ impl SoundApp {
             Err(TryRecvError::Disconnected) => Default::default(),
         };
         if let Some(finishing) = self.finishing.take() {
-            self.place_pass(finishing.ended, published);
+            self.place_finishing(finishing, published);
             // It comes some time after Stop, away from whatever has the focus by then.
             self.ui.announce_status();
         }
@@ -402,14 +408,30 @@ impl SoundApp {
     pub(crate) fn finish_waiting_pass(&mut self) {
         if let Some(finishing) = self.finishing.take() {
             let published = finishing.rx.recv().unwrap_or_default();
-            self.place_pass(finishing.ended, published);
+            self.place_finishing(finishing, published);
         }
     }
 
-    /// [`Self::finish_waiting_pass`] when command `id` reads, writes, replaces or undoes the session
-    /// with the take in it.
+    /// Place a pass whose files are finished as Stop would have: an undo step of its own, with the
+    /// folders Stop could read, whoever's command waited for it.
+    fn place_finishing(&mut self, finishing: FinishingPass, published: soundcraft_engine::io::PublishedTakes) {
+        use soundcraft_engine::file_access;
+        self.engine.end_merge();
+        match &finishing.roots {
+            Some(roots) => file_access::confine(Some(roots), || self.place_pass(finishing.ended, published)),
+            None => file_access::unconfined(|| self.place_pass(finishing.ended, published)),
+        }
+    }
+
+    /// [`Self::finish_waiting_pass`] when command `id` needs the session with the take in it: it
+    /// edits it, which Undo takes back before the recording, or reads, writes or replaces it.
     pub(crate) fn finish_waiting_pass_for(&mut self, id: &str) {
-        if id.starts_with("session.") || id.starts_with("file.") || matches!(id, "edit.undo" | "edit.redo" | "track.delete" | "app.quit") {
+        if self.finishing.is_some()
+            && (id.starts_with("session.")
+                || id.starts_with("file.")
+                || matches!(id, "edit.undo" | "edit.redo" | "app.quit")
+                || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable))
+        {
             self.finish_waiting_pass();
         }
     }
@@ -855,7 +877,7 @@ mod tests {
     #[test]
     fn a_long_media_folder_take_is_finished_in_the_background() {
         use soundcraft_engine::io::{Recording, Take};
-        for needed in [None, Some("session.save"), Some("edit.undo"), Some("app.quit")] {
+        for needed in [None, Some("session.save"), Some("edit.undo"), Some("app.quit"), Some("track.playlist_new")] {
             let dir = std::env::temp_dir().join(format!("soundcraft-stop-long-take-{needed:?}-{}", std::process::id()).replace(['"', '(', ')'], ""));
             let _ = std::fs::remove_dir_all(&dir);
             let (media, song) = (dir.join("Stage"), dir.join("Song.scraft"));
@@ -883,6 +905,13 @@ mod tests {
             assert!(app.has_unsaved_changes());
             match needed {
                 Some("app.quit") => assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})), "Quit asks about the take"),
+                // An edit comes after the take: it goes where it was recorded, and Undo takes back
+                // the edit first.
+                Some("track.playlist_new") => {
+                    app.run("track.playlist_new", json!({"track": track})).unwrap();
+                    assert!(app.finishing.is_none() && clips(&app).is_empty());
+                    app.run("edit.undo", json!({})).unwrap();
+                }
                 Some(id) => drop(app.run(id, json!({})).unwrap()),
                 None => {
                     for _ in 0..6_000 {
