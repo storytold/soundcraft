@@ -1518,18 +1518,26 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
-    let automation = soundcraft_model::AutoParam::parse(&v);
-    let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists") || automation.is_some();
+    let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
+        || soundcraft_model::parse_auto_param(&v).is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
     }
-    if let Some(param) = automation {
-        validate_automation_target(e, "track.view", &tracks, &param)?;
-    }
+    let views = tracks
+        .iter()
+        .map(|t| {
+            let tr = e.session().track(*t).ok_or_else(|| bad("track.view", "no track"))?;
+            let stored = super::mix::stored_view(tr, &v, "track.view")?;
+            if let Some(param) = soundcraft_model::parse_auto_param(&stored) {
+                validate_automation_target(e, "track.view", &[*t], &param)?;
+            }
+            Ok((*t, stored))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            tr.view = v.clone();
+    for (t, view) in views {
+        if let Some(tr) = s.track_mut(t) {
+            tr.view = view;
         }
     }
     Ok(json!({"view": v}))

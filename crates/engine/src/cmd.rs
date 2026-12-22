@@ -28,6 +28,8 @@ mod midi;
 mod mix;
 mod more_util;
 mod options;
+mod param_key;
+mod plugin_params;
 mod plugin_state;
 mod plugins;
 mod query;
@@ -182,6 +184,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(clap::specs());
         v.extend(vst3::specs());
         v.extend(surround::specs());
+        v.extend(plugin_params::specs());
         v.extend(plugin_state::specs());
         v.extend(plugins::specs());
         v.extend(instrument::specs());
@@ -257,7 +260,7 @@ pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackI
     let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
     for t in tracks {
         let Some(tr) = e.session().track(*t) else { continue };
-        let Some(ins) = tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref) else { continue };
+        let Some(ins) = soundcraft_model::TrackPlugins::plugin_at(tr, *slot) else { continue };
         let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
         let Some(pi) = info.param(param) else { continue };
         if !pi.automatable {
@@ -296,6 +299,19 @@ pub fn flag_param(p: &Value, cmd: &str, key: &str) -> Result<bool> {
 
 pub fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
+}
+
+/// A plugin parameter id: a string, or a whole number in `u32` range (hosted plugins' ids are
+/// decimal `u32`s, such as an Audio Unit's `1575`).
+pub fn param_id(cmd: &str, p: &Value, key: &str) -> Result<String> {
+    let Some(v) = p.get(key) else { return Err(bad(cmd, format!("`{key}` required (an id, a whole number, or a name)"))) };
+    if let Some(s) = v.as_str() {
+        return Ok(s.to_string());
+    }
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| n.to_string())
+        .ok_or_else(|| bad(cmd, format!("`{key}` must be a string or a whole number 0..={}, got {v}", u32::MAX)))
 }
 
 /// Resolve a track from `track` (id number or name) params.
