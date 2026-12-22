@@ -1,0 +1,94 @@
+"""Run with the optional audio-tools environment, from the repository root."""
+import threading
+import json
+from pathlib import Path
+import struct
+import runpy
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+import numpy as np
+
+ROOT = Path("crates/engine/src")
+SR = 48000
+
+
+def render(tool, x, **settings):
+    code = (ROOT / "io/processor.py").read_text() + "\n" + (ROOT / f"cmd/waveform/{tool}.py").read_text()
+    p = subprocess.Popen([sys.executable, "-I", "-B", "-c", code + "\nrun()", *map(str, x.shape), str(SR)],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    # The worker treats EOF on stdin as cancellation, so keep the pipe open through reply.
+    deadline = threading.Timer(45, p.kill)
+    deadline.start()
+    try:
+        config = json.dumps(settings).encode()
+        p.stdin.write(struct.pack("<I", len(config)) + config + x.astype("<f4").tobytes())
+        p.stdin.flush()
+        length, frames = struct.unpack("<II", p.stdout.read(8))
+        meta = json.loads(p.stdout.read(length))
+        if "error" in meta:
+            raise ValueError(meta["error"])
+        y = np.frombuffer(p.stdout.read(), "<f4").reshape(len(x), frames)
+        assert np.isfinite(y).all() and p.wait(timeout=45) == 0
+        return y, meta
+    finally:
+        deadline.cancel()
+        deadline.join()
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        p.stdin.close()
+        p.stdout.close()
+
+
+class AudioTests(unittest.TestCase):
+    def test_zero_mix_never_calls_foreground(self):
+        helpers = runpy.run_path(str(ROOT / "io/processor.py"))
+        voice = runpy.run_path(str(ROOT / "cmd/waveform/studio_voice.py"), init_globals=helpers)
+        process = voice["process"]
+        isolation = mock.Mock(side_effect=AssertionError("Zero mix must skip inference"))
+        with mock.patch.dict(process.__globals__, foreground=isolation):
+            process(np.zeros((2, 256), dtype=np.float32), SR, {"ai": True, "amount": 0})
+        isolation.assert_not_called()
+
+    def test_dry_voice_skips_isolation(self):
+        x = np.linspace(-.75, .75, 512, dtype=np.float32).reshape(2, -1)
+        y, report = render("studio_voice", x, ai=True, amount=0)
+        np.testing.assert_array_equal(y, x)
+        self.assertFalse(report["ai"])
+
+    def test_voice(self):
+        t = np.arange(SR)/SR
+        x = np.array([.3*np.sin(2*np.pi*32*t) + .1*np.sin(2*np.pi*320*t)])
+        y, _ = render("studio_voice", x, ai=False, amount=1)
+        assert y.shape == x.shape
+        spec = abs(np.fft.rfft(y[0]))
+        assert spec[32] < spec[320]
+        y, m = render("studio_voice", x, ai=True)
+        assert y.shape == x.shape and m["ai"] and not np.allclose(x, y)
+
+
+    def test_word_cuts_preserve_overlap_but_remove_the_cut_label(self):
+        x = np.full((2,SR), .5)
+        x[:,3*SR//4:] = -.5
+        words = [dict(text="keep",start=0.,end=.5), dict(text="um",start=.25,end=.75),
+                 dict(text="next",start=.75,end=1.)]
+        y, m = render("word_cuts",x,words=words,fillers=True)
+        self.assertEqual(y.shape,(2,3*SR//4))
+        self.assertEqual([w["text"] for w in m["words"]],["keep","next"])
+        self.assertEqual(len(m["source_words"]),3)
+        self.assertTrue(np.allclose(y[:,SR//2-1],y[:,SR//2]))
+
+    def test_words(self):
+        x = np.ones((2, SR*2))
+        words = [dict(text=t, start=a, end=b) for t,a,b in
+                 [("Hi",0,.3),("um",.3,.5),("hi",1.5,1.8)]]
+        y, m = render("word_cuts", x, words=words, fillers=True, pauses=True, pause=.2)
+        assert y.shape == (2, SR) and len(m["words"]) == 2
+        assert abs(m["words"][1]["start"]-.5)<1e-6
+
+
+if __name__ == "__main__":
+    unittest.main()

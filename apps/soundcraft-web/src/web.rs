@@ -52,7 +52,9 @@ pub fn start() {
                     soundcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                     let engine = if query().contains("empty") { Engine::default() } else { soundcraft_engine::demo::demo_engine() };
                     let player = soundcraft_playback::Player::new(Arc::new(engine.session().clone()));
-                    let app = SoundApp::new(engine, Some(player), Services::default()).with_control(crate::api::install(cc.egui_ctx.clone()));
+                    let app = SoundApp::new(engine, Some(player), Services::default());
+                    soundcraft_ui_egui::control::publish_revision(&app, &cc.egui_ctx);
+                    let app = app.with_control(crate::api::install(cc.egui_ctx.clone()));
                     Ok(Box::new(WebShell { app, inbox: Rc::default(), samples: Rc::default() }))
                 }),
             )
@@ -119,7 +121,7 @@ impl Purpose {
 
 /// Files picked or dropped, read asynchronously (browsers can only read files that way) and
 /// handled on the next frame. The browser has no paths: files travel as bytes.
-type Inbox = Rc<RefCell<Vec<(Purpose, String, Vec<u8>)>>>;
+type Inbox = Rc<RefCell<Vec<(Purpose, String, Vec<u8>, Option<(u64, Option<u64>)>)>>>;
 
 /// Audio dropped on an instrument track or a Sampler window, its bytes read, waiting for the
 /// next frame to load into that track's sampler.
@@ -139,7 +141,10 @@ impl WebShell {
             Some(Dialog::PathPrompt { cmd, .. }) => Purpose::for_command(cmd),
             _ => None,
         };
+        let wave = self.app.take_wave_picker();
         let Some(purpose) = purpose else { return };
+        let (doc, gen_id) = self.app.file_picker_owner();
+        let owner = (doc, wave.then_some(gen_id));
         self.app.dialogs.open = None;
         let (inbox, ctx) = (self.inbox.clone(), ctx.clone());
         let (label, exts) = {
@@ -149,7 +154,7 @@ impl WebShell {
         wasm_bindgen_futures::spawn_local(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter(&label, &exts).pick_file().await else { return };
             let bytes = file.read().await;
-            inbox.borrow_mut().push((purpose, file.file_name(), bytes));
+            inbox.borrow_mut().push((purpose, file.file_name(), bytes, Some(owner)));
             ctx.request_repaint();
         });
     }
@@ -174,7 +179,7 @@ impl WebShell {
             wasm_bindgen_futures::spawn_local(async move {
                 match f.bytes_async().await {
                     Ok(bytes) => {
-                        inbox.borrow_mut().push((Purpose::of(&name), name, bytes));
+                        inbox.borrow_mut().push((Purpose::of(&name), name, bytes, None));
                         ctx.request_repaint();
                     }
                     Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
@@ -183,7 +188,8 @@ impl WebShell {
         }
     }
 
-    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {
+    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>, wave: bool) {
+        let mut clip = None;
         let _language = localization::enter(self.app.ui.language);
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
@@ -193,7 +199,8 @@ impl WebShell {
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|v| {
+                    clip = v["clip"].as_u64();
                     e.push_undo(localization::text("Import Audio"), before);
                     localized_format!("Imported {name}", name = name)
                 })
@@ -207,6 +214,14 @@ impl WebShell {
             }
         };
         self.app.ui.status = result.unwrap_or_else(|err| err.to_string());
+        if wave
+            && let Some(id) = clip
+            && let Err(why) = self.app.open_imported_wave(id)
+        {
+            self.app.ui.status.push_str(&format!(" — {why}"));
+        }
+        self.app.ui.announcement = self.app.ui.status.clone();
+        self.app.ui.announcements += 1;
     }
 }
 
@@ -215,8 +230,28 @@ impl eframe::App for WebShell {
         self.take_drops(ctx);
         self.take_path_prompt(ctx);
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
-        for (purpose, name, bytes) in pending {
-            self.handle(purpose, name, bytes);
+        let mut outcomes = Vec::new();
+        for (purpose, name, bytes, owner) in pending {
+            let is_session = matches!(purpose, Purpose::Session);
+            let before = self.app.ui.announcements;
+            let _language = localization::enter(self.app.ui.language);
+            let (doc, gen_id) = self.app.file_picker_owner();
+            if !matches!(purpose, Purpose::Session) && owner.is_some_and(|(d, _)| d != doc) {
+                self.app.ui.status = localization::text("Import cancelled because the document changed").to_owned();
+                self.app.ui.announcement = self.app.ui.status.clone();
+                self.app.ui.announcements += 1;
+            } else {
+                self.handle(purpose, name, bytes, owner.is_some_and(|(_, g)| g == Some(gen_id)));
+            }
+            // A save prompt defers the open without producing a result.
+            if !is_session || self.app.dialogs.open_name() != Some("save_changes") || self.app.ui.announcements != before {
+                outcomes.push(self.app.ui.status.clone());
+            }
+        }
+        if !outcomes.is_empty() {
+            self.app.ui.status = outcomes.join(" · ");
+            self.app.ui.announcements = self.app.ui.announcements.wrapping_add(1);
+            self.app.ui.announcement = self.app.ui.status.clone();
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());
         for (read, bytes) in samples {
@@ -266,12 +301,17 @@ fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
     a.set_download(name);
     a.style().set_property("display", "none").map_err(js)?;
     document.body().ok_or("no body")?.append_child(&a).map_err(js)?;
-    a.click();
-    a.remove();
-    // Revoke after the click was dispatched; the download keeps its own reference.
+    // Schedule cleanup before handing the download to the browser.
+    let cleanup = url.clone();
     let revoke = wasm_bindgen::closure::Closure::once_into_js(move || {
         let _ = web_sys::Url::revoke_object_url(&url);
     });
-    window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 10_000).map_err(js)?;
+    if let Err(error) = window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 10_000) {
+        a.remove();
+        let _ = web_sys::Url::revoke_object_url(&cleanup);
+        return Err(js(error));
+    }
+    a.click();
+    a.remove();
     Ok(())
 }

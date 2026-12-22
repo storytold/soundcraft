@@ -21,6 +21,7 @@ pub mod pan;
 mod params;
 pub mod pitch_detect;
 pub mod plugins;
+pub mod spectral_edit;
 pub mod spectrum;
 mod util;
 pub mod view;
@@ -269,6 +270,18 @@ pub trait Plugin: Send {
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`
     /// reports; callers read `latency()` again afterwards.
     fn idle(&mut self) {}
+    /// Whether preparation or the most recent block succeeded. Some hosts
+    /// pass audio through in real time on failure, which is not a valid edit.
+    /// Check before host servicing can replace the instance.
+    fn offline_ready(&self) -> bool {
+        true
+    }
+    /// Return false if servicing the host interrupted the current render.
+    /// Hosts which reactivate an instance must report even same-latency restarts.
+    fn offline_idle(&mut self) -> bool {
+        self.idle();
+        true
+    }
     /// How long the output keeps ringing after the input stops, in samples.
     fn tail_samples(&self) -> usize {
         0
