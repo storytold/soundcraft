@@ -592,8 +592,6 @@ fn a_scripted_drag_holds_its_modifiers_while_it_moves() {
     assert!(down > 1, "the drag spans passes");
 }
 
-/// A Ctrl press is delivered on every OS, as the button a mouse gives there: on macOS the secondary one, unless Option
-/// is held too.
 #[test]
 fn a_scripted_ctrl_press_is_delivered_as_the_button_a_mouse_gives() {
     use egui::os::OperatingSystem::{Mac, Windows};

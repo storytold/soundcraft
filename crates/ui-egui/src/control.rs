@@ -567,9 +567,7 @@ fn mods(p: &Value) -> egui::Modifiers {
     }
 }
 
-/// The button a scripted primary press arrives as. On macOS the framework makes a press with Control, and neither
-/// Option nor Command, a secondary one. Sent as primary it would come back changed, so its delivery would never be
-/// seen (`SoundApp::synthetic_event_received`) and the request would time out.
+/// macOS turns a Ctrl press into a secondary one: sent as primary, its delivery would never be recognised.
 fn primary_with(ctx: &egui::Context, m: egui::Modifiers) -> egui::PointerButton {
     if ctx.os().is_mac() && m.ctrl && !m.alt && !m.command { egui::PointerButton::Secondary } else { egui::PointerButton::Primary }
 }
