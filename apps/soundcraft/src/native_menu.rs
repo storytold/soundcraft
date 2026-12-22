@@ -11,7 +11,7 @@
 //! ([`NativeMenu::after_ui`]): ⌘V straight after ⌘C finds Paste enabled. And while a text field
 //! has the keyboard the Edit items a text field handles ([`TEXT_EDIT`]) stay enabled, and choosing
 //! one, by key or by click, gives the field its input rather than running the session's command.
-//! Selected label text does the same for Copy.
+//! Copy also copies selected label text when the session has nothing to copy.
 //!
 //! Its unit tests are in `native_menu_tests.rs`: `tests/native_menu_appkit.rs` builds this file
 //! without libtest's harness, where test helpers here would be dead code.
@@ -68,8 +68,10 @@ pub struct NativeMenu {
     last_sync: Option<std::time::Instant>,
     /// Whether a text field had the keyboard at the last `sync`.
     text_focused: bool,
-    /// Whether label text was selected at the last `sync`: Copy copies it.
+    /// Whether a label had a text selection at the last `sync`.
     label_selected: bool,
+    /// Whether Copy is enabled only for that selection: the session has nothing to copy.
+    label_copy: bool,
     /// Whether the main window's input for this frame can change what the menu shows ([`acts`]).
     acted: bool,
     ctx: egui::Context,
@@ -180,6 +182,7 @@ impl NativeMenu {
             last_sync: None,
             text_focused: false,
             label_selected: false,
+            label_copy: false,
             acted: false,
             ctx: ctx.clone(),
             others,
@@ -267,15 +270,20 @@ impl NativeMenu {
             let entry = self.entries.iter().find(|e| e.item.id() == &chosen.id);
             let key = entry.and_then(|e| e.key);
             let command = entry.and_then(|e| e.command.as_deref());
-            let for_text = command.is_some_and(|c| self.is_for_text(c));
-            // A click on one of a focused text field's Edit items is its key for the field.
-            let text_key = command.filter(|_| for_text).and_then(menus::shortcut_for).and_then(shortcuts::menu_key_equivalent);
+            let in_field = self.text_focused && command.is_some_and(|c| TEXT_EDIT.contains(&c));
+            // A click on one of a focused text field's Edit items is its key for the field, and one
+            // on Copy is ⌘C for a label's text when the session has nothing to copy.
+            let text_key = command
+                .filter(|c| in_field || (self.label_copy && *c == "edit.copy"))
+                .and_then(menus::shortcut_for)
+                .and_then(shortcuts::menu_key_equivalent);
             match (chosen.key_down, key, text_key) {
                 // Every key equivalent has ⌘ or ⌃; a key-down without them is Return or Space in
-                // the open menu, which is a click. An auto-repeat goes on only to text, as
-                // without the menu bar: `shortcuts::handle` repeats only zooms, which have no item.
+                // the open menu, which is a click. An auto-repeat goes on only to a
+                // text field, as without the menu bar: of the session's commands only the zooms
+                // repeat, and they have no item.
                 (Some((modifiers, repeat)), Some(key), _) if modifiers.command || modifiers.ctrl => {
-                    if !repeat || for_text {
+                    if !repeat || in_field {
                         self.keys.push((key, modifiers));
                     }
                 }
@@ -283,11 +291,6 @@ impl NativeMenu {
                 _ => self.clicks.push(chosen.id),
             }
         }
-    }
-
-    /// Whether choosing `command` now is for text: a focused text field's, or the selected label's.
-    fn is_for_text(&self, command: &str) -> bool {
-        (self.text_focused && TEXT_EDIT.contains(&command)) || (self.label_selected && command == "edit.copy")
     }
 
     /// Before egui sees the main window's input for this frame: each key equivalent becomes the
@@ -358,15 +361,17 @@ impl NativeMenu {
         self.last_sync = Some(now);
         self.text_focused = text_focused;
         self.label_selected = label_selected;
+        self.label_copy = false;
         // `logic` has left its frame's language by now; the labels need it too.
         let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
-        for i in 0..self.entries.len() {
-            let for_text = self.entries[i].command.as_deref().is_some_and(|c| self.is_for_text(c));
-            let entry = &mut self.entries[i];
+        for entry in &mut self.entries {
             let (mut enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
-            // A focused text field undoes, cuts, copies, pastes and selects its own text, and
-            // selected label text can be copied.
-            enabled |= for_text;
+            // A focused text field undoes, cuts, copies, pastes and selects its own text.
+            enabled |= text_focused && entry.command.as_deref().is_some_and(|c| TEXT_EDIT.contains(&c));
+            if label_selected && !enabled && entry.command.as_deref() == Some("edit.copy") {
+                enabled = true;
+                self.label_copy = true;
+            }
             // A focused text field's Undo and Redo are its own, not the session's last edit.
             let label = match entry.command.as_deref() {
                 Some("edit.undo") if text_focused => Some(soundcraft_ui_egui::localization::text("Undo").to_owned()),

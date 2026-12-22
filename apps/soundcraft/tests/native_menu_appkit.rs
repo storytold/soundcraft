@@ -351,6 +351,66 @@ fn main() {
         settle(app, menu, &mut text, &copy, false);
     }
 
+    /// With label text selected and nothing selected in the session, Edit › Copy is enabled and
+    /// copies that text, by ⌘C (once, however long it is held) and by a click.
+    fn label_text_copy(nsapp: &NSApplication, ctx: &egui::Context, app: &mut SoundApp, menu: &mut NativeMenu, edit: &NSMenu) {
+        let bar = nsapp.mainMenu().expect("a main menu");
+        let at = (0..edit.numberOfItems()).find(|&i| edit.itemAtIndex(i).is_some_and(|it| it.title().to_string() == "Copy")).expect("Edit › Copy");
+        let copy = edit.itemAtIndex(at).expect("Edit › Copy");
+        let label = std::cell::Cell::new(egui::Rect::NOTHING);
+        // One frame in `main.rs`'s order with a label over the app; gives what it copied.
+        let frame = |app: &mut SoundApp, menu: &mut NativeMenu, events: Vec<egui::Event>| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+            let mut raw = egui::RawInput { screen_rect: Some(rect), events, ..Default::default() };
+            menu.raw_input(&mut raw);
+            app.raw_input_hook(ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| {
+                menu.process(app);
+                app.logic(ui.ctx());
+                menu.sync(app);
+                app.ui(ui);
+                let area = egui::Area::new(egui::Id::unique("native_menu_appkit label area")).order(egui::Order::Foreground);
+                area.fixed_pos(egui::pos2(600.0, 400.0)).show(ui.ctx(), |ui| {
+                    label.set(ui.add(egui::Label::new("Take 7").selectable(true)).rect);
+                });
+                menu.after_ui(app);
+            });
+            out.textures_delta.clear();
+            let copied = |c| if let egui::OutputCommand::CopyText(text) = c { Some(text) } else { None };
+            out.platform_output.commands.into_iter().filter_map(copied).collect::<Vec<_>>()
+        };
+        for _ in 0..3 {
+            frame(app, menu, vec![]);
+        }
+        app.engine.execute("edit.select_none", &json!({})).expect("nothing selected");
+        frames_until(
+            || {
+                frame(app, menu, vec![]);
+            },
+            || !copy.isEnabled(),
+            "Copy never became disabled",
+        );
+        // Drag over the label's text.
+        let (from, to) = (label.get().left_center() + egui::vec2(1.0, 0.0), label.get().right_center() - egui::vec2(1.0, 0.0));
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(app, menu, vec![egui::Event::PointerMoved(from)]);
+        frame(app, menu, vec![button(from, true)]);
+        frame(app, menu, vec![egui::Event::PointerMoved(to)]);
+        frame(app, menu, vec![button(to, false)]);
+        assert!(soundcraft_engine::cmd::has_range(&app.engine).is_err(), "nothing selected in the session");
+        assert!(copy.isEnabled(), "selected label text enables Copy");
+
+        let press = |repeat| bar.performKeyEquivalent(&dequeue(nsapp, &key_down("c", 8, NSEventModifierFlags::Command, repeat)));
+        assert!(press(false), "⌘C is Edit › Copy's key equivalent");
+        assert_eq!(frame(app, menu, vec![]), ["Take 7"], "⌘C copies the label's text");
+        press(true);
+        assert!(frame(app, menu, vec![]).is_empty(), "a held ⌘C copies once");
+        dequeue(nsapp, &key_down("\r", 36, NSEventModifierFlags::empty(), false));
+        edit.performActionForItemAtIndex(at);
+        assert_eq!(frame(app, menu, vec![]), ["Take 7"], "a click on Copy copies the label's text");
+    }
+
     let aliases = menus::ui_aliases();
     let mut shown = 0;
     for (i, root) in menus::tree().iter().enumerate() {
@@ -523,6 +583,7 @@ fn main() {
     assert_eq!(last_edit(&app).as_deref(), Some("Cut"), "⌘X right after ⌘A cut the selection");
 
     text_field_keys(&nsapp, &ctx, &mut app, &mut menu, &edit);
+    label_text_copy(&nsapp, &ctx, &mut app, &mut menu, &edit);
 
     println!("native_menu_appkit: ok");
 }
