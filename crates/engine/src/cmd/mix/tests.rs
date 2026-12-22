@@ -403,7 +403,8 @@ fn insert_and_send_reject_invalid_slot() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
     e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
-    for slot in [json!(12), json!("k"), json!("x1")] {
+    // Past the last insert slot, whatever `INSERT_SLOTS` is: a number, and "z", past any letter.
+    for slot in [json!(INSERT_SLOTS), json!("z"), json!("x1")] {
         let r = e.execute("mix.insert", &json!({"track": "Gtr", "slot": slot, "plugin": "compressor"}));
         assert!(r.is_err(), "insert slot {slot} accepted: {r:?}");
     }
@@ -1330,7 +1331,7 @@ fn a_transfer_needs_a_plugin_and_another_slot() {
         json!({"track": "Vox", "slot": "a", "to_slot": "a"}),
         json!({"track": "Vox", "slot": "a", "to_track": "Vox", "to_slot": "a", "copy": true}),
         json!({"track": "Vox", "slot": "c", "to_track": "Gtr", "to_slot": "a"}),
-        json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "k"}),
+        json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "z"}),
         json!({"track": "Vox", "slot": "a", "to_track": "Nobody", "to_slot": "a"}),
     ] {
         assert!(e.execute("mix.insert_transfer", &p).is_err(), "{p}");
@@ -1606,9 +1607,9 @@ fn bypass_refuses_bad_targets_and_reaching_no_plugin() {
     let (mut e, t) = bypass_session([&[0], &[], &[]]);
     let one = t[0].0;
     for p in [
-        json!({"track": one, "slot": "k"}),
+        json!({"track": one, "slot": "z"}),
         json!({"track": one, "slots": []}),
-        json!({"track": one, "slots": ["a", 12]}),
+        json!({"track": one, "slots": ["a", INSERT_SLOTS]}),
         json!({"track": one, "slot": "a", "slots": ["a"]}),
         json!({"track": one}),
         json!({"tracks": "some", "slot": "a"}),
