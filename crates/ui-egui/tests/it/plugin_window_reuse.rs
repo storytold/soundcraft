@@ -331,6 +331,8 @@ fn queued_swaps_keep_the_reusable_windows_place() {
 #[test]
 fn the_window_that_loses_reuse_is_announced() {
     let mut h = harness();
+    // Freeze the app clock: a stalled runner must not let the note expire before it is read.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
     h.get_by_label("Keep this window, Gtr · Insert A").click();
@@ -345,10 +347,66 @@ fn the_window_that_loses_reuse_is_announced() {
     assert!(h.query_by_label_contains("is now a kept window").is_none(), "no announcement outlives the roles it spoke of");
 }
 
+/// #2635: the note is said once. It does not stay in the window until another window changes.
+#[test]
+fn the_announcement_goes_after_it_has_been_said() {
+    let mut h = harness();
+    // Freeze the app clock, so only the time the test asks for passes.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
+    h.get_by_label("Keep this window, Gtr · Insert A").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("is now a kept window").is_some(), "it is said when the roles change");
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(1));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("is now a kept window").is_some(), "it stays long enough to be heard");
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(60));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("is now a kept window").is_none(), "it went once it had been said");
+}
+
+/// The note coming and going leaves the windows and their row's controls alone: the controls' ids, so a control
+/// keeps its focus, and their place and the windows' rects, so a pointer aimed at Presets does not land on Bypass.
+#[test]
+fn the_controls_in_the_announcement_row_keep_their_ids_and_place() {
+    let mut h = harness();
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
+    let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
+    let layout = |h: &Harness<'_, SoundApp>| {
+        let controls = ["Bypass", "Presets v"]
+            .iter()
+            .flat_map(|label| h.get_all_by_label(label).map(|n| (n.accesskit_node().id(), n.rect().min.round())).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        (controls, window_rect(h, vox, 0), window_rect(h, gtr, 0))
+    };
+    let before = layout(&h);
+    assert_eq!(before.0.len(), 4, "both windows show Bypass and Presets: {:?}", before.0);
+    h.get_by_label("Keep this window, Gtr · Insert A").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("is now a kept window").is_some(), "the note is there");
+    assert_eq!(layout(&h), before, "the note moved the controls or a window");
+    // The note stands in for the toggle's hover text; the two would lie on top of each other.
+    let hover_text = "A kept window stays open";
+    h.get_by_label("Keep this window, Gtr · Insert A").hover();
+    h.run_steps(60);
+    assert!(h.query_by_label_contains(hover_text).is_none(), "the hover text shows over the note");
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(60));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("is now a kept window").is_none(), "the note went");
+    assert_eq!(layout(&h), before, "the note going moved the controls or a window");
+    h.get_by_label("Keep this window, Gtr · Insert A").hover();
+    h.run_steps(60);
+    assert!(h.query_by_label_contains(hover_text).is_some(), "the hover text is back after the note");
+}
+
 /// A slot whose plugin isn't installed has no window to show: the command says so, and the
 /// reusable window keeps showing what it showed.
 #[test]
 fn a_missing_plugin_is_refused_and_the_window_stays() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
     let mut h = harness();
     let vox = track(&h, "Vox");
     click(&mut h, "Insert A for Vox", Modifiers::NONE);

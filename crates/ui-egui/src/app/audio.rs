@@ -28,10 +28,7 @@ impl SoundApp {
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || {
-            soundcraft_playback::Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
-        });
-        self.attach_midi(&player);
+        let player = self.reopen_player();
         player.locate(at);
         self.set_player(Some(player));
         Ok(())
@@ -126,11 +123,20 @@ impl SoundApp {
         }
         self.recorder = None;
         self.recorder_failed = false;
+        let player = self.reopen_player();
+        self.set_player(Some(player));
+    }
+
+    /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
+    /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
+    /// player left to close the editors of.
+    fn reopen_player(&mut self) -> Player {
+        self.retire_player();
         let player = reopen(&mut self.player, &self.ui.audio, || {
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
         self.attach_midi(&player);
-        self.set_player(Some(player));
+        player
     }
 }
 

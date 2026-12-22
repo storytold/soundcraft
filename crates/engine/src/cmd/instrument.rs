@@ -1,8 +1,8 @@
-//! An instrument track's instrument (`mix.instrument`): the plugin that turns the track's MIDI
-//! into audio, built in or hosted (CLAP, VST3, Audio Units). The mixer plays `Track::instrument`;
-//! the instrument is otherwise only set when the track is created (`track.new`). Its parameters
-//! (`mix.instrument_param`, or `mix.insert_param` with `slot: "instrument"`) are applied on top
-//! of a hosted instrument's stored state, like an insert's.
+//! An instrument or MIDI track's instrument (`mix.instrument`): the plugin that turns the track's
+//! MIDI into audio, built in or hosted (CLAP, VST3, Audio Units). The mixer plays `Track::instrument`
+//! on both kinds; an instrument track is also given one when it is created (`track.new`), a MIDI
+//! track starts without one. Its parameters (`mix.instrument_param`, or `mix.insert_param` with
+//! `slot: "instrument"`) are applied on top of a hosted instrument's stored state, like an insert's.
 use super::mix::{ParameterValueResolver, bind_param_values, lookup_param};
 use super::{CommandSpec, bad, has_selection, param_id, str_param, track_param, tracks_required};
 
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Instrument",
             [],
             None,
-            "{track?, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} — an instrument track's instrument: built-in, `clap:`, `vst3:` or `au:` id. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Values are clamped; unknown keys, invalid values, two keys that resolve to the same id, and other fields are errors. Nothing is stored if any key fails.",
+            "{track?, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} — an instrument or MIDI track's instrument: built-in, `clap:`, `vst3:` or `au:` id. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Values are clamped; unknown keys, invalid values, two keys that resolve to the same id, and other fields are errors. Nothing is stored if any key fails.",
             has_selection,
             set_instrument
         ),
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Instrument Parameter",
             [],
             None,
-            "{track?, param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works)}. One parameter of an instrument track's instrument, built in or hosted (clamped into range). The session stores the id. The same as mix.insert_param with slot \"instrument\".",
+            "{track?, param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works)}. One parameter of an instrument or MIDI track's instrument, built in or hosted (clamped into range). The session stores the id. The same as mix.insert_param with slot \"instrument\".",
             has_selection,
             set_instrument_param
         ),
@@ -59,8 +59,8 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.instrument", format!("`{plugin}` is not an instrument")));
     }
     let t = tracks_required(e, "mix.instrument", p)?.first().copied().ok_or_else(|| bad("mix.instrument", "no track"))?;
-    if e.session().track(t).map(|tr| tr.kind) != Some(TrackKind::Instrument) {
-        return Err(bad("mix.instrument", "only instrument tracks have an instrument"));
+    if !e.session().track(t).is_some_and(|tr| matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi)) {
+        return Err(bad("mix.instrument", "only instrument and MIDI tracks have an instrument"));
     }
     let mut ins = Insert::new(info.id);
     for pi in info.params {
@@ -206,6 +206,21 @@ mod tests {
         e.execute("edit.undo", &json!({})).unwrap();
     }
 
+    #[test]
+    fn the_synth_takes_the_noise_waves_and_keeps_older_wave_values() {
+        // #1312: 4 = White Noise and 5 = Pink Noise are stored as given; 0..=3 are unchanged.
+        let mut e = Engine::default();
+        let t = track(&mut e, "instrument");
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth", "params": {"osc1_wave": 4, "osc2_wave": 3}})).unwrap();
+        let ins = e.session().track(t).and_then(|tr| tr.instrument.clone()).unwrap();
+        assert_eq!((ins.params.get("osc1_wave"), ins.params.get("osc2_wave")), (Some(&4.0), Some(&3.0)));
+        let r = e.execute("mix.instrument_param", &json!({"track": t.0, "param": "osc2_wave", "value": 5})).unwrap();
+        assert_eq!(r["value"], 5.0);
+        let r = e.execute("mix.instrument_param", &json!({"track": t.0, "param": "osc2_wave", "value": 99})).unwrap();
+        assert_eq!(r["value"], 5.0, "clamped to the last choice");
+        assert!(rms_of_a_note(&mut e, t, 2) > 0.001, "the noise synth plays");
+    }
+
     /// One note of 440 Hz (A4) on the track, `secs` of render, and the RMS of the result.
     fn rms_of_a_note(e: &mut Engine, t: TrackId, secs: i64) -> f32 {
         let q = TICKS_PER_QUARTER;
@@ -327,6 +342,22 @@ mod tests {
         assert_eq!(e.session().track(t).and_then(|tr| tr.instrument.clone()), before);
         assert_eq!(stored_param(&e, t, "cutoff"), Some(777.0));
         assert_eq!(e.revision, depth);
+    }
+
+    /// A MIDI track takes an instrument as an instrument track does, undoably, and the mixer plays it.
+    #[test]
+    fn a_midi_tracks_instrument_plays_and_undoes() {
+        let mut e = Engine::default();
+        let t = track(&mut e, "midi");
+        assert_eq!(instrument_of(&e, t), None, "a MIDI track starts without an instrument");
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        assert_eq!(instrument_of(&e, t).as_deref(), Some("subtractive_synth"));
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().track(t).is_some() && instrument_of(&e, t).is_none(), "undo takes the instrument away again");
+        let silent = rms_of_a_note(&mut e, t, 1);
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        let played = rms_of_a_note(&mut e, t, 1);
+        assert!(played > silent + 1e-3, "the MIDI track's instrument sounds: {silent} -> {played}");
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod no_input;
 pub mod plugin_catalog;
 pub mod score;
 mod selection_repeat;
+mod undo_options;
 
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
@@ -36,6 +37,23 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dirty::same_document;
+
+/// The plugins of a track: its instrument, then what is in its insert slots.
+pub(crate) fn track_plugins(t: &Track) -> impl Iterator<Item = &soundcraft_model::Insert> {
+    t.instrument.iter().chain(t.mixer.inserts.iter().flatten())
+}
+
+/// [`track_plugins`], to change them.
+pub(crate) fn track_plugins_mut(t: &mut Track) -> impl Iterator<Item = &mut soundcraft_model::Insert> {
+    t.instrument.iter_mut().chain(t.mixer.inserts.iter_mut().flatten())
+}
+
+/// Every source a track's plugins play: a Sampler's sample, an IR Reverb's impulse response. What
+/// copies, strips or reads a track's audio goes by this, so no plugin is left naming a source of
+/// another session.
+pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model::SourceId> + '_ {
+    track_plugins(t).filter_map(|plugin| plugin.sample)
+}
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use soundcraft_model as model;
@@ -219,6 +237,9 @@ impl Clipboard {
 struct HistoryEntry {
     label: String,
     doc: Arc<Session>,
+    /// Each setting spans the changes made by this step since its last manual override.
+    before: undo_options::Options,
+    after: undo_options::Options,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
 }
@@ -270,8 +291,8 @@ pub struct Engine {
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
-    /// Document revision at the last stopped bar step that kept its Edit range.
-    stopped_bar_step_revision: Option<u64>,
+    /// Document revision at the last stopped Main Counter step that kept its Edit range.
+    stopped_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
@@ -322,6 +343,9 @@ pub struct Engine {
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
+    /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
+    /// was found for, so a track preset doesn't decode the file again (see `cmd::track_more`).
+    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::FileAudio>>,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
@@ -441,7 +465,7 @@ impl Engine {
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
-            stopped_bar_step_revision: None,
+            stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
             revision: 1,
@@ -463,6 +487,7 @@ impl Engine {
             serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
+            file_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
@@ -521,7 +546,7 @@ impl Engine {
     /// of the same file at the session's rate places it instead of reading the file again. The
     /// command still checks the path may be read. Only the few newest are kept.
     pub fn offer_import(&mut self, d: io::DecodedImport) {
-        self.imports.retain(|x| x.key != d.key || x.link.is_some() != d.link.is_some());
+        self.imports.retain(|x| x.key != d.key || x.to() != d.to());
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
@@ -545,16 +570,28 @@ impl Engine {
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate
-    /// and the same use (a copy in the session, or a `link`).
-    pub(crate) fn take_import(&mut self, path: &std::path::Path, link: bool) -> Option<io::DecodedImport> {
+    /// and the same use.
+    pub(crate) fn take_import(&mut self, path: &std::path::Path, to: io::ImportTo<'_>) -> Option<io::DecodedImport> {
         let key = io::file_key(path);
         let rate = self.session().sample_rate.hz();
-        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.link.is_some() == link)?;
+        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.to() == to)?;
         Some(self.imports.remove(i))
     }
 
     pub fn session(&self) -> &Session {
         &self.doc
+    }
+
+    /// Position shown by the transport counters and used for the next Main Counter step.
+    /// A stopped step inside a selection moves the playhead without moving the insertion.
+    pub fn counter_position(&self) -> Samples {
+        if self.transport.playing {
+            self.transport.position
+        } else if self.stopped_step_revision == Some(self.revision) {
+            self.session().edit.playhead
+        } else {
+            self.session().edit.selection.start
+        }
     }
 
     /// The height the Edit window draws `t` at: the height Zoom Toggle fitted it to, or its own.
@@ -629,7 +666,7 @@ impl Engine {
         open_with_zoom_toggle_off(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
-        self.stopped_bar_step_revision = None;
+        self.stopped_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
@@ -641,6 +678,7 @@ impl Engine {
         self.merge_start = None;
         self.last_selection = None;
         self.zoom_fit = ZoomFit::default();
+        self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.serial = next_session_serial();
@@ -748,7 +786,7 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, view and live input flags.
+    /// Restore the previous document while retaining current edit mode, view, Options settings and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -759,15 +797,16 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
+        let (before, after) = self.keep_options(&cur, &h.before, &h.after);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
     }
 
-    /// Restore the next document while retaining current edit mode, view and live input flags.
+    /// Restore the next document while retaining current edit mode, view, Options settings and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -778,9 +817,10 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
+        let (after, before) = self.keep_options(&cur, &h.after, &h.before);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -809,6 +849,26 @@ impl Engine {
                 };
             }
         }
+    }
+
+    /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
+    /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
+    /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
+    /// Return the actual destination and source so reversing this step only reverses settings
+    /// it moved. A manual override preserved here must survive the return trip too.
+    fn keep_options(
+        &mut self,
+        now: &Session,
+        to: &undo_options::Options,
+        from: &undo_options::Options,
+    ) -> (undo_options::Options, undo_options::Options) {
+        let current = undo_options::Options::of(&now.edit);
+        let want = to.across(from, &current);
+        // Copy only when some setting has to change, so shared snapshots stay shared.
+        if undo_options::Options::of(&self.doc.edit) != want {
+            want.apply(&mut Arc::make_mut(&mut self.doc).edit);
+        }
+        (want, current)
     }
 
     /// Undo and Redo revert edits, not the view: the horizontal zoom, the scroll and Zoom Toggle
@@ -870,7 +930,8 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens });
+        let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.
@@ -952,7 +1013,7 @@ impl Engine {
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
                     || (self.transport_requests.len() != side_effects.2.len() && !matches!(id, "transport.rewind" | "transport.fast_forward"))
                 {
-                    self.stopped_bar_step_revision = None;
+                    self.stopped_step_revision = None;
                 }
                 cmd::remember_selection(self, &before);
                 if !Arc::ptr_eq(&before, &self.doc) {
@@ -1027,8 +1088,13 @@ impl Engine {
         }
         let start = if continuing {
             if self.undo.len() == before_len + 1 && before_len > 0 {
-                // Drop the step just pushed; the earlier one still holds the pre-gesture document.
-                self.undo.pop();
+                // Drop the step just pushed; the earlier one still holds the pre-gesture document and
+                // takes in the settings this tick changed.
+                if let Some(step) = self.undo.pop()
+                    && let Some(first) = self.undo.last_mut()
+                {
+                    first.after.fold(&mut first.before, &step.before, &step.after);
+                }
             }
             // Only while the history is as the gesture left it (a tick that replaced the session
             // cleared it).
@@ -1504,6 +1570,49 @@ mod merge_tests {
         assert_eq!(e.undo_history().len(), 2);
         e.undo();
         assert!(e.session().track(t).unwrap().mixer.mute, "the mute is still its own step");
+    }
+
+    /// Undo of a gesture takes back the settings its ticks changed, not ones set between ticks.
+    #[test]
+    fn undoing_a_gesture_moves_only_the_settings_its_ticks_changed() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.hold_merge(Some("pass"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        e.execute_merged("options.loop_playback", &json!({"value": true}), "loop").unwrap();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.execute_merged("track.create_click", &json!({}), "click").unwrap();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        e.hold_merge(None);
+        assert_eq!(e.undo_history().len(), 1);
+        e.undo();
+        let s = e.session();
+        assert_eq!(s.track(t).unwrap().mixer.volume_db, 0.0);
+        assert!(s.edit.loop_playback, "set between ticks: stays");
+        assert!(!s.edit.click, "changed by a tick: goes back");
+    }
+
+    #[test]
+    fn undoing_a_held_pass_restores_click_as_set_before_track_creation() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("options.click", &json!({"value": true})).unwrap();
+        e.hold_merge(Some("pass"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        e.execute_merged("options.click", &json!({"value": false}), "manual").unwrap();
+        assert!(!e.session().edit.click);
+        e.execute_merged("track.create_click", &json!({}), "click").unwrap();
+        e.hold_merge(None);
+        let tracks = e.session().tracks.len();
+        assert!(e.session().edit.click);
+
+        assert!(e.undo());
+        assert!(e.session().tracks.len() < tracks);
+        assert!(!e.session().edit.click, "Undo must respect Click off set during the pass");
+        assert_eq!(e.session().track(t).unwrap().mixer.volume_db, 0.0);
+        assert!(e.redo());
+        assert_eq!(e.session().tracks.len(), tracks);
+        assert!(e.session().edit.click);
     }
 
     #[test]

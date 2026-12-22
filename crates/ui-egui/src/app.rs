@@ -103,6 +103,9 @@ impl SoundApp {
             pointer_down: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
+            impulse_drop_targets: Vec::new(),
+            sample_drop_fronts: Vec::new(),
+            impulse_drop_fronts: Vec::new(),
             pending_drops: Vec::new(),
             host_drops: Vec::new(),
             sample_reads: Vec::new(),
@@ -143,6 +146,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
+            panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
@@ -181,17 +185,23 @@ impl SoundApp {
         self.player.as_mut()
     }
 
+    /// Get the player ready to be dropped: the engine lets go of its live plugins, it stops, and its
+    /// plugin editor windows close. That must happen here, on the main thread: the instances may be
+    /// dropped on another one, which can't close a window and would leave it on screen.
+    pub(crate) fn retire_player(&mut self) {
+        self.engine.set_live_plugins(None);
+        if let Some(old) = &self.player {
+            old.stop();
+            old.close_editors();
+        }
+    }
+
     /// Replace the audio player. The previous live source is cleared before the old player is
     /// dropped, and the new source is installed before the new player is stored. `None` leaves
     /// the engine with no live source.
     pub fn set_player(&mut self, player: Option<Player>) {
-        self.engine.set_live_plugins(None);
-        if let Some(old) = self.player.take() {
-            old.stop();
-            // Editor windows close on the main thread. The instances may otherwise be dropped
-            // where that is not allowed.
-            old.close_editors();
-        }
+        self.retire_player();
+        self.player = None;
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
             self.player = Some(player);
@@ -463,10 +473,16 @@ impl SoundApp {
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
+        self.impulse_drop_targets.clear();
+        self.sample_drop_fronts.clear();
+        self.impulse_drop_fronts.clear();
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
         // With the Mix window in its own native window, the main window keeps Edit.
+        if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            self.edit_layout.cancel_middle_pan();
+        }
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
@@ -556,8 +572,8 @@ impl SoundApp {
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen
-/// readers to hear (`UiState::announcement`), in either window: the Mix window draws no status
-/// line of its own. Shown again every pass it applies. Each announcement is a new node, which
+/// readers to hear (`UiState::announcement`), in either window: the Mix window's status line
+/// (`edit_window::status_line`) isn't one. Shown again every pass it applies. Each announcement is a new node, which
 /// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
 /// its own window, only one window publishes it, the Mix window while it has focus and the main
 /// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
