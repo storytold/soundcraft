@@ -73,13 +73,14 @@ mod aaf_output {
         }
 
         /// Whether the existing folder `dir` keeps out some of the people the AAF lets in: they
-        /// need to pass through it (not to list it) to open the files the AAF names.
+        /// need to pass through it (not to list it) to open the files the AAF names. A member of
+        /// the folder's group gets its group bits only, even when everyone else gets more.
         pub(super) fn dir_admits_fewer(self, dir: &Path) -> bool {
             use std::os::unix::fs::MetadataExt;
             std::fs::metadata(dir).is_ok_and(|meta| {
                 let (wanted, granted) = (self.dir_mode(), meta.mode());
                 let others = granted & 0o001 != 0;
-                let group = others || (granted & 0o010 != 0 && self.gid.is_none_or(|gid| gid == meta.gid()));
+                let group = if self.gid.is_none_or(|gid| gid == meta.gid()) { granted & 0o010 != 0 } else { others };
                 (wanted & 0o010 != 0 && !group) || (wanted & 0o001 != 0 && !others)
             })
         }

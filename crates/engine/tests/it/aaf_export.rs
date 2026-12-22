@@ -725,10 +725,15 @@ fn replacing_a_shared_export_shares_its_new_audio_too() {
     for (file, _) in &old_files {
         std::fs::set_permissions(file, shared.clone()).unwrap();
     }
-    // A private audio folder is the user's to open up: it is kept, and the export says it keeps people out.
-    let (reply, _) = export(&mut e, &path, json!({"audio": "files", "replace": true}));
-    assert!(reply["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("fewer people")), "{reply}");
-    std::fs::set_permissions(old_files[0].0.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // An audio folder that keeps people out is the user's to open up: it is kept, and the export says so. With 0701
+    // it keeps out the AAF's own group, whose members get the group bits only.
+    let folder = old_files[0].0.parent().unwrap();
+    for mode in [0o700, 0o701] {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        let (reply, _) = export(&mut e, &path, json!({"audio": "files", "replace": true}));
+        assert!(reply["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("fewer people")), "{mode:o}: {reply}");
+    }
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (reply, doc) = export(&mut e, &path, json!({"audio": "files", "replace": true}));
     assert!(!reply["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("fewer people")), "{reply}");
     let (aaf, files) = bundle_modes(&path, &doc);
