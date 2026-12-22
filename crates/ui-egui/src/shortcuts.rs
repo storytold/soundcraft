@@ -909,7 +909,7 @@ mod label_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clip, clipboard_chord, clipboard_keys, command_for, mods_match, parse, search_chord};
+    use super::{Clip, clipboard_chord, clipboard_keys, command_for, mods_match, parse, search_chord, ui_command_for};
     use egui::{Key, Modifiers};
 
     /// Ctrl held on Windows or Linux, as egui reports it.
@@ -1175,6 +1175,20 @@ mod tests {
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..MAC_CMD }, true), Some("file.export_clips"));
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..PC_CTRL }, false), Some("file.export_clips"));
         assert!(crate::dialogs::takes_path("file.export_clips"));
+    }
+
+    /// The keys that a menu shows run the command they stand beside, and not one that shows the same keys. Space and
+    /// Cmd+= are shared on purpose: they switch between the commands that show them.
+    #[test]
+    fn the_keys_of_a_command_run_that_command() {
+        for command in soundcraft_engine::command_specs() {
+            let Some((modifiers, key)) = command.shortcut.and_then(parse).filter(|(_, key)| *key != Key::Space) else { continue };
+            assert_eq!(command_for(key, modifiers, true), Some(command.id), "{:?}", command.shortcut);
+        }
+        for (id, _, _, shortcut) in crate::menus::UI_COMMANDS {
+            let Some((modifiers, key)) = shortcut.and_then(parse).filter(|_| *shortcut != Some("Cmd+=")) else { continue };
+            assert_eq!(command_for(key, modifiers, true).or_else(|| ui_command_for(key, modifiers, true)), Some(*id), "{shortcut:?}");
+        }
     }
 
     fn app_with_selection() -> crate::SoundApp {
