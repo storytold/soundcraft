@@ -5430,6 +5430,21 @@ fn a_name_shared_by_markers_at_one_position_acts_on_the_one_under_the_pointer() 
 }
 
 #[test]
+fn going_to_a_marker_by_keyboard_says_where_it_was_recalled_to_not_where_it_was_painted() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let painted = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().clone();
+    // The marker is dropped elsewhere after the ruler read it, in the same pass.
+    let moved = verse + 48_000;
+    h.state_mut().run("markers.edit", json!({"id": painted.id.0, "at": moved})).unwrap();
+    let session = h.state().engine.session_arc();
+    rulers::go_to_and_say(h.state_mut(), &session, &painted);
+    let app = h.state();
+    assert_eq!(app.engine.session().edit.selection, Range::point(moved), "the marker is recalled where it now is");
+    let at = session.format_position(moved, session.edit.main_counter);
+    assert_eq!(app.ui.announcement, format!("Verse at {at}."), "and that is the position said");
+}
+
+#[test]
 fn a_name_shared_with_view_only_locations_reaches_each_by_its_stripe() {
     let (mut h, [verse, ..]) = marker_harness();
     let s = h.state_mut().engine.session_mut();

@@ -619,13 +619,12 @@ fn stop_name(stop: &MarkerStop) -> String {
     stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ")
 }
 
-/// Recall marker `m`, and pick it for the Color Palette. False when the recall was refused.
-fn go_to(app: &mut SoundApp, m: &MemoryLocation) -> bool {
-    let went = app.run("markers.recall", json!({"id": m.id.0})).is_ok();
-    if went {
-        crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
-    }
-    went
+/// Recall marker `m`, and pick it for the Color Palette. The sample it went to, as the engine
+/// resolved the marker's id (it may have moved since `m` was read); `None` when the recall was refused.
+fn go_to(app: &mut SoundApp, m: &MemoryLocation) -> Option<Samples> {
+    let went = app.run("markers.recall", json!({"id": m.id.0})).ok()?;
+    crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
+    Some(went["at"].as_i64().unwrap_or(m.start))
 }
 
 /// One marker ruler: its bands, stored selections, pins, names and selection ends, painted in that order, and
@@ -803,10 +802,11 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 }
 
 /// [`go_to`] from the keyboard, which leaves the focus where it was: say where the insertion point
-/// went, or, when the recall was refused (the marker is gone), the refusal the command put on the status line.
-fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation) {
-    if go_to(app, m) {
-        app.ui.status = super::track_markers::position_line(s, m);
+/// went (where the engine recalled it, not where `m` was painted), or, when the recall was refused
+/// (the marker is gone), the refusal the command put on the status line.
+pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation) {
+    if let Some(at) = go_to(app, m) {
+        app.ui.status = super::track_markers::position_line(s, &MemoryLocation { start: at, ..m.clone() });
     }
     app.ui.announce_status();
 }
