@@ -839,8 +839,18 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             picked = files.pop();
         }
     }
-    // Save As Template saves a session too, so its Browse asks where to save.
-    let saves = matches!(cmd, "session.save_as" | "session.save_copy" | "session.save_template");
+    // These write the file, which need not exist yet, so their Browse asks where to save.
+    let saves = matches!(
+        cmd,
+        "session.save_as"
+            | "session.save_copy"
+            | "session.save_template"
+            | "file.export_selected_tracks_as_session"
+            | "file.export_sibelius"
+            | "file.print_score"
+            | "file.export_clip_groups"
+            | "track.save_preset"
+    );
     if let Some(pick) = &app.services.pick_open
         && !multi
         && !saves

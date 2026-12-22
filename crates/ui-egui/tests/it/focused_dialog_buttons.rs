@@ -120,6 +120,23 @@ fn browse_in_save_as_template_asks_where_to_save() {
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { path, .. }) if path == picked));
 }
 
+/// An export writes a file: its Browse asks where to save it, and not for a file to open.
+#[test]
+fn browse_in_an_export_asks_where_to_save() {
+    for id in ["file.export_selected_tracks_as_session", "file.export_sibelius", "file.print_score", "file.export_clip_groups", "track.save_preset"] {
+        let picked = "picked/Mine";
+        let pick_save: Box<dyn Fn(&str, &std::path::Path) -> Option<PathBuf>> =
+            Box::new(move |purpose, _| (purpose == id).then(|| PathBuf::from(picked)));
+        let pick_open: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(move |_, _| panic!("{id} asked for a file to open"));
+        let services = Services { pick_save: Some(pick_save), pick_open: Some(pick_open), ..Services::default() };
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+        assert!(app.dialogs.open_for_command(&app.engine, id), "{id}");
+        let mut h = harness(app);
+        enter_on(&mut h, "Browse…");
+        assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { path, .. }) if path == picked), "{id}");
+    }
+}
+
 #[test]
 fn enter_on_a_focused_default_button_runs_its_action_once() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());

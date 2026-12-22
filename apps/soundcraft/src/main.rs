@@ -188,10 +188,10 @@ fn services() -> Services {
         })),
         pick_open_many: Some(Box::new(|_purpose: &str| open_dialog("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default())),
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
-            let mut d = match purpose {
-                "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", craft_audio::ENCODE_EXTENSIONS),
-                _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
-            };
+            let mut d = rfd::FileDialog::new();
+            if let Some((name, extensions)) = save_filter(purpose) {
+                d = d.add_filter(name, extensions);
+            }
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
                 d = d.set_directory(dir);
             }
@@ -202,6 +202,19 @@ fn services() -> Services {
         })),
         pick_folder: Some(Box::new(|start: &std::path::Path| rfd::FileDialog::new().set_directory(start).pick_folder())),
         ..Services::default()
+    }
+}
+
+/// The files `purpose`, a command that writes one, makes: what the save dialog calls them, and their extensions. A track
+/// preset has no extension of its own.
+fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match purpose {
+        "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
+        "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
+        "file.print_score" => Some(("SVG", &["svg"])),
+        "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "track.save_preset" => None,
+        _ => Some(("SoundCraft Session", &["scraft"])),
     }
 }
 
@@ -576,6 +589,29 @@ mod tests {
         assert_eq!(titles("Song — SoundCraft"), 1);
         assert_eq!(titles("Song — SoundCraft"), 0);
         assert_eq!(titles("Song * — SoundCraft"), 1);
+    }
+
+    /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.
+    #[test]
+    fn each_save_dialog_offers_the_kind_of_file_its_command_writes() {
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+        for id in [
+            "session.save_as",
+            "session.save_copy",
+            "session.save_template",
+            "file.export_selected_tracks_as_session",
+            "file.export_sibelius",
+            "file.print_score",
+            "file.export_clip_groups",
+            "track.save_preset",
+        ] {
+            assert!(app.dialogs.open_for_command(&app.engine, id), "{id}");
+            let Some(soundcraft_ui_egui::dialogs::Dialog::PathPrompt { path, .. }) = &app.dialogs.open else {
+                panic!("{id}: {:?}", app.dialogs.open)
+            };
+            let suggested = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str);
+            assert_eq!(super::save_filter(id).map_or(&[][..], |(_, extensions)| extensions), suggested.as_slice(), "{id}");
+        }
     }
 }
 
