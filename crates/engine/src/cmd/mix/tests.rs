@@ -1862,8 +1862,6 @@ fn a_malformed_copy_flag_moves_and_copies_nothing() {
     }
 }
 
-/// Auto Input and the Input Only toggle change only the record-enabled tracks, and like Input Only
-/// they are live state: no Undo entry, no unsaved change (#1922).
 #[test]
 fn record_tracks_switch_between_auto_input_and_input_only() {
     let mut e = Engine::default();
@@ -1888,8 +1886,6 @@ fn record_tracks_switch_between_auto_input_and_input_only() {
     assert_eq!(e.undo_history(), history);
 }
 
-/// `follow_groups: false` keeps Record Enable and TrackInput on the listed tracks; without it a
-/// linked mix group still carries the change to its other members.
 #[test]
 fn live_toggles_can_leave_mix_groups_out() {
     let mut e = Engine::default();

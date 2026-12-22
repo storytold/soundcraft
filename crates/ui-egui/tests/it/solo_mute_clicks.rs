@@ -38,7 +38,6 @@ fn harness(xor: bool) -> Harness<'static, SoundApp> {
     harness_in(xor, false)
 }
 
-/// The Edit window, or the Mix window when `mix`.
 fn harness_in(xor: bool, mix: bool) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     if mix {
@@ -134,9 +133,6 @@ fn alt_click_on_mute_sets_every_track_to_match() {
 
 const ALT_SHIFT: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
 
-/// Alt-click sets every track that records, Alt-Shift-click on a selected track the selected ones,
-/// and Alt-Shift-click on an unselected track is a plain click; for Record Enable and TrackInput, in
-/// the Edit window and the Mix window (#1922).
 #[test]
 fn alt_and_alt_shift_clicks_on_record_and_input_set_all_or_selected_tracks() {
     for mix in [false, true] {
@@ -164,8 +160,6 @@ fn alt_and_alt_shift_clicks_on_record_and_input_set_all_or_selected_tracks() {
     }
 }
 
-/// Alt-Shift-click names the selected tracks: a mix group that links Record Enable or TrackInput
-/// does not add its unselected members (#1922 review). A mix-only group, so selecting does not add them either.
 #[test]
 fn alt_shift_click_keeps_to_the_selected_tracks_of_a_mix_group() {
     for button in ["Record enable", "Input monitoring"] {

@@ -391,8 +391,6 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
 }
 
 /// Toggle live input flags without marking the saved document as changed.
-/// A live toggle on the listed tracks and, unless `follow_groups` is false, their active mix-group
-/// siblings that link `attr`.
 fn toggle_runtime(
     e: &mut Engine,
     p: &Value,
@@ -402,7 +400,7 @@ fn toggle_runtime(
     get: fn(&soundcraft_model::Track) -> bool,
 ) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
-    // Read strictly: `"false"` taken as the default would change tracks the caller meant to leave out.
+    // `"false"` read as the default would change tracks the caller meant to leave out.
     let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, cmd, "follow_groups")?;
     let s = e.runtime_session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));

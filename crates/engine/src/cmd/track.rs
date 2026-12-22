@@ -931,7 +931,6 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out}))
 }
 
-/// Sets Input Only (`input_only`) or Auto Input on every record-enabled track; returns how many.
 fn set_record_input(e: &mut Engine, input_only: bool) -> usize {
     let mut n = 0;
     for t in &mut e.runtime_session_mut().tracks {
