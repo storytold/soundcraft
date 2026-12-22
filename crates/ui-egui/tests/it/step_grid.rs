@@ -1,6 +1,6 @@
 //! The Step Sequencer view of the MIDI Editor (#2394): it edits a MIDI clip only through `midi.step_set`, and works by keyboard.
 use egui::accesskit::{Role, Toggled};
-use egui::{Key, vec2};
+use egui::{Key, Modifiers, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -147,6 +147,20 @@ fn space_on_a_focused_cell_plays_and_stops_and_leaves_the_step_alone() {
     assert!(notes(&h).is_empty());
     press(&mut h, Key::Enter);
     assert_eq!(notes(&h), [(36, 240)], "Enter still toggles the focused step");
+}
+
+#[test]
+fn undo_and_redo_work_from_a_focused_cell() {
+    let mut h = harness();
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h).len(), 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert!(notes(&h).is_empty(), "Undo takes the step back");
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    h.run_steps(2);
+    assert_eq!(notes(&h).len(), 1, "Redo brings it again");
+    assert!(focused_label(&h).is_some(), "the cell keeps the focus");
 }
 
 /// The frame right after a click on another cell already gives Space to Play/Stop: it never toggles the clicked cell back.

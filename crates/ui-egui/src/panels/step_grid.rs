@@ -63,8 +63,9 @@ fn focused_cell_key() -> Id {
     Id::unique("step_grid_focused_cell")
 }
 
-/// Whether a grid cell has the keyboard. The shortcuts then run only Space, Shift+Space and Cmd+Space and take them out of
-/// the input, as from a plugin window: while programming a pattern Space keeps playing and stopping, Enter toggles the step.
+/// Whether a grid cell has the keyboard. The shortcuts then run only Undo, Redo, Space, Shift+Space and Cmd+Space, and take
+/// Space out of the input, as from a plugin window: while programming a pattern Space keeps playing and stopping, Enter
+/// toggles the step.
 pub(crate) fn has_keyboard(ctx: &egui::Context) -> bool {
     let cell = ctx.data(|d| d.get_temp::<Option<Id>>(focused_cell_key())).flatten();
     cell.is_some() && ctx.memory(|m| m.focused()) == cell
