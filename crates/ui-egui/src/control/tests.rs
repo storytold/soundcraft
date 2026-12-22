@@ -537,8 +537,6 @@ fn a_timed_out_consumed_press_cancels_without_clicking_and_the_next_click_works(
     }
 }
 
-/// A scripted click's modifiers reach the widgets, which read them from egui's input state, and end with the
-/// click: the next pass has the modifiers the host reported, also when the click expired half way.
 #[test]
 fn a_scripted_click_holds_its_modifiers_until_its_release_and_no_longer() {
     let (mut a, ctx) = (app(), egui::Context::default());
@@ -564,8 +562,8 @@ fn a_scripted_click_holds_its_modifiers_until_its_release_and_no_longer() {
 
     let (req, reply) = ControlRequest::new("ui.click", click);
     assert!(handle(&mut a, &ctx, &req).is_none());
-    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)); // move
-    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)); // press
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
     assert!(ctx.input(|i| i.pointer.primary_down() && i.modifiers.alt), "the press holds Alt");
     a.advance_test_clock(Duration::from_secs(16));
     let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
@@ -574,7 +572,6 @@ fn a_scripted_click_holds_its_modifiers_until_its_release_and_no_longer() {
     assert_eq!(ctx.input(|i| i.modifiers), egui::Modifiers::SHIFT, "after the expired click");
 }
 
-/// Every pass of a scripted drag has its modifiers, not only the press and the release.
 #[test]
 fn a_scripted_drag_holds_its_modifiers_while_it_moves() {
     let (mut a, ctx) = (app(), egui::Context::default());
@@ -584,7 +581,6 @@ fn a_scripted_drag_holds_its_modifiers_while_it_moves() {
     assert!(handle(&mut a, &ctx, &req).is_none());
     let mut down = 0;
     while gesture_pending(&a) {
-        // The person's own keys, pressed meanwhile, don't take the drag's modifiers away.
         let mut raw = raw_input(800.0, 600.0, 8192);
         raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         let _ = frame(&mut a, &ctx, raw);
