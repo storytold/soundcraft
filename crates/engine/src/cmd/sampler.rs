@@ -82,7 +82,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
     }
     // The file's audio before resampling, which a track preset finds the same file by in a session
     // at another rate (`track_more::file_fingerprint`): kept now, so saving one needn't decode it again.
-    let own = path.map(|_| super::track_more::file_identity(&buf.channels, buf.sample_rate));
+    let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
     let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_SAMPLE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for a sample (ten minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
@@ -104,9 +104,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
             ins.params.insert(k, v);
         }
     }
-    if let Some(own) = own {
-        super::track_more::remember_file_audio(e, src, own);
-    }
+    super::track_more::remember_file_audio(e, src, own);
     Ok(json!({"track": t, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
 }
 
@@ -369,6 +367,75 @@ mod tests {
         let r = c.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
         assert_eq!(sample(&c, fresh), None, "other audio under the same name doesn't stand in: {r}");
         assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The same file, converted to this session's rate when it was imported as a clip rather than
+    /// loaded into a sampler, is found too: its file is decoded and checked against the converted
+    /// audio the session plays. Once a session holds only the converted copy (saved and opened
+    /// again), nothing ties that copy to the file, so the sample is reported missing, not guessed.
+    #[test]
+    fn a_preset_sample_is_found_in_audio_converted_on_import() {
+        let d = dir("preset-import");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let midi_track = |e: &mut Engine| {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            e.session().tracks.last().unwrap().id
+        };
+        let load = |e: &mut Engine, t: TrackId| {
+            let r = e.execute("track.load_preset", &json!({"path": preset, "tracks": [t.0]})).unwrap();
+            (e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample), r)
+        };
+        let mut a = Engine::default();
+        let t = midi_track(&mut a);
+        a.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+
+        let imported = || {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+            e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+            e
+        };
+        let mut b = imported();
+        let t = midi_track(&mut b);
+        let (found, r) = load(&mut b, t);
+        assert!(found.is_some() && found == b.session().sources.first().map(|s| s.id), "the imported file is found: {r}");
+        assert!(r.get("missing_samples").is_none(), "{r}");
+
+        let song = d.join("song.scraft").to_string_lossy().into_owned();
+        imported().execute("session.save_as", &json!({"path": song})).unwrap();
+        let mut c = Engine::default();
+        c.execute("session.open", &json!({"path": song})).unwrap();
+        let t = midi_track(&mut c);
+        let (found, r) = load(&mut c, t);
+        assert_eq!(found, None, "the converted copy can't be tied to the file: {r}");
+        assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A sample loaded from bytes (dropped into the browser) keeps its file's identity as one
+    /// loaded by path does, so a preset saved from it finds the same file at another rate.
+    #[test]
+    fn a_preset_of_a_dropped_sample_is_found_at_another_rate() {
+        let d = dir("preset-dropped");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let mut a = Engine::default();
+        let t = instrument_track(&mut a);
+        crate::io::load_sampler_bytes(&mut a, t, "tone.wav", &std::fs::read(&wav).unwrap()).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let mut b = Engine::default();
+        b.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+        let u = instrument_track(&mut b);
+        let src = b.execute("mix.sampler_load", &json!({"track": u.0, "path": wav.to_string_lossy()})).unwrap()["source"].as_u64();
+        let fresh = instrument_track(&mut b);
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        let found = b.session().track(fresh).unwrap().instrument.as_ref().and_then(|i| i.sample).map(|s| s.0);
+        assert!(found.is_some() && found == src, "the same file at another rate is found: {r}");
         let _ = std::fs::remove_dir_all(d);
     }
 
