@@ -89,6 +89,25 @@ fn a_velocity_dragged_while_another_field_is_typed_in_is_one_undo_step() {
     assert_eq!(velocities(&h), first);
 }
 
+/// A step of the history holds what was done in one go, so what is typed after a drag elsewhere is a step after it.
+#[test]
+fn a_velocity_typed_before_and_after_the_drag_of_another_is_a_step_on_each_side_of_it() {
+    let mut h = event_list();
+    press(&mut h, 0, 0);
+    type_digits(&mut h, "6");
+    let typed = velocities(&h);
+    assert_eq!(typed, [6, 100]);
+    press(&mut h, 1, 10);
+    let dragged = velocities(&h);
+    assert!(dragged[0] == 6 && dragged[1] < 95, "{dragged:?}");
+    type_digits(&mut h, "4");
+    assert_eq!(velocities(&h), [64, dragged[1]]);
+    for before in [dragged, typed, vec![100, 100]] {
+        undo(&mut h);
+        assert_eq!(velocities(&h), before);
+    }
+}
+
 #[test]
 fn a_velocity_typed_in_the_event_list_is_one_undo_step() {
     let mut h = event_list();
@@ -127,9 +146,13 @@ fn a_velocity_dragged_in_the_event_list_during_an_automation_pass_joins_its_undo
     h.run_steps(5);
     assert_eq!(h.state().engine.undo_history().len(), steps + 1, "the pass writes automation");
     press(&mut h, 0, 10);
-    assert!(velocities(&h)[0] < 95, "{:?}", velocities(&h));
+    let dragged = velocities(&h);
+    assert!(dragged[0] < 95, "{dragged:?}");
     h.run_steps(5);
     h.state_mut().run("transport.stop", json!({})).unwrap();
     h.run_steps(2);
     assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+    assert_eq!(velocities(&h), dragged);
+    undo(&mut h);
+    assert_eq!(velocities(&h), [100, 100]);
 }
