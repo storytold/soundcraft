@@ -155,8 +155,10 @@ fn summing_case(name: &str, signals: Vec<Vec<f32>>, law: PanLaw, limit_db: f64) 
     let mut session = session();
     let mut tracks = Vec::new();
     for (i, signal) in signals.iter().enumerate() {
-        add_mono_track(&mut session, &format!("{name} {i}"), signal.clone(), 0.0, 0.0);
-        tracks.push((signal.clone(), 0.0, 0.0));
+        let volume_db = -(i as f32 % 5.0) * 1.5;
+        let pan = if signals.len() <= 1 { 0.0 } else { (i as f32 / (signals.len() - 1) as f32) * 1.5 - 0.75 };
+        add_mono_track(&mut session, &format!("{name} {i}"), signal.clone(), volume_db, pan);
+        tracks.push((signal.clone(), volume_db, pan));
     }
     let actual = render_range(&session, Range::new(0, FRAMES as i64), 512);
     assert_render_shape(name, &actual);
@@ -220,6 +222,7 @@ fn fader_case(name: &str, volume_db: f32) -> bool {
     let tolerance = 1e-4;
     let pass = (actual_last[0] - expected[0]).abs() <= tolerance && (actual_last[1] - expected[1]).abs() <= tolerance;
     report(name, expected[0], actual_last[0], tolerance, pass);
+    report(&format!("{name} R"), expected[1], actual_last[1], tolerance, pass);
     pass
 }
 
