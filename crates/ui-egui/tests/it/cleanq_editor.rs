@@ -759,6 +759,34 @@ fn a_key_that_ends_a_sweep_undoes_with_its_solo() {
     assert_eq!(params(&h, track), swept, "one Undo takes back both");
 }
 
+/// Two presses in one frame are two steps, and the solo belongs to the first, the one that ended the
+/// sweep: one Undo takes back only the second press, the next the first with the solo.
+#[test]
+fn the_first_of_two_keys_in_a_frame_takes_the_sweep_s_solo() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    let swept = params(&h, track);
+    h.get_by_role_and_label(Role::Slider, "Band 1").focus();
+    h.run_steps(2);
+    for repeat in [false, true] {
+        h.input_mut().events.push(Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    let both = params(&h, track);
+    assert_eq!(both["solo"], 0.0, "the sweep ended and put the solo back");
+    assert!(h.state_mut().engine.undo());
+    h.run_steps(3);
+    let first = params(&h, track);
+    assert!(first["b01_gain"] > both["b01_gain"] && first["b01_gain"] < swept["b01_gain"], "only the second press is undone");
+    assert_eq!(first["solo"], 0.0, "the solo stays with the press that ended the sweep");
+    assert!(h.state_mut().engine.undo());
+    h.run_steps(3);
+    assert_eq!(params(&h, track), swept, "the first press goes with its solo");
+}
+
 /// A button whose label changes when pressed keeps the focus, so the key presses it back.
 #[test]
 fn a_button_that_changes_its_label_keeps_the_focus() {

@@ -1078,6 +1078,9 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     // Two instances of one plugin swapped must swap their live settings too.
     e.replace_plugin_state(t, from);
     e.replace_plugin_state(t, to);
+    // Alike or not, each slot holds the other's insert now: a view of the old one must not take it for its own.
+    e.retake_insert(t, from);
+    e.retake_insert(t, to);
     Ok(json!({}))
 }
 
@@ -1160,6 +1163,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.view = "volume".into();
     }
     e.replace_plugin_state(to_t, to);
+    e.retake_insert(to_t, to);
     Ok(json!({"track": to_t, "slot": to}))
 }
 

@@ -476,10 +476,24 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
         let qv = sw.q.max(6.0);
         params(app, cx, &[(bp(slot, cq::F_GAIN), -6.0), (bp(slot, cq::F_Q), qv), ("solo", 0.0)]);
     } else {
+        // As the insert is now: a key earlier in this frame may have changed it.
+        let now = app.engine.session().track(cx.tid).and_then(|t| t.mixer.inserts.get(cx.slot)?.as_ref()).unwrap_or(cx.ins);
         sw.active = true;
-        sw.solo = pv(cx.ins, "solo");
-        sw.q = pv(cx.ins, bp(slot, cq::F_Q));
+        sw.solo = pv(now, "solo");
+        sw.q = pv(now, bp(slot, cq::F_Q));
         params(app, cx, &[(bp(slot, cq::F_GAIN), SWEEP_DB), (bp(slot, cq::F_Q), SWEEP_Q), ("solo", (slot + 1) as f32)]);
+    }
+}
+
+/// One gain or Q step of `slot`'s band by key. A sweep on it ends with this step and puts its solo
+/// back in it, so another key in the same frame can't take the solo into its own Undo.
+fn step_ending_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize, step: (&str, f32)) {
+    match st.sweeps.get_mut(slot).filter(|sw| sw.active) {
+        Some(sw) => {
+            sw.active = false;
+            params(app, cx, &[step, ("solo", sw.solo)]);
+        }
+        None => params(app, cx, &[step]),
     }
 }
 

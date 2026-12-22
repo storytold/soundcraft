@@ -6,8 +6,8 @@ use egui::{CursorIcon, EventFilter, Key, Mesh, Painter, Response, Role, Shape, W
 use super::{
     Align2, BAND_FREQ_MAX, BandCurve, BandV, Btn, Color32, CornerRadius, Cx, Editor, FREQ_MAX, FREQ_MIN, NodeDrag, Pos2, RANGES, Rect, SCALE_H,
     Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, add_band, al, audition, band_name, bp, button, choice, cq, db_step, end_gesture, format_freq,
-    format_gain, format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, toggle_dyn, toggle_sweep, tr, vec2,
-    wheel_key, widgets,
+    format_gain, format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, step_ending_sweep, toggle_dyn,
+    toggle_sweep, tr, vec2, wheel_key, widgets,
 };
 
 /// The hit square around a node, and the node's radius.
@@ -435,11 +435,11 @@ fn node_keys(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: &Band
             }
             Key::ArrowUp | Key::ArrowDown if b.has_gain() => {
                 gain = (gain + if key == Key::ArrowUp { db } else { -db }).clamp(-30.0, 30.0);
-                params(app, cx, &[(bp(slot, cq::F_GAIN), gain as f32)]);
+                step_ending_sweep(app, cx, st, slot, (bp(slot, cq::F_GAIN), gain as f32));
             }
             Key::PageUp | Key::PageDown => {
                 q = (q * Q_STEP.powf(if key == Key::PageUp { 1.0 } else { -1.0 })).clamp(0.025, 40.0);
-                params(app, cx, &[(bp(slot, cq::F_Q), q as f32)]);
+                step_ending_sweep(app, cx, st, slot, (bp(slot, cq::F_Q), q as f32));
             }
             Key::Delete | Key::Backspace => {
                 remove_band(app, cx, st, slot);

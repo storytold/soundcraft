@@ -1571,6 +1571,22 @@ fn insert_edits_keep_values_passed_through_and_say_when_some_were_dropped() {
     assert!(e.insert_edits_since(t, 0, newest).1.is_none(), "too many to tell");
 }
 
+/// An insert moved onto one set exactly like it is still another insert: a view working on either
+/// slot learns that its insert is gone.
+#[test]
+fn moving_an_insert_onto_one_set_alike_retakes_the_slot() {
+    let (mut e, t) = tone_session(&[]);
+    for slot in [0, 1] {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "cleanq"})).unwrap();
+    }
+    let seen = [0, 1].map(|s| e.inserts_retaken(t, s));
+    e.execute("mix.insert_move", &json!({"track": t.0, "from": 0, "to": 1})).unwrap();
+    let swapped = [0, 1].map(|s| e.inserts_retaken(t, s));
+    assert!(swapped[0] != seen[0] && swapped[1] != seen[1], "both slots swapped");
+    e.execute("mix.insert_transfer", &json!({"track": t.0, "slot": 0, "to_slot": 1, "copy": true})).unwrap();
+    assert_ne!(e.inserts_retaken(t, 1), swapped[1], "the slot dropped on");
+}
+
 /// Three tracks; `used[t]` lists the slots that hold a plugin on track `t`.
 fn bypass_session(used: [&[usize]; 3]) -> (Engine, Vec<TrackId>) {
     let mut s = Session::default();
