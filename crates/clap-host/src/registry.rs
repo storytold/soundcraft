@@ -8,6 +8,7 @@ use clap_sys::ext::params::{CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -764,6 +765,39 @@ pub fn scan_in_background() -> crate::ScanState {
     }
     let (done, total) = crate::isolated::progress();
     crate::ScanState::Scanning { done, total }
+}
+
+/// [`scan_new`] on the background thread, for a caller that already has a list and wants the new and changed files in
+/// it. The receiver gets what the scan read once its list is published, or hangs up if the scan ended without one. A
+/// scan that is running already goes first. `None`, with nothing started, without helper processes (see
+/// [`scan_in_background`]) or when no thread could be started.
+pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
+    if !crate::isolated::enabled() {
+        return None;
+    }
+    {
+        let mut r = lock();
+        // A scan still running keeps its own count until this one takes over.
+        if !r.scanning && !r.background {
+            crate::isolated::start_progress(0);
+        }
+        r.background = true;
+    }
+    let (tell, told) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("clap-scan".into()).spawn(move || {
+        let read = {
+            let _done = BackgroundDone;
+            scan_reporting(false)
+        };
+        // Sent once the scan no longer counts as running. A caller that is gone needs no answer.
+        let _ = tell.send(read);
+    });
+    if let Err(e) = spawned {
+        log::warn!("no thread for the plugin scan: {e}");
+        lock().background = false;
+        return None;
+    }
+    Some(told)
 }
 
 /// A scan is running or queued on the background thread. Cheap: copies no list.

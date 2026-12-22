@@ -11,15 +11,19 @@
 //! uses `mix.insert` / `mix.instrument`, and a preset is applied with `mix.insert_params`. Opened from an insert slot,
 //! the browser inserts into that slot. The list is read when the window opens and after a mark, never every frame.
 //!
-//! Keyboard: the search field has focus when the window opens. Down moves into the list; Up and Down move the
-//! selection, Enter inserts it, F marks a favorite, H hides, and Escape returns to the search. Results and engine
-//! warnings go to a live region.
+//! Under the search, Scan looks for new and changed plugin files (`plugins.scan` in the background, so the window keeps
+//! drawing) and Plugin Manager… opens that window; an empty list offers the scan too.
+//!
+//! Keyboard: the search field has focus when the window opens. Down moves into the list (or to the scan an empty list
+//! offers); Up and Down move the selection, Enter inserts it, F marks a favorite, H hides, and Escape returns to the
+//! search. Results and engine warnings go to a live region.
 
 use crate::SoundApp;
 use crate::plugin_manager::{category_label, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
+use soundcraft_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -153,7 +157,8 @@ pub struct PluginBrowser {
     /// The selected line's preset, when it is one.
     selected_preset: Option<String>,
     focus: SearchFocus,
-    /// A list line had egui's focus last frame: egui lets go of it on Escape before the list sees the key.
+    /// A list line or a scan or manager button had egui's focus last frame: egui lets go of it on Escape before the
+    /// list sees the key.
     line_focused: bool,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
@@ -180,6 +185,16 @@ pub struct PluginBrowser {
     /// reach: the first read under other roots (leaving them, entering them, or another set) reads again, so the list
     /// shows what the caller in force may see.
     read_roots: Option<Vec<std::path::PathBuf>>,
+    /// The background plugin scan, as this frame found it.
+    scan: PluginScanStatus,
+    /// Why a scan can't start here, as the last read found it.
+    scan_blocked: Option<ScanBlocked>,
+    /// What the engine warned when the scan started, said again with its result.
+    scan_warnings: Vec<String>,
+    /// The live region says a scan's result: once the list is read, how many lines match the search goes beside it.
+    scan_said: bool,
+    /// The empty list's scan button, while it has the keyboard: what the scan finds takes the button away.
+    offer_focused: Option<egui::Id>,
 }
 
 /// A slot the browser inserts into.
@@ -457,6 +472,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     }
     // Counted after this read, so the read itself doesn't start another.
     b.changes_read = app.engine.plugin_changes();
+    b.scan_blocked = app.engine.plugin_scan_blocked();
     b.plugins = Arc::new(plugins);
     b.recent = Arc::new(recent);
     b.presets = Arc::new(presets);
@@ -686,8 +702,49 @@ pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
     app.plugin_browser.stale = true;
 }
 
+/// Once per frame, whether the window is open or not: takes how far the background scan got, keeps frames coming while
+/// it runs, and says what it found when it ends.
+pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
+    let now = app.engine.plugin_scan_status();
+    let before = std::mem::replace(&mut app.plugin_browser.scan, now);
+    if now.running {
+        ctx.request_repaint_after(crate::mix_window::SCAN_REFRESH);
+    }
+    let _language = crate::localization::enter(app.ui.language);
+    let b = &mut app.plugin_browser;
+    if let Some(result) = now.last.filter(|_| now.finished != before.finished) {
+        b.note = with_warnings(scan_result(result), &std::mem::take(&mut b.scan_warnings));
+        // Read before the live region counts the matches, also when nothing new was found.
+        (b.stale, b.scan_said) = (true, true);
+        app.ui.status.clone_from(&b.note);
+        ctx.request_repaint();
+    } else if now.running && !before.running {
+        // Said once: the count that moves is beside the button, not in the live region.
+        b.note = crate::mix_window::scanning_text(0, 0);
+    }
+}
+
+/// A finished scan in words.
+fn scan_result(r: PluginScanResult) -> String {
+    if r.incomplete {
+        crate::localized_format!(
+            "The scan stopped early: {count} new or changed plugins found, {failed} files couldn't be loaded",
+            count = r.scanned,
+            failed = r.failures
+        )
+    } else {
+        crate::localized_format!(
+            "Scan finished: {count} new or changed plugins found, {failed} files couldn't be loaded",
+            count = r.scanned,
+            failed = r.failures
+        )
+    }
+}
+
 /// What the panes asked for this frame, done once they are drawn.
 enum Ask {
+    Scan,
+    Manager,
     Select(usize, Option<String>),
     Insert(usize, Option<String>),
     Mark(usize, &'static str),
@@ -800,7 +857,57 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// The middle pane: the search, the column heads and the list of plugins and matching presets.
+/// A button that asks for the scan. It keeps the keyboard while a scan runs, when pressing it says how far it got.
+fn scan_button(ui: &mut Ui, label: &str, name: &str, enabled: bool, asks: &mut Vec<Ask>) -> egui::Response {
+    let resp = ui.add_enabled(enabled, egui::Button::new(label).min_size(vec2(0.0, 24.0)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    let resp = resp.on_hover_text(crate::localization::text("Read only plugin files that are new or changed"));
+    if resp.clicked() {
+        asks.push(Ask::Scan);
+        // The scan is followed from the next frame on.
+        ui.ctx().request_repaint();
+    }
+    resp
+}
+
+/// Scan, the way to the Plugin Manager and how far a scan got, then why a scan can't run or would stop the window.
+/// Says whether one of the buttons has the keyboard.
+fn toolbar(b: &PluginBrowser, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) -> bool {
+    let focused = ui
+        .horizontal_wrapped(|ui| {
+            let (label, name) = (crate::localization::text("Scan"), crate::localization::text("Scan for new plugins"));
+            let scan = scan_button(ui, label, name, b.scan_blocked.is_none(), asks);
+            let manager = ui
+                .add(egui::Button::new(crate::localization::text("Plugin Manager…")).min_size(vec2(0.0, 24.0)))
+                .on_hover_text(crate::localization::text("Formats, extra folders and the files that couldn't be loaded"));
+            if manager.clicked() {
+                asks.push(Ask::Manager);
+            }
+            if b.scan.running {
+                let progress = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
+                ui.add(egui::Label::new(egui::RichText::new(progress).color(t.text).font(regular(11.5))).extend());
+            }
+            scan.has_focus() || manager.has_focus()
+        })
+        .inner;
+    let why = match b.scan_blocked {
+        Some(ScanBlocked::Unavailable) => Some(crate::localization::text(crate::plugin_manager::SCAN_UNAVAILABLE)),
+        Some(ScanBlocked::Confined) => Some(crate::localization::text("Scanning isn't available while automation is limited to its own folders.")),
+        Some(ScanBlocked::FormatsOff) => {
+            Some(crate::localization::text("CLAP and VST3 are switched off. Switch one on in the Plugin Manager to scan."))
+        }
+        None if soundcraft_clap_host::scans_in_process() || soundcraft_vst3_host::scans_in_process() => {
+            Some(crate::mix_window::in_process_scan_note())
+        }
+        None => None,
+    };
+    if let Some(why) = why {
+        ui.label(egui::RichText::new(why).color(t.text_dim).font(regular(11.0)));
+    }
+    focused
+}
+
+/// The middle pane: the search, the scan, the column heads and the list of plugins and matching presets.
 fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     const STAR: f32 = 26.0;
     const MAKER: f32 = 130.0;
@@ -816,6 +923,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if focus {
         search.request_focus();
     }
+    let scan_said = std::mem::take(&mut app.plugin_browser.scan_said);
     let recount = app.plugin_browser.recount.take().filter(|_| !app.plugin_browser.search.trim().is_empty());
     if search.changed() || recount.is_some() {
         // The list changes away from the field that has the keyboard (a search typed, or a change from elsewhere):
@@ -827,7 +935,12 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             note.push_str(&w);
         }
         app.plugin_browser.note = note;
+    } else if scan_said && !app.plugin_browser.search.trim().is_empty() {
+        let n = lines(&app.plugin_browser).len();
+        let b = &mut app.plugin_browser;
+        b.note = format!("{}. {}", b.note, crate::plugin_manager::match_count(n));
     }
+    let tools_focused = toolbar(&app.plugin_browser, ui, t, asks);
     let b = &app.plugin_browser;
     let lines = lines(b);
     let plugins = Arc::clone(&b.plugins);
@@ -864,6 +977,13 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let why = if b.side == Side::Recent { "Nothing inserted lately." } else { "No plugins match." };
         ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
+    // Not where a scan adds nothing: what is there was inserted, starred or hidden by the user.
+    let offered = lines.is_empty() && b.scan_blocked.is_none() && !matches!(b.side, Side::Recent | Side::Favorites | Side::Hidden);
+    let offer = offered.then(|| {
+        ui.label(egui::RichText::new(crate::localization::text("Not seeing your plugin? Scan for new ones.")).color(t.text));
+        let label = crate::localization::text("Scan for new");
+        scan_button(ui, label, label, true, asks)
+    });
 
     // Keys while the list has the keyboard.
     let focused_line = ui.ctx().memory(|m| lines.iter().position(|l| m.has_focus(line_id(&plugins[l.plugin].id, l.preset.as_deref()))));
@@ -880,6 +1000,9 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let mut want = None;
     if search.has_focus() && down && !lines.is_empty() {
         want = Some(selected_at.unwrap_or(0));
+    }
+    if let Some(offer) = offer.as_ref().filter(|_| search.has_focus() && down) {
+        offer.request_focus();
     }
     // Up and Down move along the list here, not by egui's nearest-widget search: that only finds lines drawn, and
     // the list draws only those in view.
@@ -905,10 +1028,20 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
         }
     }
-    if esc && (focused_line.is_some() || app.plugin_browser.line_focused) {
+    let offer_focused = offer.as_ref().filter(|o| o.has_focus()).map(|o| o.id);
+    let ours_focused = focused_line.is_some() || tools_focused || offer_focused.is_some();
+    if esc && (ours_focused || app.plugin_browser.line_focused) {
         app.plugin_browser.focus.here(ui.ctx());
     }
-    app.plugin_browser.line_focused = focused_line.is_some();
+    app.plugin_browser.line_focused = ours_focused;
+    // The scan filled the list its button was on: the keyboard goes back to the search, unless it moved on itself.
+    if let Some(gone) = std::mem::replace(&mut app.plugin_browser.offer_focused, offer_focused)
+        && offer.is_none()
+        && ui.memory(|m| m.focused().is_none_or(|id| id == gone))
+    {
+        app.plugin_browser.focus.here(ui.ctx());
+        ui.ctx().request_repaint();
+    }
     if let Some(i) = want {
         let l = &lines[i];
         asks.push(Ask::Select(l.plugin, l.preset.clone()));
@@ -1182,6 +1315,28 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
 fn act(app: &mut SoundApp, ask: Ask) {
     let plugins = Arc::clone(&app.plugin_browser.plugins);
     match ask {
+        Ask::Scan if app.plugin_browser.scan.running => {
+            let b = &mut app.plugin_browser;
+            b.note = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
+        }
+        Ask::Scan => {
+            app.plugin_browser.note.clear();
+            // Its result is said when it ends ([`follow_scan`]).
+            let (result, warnings) = run_noted(app, "plugins.scan", json!({"background": true}));
+            app.plugin_browser.scan_warnings = warnings;
+            if let Err(e) = result {
+                app.plugin_browser.note = crate::localization::error_text(&e);
+                app.ui.status.clone_from(&app.plugin_browser.note);
+            }
+        }
+        Ask::Manager => {
+            // The command would close it when it is open: then it only comes to the front, with the keyboard.
+            if app.ui.show_plugins {
+                app.plugin_manager.opened();
+            } else if let (Err(e), _) = run_noted(app, "window.plugins", json!({})) {
+                app.plugin_browser.note = crate::localization::error_text(&e);
+            }
+        }
         Ask::Select(i, preset) => {
             let Some(p) = plugins.get(i) else { return };
             let b = &mut app.plugin_browser;
@@ -1685,5 +1840,28 @@ mod tests {
         h.state_mut().run("ui.theme", serde_json::json!({"mode": "dark"})).unwrap();
         h.run_steps(2);
         assert!(painted.contains(&want), "the selected line's name is drawn in {want:?}; painted {painted:?}");
+    }
+
+    /// A running scan shows how far it got, and pressing Scan meanwhile says it instead of starting another.
+    #[test]
+    fn a_running_scan_shows_its_progress_and_isnt_started_twice() {
+        use egui_kittest::kittest::Queryable;
+        let app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        // Drawn without the app's own frame, which would take the engine's word that nothing runs.
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, false);
+            })
+            .with_size(egui::vec2(1000.0, 600.0))
+            .build_ui_state(|ui, app: &mut crate::SoundApp| super::show(app, ui), app);
+        h.state_mut().plugin_browser.scan = super::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
+        h.run_steps(2);
+        let progress = crate::mix_window::scanning_text(3, 10);
+        assert!(h.query_by_label(&progress).is_some(), "beside the button");
+        h.get_by_label("Scan for new plugins").click();
+        h.run_steps(2);
+        assert_eq!(h.state().plugin_browser.note, progress, "said on asking");
+        assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
     }
 }

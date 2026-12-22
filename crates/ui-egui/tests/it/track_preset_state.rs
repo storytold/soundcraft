@@ -1,7 +1,7 @@
 //! Track presets capture the hosted plugin's current state before writing the model.
 
 #[path = "../../../clap-host/tests/common/mod.rs"]
-mod common;
+pub(crate) mod common;
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;

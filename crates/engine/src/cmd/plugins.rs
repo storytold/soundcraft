@@ -91,9 +91,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Plugins",
             [],
             None,
-            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: plugins in the files scanned, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
+            "{mode?: new|all, plugin?, file?, background?: bool} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while; background: true (mode new only, not under automation roots) replies {started: true} at once and scans in helper processes (plugins.scan_status says how far it got and what it read), or, where there are none, scans before replying; refused while a background scan runs → {scanned: plugins in the files scanned, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
             always,
             |e, p| warned(e, p, scan)
+        ),
+        cmd!(
+            query "plugins.scan_status",
+            "Plugin Scan Status",
+            [],
+            None,
+            "{} — the scan plugins.scan {background: true} started → {running, done: files handled, total: files to handle (0 until the folders are listed), finished: background scans finished since the start, last: {scanned, files, failures, incomplete: a format's scan ended without a result} or null}",
+            always,
+            |e, _| Ok(json!(e.plugin_scan_status()))
         ),
         cmd!(
             query "plugins.mark_seen",
@@ -255,6 +264,9 @@ fn set_format(e: &mut Engine, p: &Value) -> Result<Value> {
 fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
     let id = if add { "plugins.add_folder" } else { "plugins.remove_folder" };
     let format = format_param(id, p, &[Format::Clap, Format::Vst3])?;
+    if !add {
+        not_while_scanning(e, id)?;
+    }
     // Taken exactly as given (a name may end in a space); only a blank one is refused.
     let given = str_param(p, "path").filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?;
     // Kept as the absolute folder it names now, so a later run from another working folder finds the same one.
@@ -326,6 +338,14 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         "all" => true,
         m => return Err(bad(ID, format!("unknown mode `{m}` (new or all)"))),
     };
+    let background = match p.get("background") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(ID, "`background` must be true or false"))?,
+    };
+    if background && (all || file.is_some() || plugin.is_some()) {
+        return Err(bad(ID, "`background` scans for new and changed files only: leave out `plugin`, `file` and mode `all`"));
+    }
+    not_while_scanning(e, ID)?;
     let marks = marks_now(e);
     // What runs follows the switches last read, even for a call that can't read them (it never sees them).
     let policy = e.plugin_marks.in_force();
@@ -371,20 +391,36 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         e.plugin_marks.touch();
         return Ok(rescan_one(entry.format, &path));
     }
+    if background && let Some(why) = e.plugin_scan_blocked() {
+        return Err(bad(ID, why.reason()));
+    }
     e.plugin_marks.touch();
+    if background && e.plugin_scan.start(clap_on, vst3_on) {
+        return Ok(json!({"started": true}));
+    }
     // What this scan took in, not the whole catalog: a scan for new plugins that finds nothing new takes in nothing.
-    let (mut files, mut scanned, mut failed) = (0, 0, 0);
+    let mut took = crate::plugin_scan::PluginScanResult::default();
     if clap_on {
         let read = soundcraft_clap_host::scan_reporting(all);
-        (files, scanned, failed) = (files + read.files, scanned + read.plugins, failed + read.failures);
+        took.add(read.files, read.plugins, read.failures);
     }
     if vst3_on {
         let read = soundcraft_vst3_host::scan_reporting(all);
-        (files, scanned, failed) = (files + read.files, scanned + read.plugins, failed + read.failures);
+        took.add(read.files, read.plugins, read.failures);
+    }
+    if background {
+        // Over already: plugins.scan_status gives it as it gives a scan that ran on.
+        e.plugin_scan.finish(took);
     }
     // Of this scan's files, not every failure on record (plugins.list failures): the ones an earlier scan found and
     // this one kept as they were weren't tried.
-    Ok(json!({"scanned": scanned, "files": files, "failures": failed}))
+    Ok(json!({"scanned": took.scanned, "files": took.files, "failures": took.failures}))
+}
+
+/// Refuses what would wait for the background scan (another scan, dropping a folder's plugins): the window would stop
+/// until it ends.
+fn not_while_scanning(e: &mut Engine, id: &str) -> Result<()> {
+    if e.plugin_scan_status().running { Err(bad(id, "a plugin scan is running (plugins.scan_status): try again when it ends")) } else { Ok(()) }
 }
 
 fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -488,6 +524,9 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let (favorites_only, hidden_only, every, scan) = (flag("favorites")?, flag("hidden")?, flag("all")?, flag("scan")?);
     let recent_only = flag("recent")?;
+    if scan {
+        not_while_scanning(e, ID)?;
+    }
     let (marks, readable) = &marks_for_call(e);
     let saved = e.plugin_marks.saved_as(*readable);
     let policy = e.plugin_marks.in_force();

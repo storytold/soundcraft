@@ -259,6 +259,7 @@ impl SoundApp {
         crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
         crate::menus::dynamic::follow_scans(self, ctx);
+        crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
