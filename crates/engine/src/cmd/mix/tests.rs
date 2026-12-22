@@ -1861,3 +1861,49 @@ fn a_malformed_copy_flag_moves_and_copies_nothing() {
         assert_eq!(e.undo_history(), undo_before);
     }
 }
+
+/// A mono aux with a reverb plays the reverb in stereo, in the undo step of the insert (#1977).
+#[test]
+fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
+    let mut e = Engine::new(Session::default());
+    let s = e.session_mut();
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let lcr = s.add_track(TrackKind::Aux, ChannelFormat::Lcr, Some("Wide"));
+    let format = |e: &Engine, t: TrackId| e.session().track(t).unwrap().format;
+
+    let r = e.execute("mix.insert", &json!({"track": aux, "plugin": "compressor"})).unwrap();
+    assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Mono, &json!(false)), "a compressor keeps the width");
+    let r = e.execute("mix.insert", &json!({"track": aux, "plugin": "room_reverb"})).unwrap();
+    assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Stereo, &json!(true)));
+    assert_eq!(e.session().track(aux).unwrap().mixer.pan, soundcraft_model::Mixer::new(ChannelFormat::Stereo).pan);
+    assert!(e.undo());
+    assert_eq!(format(&e, aux), ChannelFormat::Mono, "one undo takes back the insert and the width");
+
+    let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 4, "plugin": "plate_reverb"})).unwrap();
+    assert_eq!(format(&e, aux), ChannelFormat::Stereo);
+    assert_eq!(r["inserted"][0]["format"], ChannelFormat::Stereo.label(), "the reply gives the new width");
+    assert_eq!((format(&e, audio), format(&e, lcr)), (ChannelFormat::Mono, ChannelFormat::Lcr), "only a mono aux changes");
+
+    let other = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb 2"));
+    e.execute("mix.insert_transfer", &json!({"track": aux, "slot": 4, "to_track": other, "to_slot": 0})).unwrap();
+    assert_eq!(format(&e, other), ChannelFormat::Stereo, "one dragged onto a mono aux too");
+}
+
+/// Making a mono aux stereo makes its other plugins again from their stored state, so a host must hear of them first.
+#[test]
+fn widening_a_mono_aux_names_the_plugins_made_again() {
+    let mut e = Engine::default();
+    let aux = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let other = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Other"));
+    e.execute("mix.insert", &json!({"track": aux, "slot": 2, "plugin": "gain"})).unwrap();
+    let insert = |plugin: &str| json!({"track": aux, "slot": 5, "plugin": plugin});
+    assert_eq!(e.plugin_slots_moved("mix.insert", &insert("plate_reverb")), [(aux, 2)]);
+    assert!(e.plugin_slots_moved("mix.insert", &insert("gain")).is_empty(), "this one keeps the width");
+
+    e.execute("mix.insert", &json!({"track": other, "slot": 0, "plugin": "plate_reverb"})).unwrap();
+    let drag = json!({"track": other, "slot": 0, "to_track": aux, "to_slot": 5});
+    assert_eq!(e.plugin_slots_moved("mix.insert_transfer", &drag), [(other, 0), (aux, 2)]);
+    e.execute("mix.insert", &insert("plate_reverb")).unwrap();
+    assert!(e.plugin_slots_moved("mix.insert", &insert("plate_reverb")).is_empty(), "it is stereo already");
+}

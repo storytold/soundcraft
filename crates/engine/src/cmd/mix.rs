@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Plugin",
             [],
             None,
-            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {id: value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}",
+            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {id: value}} → one track: {track, slot, plugin, widened}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}. A mono aux becomes stereo (`widened`) with a mono-in, stereo-out plugin",
             has_selection,
             insert
         ),
@@ -629,6 +629,48 @@ fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::Plugin
     }
 }
 
+fn is_mono_aux(tr: &soundcraft_model::Track) -> bool {
+    tr.kind == TrackKind::Aux && tr.format == soundcraft_model::ChannelFormat::Mono
+}
+
+/// The insert slots of the mono aux tracks that `mix.insert` or `mix.insert_transfer` would make stereo: every plugin
+/// there gets a new instance of the new width, made from its stored state.
+fn slots_widened(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    let (plugin, tracks) = match id {
+        "mix.insert" => {
+            let Some(info) = str_param(p, "plugin").and_then(super::clap::plugin_info) else { return Vec::new() };
+            let tracks = match insert_targets(e, p) {
+                Ok(InsertTargets::One(t)) => vec![t],
+                Ok(InsertTargets::Many(ids)) => ids,
+                Err(_) => Vec::new(),
+            };
+            (info.id.to_string(), tracks)
+        }
+        "mix.insert_transfer" => {
+            let Ok(((from, slot), (to, _), _)) = insert_transfer_checked(e, p) else { return Vec::new() };
+            let plugin = e.session().track(from).and_then(|tr| tr.mixer.inserts.get(slot)?.as_ref()).map(|i| i.plugin.clone());
+            (plugin.unwrap_or_default(), vec![to])
+        }
+        _ => return Vec::new(),
+    };
+    let mono = |t: &TrackId| e.session().track(*t).is_some_and(is_mono_aux);
+    // The plugin is asked only for a mono aux: a hosted one may have to be loaded to answer.
+    if !tracks.iter().any(mono) || !super::clap::mono_to_stereo(&plugin) {
+        return Vec::new();
+    }
+    tracks.into_iter().filter(mono).flat_map(|t| (0..INSERT_SLOTS).map(move |k| (t, k))).collect()
+}
+
+/// A mono aux that takes a mono-in, stereo-out plugin (a reverb) becomes stereo, or the plugin's
+/// stereo would be folded back to mono. Says whether it did.
+fn widen_mono_aux(tr: &mut soundcraft_model::Track, mono_to_stereo: bool) -> bool {
+    let widen = mono_to_stereo && is_mono_aux(tr);
+    if widen {
+        super::track::set_width(tr, soundcraft_model::ChannelFormat::Stereo);
+    }
+    widen
+}
+
 /// With no `slot` given, the slot free on the most of `tracks` (the lowest such one), so every
 /// track that can take the plugin counts; `None` when none of them has a free slot.
 fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track>) -> Option<usize> {
@@ -672,6 +714,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let targets = insert_targets(e, p)?;
     let explicit = optional_slot(p, "mix.insert", INSERT_SLOTS)?;
     let ins = new_insert(p, info)?;
+    let wide = super::clap::mono_to_stereo(info.id);
     let ids = match targets {
         InsertTargets::One(t) => {
             let s = e.session_mut();
@@ -686,9 +729,10 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 *sl = Some(ins);
             }
+            let widened = widen_mono_aux(tr, wide);
             // A new insert is a new instance, even of the plugin the slot held.
             e.replace_plugin_state(t, slot);
-            return Ok(with_recent(e, info.id, json!({"track": t, "slot": slot, "plugin": info.id})));
+            return Ok(with_recent(e, info.id, json!({"track": t, "slot": slot, "plugin": info.id, "widened": widened})));
         }
         InsertTargets::Many(ids) => ids,
     };
@@ -710,15 +754,20 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(reason) => skipped.push(json!({"track": tr.id, "name": tr.name, "reason": reason})),
             None => {
                 fill.push(tr.id);
-                let format = soundcraft_mix::strip_processing_format(tr, main);
+                let mut after = (*tr).clone();
+                widen_mono_aux(&mut after, wide);
+                let format = soundcraft_mix::strip_processing_format(&after, main);
                 inserted.push(json!({"track": tr.id, "name": tr.name, "slot": slot, "format": format.label()}));
             }
         }
     }
     if let (false, Some(slot)) = (fill.is_empty(), slot) {
         for t in fill {
-            if let Some(sl) = e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)) {
+            if let Some(tr) = e.session_mut().track_mut(t)
+                && let Some(sl) = tr.mixer.inserts.get_mut(slot)
+            {
                 *sl = Some(ins.clone());
+                widen_mono_aux(tr, wide);
                 // As on one track: each new insert is a new instance.
                 e.replace_plugin_state(t, slot);
             }
@@ -965,9 +1014,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
 /// The used plugin slots `mix.insert_transfer` or `mix.insert_move` (both insert slots of either)
 /// or `mix.instrument_transfer` (both tracks' instrument slots) would take plugins from or replace
 /// (see [`Engine::plugin_slots_moved`]). A replaced plugin's live state is what Undo brings back,
-/// so it must be stored first too. A move the command would refuse names none.
+/// so it must be stored first too. A command that makes a mono aux stereo (`mix.insert` too) names all of that
+/// track's plugins. A move the command would refuse names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
-    let slots = match id {
+    let mut slots = match id {
         "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),
         "mix.insert_move" => {
             match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
@@ -1003,6 +1053,11 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             if k == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
         })
     };
+    for slot in slots_widened(e, id, p) {
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
     slots.into_iter().filter(used).collect()
 }
 
@@ -1070,6 +1125,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     // Whether the plugin moved in has a parameter (a hosted plugin's are known only while it runs).
     let info = super::clap::plugin_info(&ins.plugin);
     let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
+    let wide = super::clap::mono_to_stereo(&ins.plugin);
     let s = e.session_mut();
     if !copy && let Some(tr) = s.track_mut(t) {
         if let Some(sl) = tr.mixer.inserts.get_mut(from) {
@@ -1084,6 +1140,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(sl) = tr.mixer.inserts.get_mut(to) {
         *sl = Some(ins);
     }
+    widen_mono_aux(tr, wide);
     tr.automation.retain(|l| !is_slot(l, to8));
     for mut l in lanes {
         if let AutoParam::Plugin { slot, .. } = &mut l.param {

@@ -701,7 +701,7 @@ impl Engine {
         self.next_state_gen
     }
 
-    /// The plugin slots whose plugins command `id` would move, copy or replace with `params`, so a
+    /// The plugin slots whose plugins command `id` would move, copy, replace or make again at another width with `params`, so a
     /// host can store their live state first and refuse the command when it can't (a replaced
     /// plugin's state is what Undo brings back): empty for any other command, or for params the
     /// command itself would refuse.

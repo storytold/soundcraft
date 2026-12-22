@@ -31,6 +31,8 @@ struct Registry {
     /// number of distinct installed plugins).
     /// Each is kept with the copy it was learned from, which the id is made from for the rest of the run.
     infos: HashMap<String, (ClapDescriptor, &'static PluginInfo)>,
+    /// Ids in `infos` whose plugin makes stereo from mono.
+    mono_to_stereo: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
@@ -900,6 +902,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
                 None => {
                     let i = build_info(&desc, &inst);
                     r.infos.insert(id.to_string(), (desc.clone(), i));
+                    if inst.mono_to_stereo() {
+                        r.mono_to_stereo.insert(id.to_string());
+                    } else {
+                        r.mono_to_stereo.remove(id);
+                    }
                     i
                 }
             };
@@ -932,6 +939,10 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     }
     // Instantiate once to learn the parameters (CLAP exposes them only on an instance).
     instantiate_raw(id).ok().map(|(_, info)| info)
+}
+
+pub fn mono_to_stereo(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().mono_to_stereo.contains(id)
 }
 
 #[cfg(test)]

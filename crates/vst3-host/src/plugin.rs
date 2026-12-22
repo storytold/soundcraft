@@ -240,9 +240,18 @@ fn keep_releases(notes: &mut Vec<NoteEvent>) {
     }
 }
 
-/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (mono sources
-/// fill every port channel).
+/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (a mono source
+/// fills every port channel; a mono port takes the average of the first two).
 fn feed_input(inputs: &mut BusBuffers, port: usize, io: &[Vec<f32>], ch: usize, (start, n): (usize, usize)) {
+    if ch >= 2 && inputs.channels(port) == 1 {
+        let side = |c: usize| io.get(c).and_then(|s| s.get(start..start + n));
+        if let (Some(l), Some(r), Some(dst)) = (side(0), side(1), inputs.channel_mut(port, 0).and_then(|d| d.get_mut(..n))) {
+            for ((d, a), b) in dst.iter_mut().zip(l).zip(r) {
+                *d = 0.5 * (a + b);
+            }
+        }
+        return;
+    }
     for c in 0..inputs.channels(port) {
         let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
         if let (Some(src), Some(dst)) = (src, inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n))) {

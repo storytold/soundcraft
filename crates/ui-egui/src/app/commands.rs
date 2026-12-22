@@ -75,7 +75,9 @@ impl SoundApp {
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
         let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer"));
-        if moves_plugins {
+        // An insert that makes its track stereo has the track's other plugins made again too.
+        let widens = id.strip_prefix("mix.") == Some("insert") && !self.engine.plugin_slots_moved(id, &params).is_empty();
+        if moves_plugins || widens {
             // A moved plugin takes its stored parameters and state with it: store the edits made in
             // its editor that the next poll would have stored, then its state. A plugin whose
             // state can't be read now would carry older settings, so it isn't moved; nor is one
@@ -84,7 +86,11 @@ impl SoundApp {
             self.apply_editor_edits();
             let failed = self.capture_plugin_states_checked();
             if self.engine.plugin_slots_moved(id, &params).iter().any(|k| failed.contains(k)) {
-                let why = "couldn't read the plugin's current settings, so it wasn't moved";
+                let why = if widens {
+                    "couldn't read the current settings of the track's plugins, so nothing was inserted"
+                } else {
+                    "couldn't read the plugin's current settings, so it wasn't moved"
+                };
                 self.ui.status = crate::localization::text(why).to_string();
                 return Err(why.to_string());
             }

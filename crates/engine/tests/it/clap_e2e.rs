@@ -40,7 +40,7 @@ fn install_fixture_now() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 5);
+    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 6);
 }
 
 #[test]
@@ -236,4 +236,31 @@ fn an_agents_scan_skips_saved_folders_outside_its_roots() {
     assert!(!walked(&outside), "the folder outside the roots isn't walked");
     let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&settings);
+}
+
+/// A hosted plugin with a mono input and a stereo output makes a mono aux stereo, in the undo step of its insert, and
+/// still hears both sides of a stereo bus (#1977).
+#[test]
+fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
+    use soundcraft_model::Route;
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let source = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.pool.insert(SourceId(78), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 4800], vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    let tr = s.track_mut(source).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "right", SourceId(78), 0, 0, 4800));
+    tr.mixer.output = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+
+    let r = e.execute("mix.insert", &json!({"track": aux.0, "plugin": "clap:org.soundcraft.test.mono_in"})).unwrap();
+    assert_eq!(r["widened"], true);
+    assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Stereo);
+    let out = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512);
+    assert!(out[0][2000].abs() > 0.01 && out[1][2000].abs() > 0.01, "the right side of the bus is heard: {} {}", out[0][2000], out[1][2000]);
+    assert!(e.undo());
+    assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
 }
