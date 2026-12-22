@@ -261,6 +261,25 @@ fn fmt_pos(app: &SoundApp, at: i64, f: TimeFormat) -> String {
     s.format_position(at, f)
 }
 
+/// Chooses the largest counter font that fits the available width and height.
+fn fitted_counter_font(ui: &Ui, text: &str, maximum_size: f32, size: egui::Vec2) -> egui::FontId {
+    let mut points = maximum_size;
+    while points > 1.0 {
+        let measured = ui.painter().layout_no_wrap(text.into(), mono(points), Color32::WHITE).size();
+        if measured.x <= size.x && measured.y <= size.y {
+            break;
+        }
+        points -= 0.5;
+    }
+    mono(points)
+}
+
+/// Paints a counter value inside its reserved field, leaving selectors and labels clear.
+fn counter_readout(ui: &Ui, rect: Rect, text: &str, maximum_size: f32, color: Color32) {
+    let font = fitted_counter_font(ui, text, maximum_size, rect.size());
+    ui.painter().text(pos2(rect.max.x, rect.center().y), Align2::RIGHT_CENTER, text, font, color);
+}
+
 /// Main and sub position counters with their format menus, selection readouts and dirty/device status.
 fn counters(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -276,7 +295,8 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     clear_solos_key(app, ui, Rect::from_min_size(pos2(r.max.x, whole.min.y + 6.0), vec2(SOLO_COLUMN - 6.0, 20.0)));
     let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 180.0, r.min.y + 44.0));
     let txt = fmt_pos(app, pos, main_fmt);
-    ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
+    let main_value = Rect::from_min_max(main_r.min + vec2(6.0, 4.0), main_r.max - vec2(18.0, 4.0));
+    counter_readout(ui, main_value, &txt, 26.0, t.counter_text);
     let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
     icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
     format_menu(app, &resp, main_fmt, "view.main_counter");
@@ -290,26 +310,24 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     for (i, (label, val)) in rows.iter().enumerate() {
         let y = r.min.y + 10.0 + i as f32 * 13.0;
         ui.painter().text(pos2(r.min.x + 214.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
-        ui.painter().text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, val, mono(11.0), t.counter_text);
+        let field = Rect::from_min_max(pos2(r.min.x + 226.0, y - 6.0), pos2(r.max.x - 8.0, y + 6.0));
+        counter_readout(ui, field, val, 11.0, t.counter_text);
     }
     // Sub counter row.
     let y = r.max.y - 11.0;
     ui.painter().line_segment([pos2(r.min.x + 6.0, r.max.y - 21.0), pos2(r.max.x - 6.0, r.max.y - 21.0)], Stroke::new(1.0, t.counter_rule));
     ui.painter().text(pos2(r.min.x + 10.0, y), Align2::LEFT_CENTER, crate::localization::text("Sub"), regular(11.0), t.counter_label);
-    ui.painter().text(pos2(r.min.x + 150.0, y), Align2::RIGHT_CENTER, fmt_pos(app, pos, sub_fmt), mono(11.0), t.counter_text);
+    let sub_value = Rect::from_min_max(pos2(r.min.x + 32.0, y - 9.0), pos2(r.min.x + 150.0, y + 9.0));
+    counter_readout(ui, sub_value, &fmt_pos(app, pos, sub_fmt), 11.0, t.counter_text);
     let sub_r = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 20.0), pos2(r.min.x + 164.0, r.max.y - 2.0));
     let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
     format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
     let st = if app.engine.is_dirty() { "modified" } else { "saved" };
     let dev = app.player.as_ref().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
-    ui.painter().text(
-        pos2(r.max.x - 8.0, y),
-        Align2::RIGHT_CENTER,
-        format!("{} · {}", crate::localization::text(st), crate::localization::text(dev)),
-        regular(10.0),
-        t.text_dim,
-    );
+    let status = format!("{} · {}", crate::localization::text(st), crate::localization::text(dev));
+    let status_rect = Rect::from_min_max(pos2(r.min.x + 168.0, y - 9.0), pos2(r.max.x - 8.0, y + 9.0));
+    counter_readout(ui, status_rect, &status, 10.0, t.text_dim);
 }
 
 /// The width of the counters' clear-solos column.
@@ -891,6 +909,22 @@ mod tests {
     fn open(harness: &mut Harness<SoundApp>, label: &str) {
         harness.get_by_label(label).click();
         harness.run_steps(3);
+    }
+
+    /// Long counter values stay inside their own fields in both dimensions.
+    #[test]
+    fn counter_values_fit_their_complete_field() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for text in ["1042:21.177", "17:22:21:05", "3001976512", "−3001976512", "9223372036854775807"] {
+                for size in [vec2(156.0, 36.0), vec2(84.0, 12.0), vec2(118.0, 18.0)] {
+                    let font = fitted_counter_font(ui, text, 26.0, size);
+                    let painted = ui.painter().layout_no_wrap(text.into(), font, Color32::WHITE).size();
+                    assert!(painted.x <= size.x && painted.y <= size.y, "{text}: {painted:?} outside {size:?}");
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// The counters' solo key's letter reads at 4.5:1 lit and unlit, at rest and hovered, in both themes.
