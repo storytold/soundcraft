@@ -1,7 +1,7 @@
 use super::{ChannelFormat, MAX_CHANNELS, PanLaw, Speaker, SpeakerPos, SurroundPan, SurroundParams, db_to_gain, gains};
 
 /// Per-block routing gains: `m[src][dst]`.
-type Matrix = [[f32; MAX_CHANNELS]; MAX_CHANNELS];
+pub(crate) type Matrix = [[f32; MAX_CHANNELS]; MAX_CHANNELS];
 
 /// How a source is panned: the stereo pan pair (mono uses `[0]`) and the optional surround pan.
 pub(crate) struct PanSpec<'a> {

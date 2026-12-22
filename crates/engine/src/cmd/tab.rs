@@ -78,10 +78,8 @@ fn stop(s: &Session, from: Samples, back: bool) -> Option<Samples> {
         let notes: Vec<Samples> = match &c.content {
             ClipContent::Midi { sequence } if transients => {
                 let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
-                let ticks = sequence.notes.iter().flat_map(|n| {
-                    let on = base.saturating_add(n.start);
-                    [on, on.saturating_add(n.length)]
-                });
+                // A note stops Tab where it starts; its end is not a stop.
+                let ticks = sequence.notes.iter().map(|n| base.saturating_add(n.start));
                 ticks.map(|tick| s.tempo.tick_to_samples(tick, s.sample_rate)).filter(|x| c.range().contains(*x)).collect()
             }
             _ => Vec::new(),
@@ -170,7 +168,8 @@ fn analysed(s: &Session, t: TrackId, around: Range) -> Vec<Samples> {
     if let Some(a) = ANALYSED.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|a| same(a)) {
         return a.hits.clone();
     }
-    let hits = crate::io::transients_in(s, t, around, 0.5);
+    // A streamed source that could not be read gives no stops, and is not kept, so it is read again.
+    let Ok(hits) = crate::io::transients_in(s, t, around, 0.5) else { return Vec::new() };
     let mut kept = ANALYSED.lock().unwrap_or_else(PoisonError::into_inner);
     if kept.len() >= CACHE_LIMIT {
         kept.remove(0);
@@ -287,18 +286,47 @@ mod tests {
         crate::edit::place_clip(&mut s, keys, Clip::midi(id, "Keys", 0, at(4.0), seq));
         let a = audio_track(&mut s, "A", &[(0.0, 4.0)], hits(&[1.0, 3.0], 4.0));
         let b = audio_track(&mut s, "B", &[(0.0, 4.0)], hits(&[2.2], 4.0));
-        let note = |tick| s.tempo.tick_to_samples(tick, s.sample_rate);
-        let (on, off) = (note(4 * TICKS_PER_QUARTER), note(5 * TICKS_PER_QUARTER));
+        let on = s.tempo.tick_to_samples(4 * TICKS_PER_QUARTER, s.sample_rate);
         let mut e = Engine::new(s);
         e.execute("edit.select", &json!({"tracks": [keys.0, a.0, b.0], "start": 0})).unwrap();
         assert_eq!(walk(&mut e, false), [at(4.0)]);
         e.execute("options.tab_to_transient", &json!({"value": true})).unwrap();
         e.execute("edit.select", &json!({"start": 0})).unwrap();
         let stops = walk(&mut e, false);
-        assert_eq!(stops.len(), 6, "{stops:?}");
-        for (i, want) in [(0, 1.0), (2, 2.2), (4, 3.0)] {
+        assert_eq!(stops.len(), 5, "{stops:?}");
+        for (i, want) in [(0, 1.0), (2, 2.2), (3, 3.0)] {
             assert!((stops[i] - at(want)).abs() < 256, "{stops:?}");
         }
-        assert_eq!([stops[1], stops[3], stops[5]], [on, off, at(4.0)]);
+        assert_eq!([stops[1], stops[4]], [on, at(4.0)], "a note's start is a stop, its end is not");
+    }
+
+    /// With Tab to Transient on, a MIDI clip's stops are its note starts and its edges, never a note's
+    /// end. Tab from a range goes to the next stop after the range start; Shift+Tab moves the range end
+    /// to the next stop after it.
+    #[test]
+    fn tab_to_transient_on_midi_stops_at_note_starts_and_clip_edges_only() {
+        let mut s = Session::new("t", SampleRate::HZ_48000);
+        let keys = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let mut seq = Sequence::default();
+        // At 120 bpm a quarter is half a second: notes 1.0-1.5, 2.0-3.5 and 4.0-4.2 s.
+        let q = TICKS_PER_QUARTER;
+        for (start, length) in [(2 * q, q), (4 * q, 3 * q), (8 * q, q * 2 / 5)] {
+            seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length });
+        }
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, keys, Clip::midi(id, "Keys", 0, at(6.0), seq));
+        let mut e = Engine::new(s);
+        e.execute("options.tab_to_transient", &json!({"value": true})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [keys.0], "start": at(0.5)})).unwrap();
+        assert_eq!(walk(&mut e, false), [1.0, 2.0, 4.0, 6.0].map(at));
+        assert_eq!(walk(&mut e, true), [4.0, 2.0, 1.0, 0.0].map(at));
+        e.execute("edit.select", &json!({"start": at(1.2), "end": at(2.5)})).unwrap();
+        assert_eq!(tab(&mut e, false, false), (at(2.0), at(2.0)));
+        e.execute("edit.select", &json!({"start": at(1.2), "end": at(2.5)})).unwrap();
+        assert_eq!(tab(&mut e, false, true), (at(1.2), at(4.0)));
+        // Off, only the clip edges.
+        e.execute("options.tab_to_transient", &json!({"value": false})).unwrap();
+        e.execute("edit.select", &json!({"start": at(0.5)})).unwrap();
+        assert_eq!(walk(&mut e, false), [at(6.0)]);
     }
 }
