@@ -573,6 +573,24 @@ fn a_callback_after_a_half_speed_stop_publishes_no_full_speed_stamp() {
     assert_eq!(st.shared.heard.heard_at(64.0, 48_000.0), before, "the half-speed stamps still tell the pass");
 }
 
+/// A stream marked lost keeps its last output report for timing (an ASIO driver can report an
+/// error and play on): the stamps still include it, as the audio does, so a take they time keeps
+/// its device timing; only the shown figures go.
+#[test]
+fn a_stream_marked_lost_still_stamps_with_its_last_output_report() {
+    use std::time::{Duration, Instant};
+    let (mut st, _tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
+    st.shared.output_latency.lose();
+    assert_eq!(st.shared.output_latency.get(), None, "not shown");
+    let t0 = Instant::now();
+    st.callback_at = Some(t0);
+    st.fill(&mut [0.0; 512], 2);
+    let (heard, _) = st.shared.heard.heard_at(0.0, 48_000.0).unwrap();
+    let lead = heard.at.saturating_duration_since(t0);
+    assert!(lead >= Duration::from_micros(6_700) && lead <= Duration::from_micros(6_800), "{lead:?}");
+}
+
 /// A record pass begun as a pass starts at `from` (a punch from stop, with `end` its selection's
 /// end and post-roll, or none without a selection), and an output that has played on 40
 /// callbacks of 256 frames: the state, the command sender, when callback `k` runs, and when the

@@ -889,8 +889,9 @@ impl AudioState {
         let called = self.callback_at.filter(|_| self.playing)?;
         let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
         // Without a report yet the stamp is the callback's time alone, and says so: a take it
-        // times is placed without the device timing, whatever the stream reports later.
-        let output_latency = self.shared.output_latency.get();
+        // times is placed without the device timing, whatever the stream reports later. A stream
+        // marked lost that plays on keeps its last report, as the audio it times does.
+        let output_latency = self.shared.output_latency.last_report();
         let lead = output_latency.unwrap_or_default().as_secs_f64() + into;
         let at = super::latency::shift(called, lead)?;
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
