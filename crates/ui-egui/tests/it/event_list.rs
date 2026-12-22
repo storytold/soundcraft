@@ -1,0 +1,82 @@
+use egui::{Event, Key, Modifiers, PointerButton, accesskit::Role, vec2};
+use egui_kittest::{Harness, kittest::Queryable};
+use serde_json::json;
+use soundcraft_model::ClipContent;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+/// The MIDI Event List of a clip with two notes.
+fn event_list() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "midi", "name": "Keys"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    for start in [0, 960] {
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": start, "velocity": 100})).unwrap();
+    }
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    app.run("window.event_list", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h
+}
+
+fn velocities(h: &Harness<'_, SoundApp>) -> Vec<u8> {
+    let s = h.state().engine.session();
+    let ClipContent::Midi { sequence } = &s.track_by_name("Keys").unwrap().clips()[0].content else { panic!("a MIDI clip") };
+    sequence.notes.iter().map(|n| n.velocity).collect()
+}
+
+/// Presses on the velocity of note `n` and lets go after `steps` moves, each four pixels to the left.
+fn press(h: &mut Harness<'_, SoundApp>, n: usize, steps: u8) {
+    let mut at = h.get_all_by_role_and_label(Role::SpinButton, "Note velocity").nth(n).expect("the note's velocity").rect().center();
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.event(button(at, true));
+    for _ in 0..steps {
+        at.x -= 4.0;
+        h.event(Event::PointerMoved(at));
+    }
+    h.event(button(at, false));
+    h.run_steps(3);
+}
+
+fn undo(h: &mut Harness<'_, SoundApp>) {
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+}
+
+#[test]
+fn a_velocity_dragged_in_the_event_list_is_one_undo_step() {
+    let mut h = event_list();
+    press(&mut h, 0, 10);
+    let first = velocities(&h);
+    assert!(first[0] < 95 && first[1] == 100, "{first:?}");
+    press(&mut h, 1, 10);
+    assert!(velocities(&h)[1] < 95, "{:?}", velocities(&h));
+    undo(&mut h);
+    assert_eq!(velocities(&h), first);
+    undo(&mut h);
+    assert_eq!(velocities(&h), [100, 100]);
+}
+
+#[test]
+fn a_velocity_typed_in_the_event_list_is_one_undo_step() {
+    let mut h = event_list();
+    // A click opens the field, with its text selected.
+    press(&mut h, 0, 0);
+    for digit in ["6", "4"] {
+        h.event(Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(velocities(&h), [64, 100]);
+    undo(&mut h);
+    assert_eq!(velocities(&h), [100, 100]);
+}

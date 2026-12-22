@@ -278,8 +278,13 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
                     ui.label(soundcraft_midi::note_name(n.pitch));
                     let mut v = i64::from(n.velocity);
-                    if ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity")).changed() {
-                        let _ = app.engine.execute("midi.note_edit", &json!({"clip": cid.0, "index": i, "velocity": v}));
+                    let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                    if velocity.changed() {
+                        let params = json!({"clip": cid.0, "index": i, "velocity": v});
+                        let _ = app.engine.execute_merged("midi.note_edit", &params, &format!("event_velocity:{}:{i}", cid.0));
+                    }
+                    if velocity.drag_stopped() || velocity.lost_focus() {
+                        app.engine.end_merge();
                     }
                     ui.label(n.length.to_string());
                     if crate::widgets::close_button(ui, "Delete note").clicked() {
