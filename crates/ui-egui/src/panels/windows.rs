@@ -423,6 +423,12 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     st.sends_default = app.ui.sends_default;
+    // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
+    // `ui.set` does.
+    st.color_palette_hold = app.ui.color_palette_hold;
+    st.color_palette_held = app.ui.color_palette_held;
+    st.color_palette_target = app.ui.color_palette_target;
+    st.color_palette_item = app.ui.color_palette_item;
     #[cfg(any(unix, windows))]
     {
         st.media_catalog = app.ui.media_catalog.clone();
@@ -535,12 +541,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     {
         debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
     }
-    let mut toggle = None;
+    // A drag across the switches can change several in one frame: apply each of them.
+    let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
             if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
-                toggle = Some((p.name.clone(), on));
+                toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
                 (false, _) => ui.weak("off"),
@@ -554,7 +561,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.end_row();
         }
     });
-    if let Some((name, on)) = toggle {
+    for (name, on) in toggles {
         app.set_midi_input_enabled(&name, on);
     }
     for p in &ports {
@@ -919,11 +926,44 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             format.response.labelled_by(main_label.id);
             ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
         });
+        lfe_lowpass_row(app, ui, main);
         for o in app.engine.session().outputs.clone() {
             ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
         }
     });
     app.ui.show_io_setup = open;
+}
+
+/// A low-pass corner as the list names it: whole corners without decimals, and one a command
+/// set between them with its own, so it does not read as the preset beside it.
+fn lfe_corner_label(hz: f32) -> String {
+    format!("{hz} Hz")
+}
+
+/// The session's LFE low-pass (`mix.lfe_lowpass`): what surround panners send to the LFE passes
+/// it first. Shown when the main output has an LFE channel, or while the setting is on.
+fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model::ChannelFormat) {
+    let now = soundcraft_mix::lfe_lowpass_hz(app.engine.session());
+    if now == 0.0 && !main.speakers().contains(&soundcraft_model::Speaker::Lfe) {
+        return;
+    }
+    let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
+    ui.horizontal(|ui| {
+        let label = ui.label(crate::localization::text("LFE low-pass"));
+        let choice = egui::ComboBox::from_id_salt("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {
+            // The usual corners, and the session's own if a command set another.
+            let mut corners = vec![0.0, 80.0, 120.0];
+            if !corners.contains(&now) {
+                corners.push(now);
+            }
+            for hz in corners {
+                if ui.selectable_label(hz == now, name(hz)).clicked() && hz != now {
+                    let _ = app.run("mix.lfe_lowpass", json!({"hz": hz}));
+                }
+            }
+        });
+        choice.response.labelled_by(label.id).on_hover_text(crate::localization::text("Low-passes what surround panners send to the LFE"));
+    });
 }
 
 /// Setup › Keyboard Shortcuts.

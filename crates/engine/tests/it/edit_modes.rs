@@ -649,6 +649,79 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
     }
 }
 
+/// The Options settings make no undo step, so Undo and Redo of an earlier edit leave them as set.
+#[test]
+fn undo_and_redo_leave_the_options_settings_alone() {
+    let (mut e, t, _) = engine("slip");
+    let before = clips(&e, t);
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    let cut = clips(&e, t);
+    let edit = |e: &Engine| serde_json::to_value(&e.session().edit).unwrap();
+    // Each round gives every Options setting a new value, then undoes or redoes the cut.
+    for (round, step, clips_now) in [(0, Engine::undo as fn(&mut Engine) -> bool, &before), (1, Engine::redo, &cut)] {
+        let mut changed = std::collections::BTreeSet::new();
+        for spec in soundcraft_engine::command_specs().iter().filter(|s| s.id.starts_with("options.") && !s.undoable) {
+            let p = match (spec.id, round) {
+                ("options.scrolling", 0) => json!({"mode": "center"}),
+                ("options.scrolling", _) => json!({"mode": "page"}),
+                ("options.solo_mode", 0) => json!({"mode": "afl"}),
+                ("options.solo_mode", _) => json!({"mode": "pfl"}),
+                ("options.keyboard_focus", 0) => json!({"focus": "clips"}),
+                ("options.keyboard_focus", _) => json!({"focus": "groups"}),
+                ("options.pre_roll" | "options.post_roll", r) => json!({"length": 4800 * (r + 1)}),
+                ("options.trackpunch", 1) => json!({"value": false}),
+                _ => json!({}),
+            };
+            let was = edit(&e);
+            run(&mut e, spec.id, p);
+            let now = edit(&e);
+            let keys: Vec<String> = now.as_object().unwrap().iter().filter(|&(k, v)| was[k.as_str()] != *v).map(|(k, _)| k.clone()).collect();
+            assert!(!keys.is_empty(), "{} changes a setting", spec.id);
+            changed.extend(keys);
+        }
+        let set = edit(&e);
+        assert!(step(&mut e));
+        assert_eq!(&clips(&e, t), clips_now, "the cut moves");
+        let now = edit(&e);
+        for k in &changed {
+            assert_eq!(now[k.as_str()], set[k.as_str()], "{k} stays as set (round {round})");
+        }
+    }
+}
+
+/// An undoable step that changes a setting takes it with it, unless the setting was changed since.
+#[test]
+fn undoing_create_click_track_turns_click_back_off() {
+    let (mut e, _, _) = engine("slip");
+    let click = |e: &Engine| e.session().edit.click;
+    let tracks = |e: &Engine| e.session().tracks.len();
+    let (n, was) = (tracks(&e), click(&e));
+    assert!(!was);
+    run(&mut e, "track.create_click", json!({}));
+    assert!(click(&e));
+    assert!(e.undo());
+    assert_eq!((tracks(&e), click(&e)), (n, false), "the Click track and Click go back together");
+    assert!(e.redo());
+    assert!(tracks(&e) > n && click(&e), "Redo brings both back");
+    // Turned off by hand after the step: Undo leaves it off.
+    run(&mut e, "options.click", json!({"value": false}));
+    assert!(e.undo());
+    assert_eq!((tracks(&e), click(&e)), (n, false));
+    assert!(e.redo());
+    assert!(tracks(&e) > n && !click(&e), "Redo restores the track but respects manual Click off");
+    assert!(e.undo());
+    // Start a fresh step so Redo also has a Click change to preserve against.
+    run(&mut e, "track.create_click", json!({}));
+    assert!(e.undo());
+    assert!(!click(&e));
+    // Turned on by hand after Undo: Redo leaves it on.
+    run(&mut e, "options.click", json!({"value": true}));
+    assert!(e.redo());
+    assert!(click(&e), "Click stays as set");
+    assert!(e.undo());
+    assert!(click(&e), "Undo respects manual Click on after Redo");
+}
+
 #[test]
 fn undo_and_redo_leave_the_view_alone() {
     let (mut e, t, _) = engine("slip");
@@ -1251,4 +1324,298 @@ fn shuffle_clear_holds_only_the_track_with_a_locked_clip_in_the_range() {
     run(&mut e, "edit.clear", json!({"tracks": [a.0, b.0], "start": 10_000, "end": 30_000}));
     assert_eq!(clips(&e, a), [(0, 20_000), (50_000, 2_000)]);
     assert_eq!(clips(&e, b), [(0, 10_000), (30_000, 2_000)]);
+}
+
+/// The clips a copy returned: their ids, which the copy also selects.
+fn copied(e: &mut Engine, p: Value) -> Vec<ClipId> {
+    let r = e.execute("edit.move_clips", &p).unwrap();
+    assert_eq!(r["copy"], true);
+    let ids: Vec<ClipId> = r["clips"].as_array().unwrap().iter().map(|v| ClipId(v.as_u64().unwrap())).collect();
+    assert_eq!(e.session().edit.selected_clips, ids, "the copies are selected");
+    ids
+}
+
+/// A clip with everything a copy must keep set away from its defaults.
+fn dressed(e: &mut Engine, id: ClipId) -> Clip {
+    let c = e.session_mut().find_clip_mut(id).unwrap();
+    c.gain_db = -4.5;
+    c.gain_env = vec![(100, -2.0), (800, -9.0)];
+    c.fade_in = soundcraft_model::Fade { len: 120, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.3 };
+    c.fade_out = soundcraft_model::Fade { len: 200, shape: soundcraft_model::FadeShape::EqualPower, curvature: 0.0 };
+    c.muted = true;
+    c.color = Some([10, 200, 30]);
+    c.sync_point = 250;
+    c.clone()
+}
+
+/// `copy` with everything but its id and start.
+fn same_but_place(copy: &Clip, of: &Clip) -> bool {
+    Clip { id: of.id, start: of.start, ..copy.clone() } == *of
+}
+
+#[test]
+fn copying_clips_leaves_them_and_lands_copies_where_a_move_would() {
+    for mode in ["slip", "spot", "grid", "relative_grid"] {
+        let (mut e, t, [a, b]) = engine(mode);
+        let original = dressed(&mut e, a);
+        let other = e.session().find_clip(b).unwrap().1.clone();
+        let (mut moved, _, _) = engine(mode);
+        dressed(&mut moved, a);
+        run(&mut moved, "edit.move_clips", json!({"clips": [a.0], "to": 6100}));
+        let copies = copied(&mut e, json!({"clips": [a.0], "to": 6100, "copy": true}));
+        let [copy] = copies[..] else { panic!("{mode}: one copy, got {copies:?}") };
+        assert_ne!(copy, a, "{mode}");
+        assert_eq!(e.session().find_clip(a).unwrap(), (t, &original), "{mode}: the original stays");
+        assert_eq!(e.session().find_clip(b).unwrap(), (t, &other), "{mode}: so does its neighbour");
+        let (ct, c) = e.session().find_clip(copy).unwrap();
+        assert_eq!((ct, c.start), (t, start(&moved, a)), "{mode}: the copy lands where the move put the clip");
+        assert!(same_but_place(c, &original), "{mode}: same audio, gain, fades and settings: {c:?}");
+    }
+}
+
+#[test]
+fn copying_clips_to_another_track_keeps_their_time_and_distance() {
+    let (mut e, t, [a, b]) = engine("slip");
+    let before = clips(&e, t);
+    let t2 = new_track(&mut e);
+    let copies = copied(&mut e, json!({"clips": [a.0, b.0], "by": 0, "track": t2.0, "copy": true}));
+    assert_eq!(copies.len(), 2);
+    assert_eq!(clips(&e, t), before, "the originals stay on their track");
+    assert_eq!(clips(&e, t2), before, "the copies keep their times on the other track");
+    let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].clone();
+    assert!(e.execute("edit.move_clips", &json!({"clips": [a.0], "by": 0, "track": aux, "copy": true})).is_err(), "refused like a move");
+}
+
+#[test]
+fn copying_clips_with_a_grid_snap_puts_the_copy_on_the_grid() {
+    let (mut e, t, [_, b]) = engine("grid");
+    let s = e.session();
+    let step = s.edit.grid.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate);
+    let was = start(&e, b);
+    let [copy] = copied(&mut e, json!({"clips": [b.0], "to": step + 1000, "copy": true}))[..] else { panic!("one copy") };
+    assert_eq!(start(&e, b), was, "the original stays off the grid");
+    assert_eq!(start(&e, copy), step, "the copy snaps to the grid line, as a move does");
+    assert_eq!(clips(&e, t).len(), 3);
+}
+
+#[test]
+fn copying_clips_in_shuffle_inserts_the_copies_and_keeps_the_originals() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 10_000), (1000, 1000, 20_000), (2000, 1000, 30_000)]);
+    let before = material(&e, t);
+    let [copy] = copied(&mut e, json!({"clips": [ids[0].0], "by": 1000, "copy": true}))[..] else { panic!("one copy") };
+    assert_eq!(start(&e, copy), 1000, "the copy lands on the slot after its clip");
+    assert_eq!([start(&e, ids[0]), start(&e, ids[1]), start(&e, ids[2])], [0, 2000, 3000], "later clips make room for it");
+    let after = material(&e, t);
+    assert!(before.iter().all(|m| after.contains(m)), "every original keeps its material");
+    // Shuffle refuses a copy where it would refuse the move: no room before a locked clip.
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+    e.session_mut().find_clip_mut(ids[1]).unwrap().time_locked = true;
+    let before = e.session().clone();
+    assert!(e.execute("edit.move_clips", &json!({"clips": [ids[0].0], "by": 1000})).is_err());
+    assert!(e.execute("edit.move_clips", &json!({"clips": [ids[0].0], "by": 1000, "copy": true})).is_err());
+    assert_eq!(e.session(), &before, "{:?}", clips(&e, t));
+}
+
+#[test]
+fn copying_clips_with_automation_following_copies_their_automation() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+    run(&mut e, "options.automation_follows_edit", json!({"value": true}));
+    set_points(&mut e, t, &[500, 1500]);
+    let [copy] = copied(&mut e, json!({"clips": [ids[0].0], "by": 2000, "copy": true}))[..] else { panic!("one copy") };
+    assert_eq!(start(&e, copy), 2000);
+    assert_eq!(points(&e, t), [500, 1500, 2500], "the copy brings its clip's point; the originals keep theirs");
+}
+
+#[test]
+fn undoing_a_clip_copy_removes_only_the_copies() {
+    for mode in ["slip", "shuffle", "grid"] {
+        let (mut e, t, [a, b]) = engine(mode);
+        let t2 = new_track(&mut e);
+        run(&mut e, "edit.move_clips", json!({"clips": [b.0], "by": 3000}));
+        let before = e.session().tracks.clone();
+        let steps = e.undo_history().len();
+        let copies = copied(&mut e, json!({"clips": [a.0, b.0], "by": 4000, "track": t2.0, "copy": true}));
+        assert_eq!(copies.len(), 2, "{mode}");
+        assert_eq!(e.undo_history().len(), steps + 1, "{mode}: one undo step");
+        run(&mut e, "edit.undo", json!({}));
+        assert_eq!(e.session().tracks, before, "{mode}: undo takes the copies away and nothing else");
+        assert!(copies.iter().all(|c| e.session().find_clip(*c).is_none()), "{mode}");
+        assert!(!clips(&e, t).is_empty(), "{mode}");
+    }
+}
+
+#[test]
+fn a_copy_that_would_land_on_its_clip_makes_nothing() {
+    for mode in ["slip", "grid", "shuffle"] {
+        let (mut e, t, [a, _]) = engine(mode);
+        let (before, steps) = (clips(&e, t), e.undo_history().len());
+        let r = e.execute("edit.move_clips", &json!({"clips": [a.0], "by": 0, "copy": true})).unwrap();
+        assert_eq!(r["moved"], 0, "{mode}");
+        assert_eq!((clips(&e, t), e.undo_history().len()), (before, steps), "{mode}: no copy and no undo step");
+    }
+}
+
+#[test]
+fn a_copy_of_only_locked_or_missing_clips_leaves_the_undo_and_redo_history_alone() {
+    for mode in ["slip", "grid", "spot", "shuffle"] {
+        let (mut e, t, [a, b]) = engine(mode);
+        run(&mut e, "edit.move_clips", json!({"clips": [b.0], "by": 500}));
+        e.undo();
+        assert!(e.can_redo(), "{mode}: a step to redo");
+        e.session_mut().find_clip_mut(a).unwrap().time_locked = true;
+        let (before, steps) = (clips(&e, t), e.undo_history().len());
+        for p in [json!({"clips": [a.0], "by": 1000, "copy": true}), json!({"clips": [987_654], "by": 1000, "copy": true})] {
+            let r = e.execute("edit.move_clips", &p).unwrap();
+            assert_eq!(r["moved"], 0, "{mode}: {p}");
+            assert_eq!((clips(&e, t), e.undo_history().len()), (before.clone(), steps), "{mode}: {p}: no copy and no undo step");
+            assert!(e.can_redo(), "{mode}: {p}: the redo is kept");
+        }
+    }
+}
+
+#[test]
+fn a_cut_right_after_a_copy_takes_the_copy_and_leaves_the_original() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = long(mode, &[(1_000, 1_000, 0), (6_000, 1_000, 0)]);
+        run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+        let original = e.session().find_clip(ids[0]).unwrap().1.clone();
+        let copy = e.execute("edit.move_clips", &json!({"clips": [ids[0].0], "by": 7_000, "copy": true})).unwrap()["clips"][0]
+            .as_u64()
+            .map(ClipId)
+            .expect("a copy");
+        let landed = e.session().find_clip(copy).unwrap().1.range();
+        let ed = &e.session().edit;
+        assert_eq!((ed.selection, ed.selected_tracks.clone()), (landed, vec![t]), "{mode}: the copy's range and track are selected");
+        run(&mut e, "edit.cut", json!({}));
+        assert!(e.session().find_clip(copy).is_none(), "{mode}: Cut takes the copy");
+        assert_eq!(e.session().find_clip(ids[0]).map(|(_, c)| c), Some(&original), "{mode}: and leaves the original");
+    }
+}
+
+#[test]
+fn a_copy_flag_that_is_not_true_or_false_is_refused_and_changes_nothing() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = long(mode, &[(0, 1000, 0), (6000, 1000, 0)]);
+        run(&mut e, "options.automation_follows_edit", json!({"value": true}));
+        set_points(&mut e, t, &[500, 6200]);
+        let (before, at, steps) = (clips(&e, t), points(&e, t), e.undo_history().len());
+        for flag in [json!("true"), json!("false"), json!(1), json!(0), Value::Null, json!([true])] {
+            let p = json!({"clips": [ids[0].0], "by": 3000, "copy": flag});
+            assert!(e.execute("edit.move_clips", &p).is_err(), "{mode}: {p} is refused");
+            assert_eq!((clips(&e, t), points(&e, t), e.undo_history().len()), (before.clone(), at.clone(), steps), "{mode}: {p} changes nothing");
+        }
+        // The two the command takes still work: false (or left out) moves, true copies.
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[0].0], "by": 3000, "copy": false}));
+        let moved = start(&e, ids[0]);
+        assert_ne!(moved, 0, "{mode}: false moves");
+        let n = clips(&e, t).len();
+        copied(&mut e, json!({"clips": [ids[0].0], "by": 9000, "copy": true}));
+        assert_eq!((start(&e, ids[0]), clips(&e, t).len()), (moved, n + 1), "{mode}: true copies");
+    }
+}
+
+#[test]
+fn a_slip_copy_with_automation_following_brings_its_points_like_a_paste() {
+    for mode in ["slip", "grid", "spot"] {
+        let (mut e, t, ids) = long(mode, &[(0, 1000, 0), (6000, 1000, 0)]);
+        run(&mut e, "options.automation_follows_edit", json!({"value": true}));
+        set_points(&mut e, t, &[500, 6200, 6800]);
+        let [copy] = copied(&mut e, json!({"clips": [ids[0].0], "to": 6000, "copy": true}))[..] else { panic!("{mode}: one copy") };
+        let at = start(&e, copy);
+        let mut want: Vec<i64> = [500, 6200, 6800].into_iter().filter(|p| !(at..at + 1000).contains(p)).chain([at + 500]).collect();
+        want.sort_unstable();
+        assert!([6200, 6800].iter().any(|p| (at..at + 1000).contains(p)), "{mode}: the copy lands over points ({at})");
+        assert_eq!(points(&e, t), want, "{mode}: the clip's point is copied under the copy, replacing what was there");
+        let (mut off, t2, ids2) = long(mode, &[(0, 1000, 0)]);
+        run(&mut off, "options.automation_follows_edit", json!({"value": false}));
+        set_points(&mut off, t2, &[500]);
+        copied(&mut off, json!({"clips": [ids2[0].0], "by": 3000, "copy": true}));
+        assert_eq!(points(&off, t2), [500], "{mode}: without the option the automation stays put");
+    }
+}
+
+#[test]
+fn a_clip_copy_is_undone_as_a_copy() {
+    let (mut e, _, [a, _]) = engine("slip");
+    copied(&mut e, json!({"clips": [a.0], "by": 5000, "copy": true}));
+    assert_eq!(e.undo_label(), Some("Copy Clips"));
+    run(&mut e, "edit.move_clips", json!({"clips": [a.0], "by": 100}));
+    assert_eq!(e.undo_label(), Some("Move Clips"), "a move keeps its own name");
+}
+
+#[test]
+fn a_grid_copy_can_snap_to_its_own_original() {
+    let (mut e, _, [_, b]) = engine("grid");
+    run(&mut e, "view.grid", json!({"format": "clips_markers", "follow_main": false}));
+    let end = e.session().find_clip(b).unwrap().1.end();
+    let [copy] = copied(&mut e, json!({"clips": [b.0], "to": end + 50, "copy": true}))[..] else { panic!("one copy") };
+    assert_eq!(start(&e, copy), end, "the original stays, so its end is still a grid point");
+}
+
+/// Copied together from two tracks in Shuffle, the track whose copy would land back on its own
+/// clip gets none and keeps its clips where they are; the other still gets its copy.
+#[test]
+fn a_shuffle_copy_across_tracks_leaves_a_track_whose_copy_lands_home_alone() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+    let t2 = new_track(&mut e);
+    let s = e.session_mut();
+    let other = [s.new_clip_id(), s.new_clip_id()];
+    s.track_mut(t2).and_then(|t| t.playlist_mut()).unwrap().clips =
+        vec![Clip::audio(other[0], "d", SourceId(8), 0, 0, 1000), Clip::audio(other[1], "e", SourceId(8), 0, 1000, 200)];
+    let (home, away) = (clips(&e, t), clips(&e, t2));
+    // 400 later: the first track's nearest slot is its clip's own start, the second's is 1200.
+    let copies = copied(&mut e, json!({"clips": [ids[0].0, other[1].0], "by": 400, "copy": true}));
+    assert_eq!(clips(&e, t), home, "the track whose copy lands home is left as it was");
+    assert_eq!(copies.len(), 1, "only the other track gets a copy");
+    assert_eq!(start(&e, copies[0]), 1200);
+    assert_eq!(clips(&e, t2).len(), away.len() + 1);
+}
+
+#[test]
+fn a_shuffle_copy_that_snaps_back_to_its_own_slot_makes_nothing() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+    let (before, steps) = (clips(&e, t), e.undo_history().len());
+    let r = e.execute("edit.move_clips", &json!({"clips": [ids[1].0], "by": 1, "copy": true})).unwrap();
+    assert_eq!(r["moved"], 0);
+    assert_eq!((clips(&e, t), e.undo_history().len()), (before, steps), "no copy and no undo step");
+}
+
+#[test]
+fn individual_clip_mute_inversion_restores_mixed_states_and_undoes_once() {
+    let (mut e, track, [a, b]) = engine("slip");
+    let other = {
+        let s = e.session_mut();
+        let id = s.new_clip_id();
+        let mut clip = s.find_clip(a).unwrap().1.clone();
+        clip.id = id;
+        clip.start = 5000;
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        s.find_clip_mut(b).unwrap().muted = true;
+        id
+    };
+    run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+    let selected = e.session().edit.selected_clips.clone();
+    let span = e.session().edit.selection;
+    let depth = e.undo_history().len();
+    let muted = |e: &Engine| [a, b, other].map(|id| e.session().find_clip(id).unwrap().1.muted);
+    assert_eq!(muted(&e), [false, true, false]);
+    run(&mut e, "edit.invert_clip_mute", json!({}));
+    assert_eq!(muted(&e), [true, false, false]);
+    assert_eq!(e.session().edit.selected_clips, selected);
+    assert_eq!(e.session().edit.selection, span);
+    assert_eq!(e.undo_history().len(), depth + 1);
+    run(&mut e, "edit.invert_clip_mute", json!({}));
+    assert_eq!(muted(&e), [false, true, false]);
+    assert_eq!(e.undo_history().len(), depth + 2);
+    assert!(e.undo());
+    assert_eq!(muted(&e), [true, false, false]);
+    assert!(e.undo());
+    assert_eq!(muted(&e), [false, true, false]);
+
+    run(&mut e, "edit.invert_clip_mute", json!({"clips": [a.0, a.0, b.0]}));
+    assert_eq!(muted(&e), [true, false, false]);
+    run(&mut e, "edit.invert_clip_mute", json!({"clip": other.0}));
+    assert_eq!(muted(&e), [true, false, true]);
+    run(&mut e, "edit.mute_clips", json!({"clips": [a.0, b.0]}));
+    assert_eq!(muted(&e), [true, true, true]); // Uniform menu action remains available.
 }

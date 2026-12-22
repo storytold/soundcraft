@@ -20,7 +20,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
         .show(ctx, |ui| {
-            let age = left.saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()));
+            let age = saved_age(left.saved);
             let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
             ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
             if left.is_copy() {
@@ -31,8 +31,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.collapsing(crate::localization::text("Earlier versions"), |ui| {
                     ui.label(crate::localization::text("Earlier versions open as copies."));
                     for version in left.earlier() {
-                        let seconds = version.saved.elapsed().unwrap_or_default().as_secs();
-                        let label = crate::localized_format!("Open version {n} · {seconds} seconds ago", n = version.number(), seconds = seconds);
+                        let label = crate::localized_format!("Open version {n} · {age}", n = version.number(), age = saved_age(version.saved));
                         if ui.add_enabled(!app.engine.transport.recording, egui::Button::new(label)).clicked() {
                             selected = version;
                             recover = Some(true);
@@ -90,6 +89,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if dismiss {
         app.leftovers.retain(|l| *l != left);
     }
+}
+
+fn saved_age(saved: std::time::SystemTime) -> String {
+    saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()))
 }
 
 fn ago(secs: u64) -> String {

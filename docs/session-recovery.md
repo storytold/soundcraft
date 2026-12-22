@@ -13,12 +13,22 @@ when power fails.
    newest usable checkpoint for each abandoned session. **Later** keeps it
    for another launch.
 2. Choose **Recover** or expand **Earlier versions** to open a previous edit
-   as a copy. If the project on disk has an equal or newer timestamp, recovery
-   also opens a copy. Check missing media and unfinished recordings.
-3. Use **Save As** to keep a separate project. A history with several
-   checkpoints stays available on subsequent launches. Once you have verified
-   your saved project, **Discard** followed by **Delete all recovery versions**
-   removes that recovery folder.
+   as a copy. Recovery keeps the original path only if the project is
+   accessible, strictly older than its checkpoint and still the same length.
+   Check missing media and unfinished recordings before saving.
+3. Save the newest recovered edit or use **Save As** to keep a separate
+   project. Once that save is independent of the old recovery folder, a
+   complete recovery retires its history. A saved history with a recording
+   plan can stay on disk marked as handled so it stops prompting on startup.
+   A fresh autosave can replace a single fully recovered checkpoint.
+4. Saving an earlier edit leaves the newer work available. If a Media Folder
+   is offline, reconnect it and recover again to place the missing take.
+   A failed save or incomplete recovery leaves the original history available.
+   **Discard** followed by **Delete all recovery versions** removes the whole
+   history. Use it only when you no longer need any version or take.
+
+The ten-checkpoint limit applies to each folder separately. Multiple abandoned
+sessions and their audio can still use substantial disk space.
 
 A normal save or intentional close can clear the active autosave folder.
 Recovery history is local to the profile. Keep separate backups of your
@@ -27,8 +37,9 @@ project, recordings and externally linked media on another device.
 ## What survives an interrupted write
 
 The writer syncs new audio before publishing a numbered directory containing
-the session, its original path and any recording plan. A BLAKE3 checksum
-covers those three fields. Recovery skips incomplete staging directories and
+the session, its original path, the project file length and any recording
+plan. A BLAKE3 checksum covers all four fields. Recovery skips incomplete
+staging directories and
 checkpoints that fail verification. An earlier checkpoint can still reference
 a previous take after undo. The writer retires shared audio only when the last
 retained checkpoint referencing it expires.

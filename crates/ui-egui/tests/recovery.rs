@@ -1,6 +1,9 @@
 //! Unsaved work outlives a crash or an exit without Quit and is offered at the next launch.
 use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_engine::autosave::leftovers;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -213,14 +216,64 @@ fn earlier_version_opens_as_a_copy_and_keeps_newer_work() {
     h.run_steps(3);
     h.get_by_label("Earlier versions").click();
     h.run_steps(5);
-    h.get_by_label_contains("Open version 1").click();
+    let version = h.get_by_label_contains("Open version 1");
+    let label = version.accesskit_node().label().unwrap();
+    assert!(label.contains("ago") && !label.contains("seconds"), "{label}");
+    version.click();
     h.run_steps(3);
     let engine = &h.state().engine;
     assert!(engine.session().track_by_name("Vocal").is_some());
     assert!(engine.session().track_by_name("Bass").is_none());
     assert!(engine.path.is_none());
+    h.state_mut().run("session.save_as", json!({"path":dir.join("Earlier.scraft")})).unwrap();
     let latest = leftovers(&root).remove(0);
     let mut restored = soundcraft_engine::Engine::default();
     soundcraft_engine::autosave::recover(&mut restored, &latest).unwrap();
     assert!(restored.session().track_by_name("Bass").is_some());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
+    use soundcraft_engine::{
+        autosave::Autosaver,
+        io::{Recording, Take, take_header, take_into},
+    };
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let media = dir.path().join("Media");
+    let away = dir.path().join("Disconnected");
+    std::fs::create_dir(&media).unwrap();
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name":"Voice","format":"mono"})).unwrap();
+    let track = first.engine.session().tracks[0].id;
+    let take = take_into(&media, Path::new("Voice_01.wav"));
+    let samples = [0.25f32; 480];
+    let header = take_header(&take, 48_000, 1, samples.len() as u64).unwrap();
+    std::fs::write(&take, [header, samples.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
+    let pending = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+    let writer = Autosaver::new(root.clone());
+    writer.write(first.engine.session_arc(), None, Some(pending));
+    writer.flush().unwrap();
+    drop(writer);
+    let mut next = launch(&root);
+    next.run("media.configure", json!({"enabled":true, "folders":[media]})).unwrap();
+    let left = next.leftovers[0].clone();
+    std::fs::rename(&media, &away).unwrap();
+    next.recover(&left);
+    assert!(next.engine.session().track(track).unwrap().clips().is_empty());
+    assert!(next.ui.status.contains("reconnect"), "{}", next.ui.status);
+    next.run("session.save_as", json!({"path":dir.path().join("Partial.scraft")})).unwrap();
+    drop(next);
+
+    std::fs::rename(&away, &media).unwrap();
+    let mut retry = launch(&root);
+    retry.run("media.configure", json!({"enabled":true, "folders":[media]})).unwrap();
+    let pending = retry.leftovers.iter().find(|saved| saved.dir == left.dir && saved.recording).unwrap().clone();
+    retry.recover(&pending);
+    let clips = retry.engine.session().track(track).unwrap().clips();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].length, samples.len() as i64);
+    assert!(!pending.dir.exists(), "a complete replacement now holds the take");
 }
