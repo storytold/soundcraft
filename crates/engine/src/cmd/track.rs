@@ -30,6 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             group
         ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
+        cmd!("track.groups_delete_active", "Delete Active Groups", [], None, "{} — inactive groups stay", has_active_groups, delete_active_groups),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
         cmd!(
             "track.group_modify",
@@ -66,6 +67,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{group: id|name, name?, tracks?, edit?, mix?, attributes?: [names]} — a new group with the same tracks and settings (or those given) and the next free letter",
             has_free_group_letter,
             duplicate_group
+        ),
+        cmd!(
+            "track.restore_shown",
+            "Restore Previously Shown Tracks",
+            [],
+            None,
+            "{} — hides and shows the tracks as they were before the first Hide or Show Only Tracks in Group since the last restore or Show All Tracks",
+            has_shown_before,
+            restore_shown_tracks
         ),
         cmd!("track.group_hide", "Hide Tracks in Group", [], None, "{group: id|name, hidden?: true}", has_groups, hide_group_tracks),
         cmd!(
@@ -475,6 +485,18 @@ fn delete_group(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+fn has_active_groups(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().groups.iter().any(|g| g.active) { Ok(()) } else { Err("no group is active".into()) }
+}
+
+fn delete_active_groups(e: &mut Engine, _: &Value) -> Result<Value> {
+    has_active_groups(e).map_err(|why| bad("track.groups_delete_active", why))?;
+    let s = e.session_mut();
+    let before = s.groups.len();
+    s.groups.retain(|g| !g.active);
+    Ok(json!({"deleted": before - s.groups.len()}))
+}
+
 fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let g = find_group(e, p, "track.group_toggle")?;
     let s = e.session_mut();
@@ -779,6 +801,45 @@ fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
     Ok(s.tracks.iter().filter(|t| members.contains(&t.id)).map(|t| t.id).collect())
 }
 
+/// The edit flag set while [`restore_shown_tracks`] has a view to go back to; `{SHOWN_BEFORE}.<track id>`
+/// marks each track that was hidden in it, and `{SHOWN_BEFORE}.closed.<track id>` each closed folder. Edit flags are saved with the session and undone with the edit.
+const SHOWN_BEFORE: &str = "groups_shown_before";
+
+/// Remembers which tracks are hidden, unless an earlier group command already did: a second one in a
+/// row still goes back to the view before the first.
+fn remember_shown(s: &mut Session) {
+    if s.edit.flag(SHOWN_BEFORE) {
+        return;
+    }
+    s.edit.set_flag(SHOWN_BEFORE, true);
+    for t in s.tracks.iter().filter(|t| t.hidden) {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.{}", t.id.0), true);
+    }
+    for t in s.tracks.iter().filter(|t| t.is_folder() && !t.folder_open) {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0), true);
+    }
+}
+
+fn forget_shown(s: &mut Session) {
+    s.edit.flags.retain(|f| f.strip_prefix(SHOWN_BEFORE).is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.')));
+}
+
+fn has_shown_before(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().edit.flag(SHOWN_BEFORE) { Ok(()) } else { Err("no group command has changed which tracks are shown".into()) }
+}
+
+fn restore_shown_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
+    has_shown_before(e).map_err(|why| bad("track.restore_shown", why))?;
+    let s = e.session_mut();
+    for t in &mut s.tracks {
+        t.hidden = s.edit.flag(&format!("{SHOWN_BEFORE}.{}", t.id.0));
+        // Show Only opened the folders holding the group's tracks.
+        t.folder_open &= !s.edit.flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0));
+    }
+    forget_shown(s);
+    Ok(json!({"hidden": s.tracks.iter().filter(|t| t.hidden).map(|t| t.id).collect::<Vec<_>>()}))
+}
+
 fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = group_tracks(e, "track.group_hide", p)?;
     let hidden = bool_or(p, "hidden", true);
@@ -786,6 +847,7 @@ fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"tracks": tracks, "hidden": hidden, "changed": false}));
     }
     let s = e.session_mut();
+    remember_shown(s);
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             tr.hidden = hidden;
@@ -873,6 +935,7 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let targets = show_only_targets(e.session(), group);
     let mut opened = Vec::new();
+    remember_shown(e.session_mut());
     for (t, &(_, hidden, open)) in e.session_mut().tracks.iter_mut().zip(&targets) {
         if open && !t.folder_open {
             opened.push(t.id);
@@ -884,10 +947,12 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     let mut shown = Vec::new();
-    if !e.session().tracks.iter().any(|t| t.hidden) {
+    if !e.session().tracks.iter().any(|t| t.hidden) && !e.session().edit.flag(SHOWN_BEFORE) {
         return Ok(json!({"tracks": shown, "changed": false}));
     }
-    for t in &mut e.session_mut().tracks {
+    let s = e.session_mut();
+    forget_shown(s);
+    for t in &mut s.tracks {
         if t.hidden {
             t.hidden = false;
             shown.push(t.id);

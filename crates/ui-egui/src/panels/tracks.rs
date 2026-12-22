@@ -141,8 +141,37 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     }
     ui.add_space(4.0);
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
-    panel_header(ui, "GROUPS");
+    let display = {
+        let e = &app.engine.session().edit;
+        if e.flag("groups_display_edit") {
+            "edit"
+        } else if e.flag("groups_display_mix") {
+            "mix"
+        } else {
+            "all"
+        }
+    };
+    // A list that leaves groups out says so in its title.
+    panel_header(
+        ui,
+        match display {
+            "edit" => "EDIT GROUPS",
+            "mix" => "MIX GROUPS",
+            _ => "GROUPS",
+        },
+    );
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
+    // Drawn before the New Group button, which it sits left of, so Tab follows the same order.
+    let menu = Rect::from_center_size(plus.center() - vec2(20.0, 0.0), plus.size());
+    let menu = crate::widgets::icon_button(
+        &mut ui.new_child(egui::UiBuilder::new().max_rect(menu)),
+        menu.size(),
+        "triangle_down",
+        false,
+        crate::localization::text("Groups Menu"),
+    );
+    menu.ctx.accesskit_node_builder(menu.id, |node| node.set_has_popup(egui::accesskit::HasPopup::Menu));
+    crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), |ui| groups_menu(app, ui, display, menu.id));
     let tip = crate::localized_format!("New Group… ({})", crate::shortcuts::display_shortcut("Cmd+G", ui.ctx().os().is_mac()));
     let new_group = crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip);
     if new_group.clicked() {
@@ -150,8 +179,14 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         app.dialogs.open_group(&app.engine, &selected);
         app.dialogs.return_focus_to(new_group.id);
     }
-    let groups: Vec<(u64, char, String, bool, [u8; 3])> =
-        app.engine.session().groups.iter().map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color)).collect();
+    let groups: Vec<(u64, char, String, bool, [u8; 3])> = app
+        .engine
+        .session()
+        .groups
+        .iter()
+        .filter(|g| display == "all" || if display == "edit" { g.edit } else { g.mix })
+        .map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color))
+        .collect();
     let groups_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("groups_scroll"), ui, "groups_scroll");
     let out = groups_area.auto_shrink([false, false]).scroll_bar_visibility(hidden).show(ui, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
@@ -235,6 +270,50 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         }
     });
     gutter_scroll(ui, gutter, &out);
+}
+
+/// The Groups list's own menu, for actions on no one group. An action that would change nothing is disabled.
+fn groups_menu(app: &mut SoundApp, ui: &mut Ui, display: &str, button: egui::Id) {
+    use crate::localization::text;
+    let run_item = |app: &mut SoundApp, ui: &mut Ui, label: &'static str, id: &str| {
+        let on = soundcraft_engine::cmd::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_ok());
+        if ui.add_enabled(on, egui::Button::new(text(label))).clicked() {
+            let _ = app.run(id, json!({}));
+            ui.close();
+        }
+    };
+    let has_tracks = !app.engine.session().tracks.is_empty();
+    if ui.add_enabled(has_tracks, egui::Button::new(text("New Group…"))).clicked() {
+        let selected = app.engine.session().edit.selected_tracks.clone();
+        app.dialogs.open_group(&app.engine, &selected);
+        app.dialogs.return_focus_to(button);
+        ui.close();
+    }
+    let groups: Vec<(soundcraft_model::GroupId, String)> =
+        app.engine.session().groups.iter().map(|g| (g.id, format!("{} {}", g.letter, g.name))).collect();
+    ui.add_enabled_ui(!groups.is_empty(), |ui| {
+        ui.menu_button(text("Modify Group"), |ui| {
+            for (id, name) in groups {
+                if ui.button(name).clicked() {
+                    if app.dialogs.open_modify_group(&app.engine, id) {
+                        app.dialogs.return_focus_to(button);
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    run_item(app, ui, "Delete Active Groups", "track.groups_delete_active");
+    ui.separator();
+    ui.menu_button(text("Display"), |ui| {
+        for (show, label) in [("all", "All Groups"), ("edit", "Edit Groups"), ("mix", "Mix Groups")] {
+            if ui.radio(display == show, text(label)).clicked() {
+                let _ = app.run("view.groups_display", json!({"show": show}));
+                ui.close();
+            }
+        }
+    });
+    run_item(app, ui, "Restore Previously Shown Tracks", "track.restore_shown");
 }
 
 /// A group's right-click actions beyond select, enable, modify and delete: each runs an engine

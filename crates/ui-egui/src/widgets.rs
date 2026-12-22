@@ -1412,6 +1412,27 @@ pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(
     if egui::Popup::is_id_open(ctx, popup_id) && egui::Popup::position_of_id(ctx, popup_id).is_none() {
         popup = popup.anchor(resp.rect);
     }
+    show_menu(resp, popup, popup_id, by_key, give_back, add_contents);
+}
+
+/// The menu a press of the button `resp` opens, by the pointer or by Enter or Space, with the
+/// keyboard and focus rules of [`context_menu`]. Opened by the pointer it leaves the focus alone until an
+/// arrow key is pressed, so Space still plays after a choice made with the pointer.
+pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+    let by_key = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
+    let popup_id = egui::Popup::default_response_id(resp);
+    show_menu(resp, egui::Popup::menu(resp), popup_id, by_key, give_back, add_contents);
+    let ctx = &resp.ctx;
+    let arrow = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp));
+    if arrow && egui::Popup::is_id_open(ctx, popup_id) && !crate::framework::widget_has_keyboard(ctx) {
+        // For the next pass: in this one egui would go on from the first item to the second.
+        ctx.data_mut(|d| d.insert_temp(popup_id.with("focus_first"), true));
+        ctx.request_repaint();
+    }
+}
+
+fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key: bool, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = &resp.ctx;
     // `resp` registered for the focus before the menu existed, so moving the focus "next" finds nothing after it,
     // and a menu's first frame takes no input: on its first frame that does, its first enabled item takes the focus.
     let pending = popup_id.with("focus_first");
