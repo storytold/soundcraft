@@ -981,6 +981,47 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
     Ok(path)
 }
 
+// Resolve the existing prefix before remembering the missing suffix. A retry
+// can reach the same project through another link, or without the original link.
+fn project_base(file: &Path) -> Result<(PathBuf, PathBuf)> {
+    let full = std::path::absolute(file).map_err(|err| EngineError::Io(err.to_string()))?;
+    let dir = full.parent().ok_or_else(|| EngineError::Io("Missing session folder".into()))?;
+    for parent in dir.ancestors() {
+        if crate::file_access::check_write(parent).is_err() {
+            break;
+        }
+        match parent.canonicalize() {
+            Ok(base) => {
+                let suffix = dir.strip_prefix(parent).map_err(|err| EngineError::Io(err.to_string()))?;
+                return Ok((base, suffix.to_owned()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", parent.display()))),
+        }
+    }
+    Ok((dir.to_owned(), PathBuf::new()))
+}
+
+// The writer may rotate a checkpoint or close the entire working folder.
+// Never put a user project inside one that is still in use.
+fn check_active_backup(file: &Path) -> Result<()> {
+    let (base, _) = project_base(file)?;
+    for folder in base.ancestors() {
+        let marker = folder.join(crate::autosave::LOCK);
+        if crate::file_access::check_write(&marker).is_err() {
+            break;
+        }
+        if !marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let lock = std::fs::OpenOptions::new().write(true).open(&marker);
+        if !lock.is_ok_and(|f| f.try_lock().is_ok()) {
+            return Err(EngineError::Io("Choose a project folder outside the active autosave.".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
 fn write_session(session: &Session, path: &str, overwrite: bool, confirm: Option<ConfirmDirectory>) -> Result<(Session, usize, PathBuf)> {
@@ -988,6 +1029,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool, confirm: Option
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    check_active_backup(&p)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
     let mut s = session.clone();

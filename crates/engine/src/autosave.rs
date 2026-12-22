@@ -24,15 +24,41 @@ mod history {
     const KEEP: usize = 10;
     const DIGEST: &str = "digest";
 
+    struct Version {
+        dir: PathBuf,
+        digest: String,
+        media: BTreeSet<String>,
+    }
+
+    impl Version {
+        // A separate Save As can put a project inside a live checkpoint or
+        // replace it entirely. Even a valid digest must be the one we wrote.
+        fn retire(&self) -> Result<bool> {
+            if matches!(self.dir.try_exists(), Ok(false)) {
+                return Ok(true);
+            }
+            if !fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir()) || Leftover::version_files(&self.dir, false).is_none() {
+                return Ok(false);
+            }
+            let Some(current) = checked(&self.dir).filter(|c| c.digest == self.digest) else { return Ok(false) };
+            // Never recurse into an entry added after the check.
+            for name in [SESSION, ORIGIN, ORIGIN_LEN, DIGEST].into_iter().chain(current.recording.then_some(RECORDING)) {
+                let path = self.dir.join(name);
+                fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
+            }
+            fs::remove_dir(&self.dir).map_err(|e| io_error(&self.dir, e))?;
+            Ok(true)
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct History {
         next: u64,
-        live: VecDeque<(PathBuf, BTreeSet<String>)>,
-        last: Option<String>,
-        // The flat session can outlive its numbered checkpoint. In that case
-        // retain just its copies until the next flat session is durable.
-        mirrored: Option<PathBuf>,
-        held: BTreeSet<String>,
+        live: VecDeque<Version>,
+        // Both the flat session and a checkpoint taken over by another
+        // project can outlive the numbered versions that share their media.
+        mirrored: BTreeSet<String>,
+        protected: BTreeSet<String>,
     }
 
     // The original three-field format is accepted only when the fourth file
@@ -57,14 +83,20 @@ mod history {
     impl History {
         pub(super) fn publish(&mut self, dir: &Path, text: &str, origin: &str, origin_len: &str, plan: &str, media: BTreeSet<String>) -> Result<()> {
             let sum = digest(text, origin, plan, Some(origin_len));
-            if self.last.as_ref() == Some(&sum) {
+            if self.live.back().is_some_and(|version| version.digest == sum) {
                 return Ok(());
             }
             self.next += 1;
             let staging = dir.join(format!(".pending-{}", self.next));
             let committed = dir.join(format!("version-{:016}", self.next));
             fs::create_dir(&staging).map_err(|e| io_error(&staging, e))?;
-            let write = |name: &str, value: &str| write_synced(&staging.join(name), value.as_bytes()).map_err(|e| io_error(&staging, e));
+            let mut created = Vec::new();
+            let mut write = |name: &str, value: &str| {
+                let file = staging.join(name);
+                write_synced(&file, value.as_bytes()).map_err(|e| io_error(&file, e))?;
+                created.push(file);
+                Ok::<_, EngineError>(())
+            };
             let result = (|| {
                 write(SESSION, text)?;
                 write(ORIGIN, origin)?;
@@ -89,51 +121,66 @@ mod history {
                 Ok::<(), EngineError>(())
             })();
             if result.is_err() {
-                let _ = fs::remove_dir_all(&staging);
+                for path in created {
+                    let _ = fs::remove_file(path);
+                }
+                let _ = fs::remove_dir(&staging);
             }
             result?;
-            self.last = Some(sum);
-            self.live.push_back((committed, media));
+            self.live.push_back(Version { dir: committed, digest: sum, media });
             Ok(())
         }
 
         pub(super) fn mirror(&mut self, dir: &Path, text: &str) -> Result<()> {
-            super::write_atomically(&dir.join(SESSION), text.as_bytes())?;
-            // Remember the rename even if the following sync needs a retry.
-            self.mirrored = self.live.back().map(|(path, _)| path.clone());
-            self.finish(dir)
+            let path = dir.join(SESSION);
+            let Some(version) = self.live.back() else { return Err(EngineError::Io("Missing autosave checkpoint".into())) };
+            if let Err(err) = crate::io::replace_recovery_file(&path.with_extension("tmp"), &path, text.as_bytes()) {
+                // A failed post-rename flush can leave either session on disk.
+                // Protect both until a replacement is confirmed durable.
+                if path.is_file() && !matches!(crate::io::read_session_text(&path), Ok(found) if found != text) {
+                    self.mirrored.extend(version.media.iter().cloned());
+                }
+                return Err(err);
+            }
+            let old = std::mem::replace(&mut self.mirrored, version.media.clone());
+            self.release(dir, old);
+            Ok(())
         }
 
         fn release(&self, dir: &Path, files: BTreeSet<String>) {
             for name in files {
-                if !self.held.contains(&name) && !self.live.iter().any(|(_, names)| names.contains(&name)) {
-                    let _ = fs::remove_file(dir.join("Audio Files").join(name));
+                if !self.mirrored.contains(&name) && !self.protected.contains(&name) && !self.live.iter().any(|v| v.media.contains(&name)) {
+                    let audio = dir.join("Audio Files");
+                    if fs::symlink_metadata(&audio).is_ok_and(|m| m.is_dir()) {
+                        let _ = fs::remove_file(audio.join(name));
+                    }
                 }
             }
+        }
+
+        pub(super) fn owns(&self, left: &Leftover) -> bool {
+            self.live.len() == left.earlier.len() + 1
+                && self
+                    .live
+                    .iter()
+                    .rev()
+                    .zip(std::iter::once(left).chain(&left.earlier))
+                    .all(|(v, l)| v.dir == l.location() && Some(&v.digest) == l.digest.as_ref() && Leftover::version_files(&v.dir, false).is_some())
         }
 
         // Called even for duplicate submissions. A failed sync or removal must
         // leave its owner in the queue until directory changes are durable.
         pub(super) fn finish(&mut self, dir: &Path) -> Result<()> {
             sync(dir)?;
-            if self.mirrored.is_some() && !self.held.is_empty() {
-                let old = std::mem::take(&mut self.held);
-                self.release(dir, old);
-            }
             while self.live.len() > KEEP {
-                let Some((old, _)) = self.live.front() else { break };
-                if let Err(err) = fs::remove_dir_all(old)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(io_error(old, err));
-                }
+                let Some(old) = self.live.front() else { break };
+                let retired = old.retire()?;
                 sync(dir)?;
-                let Some((path, files)) = self.live.pop_front() else { break };
-                if self.mirrored.as_ref() == Some(&path) {
-                    self.mirrored = None;
-                    self.held = files;
+                let Some(old) = self.live.pop_front() else { break };
+                if retired {
+                    self.release(dir, old.media);
                 } else {
-                    self.release(dir, files);
+                    self.protected.extend(old.media);
                 }
             }
             Ok(())
@@ -221,11 +268,14 @@ mod history {
             }
             Ok(())
         }
-        fn version_files(folder: &Path) -> Option<()> {
+        fn version_files(folder: &Path, allow_markers: bool) -> Option<()> {
             for entry in fs::read_dir(folder).ok()? {
                 let entry = entry.ok()?;
+                let filename = entry.file_name();
+                let name = filename.to_str()?;
                 if !entry.file_type().ok()?.is_file()
-                    || !matches!(entry.file_name().to_str()?, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | DIGEST | "saved" | ".saved.tmp")
+                    || !(matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | DIGEST)
+                        || allow_markers && matches!(name, "saved" | ".saved.tmp"))
                 {
                     return None;
                 }
@@ -241,7 +291,7 @@ mod history {
             if id == 0 || self.dir.join(format!("version-{id:016}")) != folder {
                 return None;
             }
-            Self::version_files(folder)?;
+            Self::version_files(folder, true)?;
             let text = crate::io::read_session_text(folder.join(SESSION)).ok()?;
             if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() || read_small(&folder.join(DIGEST))? != snapshot(&self.dir)?.digest {
                 return None;
@@ -266,7 +316,7 @@ mod history {
             for left in std::iter::once(self).chain(&self.earlier) {
                 let folder = left.location();
                 if left.number != 0 {
-                    Self::version_files(&folder)?;
+                    Self::version_files(&folder, true)?;
                 }
                 if check_audio {
                     let text = crate::io::read_session_text(folder.join(SESSION)).ok()?;
@@ -352,7 +402,7 @@ const ORIGIN: &str = "origin";
 /// The length of the session file `ORIGIN` names, as it was when the folder was written.
 const ORIGIN_LEN: &str = "origin-length";
 // An older scanner deletes folders containing "lock" on a timestamp check.
-const LOCK: &str = "checkpoints.lock";
+pub(crate) const LOCK: &str = "checkpoints.lock";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// While changes keep coming, the newest is written at most this often.
@@ -506,7 +556,7 @@ fn report(failure: &Mutex<Option<String>>, e: String) {
 /// it from one a crash left behind.
 struct Autosave {
     dir: PathBuf,
-    lock: Option<std::fs::File>,
+    lock: std::fs::File,
     copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>,
     next: u64,
     /// A recording's plan is in the folder.
@@ -538,11 +588,11 @@ impl Autosave {
                 Err(err) => return Err(io_error(&dir, err)),
             }
         }
-        let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
+        let lock = std::fs::File::create_new(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
         lock.sync_all().map_err(|e| io_error(&dir, e))?;
         history::sync(root)?;
-        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, history: history::History::default() })
+        Ok(Autosave { dir, lock, copies: BTreeMap::new(), next: 1, recording: false, history: history::History::default() })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -597,7 +647,7 @@ impl Autosave {
             if let Err(err) = copy(name, audio) {
                 // The copies of a failed autosave are tracked nowhere, so no later cleanup would
                 // find them: remove them now (a streamed source that no longer decodes fails here).
-                for (done, _) in fresh.iter().take(k + 1) {
+                for (done, _) in fresh.iter().take(k) {
                     let _ = std::fs::remove_file(audio_dir.join(done));
                 }
                 return Err(err);
@@ -635,10 +685,18 @@ impl Autosave {
         Ok(())
     }
 
-    /// Delete the folder: the session closed with nothing left to recover.
-    fn discard(mut self) {
-        self.lock = None;
-        let _ = std::fs::remove_dir_all(&self.dir);
+    /// Keep the writer lock through cleanup. A project may have been saved
+    /// here while the session was open, including inside an old checkpoint.
+    fn discard(self) {
+        if let Some(left) = Leftover::newest(self.dir.clone()) {
+            if self.history.owns(&left) && left.owned_contents().is_some() {
+                let _ = discard_locked(&left, &self.lock);
+            }
+        } else if only_lock(&self.dir, LOCK) {
+            drop(self.lock);
+            let _ = std::fs::remove_file(self.dir.join(LOCK));
+            let _ = std::fs::remove_dir(self.dir);
+        }
     }
 }
 
@@ -724,7 +782,14 @@ impl Leftover {
         {
             return None;
         }
-        let mut needs_damaged_version = fallback;
+        self.owned_contents()?;
+        Some(lock)
+    }
+
+    fn owned_contents(&self) -> Option<()> {
+        let legacy = self.number == 0 && self.latest;
+        let marker = if legacy { "lock" } else { LOCK };
+        let mut needs_damaged_version = self.number == 0 && !self.latest;
         for entry in std::fs::read_dir(&self.dir).ok()? {
             let entry = entry.ok()?;
             let ty = entry.file_type().ok()?;
@@ -751,8 +816,7 @@ impl Leftover {
         if needs_damaged_version {
             return None;
         }
-        self.owns_children()?;
-        Some(lock)
+        self.owns_children()
     }
 
     // A replacement autosave copies in-memory audio again. Linked media must
@@ -772,6 +836,11 @@ impl Leftover {
                 .all(|s| session.pool.get(s.id).is_some() && ((saved.is_none() && s.unsaved && !crate::io::linked(s)) || independent(&s.path)))
             && session.videos.iter().all(|v| independent(&v.path))
     }
+}
+
+fn only_lock(dir: &Path, marker: &str) -> bool {
+    std::fs::read_dir(dir)
+        .is_ok_and(|mut entries| entries.all(|entry| entry.is_ok_and(|f| f.file_name() == marker && f.file_type().is_ok_and(|t| t.is_file()))))
 }
 
 /// One offer per unlocked session. Timestamps only affect ordering and Save As.
@@ -796,9 +865,7 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
             if !left.handled() {
                 out.push(left);
             }
-        } else if std::fs::read_dir(&dir)
-            .is_ok_and(|mut entries| entries.all(|entry| entry.is_ok_and(|f| f.file_name() == marker && f.file_type().is_ok_and(|t| t.is_file()))))
-        {
+        } else if only_lock(&dir, marker) {
             // A crash before the first write can leave just the lock. Never
             // recursively delete an unreadable checkpoint or abandoned audio.
             drop(lock);
@@ -1203,17 +1270,17 @@ pub fn create_unique_folder(parent: &Path, prefix: &str) -> std::io::Result<Path
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let mut f = std::fs::File::create_new(path)?;
+    let result = f.write_all(bytes).and_then(|()| f.sync_all());
+    if result.is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    write_synced(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        io_error(path, err)
-    })
+    crate::io::replace_file(&path.with_extension("tmp"), path, bytes)
 }
 
 fn io_error(path: &Path, err: std::io::Error) -> EngineError {
@@ -2132,6 +2199,73 @@ mod tests {
         recover(&mut r, &previous).unwrap();
         assert_eq!(levels(&r), [0.5]);
         assert!(r.path.is_none());
+    }
+
+    #[test]
+    fn a_project_added_to_an_active_checkpoint_survives_rotation_and_close() {
+        for rotate in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut e = Engine::default();
+            record(&mut e, 0.25);
+            writer.write(e.session(), None, None).unwrap();
+            let first = writer.dir.join("version-0000000000000001");
+            let outside = root.path().join("Other");
+            let mut other = Engine::default();
+            record(&mut other, -0.5);
+            crate::io::save_session(&mut other, outside.join("Other.scraft").to_str().unwrap()).unwrap();
+            let nested = first.join("Other");
+            std::fs::rename(outside, &nested).unwrap();
+            if rotate {
+                e.session_mut().name = "Shared audio".into();
+                writer.write(e.session(), None, None).unwrap();
+                assert!(e.undo());
+                for n in 0..12 {
+                    e.session_mut().name = format!("New edit {n}");
+                    writer.write(e.session(), None, None).unwrap();
+                }
+                assert!(!writer.dir.join("version-0000000000000002").exists());
+            }
+            writer.discard();
+            assert!(open_session(&mut other, nested.join("Other.scraft")).unwrap().is_empty());
+            assert_eq!(levels(&other), [-0.5]);
+            assert!(open_session(&mut e, first.join(SESSION)).unwrap().is_empty());
+            assert_eq!(levels(&e), [0.25]);
+        }
+    }
+
+    #[test]
+    fn rotation_preserves_a_replaced_checkpoint_even_with_a_valid_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        writer.write(&Session::default(), None, None).unwrap();
+        let first = writer.dir.join("version-0000000000000001");
+        let mut other = Autosave::create(root.path(), "Other").unwrap();
+        other.write(&Session { name: "Other".into(), ..Session::default() }, None, None).unwrap();
+        for file in [SESSION, "digest"] {
+            std::fs::copy(other.dir.join("version-0000000000000001").join(file), first.join(file)).unwrap();
+        }
+        for n in 0..12 {
+            writer.write(&Session { name: format!("New edit {n}"), ..Session::default() }, None, None).unwrap();
+        }
+        writer.discard();
+        assert_eq!(saved_name(&first.join(SESSION)).as_deref(), Some("Other"));
+    }
+
+    #[test]
+    fn a_blocked_first_mirror_does_not_pin_every_new_take() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        std::fs::create_dir(writer.dir.join(SESSION).with_extension("tmp")).unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.25);
+        assert!(writer.write(e.session(), None, None).is_err());
+        assert!(e.undo());
+        for n in 0..12 {
+            e.session_mut().name = format!("New edit {n}");
+            assert!(writer.write(e.session(), None, None).is_err());
+        }
+        assert_eq!(std::fs::read_dir(writer.dir.join("Audio Files")).unwrap().count(), 0);
     }
 
     #[test]
