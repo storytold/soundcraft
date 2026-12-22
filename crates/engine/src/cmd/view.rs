@@ -163,16 +163,8 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
 
 fn ruler(e: &mut Engine, p: &Value) -> Result<Value> {
     const ALL: [&str; 10] = ["bars_beats", "min_secs", "timecode", "feet_frames", "samples", "tempo", "meter", "markers", "key", "chords"];
-    let r = str_param(p, "ruler").filter(|r| ALL.contains(r)).ok_or_else(|| bad("view.ruler", "unknown ruler"))?.to_string();
-    let s = e.session_mut();
-    let shown = s.edit.rulers.contains(&r);
-    let vis = p.get("visible").and_then(Value::as_bool).unwrap_or(!shown);
-    s.edit.rulers.retain(|x| x != &r);
-    if vis {
-        s.edit.rulers.push(r.clone());
-        s.edit.rulers.sort_by_key(|x| ALL.iter().position(|a| a == x));
-    }
-    Ok(json!({"ruler": r, "visible": vis}))
+    let r = str_param(p, "ruler").filter(|r| ALL.contains(r)).ok_or_else(|| bad("view.ruler", "unknown ruler"))?;
+    super::view_more::toggle_ruler(e, p, r)
 }
 
 /// `value`, or the value `step` places larger (or smaller, when negative) than `current`.

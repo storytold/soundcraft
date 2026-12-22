@@ -208,7 +208,7 @@ fn set_ruler(rulers: &mut Vec<String>, id: &str, vis: bool) {
     }
 }
 
-fn toggle_ruler(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
+pub(super) fn toggle_ruler(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let s = e.session_mut();
     let shown = s.edit.rulers.iter().any(|x| x == id);
     let vis = p.get("visible").and_then(Value::as_bool).unwrap_or(!shown);
@@ -271,5 +271,16 @@ mod tests {
         assert_eq!(e.session().edit.rulers.len(), RULERS.len());
         e.execute("view.ruler_minimal", &json!({})).unwrap();
         assert_eq!(e.session().edit.rulers, vec!["min_secs".to_string(), "markers".to_string()]);
+    }
+
+    #[test]
+    fn a_ruler_that_is_shown_again_takes_its_place_among_the_others() {
+        let mut e = Engine::default();
+        e.execute("view.ruler_all", &json!({})).unwrap();
+        for ruler in ["samples", "key", "markers"] {
+            e.execute("view.ruler", &json!({"ruler": ruler, "visible": false})).unwrap();
+            e.execute("view.ruler", &json!({"ruler": ruler, "visible": true})).unwrap();
+            assert_eq!(e.session().edit.rulers, RULERS, "after {ruler}");
+        }
     }
 }
