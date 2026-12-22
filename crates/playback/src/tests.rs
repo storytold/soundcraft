@@ -2660,16 +2660,16 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
 
 #[test]
 fn the_output_latency_is_the_last_plausible_report_of_the_stream() {
-    let latency = OutputLatency::default();
+    let latency = latency::ReportedLatency::default();
     assert_eq!(latency.get(), None, "nothing reported yet: recorded MIDI is not shifted");
-    latency.observe(None);
-    latency.observe(Some(std::time::Duration::from_secs(2)));
+    latency.observe(None, 480, 48_000);
+    latency.observe(Some(std::time::Duration::from_secs(2)), 480, 48_000);
     assert_eq!(latency.get(), None, "a missing or implausible report is not a measurement");
-    latency.observe(Some(std::time::Duration::from_micros(2_687)));
-    latency.observe(None);
-    latency.observe(Some(std::time::Duration::from_secs(5)));
+    latency.observe(Some(std::time::Duration::from_micros(2_687)), 480, 48_000);
+    latency.observe(None, 480, 48_000);
+    latency.observe(Some(std::time::Duration::from_secs(5)), 480, 48_000);
     assert_eq!(latency.get(), Some(std::time::Duration::from_micros(2_687)), "the last valid report stays");
-    latency.observe(Some(std::time::Duration::ZERO));
+    latency.observe(Some(std::time::Duration::ZERO), 480, 48_000);
     assert_eq!(latency.get(), Some(std::time::Duration::ZERO), "zero is a report");
 }
 
@@ -2684,18 +2684,18 @@ fn a_wasapi_output_report_is_not_taken_as_the_output_latency() {
     // cpal's WASAPI playback time is the frames written less the device position, which is
     // already the sample at the speakers, plus the stream latency again: not the time to when a
     // frame is heard, and not the same from one launch to the next.
-    let latency = OutputLatency::default();
+    let latency = latency::ReportedLatency::default();
     for report in wasapi_like_reports() {
-        latency.observe(OutputLatency::report_of(Some("WASAPI"), report));
+        latency.observe(latency::report_of(Some("WASAPI"), report), 480, 48_000);
     }
     assert_eq!(latency.get(), None, "WASAPI's report is not a measurement: shown as not reported, and MIDI is not shifted");
     // A stream whose audio system is not known is not shifted either.
-    latency.observe(OutputLatency::report_of(None, Some(std::time::Duration::from_millis(10))));
+    latency.observe(latency::report_of(None, Some(std::time::Duration::from_millis(10))), 480, 48_000);
     assert_eq!(latency.get(), None);
     // Core Audio and ASIO report the time to the speakers (the driver's own figures).
     for host in ["CoreAudio", "ASIO"] {
-        let latency = OutputLatency::default();
-        latency.observe(OutputLatency::report_of(Some(host), Some(std::time::Duration::from_micros(2_687))));
+        let latency = latency::ReportedLatency::default();
+        latency.observe(latency::report_of(Some(host), Some(std::time::Duration::from_micros(2_687))), 480, 48_000);
         assert_eq!(latency.get(), Some(std::time::Duration::from_micros(2_687)), "{host}");
     }
 }
@@ -2709,11 +2709,11 @@ fn on_wasapi_recorded_midi_stays_where_it_was_rendered() {
     tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     let mut reports = wasapi_like_reports();
-    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.shared.output_latency.observe(latency::report_of(Some("WASAPI"), reports.next().flatten()), 480, 48_000);
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
     feed.set_clock(3_000);
-    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.shared.output_latency.observe(latency::report_of(Some("WASAPI"), reports.next().flatten()), 480, 48_000);
     st.fill(&mut out, 2);
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
@@ -2724,7 +2724,7 @@ fn on_wasapi_recorded_midi_stays_where_it_was_rendered() {
 /// (from a callback to when its first frame is heard), with the feed's clock standing at 1 ms.
 fn latent_keyboard_session(frames: u64) -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>) {
     let (st, tx, feed, ..) = keyboard_session();
-    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)));
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)), 480, 48_000);
     feed.set_clock(1_000);
     (st, tx, feed)
 }
@@ -2761,6 +2761,26 @@ fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rend
     rec.clear();
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [49_024 - 96]);
+}
+
+#[test]
+fn recorded_midi_is_still_placed_by_the_last_report_after_a_stream_error() {
+    // An error that marks the stream lost hides the figures; a stream that keeps running (an ASIO
+    // driver can report an error and go on) keeps its offset: the key is placed as without the error.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    st.shared.output_latency.lose();
+    assert_eq!(st.shared.output_latency.get(), None, "the figure is hidden");
+    assert_eq!(st.shared.output_latency.recent(), None, "the figure is hidden");
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 49_024 - 96 - 480)]);
 }
 
 #[test]
@@ -2946,7 +2966,7 @@ fn a_loop_pass_does_not_stop_before_what_its_take_holds_when_the_output_latency_
     st.fill(&mut out, 2);
     // The output latency grows to 1920 frames (40 ms) before the pass ends: the heard playhead,
     // 2048 - 1920, is now before the key.
-    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(40_000)));
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(40_000)), 480, 48_000);
     let pass = feed.end_pass();
     tx.send(Cmd::Recording(false, pass)).unwrap();
     st.fill(&mut out, 2);

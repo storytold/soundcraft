@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Plugin",
             [],
             None,
-            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot (one track only), and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Unknown keys and invalid values are errors; two keys that resolve to the same id are an error and nothing is stored.",
+            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: index from 0 | letter from a, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot (one track only), and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Unknown keys and invalid values are errors; two keys that resolve to the same id are an error and nothing is stored.",
             has_selection,
             insert
         ),
@@ -111,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bypass Insert",
             [],
             None,
-            "{track? (absent: the first selected track) | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [0..9 | a..j], value?: bool (set all; absent flips each)} (empty slots are skipped)",
+            "{track? (absent: the first selected track) | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [index from 0 | letter from a], value?: bool (set all; absent flips each)} (empty slots are skipped)",
             has_selection,
             insert_bypass
         ),
@@ -590,8 +590,13 @@ fn slot_value(v: &Value, max: usize) -> Option<usize> {
     (i < max).then_some(i)
 }
 
+/// The slots a command takes, as its errors name them: `0..9 or a..j` for ten.
+fn slot_range(max: usize) -> String {
+    format!("0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char)
+}
+
 pub(super) fn slot_error(cmd: &str, max: usize) -> EngineError {
-    bad(cmd, format!("`slot` must be 0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char))
+    bad(cmd, format!("`slot` must be {}", slot_range(max)))
 }
 
 pub(super) fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
@@ -1366,11 +1371,11 @@ fn bypass_slots(p: &Value) -> Result<Vec<usize>> {
         (Some(_), Some(_)) => return Err(bad(BYPASS, "pass `slot` or `slots`, not both")),
         (Some(_), None) => return slot_of(p, "slot", INSERT_SLOTS).map(|s| vec![s]).ok_or_else(|| slot_error(BYPASS, INSERT_SLOTS)),
         (None, Some(Value::Array(a))) if !a.is_empty() => a,
-        _ => return Err(bad(BYPASS, "`slot` or `slots` (a non-empty list of 0..9 or a..j) required")),
+        _ => return Err(bad(BYPASS, format!("`slot` or `slots` (a non-empty list of {}) required", slot_range(INSERT_SLOTS)))),
     };
     let mut out = Vec::with_capacity(list.len());
     for v in list {
-        let s = slot_value(v, INSERT_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be 0..9 or a..j, not {v}")))?;
+        let s = slot_value(v, INSERT_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be {}, not {v}", slot_range(INSERT_SLOTS))))?;
         if !out.contains(&s) {
             out.push(s);
         }
@@ -1624,7 +1629,7 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     const CMD: &str = "mix.insert_transfer";
     let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
     let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
-    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`to_slot` must be 0..9 or a..j"))?;
+    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, format!("`to_slot` must be {}", slot_range(INSERT_SLOTS))))?;
     let copy = super::flag_param(p, CMD, "copy")?;
     if (t, from) == (to_t, to) {
         return Err(bad(CMD, "the insert is already in that slot"));
