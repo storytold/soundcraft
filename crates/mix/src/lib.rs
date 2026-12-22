@@ -92,7 +92,7 @@ pub use instances::{
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};
-pub use meter::{Loudness, StripMeter};
+pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
@@ -805,10 +805,12 @@ impl MixEngine {
                     }
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.
-                copy_with_gain(&[volume_level(t)], blk.clock(age), frames, f32::INFINITY, &strip.buf, &mut self.main);
+                let clock = blk.clock(age);
+                copy_with_gain(&[volume_level(t)], clock, frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, 0.0);
                 m.plugin_failures = strip.failures;
+                m.late = Late { fader: clock.late(), ..Late::default() };
             }
         }
     }
@@ -881,6 +883,11 @@ impl MixEngine {
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
         m.plugin_failures = strip.failures;
+        m.late = Late {
+            fader: strip.clock.late(),
+            pre_fader_sends: blk.clock(strip.send_pre_age).late(),
+            post_fader_sends: blk.clock(strip.send_post_age).late(),
+        };
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);

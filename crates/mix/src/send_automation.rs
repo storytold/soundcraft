@@ -121,6 +121,11 @@ impl Clock {
         Self { age: self.age.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX)), ..self }
     }
 
+    /// How far behind the playhead the sound is.
+    pub(crate) fn late(self) -> Samples {
+        Samples::try_from(self.age).unwrap_or(Samples::MAX)
+    }
+
     pub(crate) fn at(self, frame: usize) -> Samples {
         let frame = i128::try_from(frame).unwrap_or(i128::MAX);
         let at = i128::from(self.position).saturating_add(frame).saturating_sub(i128::from(self.age));

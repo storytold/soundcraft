@@ -414,6 +414,131 @@ fn a_write_pass_replaces_the_automation_it_plays_over() {
     assert_eq!(lane.value_at(10 * q, 0.0), -30.0);
 }
 
+/// What a late plugin still holds when playback starts, comes round a loop or jumps was played before that. It gets the
+/// value from there, so that is where the pass begins, and nothing before it is written.
+#[test]
+fn a_pass_behind_a_plugin_that_is_late_begins_where_playback_does() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    // The old ride: a point every 10 ms for 2 s.
+    for at in (0..96_000).step_by(480) {
+        app.run("automation.set_point", json!({"track": "Kick", "at": at, "value": -30.0})).unwrap();
+    }
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 24_000, "end": 72_000})).unwrap();
+    app.meter_snapshot.tracks.entry(kick).or_default().late.fader = 6_000;
+    let write = |app: &mut SoundApp, at, db| {
+        app.run("mix.volume", json!({"track": "Kick", "db": db})).unwrap();
+        app.engine.transport.position = at;
+        app.write_automation();
+    };
+    let level = |app: &SoundApp, at| app.engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().value_at(at, 0.0);
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    write(&mut app, 24_500, -3.0);
+    assert_eq!(level(&app, 24_000), -3.0, "started");
+    write(&mut app, 71_000, -6.0);
+    write(&mut app, 24_500, -9.0);
+    assert_eq!(level(&app, 24_000), -9.0, "came round");
+    app.run("transport.locate", json!({"at": 48_000})).unwrap();
+    app.handle_transport(0.0);
+    write(&mut app, 48_500, -12.0);
+    assert_eq!(level(&app, 48_000), -12.0, "jumped");
+    assert_eq!([level(&app, 23_520), level(&app, 72_000)], [-30.0; 2], "outside the loop");
+}
+
+/// A VCA Master's fader acts on its members' sound: on the earliest where they differ.
+#[test]
+fn a_written_point_is_where_the_sound_is_that_the_control_acts_on() {
+    use soundcraft_mix::{Late, StripMeter};
+    use soundcraft_model::{AutoParam, Route, SendSlot};
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 2})).unwrap();
+    app.run("track.new", json!({"kind": "vca"})).unwrap();
+    let s = app.engine.session_mut();
+    let [vox, keys, vca] = s.tracks.iter().map(|t| t.id).collect::<Vec<_>>()[..] else { panic!("three tracks") };
+    for (slot, pre_fader) in [(0, true), (1, false)] {
+        let mut send = SendSlot::new(Route::None);
+        send.pre_fader = pre_fader;
+        s.track_mut(vox).unwrap().mixer.sends[slot] = Some(send);
+    }
+    for (track, late) in [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500 }), (keys, Late { fader: 200, ..Late::default() })] {
+        s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
+        app.meter_snapshot.tracks.insert(track, StripMeter { late, ..StripMeter::default() });
+    }
+    app.run("mix.automation_mode", json!({"tracks": [vox.0, keys.0, vca.0], "mode": "write"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    for _ in 0..3 {
+        app.handle_transport(0.1);
+        app.write_automation();
+    }
+    let behind = |track, param| {
+        let lane = app.engine.session().track(track).unwrap().lane(&param).unwrap();
+        app.engine.transport.position - lane.points.last().unwrap().at
+    };
+    assert_eq!(behind(vox, AutoParam::Volume), 300);
+    assert_eq!(behind(vox, AutoParam::SendLevel(0)), 100);
+    assert_eq!(behind(vox, AutoParam::SendLevel(1)), 500);
+    assert_eq!(behind(keys, AutoParam::Volume), 200);
+    assert_eq!(behind(vca, AutoParam::Volume), 200);
+}
+
+/// A fader moved during playback behind plugins that make the sound late is heard at once, and comes back with the same
+/// sound.
+#[test]
+fn a_fader_ride_behind_plugins_that_are_late_comes_back_with_the_same_sound() {
+    const BLOCK: usize = 512;
+    for mode in ["write", "touch"] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Vox"})).unwrap();
+        let s = app.engine.session_mut();
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 60_000]] };
+        let source = soundcraft_model::SourceId(902);
+        s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "steady", source, 0, 0, 60_000);
+        let track = s.tracks.first_mut().unwrap();
+        let vox = track.id;
+        track.playlist_mut().unwrap().clips.push(clip);
+        // Eight times 10 ms: four steps of the pass.
+        for slot in &mut track.mixer.inserts[..8] {
+            let mut late = soundcraft_model::Insert::new("compressor");
+            late.params.insert("ratio".into(), 1.0);
+            late.params.insert("lookahead".into(), 10.0);
+            *slot = Some(late);
+        }
+        // The first frame that is quiet. A ride pulls the fader down after 20 blocks.
+        let quiet_from = |app: &mut SoundApp, ride: bool| {
+            let mut mixer = soundcraft_mix::MixEngine::new(48_000.0, BLOCK);
+            let mut out = vec![vec![0.0; BLOCK]; 2];
+            let mut heard: Vec<f32> = Vec::new();
+            app.engine.transport.playing = ride;
+            app.pointer_down = ride;
+            app.gesture = ride.then_some(super::Gesture::Fader { track: vox, start_db: 0.0 });
+            for block in 0..60 {
+                if ride && block == 20 {
+                    app.run("mix.volume", json!({"track": vox.0, "db": -60.0})).unwrap();
+                }
+                mixer.render(app.engine.session(), (block * BLOCK) as i64, BLOCK, &mut out);
+                heard.extend(&out[0]);
+                if ride {
+                    app.meter_snapshot.tracks.clone_from(&mixer.meters);
+                    app.engine.transport.position = ((block + 1) * BLOCK) as i64;
+                    app.write_automation();
+                }
+            }
+            let loud = heard.iter().position(|x| *x > 0.1).unwrap();
+            loud + heard[loud..].iter().position(|x| *x < 0.1).unwrap()
+        };
+        app.run("mix.automation_mode", json!({"tracks": ["Vox"], "mode": mode})).unwrap();
+        let ridden = quiet_from(&mut app, true);
+        assert!(ridden.abs_diff(20 * BLOCK) < 1_536, "{mode}: pulled down at {}, heard at {ridden}", 20 * BLOCK);
+        app.run("mix.automation_mode", json!({"tracks": ["Vox"], "mode": "read"})).unwrap();
+        let played = quiet_from(&mut app, false);
+        assert!(ridden.abs_diff(played) < 1_024, "{mode}: ridden at {ridden}, played at {played}");
+    }
+}
+
 /// Automation pass writes and the fader ride driving them collapse into one undo step.
 #[test]
 fn a_pass_and_the_fader_ride_driving_it_are_one_undo_step() {

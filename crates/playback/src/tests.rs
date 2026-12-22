@@ -123,7 +123,8 @@ fn reusable_meter_snapshot_updates_and_drops_stale_tracks() {
     let keep = TrackId(1);
     let stale = TrackId(2);
     let mut source = MeterSnapshot::default();
-    source.tracks.insert(keep, StripMeter { peak: [0.5, 0.25], peaks: vec![0.5, 0.25], gain_reduction_db: 3.0, ..StripMeter::default() });
+    let late = soundcraft_mix::Late { fader: 480, ..Default::default() };
+    source.tracks.insert(keep, StripMeter { peak: [0.5, 0.25], peaks: vec![0.5, 0.25], gain_reduction_db: 3.0, late, ..StripMeter::default() });
     source.main.peaks = vec![0.75, 0.5];
     let mut out = MeterSnapshot::default();
     out.tracks.insert(stale, StripMeter::default());
@@ -403,6 +404,14 @@ fn gain_reduction_keeps_its_maximum_until_taken() {
     assert_eq!(acc.gain_reduction_db, 9.0);
     acc.reset_levels();
     assert_eq!((acc.gain_reduction_db, acc.peak, acc.peaks.len()), (0.0, [0.0; 2], 1));
+}
+
+#[test]
+fn a_meter_tells_how_late_the_sound_is_in_the_latest_block() {
+    let block = |fader| StripMeter { late: soundcraft_mix::Late { fader, ..Default::default() }, ..StripMeter::default() };
+    let mut acc = block(480);
+    acc.accumulate(&block(0));
+    assert_eq!(acc.late, block(0).late);
 }
 
 #[test]

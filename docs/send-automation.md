@@ -49,6 +49,9 @@ No reader goes back past the position the transport was last moved to. Sound fro
 or a loop's jump that a processor still holds takes the values at the new position. While the
 transport is stopped, the sound is the live input, and the lanes are read at the playhead.
 
+Fader and send levels written during playback are stored by the same clock (`StripMeter::late`),
+so a move comes back with the sound it was applied to.
+
 ## Routing compatibility
 
 Without a qualifying pan lane, routing uses the current static matrix. Mono sends retain their

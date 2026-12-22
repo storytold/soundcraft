@@ -181,3 +181,34 @@ fn while_stopped_a_moved_fader_ramps_behind_a_plugin_that_is_late() {
     assert!(want[0][0] > want[0][BLOCK / 2] + 0.05 && want[0][BLOCK / 2] > want[0][BLOCK - 1] + 0.05, "it ramps");
     assert_eq!(differs(&want, &got), None);
 }
+
+/// A host writes the moves made during playback by it.
+#[test]
+fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
+    let mut m = mix();
+    let s = &mut m.session;
+    let bus = s.busses[0].id;
+    // A track without a delay, whose sends and output wait for the others.
+    let dry = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Dry"));
+    for (slot, pre_fader) in [(0, false), (1, true)] {
+        let mut send = SendSlot::new(Route::Bus(bus));
+        send.pre_fader = pre_fader;
+        s.track_mut(dry).unwrap().mixer.sends[slot] = Some(send);
+    }
+    for id in [m.vox, m.aux, m.master] {
+        s.track_mut(id).unwrap().mixer.inserts[0] = Some(delay());
+    }
+    let mut eng = MixEngine::new(48_000.0, BLOCK);
+    let mut out = vec![vec![0.0f32; BLOCK]; 2];
+    for block in 0..2 {
+        eng.render(s, (block * BLOCK) as i64, BLOCK, &mut out);
+    }
+    let late = |id| {
+        let late = eng.meters[&id].late;
+        [late.fader, late.pre_fader_sends, late.post_fader_sends].map(|x| x / LATE as i64)
+    };
+    assert_eq!(late(m.vox), [1, 1, 1]);
+    assert_eq!(late(dry), [0, 1, 1]);
+    assert_eq!(late(m.aux)[0], 2);
+    assert_eq!(late(m.master)[0], 3);
+}

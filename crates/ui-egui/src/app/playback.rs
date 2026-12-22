@@ -46,6 +46,7 @@ impl SoundApp {
         self.engine.transport.playing = true;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
+        self.write_start = from;
         // A fresh start resumes the playhead follow: clear a manual hold and
         // re-sync the follow tracker so the current view is not mistaken for
         // an outside move on the first frame.
@@ -69,6 +70,7 @@ impl SoundApp {
                 sim.0 = at;
             }
             self.last_write_at = i64::MIN;
+            self.write_start = at;
         }
         self.engine.transport.position = at;
     }
@@ -378,8 +380,9 @@ impl SoundApp {
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
-    /// automation since the previous one, and Stop writes a last point. A pass and whatever is
-    /// dragged during it, its fader included, are one undo step.
+    /// automation since the previous one, and Stop writes a last point. A point goes where the sound
+    /// is on the timeline that the control acts on, not where the playhead is (`soundcraft_mix::Late`).
+    /// A pass and whatever is dragged during it, its fader included, are one undo step.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
         const PASS: &str = "automation_pass";
@@ -397,6 +400,12 @@ impl SoundApp {
             return;
         }
         let from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
+        if pos < from {
+            self.write_start = self.play_loop.map_or(pos, |looped| looped.start);
+        }
+        // What is still on its way after a start, a jump or a loop's end was played before that.
+        let start = self.write_start;
+        let heard = |pos: Samples, late: Samples| pos.saturating_sub(late).max(start.min(pos));
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
         let dragging = self.pointer_down;
         let fader_track = match &self.gesture {
@@ -444,10 +453,10 @@ impl SoundApp {
             })
             .map(|(t, _, slot, db)| (t, slot, db))
             .collect();
-        let points: Vec<(TrackId, String, f32)> = writes
+        let points: Vec<(TrackId, String, f32, Samples)> = writes
             .iter()
-            .map(|&(t, v)| (t, "volume".to_string(), v))
-            .chain(send_writes.iter().map(|&(t, slot, v)| (t, format!("send_{}_level", (b'a' + slot as u8) as char), v)))
+            .map(|&(t, v)| (t, "volume".to_string(), v, self.fader_late(t)))
+            .chain(send_writes.iter().map(|&(t, slot, v)| (t, format!("send_{}_level", (b'a' + slot as u8) as char), v, self.send_late(t, slot))))
             .collect();
         for &(t, _) in &writes {
             self.touched.insert(t);
@@ -455,10 +464,10 @@ impl SoundApp {
         for &(t, slot, _) in &send_writes {
             self.touched_sends.insert((t, slot));
         }
-        for (t, param, v) in points {
-            let mut point = serde_json::json!({"track": t.0, "param": param, "at": pos, "value": v});
+        for (t, param, v, late) in points {
+            let mut point = serde_json::json!({"track": t.0, "param": param, "at": heard(pos, late), "value": v});
             if from != i64::MIN {
-                point["from"] = from.into();
+                point["from"] = heard(from, late).into();
             }
             let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
         }
@@ -467,6 +476,24 @@ impl SoundApp {
             self.touched_sends.clear();
             self.engine.end_merge();
         }
+    }
+
+    fn late(&self, track: TrackId) -> soundcraft_mix::Late {
+        self.meter_snapshot.tracks.get(&track).map(|m| m.late).unwrap_or_default()
+    }
+
+    /// How late the sound is at a track's fader. A VCA Master's acts on its members' sound: on the earliest where they
+    /// differ, as one curve can't be right for all of them then.
+    fn fader_late(&self, track: TrackId) -> Samples {
+        let members = self.engine.session().tracks.iter().filter(|t| t.mixer.vca == Some(track.0));
+        let theirs = members.filter_map(|t| self.meter_snapshot.tracks.get(&t.id)).map(|m| m.late.fader);
+        theirs.min().unwrap_or_else(|| self.late(track).fader)
+    }
+
+    fn send_late(&self, track: TrackId, slot: usize) -> Samples {
+        let late = self.late(track);
+        let pre_fader = self.engine.session().track(track).and_then(|t| t.mixer.sends.get(slot)?.as_ref()).is_some_and(|s| s.pre_fader);
+        if pre_fader { late.pre_fader_sends } else { late.post_fader_sends }
     }
 
     /// Play from the selection, honouring loop playback and selection end.
