@@ -18,8 +18,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSPasteboard};
 use objc2_foundation::NSString;
 use soundcraft_ui_egui::menus::dynamic::{self, Action, Contents, Entry};
-use soundcraft_ui_egui::shortcuts::{self, KeyEquivalentInput};
-use soundcraft_ui_egui::{SoundApp, menus};
+use soundcraft_ui_egui::{SoundApp, menus, shortcuts};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -99,14 +98,15 @@ impl eframe::ViewportHooks for OtherViewports {
         let now = Instant::now();
         let keys = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (_, key, modifiers) in keys.into_iter().filter(|(at, ..)| now.duration_since(*at) <= KEY_WAIT) {
-            match shortcuts::key_equivalent_input(key, modifiers) {
-                KeyEquivalentInput::Events(events) => raw.events.extend(events),
-                // eframe runs a paste request only in a frame that paints its window by itself,
-                // which an immediate viewport never has, so the text goes into the input here.
-                // Cleaned as egui-winit cleans the main window's paste.
-                KeyEquivalentInput::Paste => raw
-                    .events
-                    .extend((self.paste_text)().map(|text| text.replace("\r\n", "\n")).filter(|text| !text.is_empty()).map(egui::Event::Paste)),
+            // The bare ⌘V. egui's `command_only` lets Control through.
+            if key == egui::Key::V && modifiers.command_only() && !modifiers.ctrl {
+                // As a key it would become a paste request (`shortcuts::clipboard_keys`), which eframe
+                // runs only in a frame that paints its window by itself. An immediate viewport never
+                // has one, so the text goes into the input here, cleaned as egui-winit cleans the
+                // main window's paste.
+                raw.events.extend((self.paste_text)().map(|text| text.replace("\r\n", "\n")).filter(|text| !text.is_empty()).map(egui::Event::Paste));
+            } else {
+                raw.events.extend(shortcuts::key_equivalent_input(key, modifiers));
             }
         }
     }
@@ -114,27 +114,14 @@ impl eframe::ViewportHooks for OtherViewports {
 
 /// Gives `keys` to the main window when it has the keyboard, otherwise leaves them in `others`
 /// for the window that has it ([`KEY_WAIT`]).
-pub(crate) fn route_keys(others: &OtherViewports, ctx: &egui::Context, raw: &mut egui::RawInput, keys: Vec<(egui::Key, egui::Modifiers)>) {
+pub(crate) fn route_keys(others: &OtherViewports, raw: &mut egui::RawInput, keys: Vec<(egui::Key, egui::Modifiers)>) {
     let mut waiting = others.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if raw.focused {
         waiting.clear();
-        drop(waiting);
-        give_keys(ctx, raw, keys);
+        raw.events.extend(keys.into_iter().flat_map(|(key, modifiers)| shortcuts::key_equivalent_input(key, modifiers)));
     } else {
         let now = Instant::now();
         waiting.extend(keys.into_iter().map(|(key, modifiers)| (now, key, modifiers)));
-    }
-}
-
-/// Each key equivalent becomes the input its key-down would have been without the menu bar (see
-/// `shortcuts::key_equivalent_input`), in the main window.
-fn give_keys(ctx: &egui::Context, raw: &mut egui::RawInput, keys: Vec<(egui::Key, egui::Modifiers)>) {
-    for (key, modifiers) in keys {
-        match shortcuts::key_equivalent_input(key, modifiers) {
-            KeyEquivalentInput::Events(events) => raw.events.extend(events),
-            // The main window reads the clipboard and sends the paste with the next frame's input.
-            KeyEquivalentInput::Paste => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestPaste),
-        }
     }
 }
 
@@ -277,10 +264,10 @@ impl NativeMenu {
     /// Before egui sees the main window's input for this frame: each key equivalent becomes the
     /// input its key-down would have been without the menu bar, in the main window when it has
     /// the keyboard, otherwise in the window that has it ([`OtherViewports`]).
-    pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    pub fn raw_input(&mut self, raw: &mut egui::RawInput) {
         self.drain();
         let keys = std::mem::take(&mut self.keys);
-        route_keys(&self.others, ctx, raw, keys);
+        route_keys(&self.others, raw, keys);
     }
 
     /// Run the items chosen by a click, like in-window menu clicks.

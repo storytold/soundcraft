@@ -105,7 +105,7 @@ impl eframe::App for App {
         // First: the app's hook finds its scripted keys by their place after the host's input.
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.3 {
-            menu.raw_input(ctx, raw);
+            menu.raw_input(raw);
         }
         self.0.raw_input_hook(ctx, raw);
         self.0.before_input(ctx, raw);

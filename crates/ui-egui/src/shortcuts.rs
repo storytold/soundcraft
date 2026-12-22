@@ -50,33 +50,14 @@ pub fn menu_key_equivalent(shortcut: &str) -> Option<(Modifiers, Key)> {
     parse(shortcut).filter(|(m, _)| m.command || m.ctrl)
 }
 
-/// What egui gets for a key-down that the macOS menu bar took as an item's key equivalent.
-#[derive(Debug, PartialEq)]
-pub enum KeyEquivalentInput {
-    /// Events for this frame's input.
-    Events(Vec<egui::Event>),
-    /// ⌘V: the window reads the clipboard into an `Event::Paste` (`ViewportCommand::RequestPaste`).
-    Paste,
-}
-
-/// The input egui-winit would have made from the key-down that a menu key equivalent took
-/// (AppKit runs key equivalents before the window sees the key), so shortcuts and text fields
-/// behave as they do without the menu bar: ⌘X and ⌘C are Cut and Copy and ⌘V a paste, as
-/// egui-winit makes them; any other chord, ⌃ included (⌘⌃X is Cut Clip Gain), is its press and
-/// its release, as egui-winit sends no release for a press it never saw, and a key egui still
-/// holds makes the next press a repeat, which [`handle`] ignores.
-pub fn key_equivalent_input(key: Key, modifiers: Modifiers) -> KeyEquivalentInput {
-    // egui's `command_only` lets Control through: only the bare ⌘ chord is a clipboard command.
-    if modifiers.command_only() && !modifiers.ctrl {
-        match key {
-            Key::X => return KeyEquivalentInput::Events(vec![egui::Event::Cut]),
-            Key::C => return KeyEquivalentInput::Events(vec![egui::Event::Copy]),
-            Key::V => return KeyEquivalentInput::Paste,
-            _ => {}
-        }
-    }
-    let event = |pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
-    KeyEquivalentInput::Events(vec![event(true), event(false)])
+/// The input the window would have given egui for the key-down that a menu key equivalent took
+/// (AppKit runs key equivalents before the window sees the key): its press and its release. The
+/// release matters, as a key egui still holds makes the next press a repeat, which [`handle`]
+/// ignores. ⌘X, ⌘C and ⌘V are keys like any other, as the window's are (`clipboard_shortcuts` is
+/// off): [`clipboard_keys`] makes them clipboard events for a text field, and [`handle`] runs Edit ›
+/// Cut, Copy and Paste on clips.
+pub fn key_equivalent_input(key: Key, modifiers: Modifiers) -> [egui::Event; 2] {
+    [true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers })
 }
 
 /// Whether the held modifiers `got` fire a shortcut that asks for `want`.
@@ -1225,21 +1206,15 @@ mod tests {
     }
 
     #[test]
-    fn a_key_equivalent_is_the_input_egui_winit_makes_of_its_key_down() {
-        use super::{KeyEquivalentInput, key_equivalent_input};
-        let key = |key, pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: MAC_CMD };
-        assert_eq!(key_equivalent_input(Key::S, MAC_CMD), KeyEquivalentInput::Events(vec![key(Key::S, true), key(Key::S, false)]));
-        assert_eq!(key_equivalent_input(Key::C, MAC_CMD), KeyEquivalentInput::Events(vec![egui::Event::Copy]));
-        assert_eq!(key_equivalent_input(Key::X, MAC_CMD), KeyEquivalentInput::Events(vec![egui::Event::Cut]));
-        assert_eq!(key_equivalent_input(Key::V, MAC_CMD), KeyEquivalentInput::Paste);
-        // With Shift or Option held egui-winit sends the key itself (Cmd+Alt+V is Paste Special).
-        let alt = Modifiers { alt: true, ..MAC_CMD };
-        let alt_v = |pressed| egui::Event::Key { key: Key::V, physical_key: Some(Key::V), pressed, repeat: false, modifiers: alt };
-        assert_eq!(key_equivalent_input(Key::V, alt), KeyEquivalentInput::Events(vec![alt_v(true), alt_v(false)]));
-        // ⌘⌃X is no Cut: it goes to egui as its press and release, which run Cut Clip Gain.
+    fn a_key_equivalent_is_the_press_and_release_of_its_key() {
+        use super::key_equivalent_input;
+        let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+        // The clipboard chords too: the window sends them as keys, and `clipboard_keys` decides who gets them.
+        for k in [Key::S, Key::X, Key::C, Key::V] {
+            assert_eq!(key_equivalent_input(k, MAC_CMD), [key(k, true, MAC_CMD), key(k, false, MAC_CMD)]);
+        }
         let ctrl = Modifiers { ctrl: true, ..MAC_CMD };
-        let ctrl_x = |pressed| egui::Event::Key { key: Key::X, physical_key: Some(Key::X), pressed, repeat: false, modifiers: ctrl };
-        assert_eq!(key_equivalent_input(Key::X, ctrl), KeyEquivalentInput::Events(vec![ctrl_x(true), ctrl_x(false)]));
+        assert_eq!(key_equivalent_input(Key::X, ctrl), [key(Key::X, true, ctrl), key(Key::X, false, ctrl)]);
         assert_eq!(command_for(Key::X, ctrl, true), Some("edit.cut_clip_gain"));
     }
 
@@ -1247,7 +1222,6 @@ mod tests {
     /// or it takes the second press for an auto-repeat.
     #[test]
     fn a_key_equivalent_runs_its_shortcut_once_per_press() {
-        use super::{KeyEquivalentInput, key_equivalent_input};
         let ctx = egui::Context::default();
         // The framework runtime a test window has (the Mix window's dock reads its commands from it).
         crate::framework::install_headless(&ctx);
@@ -1266,7 +1240,7 @@ mod tests {
         for _ in 0..4 {
             frame(Vec::new());
         }
-        let KeyEquivalentInput::Events(toggle) = key_equivalent_input(Key::Equals, MAC_CMD) else { panic!("Cmd+= is a key press") };
+        let toggle = super::key_equivalent_input(Key::Equals, MAC_CMD).to_vec();
         let start = frame(Vec::new());
         let once = frame(toggle.clone());
         assert_ne!(once, start, "Cmd+= switches between the Mix and Edit windows");

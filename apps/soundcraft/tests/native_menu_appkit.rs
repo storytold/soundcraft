@@ -196,7 +196,7 @@ fn main() {
         let typing = |app: &mut SoundApp, menu: &mut NativeMenu, text: &mut String| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
             let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
-            menu.raw_input(ctx, &mut raw);
+            menu.raw_input(&mut raw);
             app.raw_input_hook(ctx, &mut raw);
             let mut out = ctx.run_ui(raw, |ui| {
                 menu.process(app);
@@ -396,7 +396,7 @@ fn main() {
     let frame = |app: &mut SoundApp, menu: &mut NativeMenu| {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
         let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
-        menu.raw_input(&ctx, &mut raw);
+        menu.raw_input(&mut raw);
         let events = raw.events.clone();
         app.raw_input_hook(&ctx, &mut raw);
         let mut out = ctx.run_ui(raw, |ui| {
@@ -453,8 +453,8 @@ fn main() {
     assert!(events.is_empty(), "Return in the menu is a click: {events:?}");
     assert_eq!(app.ui.show_transport, transport, "Return on Transport toggled it");
 
-    // ⌘C and ⌘V are egui-winit's clipboard events, so a text field still copies and pastes while
-    // Edit › Copy and Paste are enabled and AppKit takes the keys.
+    // With no text field, ⌘C, ⌘V and ⌘X are Edit › Copy, Paste and Cut on the session's clips, as
+    // they are without the menu bar (`shortcuts::clipboard_keys`).
     let track = app.engine.session().tracks.first().map(|t| t.id.0).expect("a demo track");
     // The menu refreshes its enabled items a few times a second (`SYNC_EVERY`): run frames until
     // `item` is enabled, for at most five seconds.
@@ -477,21 +477,22 @@ fn main() {
 
     app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
     synced(&mut app, &mut menu, &copy);
+    assert!(!paste.isEnabled(), "no clips to paste yet");
     assert!(bar.performKeyEquivalent(&dequeue(&key_down("c", 8, NSEventModifierFlags::Command, false))), "⌘C is Edit › Copy's key equivalent");
-    let (events, _) = frame(&mut app, &mut menu);
-    assert_eq!(events, [egui::Event::Copy], "⌘C is a Copy event");
-    app.engine.execute("edit.copy", &json!({})).expect("clips on the clipboard");
+    frame(&mut app, &mut menu);
+    // Edit › Paste is enabled only with clips on the clipboard: ⌘C put them there.
     synced(&mut app, &mut menu, &paste);
+    let last_edit = |app: &SoundApp| app.engine.undo_label().map(str::to_owned);
+    assert_ne!(last_edit(&app).as_deref(), Some("Paste"));
     assert!(bar.performKeyEquivalent(&dequeue(&key_down("v", 9, NSEventModifierFlags::Command, false))), "⌘V is Edit › Paste's key equivalent");
-    let (events, commands) = frame(&mut app, &mut menu);
-    assert!(events.is_empty(), "the paste comes from the clipboard next frame: {events:?}");
-    assert!(commands.contains(&egui::ViewportCommand::RequestPaste), "⌘V asks the window for the clipboard: {commands:?}");
+    frame(&mut app, &mut menu);
+    assert_eq!(last_edit(&app).as_deref(), Some("Paste"), "⌘V pasted the clips");
 
-    // ⌘X is egui-winit's Cut event, as ⌘C is Copy.
+    app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
     synced(&mut app, &mut menu, &cut);
     assert!(bar.performKeyEquivalent(&dequeue(&key_down("x", 7, NSEventModifierFlags::Command, false))), "⌘X is Edit › Cut's key equivalent");
-    let (events, _) = frame(&mut app, &mut menu);
-    assert_eq!(events, [egui::Event::Cut], "⌘X is a Cut event");
+    frame(&mut app, &mut menu);
+    assert_eq!(last_edit(&app).as_deref(), Some("Cut"), "⌘X cut the selected clips");
 
     text_field_keys(&nsapp, &ctx, &mut app, &mut menu, &edit);
 
