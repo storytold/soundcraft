@@ -215,27 +215,31 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
             (*id, param(ins, id), col, tag)
         })
         .collect();
+    let flag_of = |pct: f32| Rect::from_min_size(pos2(x_of(pct), r.min.y), vec2(12.0, 12.0));
     for (_, pct, col, tag) in &shown {
         let x = x_of(*pct);
         p.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], Stroke::new(1.5, *col));
-        let flag = Rect::from_min_size(pos2(x, r.min.y), vec2(12.0, 12.0));
+        let flag = flag_of(*pct);
         p.rect_filled(flag, 1.0, *col);
         p.text(flag.center(), Align2::CENTER_CENTER, *tag, regular(9.0), t.text_dark);
     }
-    // Dragging the nearest marker sets its parameter.
+    // Dragging a marker by its flag, or the nearest one by its line, sets its parameter.
     let grab_id = ui.scope_id().with(("sample_marker", tid.0));
-    let nearest = |x: f32| {
+    let marker_at = |at: egui::Pos2| {
         // Of several in one place, the one drawn last, on top of the others.
-        shown
-            .iter()
-            .rev()
-            .map(|(id, pct, ..)| (*id, (x_of(*pct) - x).abs()))
-            .filter(|(_, d)| *d <= 10.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
+        let flag = shown.iter().rev().find(|(_, pct, ..)| flag_of(*pct).contains(at)).map(|(id, ..)| *id);
+        flag.or_else(|| {
+            shown
+                .iter()
+                .rev()
+                .map(|(id, pct, ..)| (*id, (x_of(*pct) - at.x).abs()))
+                .filter(|(_, d)| *d <= 10.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        })
     };
     if let Some(h) = resp.hover_pos()
-        && nearest(h.x).is_some()
+        && marker_at(h).is_some()
     {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
@@ -243,7 +247,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     if resp.drag_started()
         && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
-        let grabbed = nearest(pos.x).map(str::to_string);
+        let grabbed = marker_at(pos).map(str::to_string);
         ui.ctx().data_mut(|d| d.insert_temp(grab_id, grabbed));
     }
     let grabbed = ui.ctx().data(|d| d.get_temp::<Option<String>>(grab_id)).flatten();
