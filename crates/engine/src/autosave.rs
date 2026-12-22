@@ -623,8 +623,10 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     if !folder.is_some_and(|d| folders.contains(&d)) {
         return Err(refuse("not in a folder SoundCraft records into"));
     }
-    let header = |frames| take_header(path, rate, u16::try_from(channels).unwrap_or(u16::MAX), frames);
-    let block = channels.max(1) as u64 * 4;
+    // A WAV header holds no more channels than this: the plan is damaged.
+    let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
+    let header = |frames| take_header(path, rate, channels, frames);
+    let block = u64::from(channels.max(1)) * 4;
     let expected = header(0)?;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
     let mut head = vec![0u8; expected.len()];

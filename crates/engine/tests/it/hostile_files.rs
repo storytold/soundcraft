@@ -153,6 +153,20 @@ fn a_damaged_recording_start_is_recovered_onto_the_timeline() {
     }
 }
 
+#[test]
+fn a_take_with_an_impossible_channel_count_is_left_as_it_was() {
+    let base = scratch("channels");
+    let root = base.path().join("Autosave");
+    let (dir, mut plan, take, take_bytes) = crashed_recording(&root);
+    plan["takes"][0]["channels"] = json!(usize::MAX);
+    std::fs::write(dir.join("recording.json"), plan.to_string()).unwrap();
+    std::fs::write(&take, &take_bytes).unwrap();
+    let mut e = Engine::default();
+    let skipped = autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
+    assert!(skipped.iter().any(|s| s.contains("Vox_01.wav")), "the skipped take is reported: {skipped:?}");
+    assert_eq!(std::fs::read(&take).unwrap(), take_bytes);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
 
