@@ -767,7 +767,8 @@ impl PluginMarks {
     /// couldn't save flips that mark; any other toggle is decided from the file as read under the
     /// lock, so two toggles at once cancel out. Without `may_mark` the
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
-    /// written the change still holds for this run, and the reason comes back.
+    /// written the change still holds for this run, and the reason comes back. A change that can't be saved replaces
+    /// an older queued retry for the same mark, unless the call may not write: its change never takes over the retry.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
         let mut pending: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
         let mut run_only: Vec<_> = self.run_only.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
@@ -810,7 +811,11 @@ impl PluginMarks {
                 if pending_mark.retryable {
                     self.unsaved.push(pending_mark);
                 } else {
-                    self.unsaved.extend(pending);
+                    // Only a call that may not write leaves the older retry standing. A call that may write made the
+                    // newer choice, which a later save must not overwrite with the older value.
+                    if !retryable {
+                        self.unsaved.extend(pending);
+                    }
                     self.run_only.push(pending_mark);
                 }
                 (value, Err(why))
@@ -823,7 +828,9 @@ impl PluginMarks {
                     self.run_only.extend(run_only);
                     return SetOutcome::Refused;
                 }
-                self.unsaved.extend(pending);
+                if !retryable {
+                    self.unsaved.extend(pending);
+                }
                 let pending = self.pending(mark, id, value, false);
                 self.run_only.push(pending);
                 (value, Err(why))
@@ -929,7 +936,8 @@ impl PluginMarks {
             if can_retry {
                 self.unsaved.extend(pending);
             } else {
-                if retry_generation == self.retry_generation {
+                // Older retries stand only when this call may not write; a newer choice by one that may replaces them.
+                if retry_generation == self.retry_generation && !retryable {
                     self.unsaved.extend(previous);
                 }
                 self.run_only.extend(pending);
@@ -1639,6 +1647,39 @@ mod retry_order_tests {
         assert_eq!(fresh.read(true, false), (None, true));
         assert!(fresh.current().is_favorite("compressor"), "the original authorized retry was retained");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_choice_that_cannot_be_saved_replaces_the_older_retry() {
+        for (name, batch) in [("newer-choice-single", false), ("newer-choice-batch", true)] {
+            let dir = settings_dir(name);
+            let path = dir.join(PREFS_FILE);
+            let original = serde_json::to_vec(&versioned_settings()).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            let mut marks = PluginMarks::new(&dir);
+            defer_favorite(&mut marks, &dir);
+            assert_eq!(marks.unsaved.len(), 1);
+
+            // The locked read fails for a moment: the file is not a plain file now.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            if batch {
+                assert!(marks.set_changes(Mark::Favorite, &[("compressor".into(), false)]).is_err());
+            } else {
+                assert!(matches!(marks.set(Mark::Favorite, "compressor", Some(false), true), SetOutcome::Done { value: false, saved: Err(_) }));
+            }
+            assert!(!marks.current().is_favorite("compressor"), "the newer choice shows for this run");
+            assert!(marks.unsaved.is_empty(), "the older retry does not outlive the newer choice");
+
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            save(&mut marks, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+            let mut fresh = PluginMarks::new(&dir);
+            assert_eq!(fresh.read(true, false), (None, true));
+            assert!(fresh.current().is_hidden("room_reverb"));
+            assert!(!fresh.current().is_favorite("compressor"), "a later save must not write the older value over the newer choice");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
