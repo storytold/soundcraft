@@ -169,6 +169,13 @@ pub(crate) struct AudioState {
     record_begun: Option<u64>,
     /// That record stamp, until the UI's lock lets it be published.
     pending_record: Option<(u64, super::latency::Heard)>,
+    /// The stamp of the last fill, while the next one goes on from it (see `stamp_heard`).
+    last_heard: Option<super::latency::Heard>,
+    /// A record stamp was latched by the last fill: this fill notes the one after it.
+    record_after: Option<u64>,
+    /// The stamps of the fills just before and just after the record stamp, until the UI's lock
+    /// lets them be published (see [`super::latency::HeardStamps::record_beside`]).
+    pending_beside: Option<super::latency::Beside>,
     input: Option<Arc<record::InputRing>>,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
     /// holds may be older than the device period, so the first callback that reads it again keeps
@@ -291,6 +298,9 @@ impl AudioState {
             pending_pass: None,
             record_begun: None,
             pending_record: None,
+            last_heard: None,
+            record_after: None,
+            pending_beside: None,
             input: None,
             input_unread: false,
             recording: false,
@@ -415,6 +425,7 @@ impl AudioState {
                     if rolling {
                         self.latch_record_before_jump(speed);
                     }
+                    self.break_heard();
                     self.pos = from;
                     self.heard_from = from;
                     self.end = end;
@@ -430,6 +441,7 @@ impl AudioState {
                 }
                 Cmd::Stop => {
                     rolling = false;
+                    self.break_heard();
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -446,6 +458,7 @@ impl AudioState {
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
+                    self.break_heard();
                     self.pos = at;
                     self.heard_from = at;
                     self.pending_len = 0;
@@ -839,13 +852,32 @@ impl AudioState {
     /// earlier fill, or the first this fill rendered, as for a pass's first block.
     fn stamp_heard(&mut self, next: Option<super::latency::Heard>, latency: usize) {
         let pass_started = std::mem::take(&mut self.pass_started);
-        let Some(heard) = next.and_then(|h| self.compensated(h, latency)) else { return };
+        let Some(heard) = next.and_then(|h| self.compensated(h, latency)) else {
+            self.break_heard();
+            return;
+        };
         self.shared.heard.note_compensation(latency);
         self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
+        // The fills just before and after the record stamp's are noted with it: the take's first
+        // capture can be from the device cycle of either (see `HeardStamps::take_start_heard`).
+        if let Some(n) = self.record_after.take() {
+            super::latency::Beside::note_after(&mut self.pending_beside, n, heard);
+        }
         if let Some(n) = self.record_begun.take() {
             self.pending_record = Some((n, heard));
+            self.pending_beside = Some(super::latency::Beside { record: n, before: self.last_heard, after: None });
+            self.record_after = Some(n);
         }
         self.shared.heard.record_begun(&mut self.pending_record);
+        self.shared.heard.record_beside(&mut self.pending_beside);
+        self.last_heard = Some(heard);
+    }
+
+    /// The next fill does not go on from the last one (a jump, a stop, an untimed fill): neither
+    /// stands beside a record stamp of the other.
+    fn break_heard(&mut self) {
+        self.last_heard = None;
+        self.record_after = None;
     }
 
     /// When the next output frame of this fill leaves the mix, and which session sample it is:
@@ -890,6 +922,8 @@ impl AudioState {
             && let Some(n) = self.record_begun.take()
         {
             self.pending_record = Some((n, heard));
+            // The frame due before the jump goes on from the last fill; nothing after it does.
+            self.pending_beside = Some(super::latency::Beside { record: n, before: self.last_heard, after: None });
         }
     }
 

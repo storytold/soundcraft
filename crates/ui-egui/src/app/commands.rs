@@ -20,11 +20,12 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
-    /// A punch still in its tail belongs to this document: it is placed before a save, which then
-    /// holds it, and before the document is replaced (`replacing`; the control channel comes here
-    /// with no `ask_to_save`), so it is neither dropped nor put into the new one.
+    /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
+    /// an export, which then hold it, and before the document is replaced (`replacing`; the
+    /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
+    /// new one.
     fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
-        if replacing || id.starts_with("session.save") {
+        if replacing || ["session.save", "file.bounce", "file.export"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
         }
     }

@@ -621,7 +621,7 @@ fn a_playfrom_while_recording_does_not_move_when_the_take_start_was_heard() {
                 st.callback_at = Some(at(k));
                 st.fill(&mut [0.0; 512], 2);
             }
-            let (got, _) = st.shared.heard.take_start_heard(from as f64, 48_000.0, None, None).unwrap();
+            let (got, _) = st.shared.heard.take_start_heard(from as f64, 48_000.0, None, None, None).unwrap();
             assert!(near(got.at, heard), "{from} {jump}: {got:?} vs {heard:?}");
             // Projected from the new pass, it would be off by the jump (bar the 20 callbacks since).
             let (projected, _) = st.shared.heard.heard_at(from as f64, 48_000.0).unwrap();
@@ -660,7 +660,7 @@ fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_lo
         }
         // The callback after the command outputs sample 1_280 (5 × 256).
         let want = at(5) + Duration::from_micros(6_750) + Duration::from_secs_f64((start - 1_280) as f64 / 48_000.0);
-        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
+        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None, None).unwrap();
         assert!(near(got.at, want), "{label}: {got:?} vs {want:?}");
         let (projected, _) = st.shared.heard.heard_at(start as f64, 48_000.0).unwrap();
         assert!(projected.at.max(want).duration_since(projected.at.min(want)) > Duration::from_millis(400), "{label}: {projected:?}");
@@ -694,7 +694,7 @@ fn a_punch_and_a_jump_read_by_one_callback_keep_when_the_record_start_was_heard(
         // That callback would have output sample 1_280 (5 × 256), the punch-in point.
         assert_eq!(start, 1_280);
         let want = at(5) + Duration::from_micros(6_750);
-        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
+        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None, None).unwrap();
         assert!(near(got.at, want), "{label}: {got:?} vs {want:?}");
     }
 }
@@ -718,7 +718,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
         st.fill(&mut [0.0; 512], 2);
     }
     let want = at(0) + Duration::from_micros(6_750);
-    let (got, _) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    let (got, _) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None, None).unwrap();
     assert!(near(got.at, want), "{got:?} vs {want:?}");
     assert_eq!(Some(got), st.shared.heard.heard_at(0.0, 48_000.0).map(|(h, _)| h), "as the pass stamp placed it");
     // A punch while the loop plays: as `Player::record_start_heard` placed it.
@@ -737,7 +737,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
         st.fill(&mut [0.0; 512], 2);
     }
     let (latched, _) = st.shared.heard.record_start_heard(start, 48_000.0).unwrap();
-    assert_eq!(st.shared.heard.take_start_heard(start, 48_000.0, Some(4_800.0), None).map(|(h, _)| h), Some(latched));
+    assert_eq!(st.shared.heard.take_start_heard(start, 48_000.0, Some(4_800.0), None, None).map(|(h, _)| h), Some(latched));
 }
 
 /// A record start stamped before the output reported a latency is the callback's time alone,
@@ -760,7 +760,7 @@ fn a_record_stamp_keeps_the_output_latency_it_was_taken_with() {
         st.callback_at = Some(at(k));
         st.fill(&mut [0.0; 512], 2);
     }
-    let (heard, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    let (heard, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None, None).unwrap();
     assert_eq!(latency, None, "stamped before any report");
     assert!(near(heard.at, at(0)), "the callback's time alone: {heard:?}");
     // A punch while it plays, stamped with the report, then the output is lost.
@@ -772,7 +772,7 @@ fn a_record_stamp_keeps_the_output_latency_it_was_taken_with() {
         st.fill(&mut [0.0; 512], 2);
     }
     st.shared.output_latency.lose();
-    let (_, latency) = st.shared.heard.take_start_heard(start, 48_000.0, None, None).unwrap();
+    let (_, latency) = st.shared.heard.take_start_heard(start, 48_000.0, None, None, None).unwrap();
     assert_eq!(latency, Some(Duration::from_millis(10)), "the report the stamp was taken with");
 }
 
@@ -952,7 +952,7 @@ fn a_record_stamp_keeps_the_delay_compensation_it_was_taken_with() {
         st.fill(&mut [0.0; 512], 2);
     }
     let one = Duration::try_from_secs_f64(MAXIMIZER as f64 / 48_000.0).unwrap();
-    let (heard, _) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    let (heard, _) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None, None).unwrap();
     assert!(near(heard.at, t0 + Duration::from_micros(6_750) + one), "latched with one Maximizer: {heard:?}");
     let (now, _) = st.shared.heard.heard_at(2_304.0, 48_000.0).unwrap();
     assert!(near(now.at, at(9) + Duration::from_micros(6_750) + 2 * one), "the latest callback has two: {now:?}");
@@ -982,7 +982,7 @@ fn a_record_stamp_without_an_output_latency_keeps_the_delay_compensation() {
             st.fill(&mut [0.0; 512], 2);
         }
         assert_eq!(st.shared.output_latency.get(), None, "no output latency reported");
-        let (_, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+        let (_, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None, None).unwrap();
         assert_eq!(latency, None, "the stamp has no output latency: the take is placed without the device timing");
         assert_eq!(st.shared.heard.take_start_compensation(0.0, 48_000.0), want, "pdc {pdc}");
     }
@@ -3718,4 +3718,79 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let first = pass(&mut st, 96_000).unwrap();
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
+}
+
+/// ASIO stamps both streams' callbacks of one buffer switch with one `systemTime`, which the ASIO
+/// SDK derives from `timeGetTime()` (whole milliseconds, ASIO4ALL among others): callbacks 256
+/// frames (5.333 ms) apart are 5 or 6 ms apart on that clock. A punch on the fly whose record pass
+/// begins one output callback after the input was armed (the UI thread got to
+/// `Player::set_recording` only after that callback) has its record stamp from the next buffer
+/// switch and its first capture from the one before: projected across the two, the clock placed
+/// the take 32 samples early or 16 late. So did one whose input missed the buffer switch whose
+/// output latched the record stamp. Each is placed as when both come from one buffer switch.
+#[test]
+fn a_record_stamp_one_asio_buffer_from_the_first_capture_places_the_take_as_one_in_step() {
+    use std::time::{Duration, Instant};
+    let rate = 48_000.0;
+    let (input_latency, output_latency) = (Duration::from_secs_f64(320.0 / rate), Duration::from_secs_f64(344.0 / rate));
+    let round_trip = Some(input_latency + output_latency);
+    let t0 = Instant::now();
+    // Buffer switch `k`: its exact time, and its `systemTime` as ASIO4ALL gives it (whole ms).
+    let exact = |k: u32| t0 + Duration::from_nanos(u64::from(k) * 16_000_000 / 3);
+    let system = |k: u32| 1_000.0 + (f64::from(k) * 16.0 / 3.0).floor() / 1_000.0;
+    // The input callback of buffer switch `k` runs first and captures its block (as `build_input`
+    // latches it: the callback less the input latency, on the clock and by the callback).
+    let capture = |k: u32| latency::Moment {
+        at: latency::shift(exact(k), -input_latency.as_secs_f64()).unwrap(),
+        clock: Some(system(k) - input_latency.as_secs_f64()),
+    };
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        /// Armed and begun before buffer switch `armed`.
+        InStep,
+        /// Armed before it, begun after its output callback.
+        BegunLate,
+        /// Begun before its output callback, armed after its input callback.
+        ArmedLate,
+    }
+    let place = |armed: u32, order: Order| {
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2]);
+        st.shared.output_latency.observe(Some(output_latency));
+        let fill = |st: &mut AudioState, k: u32| {
+            st.callback_at = Some(exact(k) + Duration::from_micros(20));
+            st.playback_clock = Some(system(k) + output_latency.as_secs_f64());
+            st.fill(&mut [0.0; 512], 2);
+        };
+        for k in 0..armed {
+            fill(&mut st, k);
+        }
+        // The take starts at the playhead as the input is armed.
+        let start = st.shared.position.load(Ordering::Relaxed);
+        let captured = capture(if matches!(order, Order::ArmedLate) { armed + 1 } else { armed });
+        let begin = || {
+            st.shared.heard.begin_record();
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+        };
+        if !matches!(order, Order::BegunLate) {
+            begin();
+        }
+        fill(&mut st, armed);
+        if matches!(order, Order::BegunLate) {
+            st.shared.heard.begin_record();
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+        }
+        for k in armed + 1..armed + 8 {
+            fill(&mut st, k);
+        }
+        let (heard, _) = st.shared.heard.take_start_heard(start as f64, rate, None, Some(captured), Some(input_latency)).unwrap();
+        (start, latency::placement_offset(heard, captured, rate, round_trip))
+    };
+    // Every phase of the millisecond clock against the 5.333 ms buffer.
+    for armed in 4..10 {
+        let start = i64::from(armed) * 256;
+        assert_eq!(place(armed, Order::InStep), (start, 664), "{armed}: the stamp and the capture of one buffer switch");
+        assert_eq!(place(armed, Order::BegunLate), (start, 664), "{armed}: the record stamp a buffer switch after the first capture");
+        // The take's first sample is a buffer later than in step.
+        assert_eq!(place(armed, Order::ArmedLate), (start, 408), "{armed}: the first capture a buffer switch after the record stamp");
+    }
 }

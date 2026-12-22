@@ -88,8 +88,7 @@ pub use services::Services;
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
-/// The record offset's range in session samples, either way: two seconds at 48 kHz.
-pub(crate) const RECORD_OFFSET_LIMIT: i64 = 96_000;
+pub(crate) use soundcraft_engine::RECORD_OFFSET_LIMIT;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -498,6 +497,10 @@ pub(crate) struct DeferredOpen {
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
     until: web_time::Instant,
+    /// The input frames the take must hold to cover the punch as it is placed, and how long past
+    /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
+    frames: Option<u64>,
+    bound: web_time::Instant,
     /// The MIDI pass the stop ended, and the loop the transport was playing round.
     midi_pass: Option<u64>,
     play_loop: Option<Range>,
@@ -534,6 +537,8 @@ pub struct SoundApp {
     pass_moved: bool,
     /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
     pass_ended: bool,
+    /// Where the playing pass stops by itself: the end of its play range, `None` without one.
+    play_end: Option<Samples>,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
@@ -758,6 +763,9 @@ pub struct SoundApp {
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,
+    /// The playback speed when the last take was finished (tests only, with a player).
+    #[cfg(test)]
+    take_finished_at_speed: Option<f32>,
 }
 
 #[cfg(test)]

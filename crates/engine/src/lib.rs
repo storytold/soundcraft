@@ -56,6 +56,10 @@ pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use soundcraft_model as model;
 
+/// The record offset's range in session samples, either way: two seconds at 48 kHz. The desktop
+/// app applies it; `setup.hardware` and `setup.playback_engine` check it headless too.
+pub const RECORD_OFFSET_LIMIT: i64 = 96_000;
+
 /// Upper bound on journaled commands, so a long session cannot grow memory without limit.
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
 /// Upper bound on a single journaled entry's params (serialized), so junk fields from MCP or the
