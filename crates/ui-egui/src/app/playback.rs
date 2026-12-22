@@ -653,7 +653,8 @@ impl SoundApp {
         self.ui.status = if let Some(kept) = offset_kept.clone().filter(|_| ids.is_empty() && midi_clips == 0) {
             kept
         } else if plan.pass.is_some() && midi_clips == 0 {
-            crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+            // (a track whose take only its offsets moved out placed no pass)
+            crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks.saturating_sub(kept_for_offset.len()).max(1))
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
@@ -685,12 +686,21 @@ impl SoundApp {
     /// stays there after Quit, though nothing in the session refers to it.
     fn offset_kept_status(&self, files: &[std::path::PathBuf], offset: Samples) -> String {
         let list = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
-        let status = crate::localized_format!(
-            "The record offset ({offset} samples) or an input offset moved {count} take(s) outside the range being recorded: nothing was placed from them, and their files were kept: {files}",
-            offset = offset,
-            count = files.len(),
-            files = list
-        );
+        // Only an input offset can have moved them when the record offset is 0.
+        let status = if offset == 0 {
+            crate::localized_format!(
+                "An input offset moved {count} take(s) outside the range being recorded: nothing was placed from them, and their files were kept: {files}",
+                count = files.len(),
+                files = list
+            )
+        } else {
+            crate::localized_format!(
+                "The record offset ({offset} samples) or an input offset moved {count} take(s) outside the range being recorded: nothing was placed from them, and their files were kept: {files}",
+                offset = offset,
+                count = files.len(),
+                files = list
+            )
+        };
         if self.fallback_take_dir.as_deref().is_some_and(|d| files.iter().any(|f| f.starts_with(d))) {
             format!("{status} {}", crate::localization::text("Copy them somewhere safe: the system may clear this temporary folder."))
         } else {
@@ -1657,6 +1667,39 @@ mod tests {
             assert!(take.exists(), "{case}: Quit leaves the kept take");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A loop recording on two tracks where only one input's offset moved its take past every pass:
+    /// the status counts the passes of the track that placed them, and names the input offset and
+    /// the kept file of the other.
+    #[test]
+    fn a_loop_take_one_input_offset_moved_out_is_counted_apart() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-input-offset-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let (a, b) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        let (fa, fb) = (dir.join("Audio Files/Audio 1_01.wav"), dir.join("Audio Files/Audio 2_01.wav"));
+        write_wav(&fa, 91_200);
+        write_wav(&fb, 91_200);
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: Some(48_000),
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![
+                soundcraft_engine::io::Take { track: a, path: fa.clone(), channels: 1, input_offset: 0 },
+                soundcraft_engine::io::Take { track: b, path: fb.clone(), channels: 1, input_offset: -96_000 },
+            ],
+        });
+        app.complete_take(None, None, 0);
+        assert!(app.engine.session().track(b).unwrap().clips().is_empty() && fb.exists());
+        let status = app.ui.status.clone();
+        assert!(status.starts_with("Loop-recorded 2 take(s)"), "{status}");
+        assert!(status.contains("An input offset moved 1 take(s)") && status.contains(&fb.display().to_string()), "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With no autosave folder a session never saved records into a temporary folder: a take the
