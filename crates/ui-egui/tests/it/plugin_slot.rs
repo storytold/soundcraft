@@ -267,6 +267,7 @@ fn a_grid_preset_line_inserts_by_keyboard() {
 
 #[test]
 fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(app(true));
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(4);
