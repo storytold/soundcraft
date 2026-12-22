@@ -277,6 +277,67 @@ try {
       if ($destination -ne $route[2]) { throw 'Skipping the licence page must work in both navigation directions.' }
     }
   }
+  if ($policy.id -eq 'soundcraft') {
+    $component = @(Read-Rows $database 'SELECT `Condition`, `KeyPath`, `Attributes` FROM `Component` WHERE `Component` = ''SoundcraftDesktop''' 3)
+    if ($component.Count -ne 1) { throw 'Missing desktop component.' }
+    # Component 0x100 and RegLocator 0x10 select the 64-bit registry view.
+    if ([int]$component[0][2] -band 0x100) { throw 'Desktop consent must be written to the 32-bit registry view on every architecture.' }
+    $desktopSearches = @(Read-Rows $database 'SELECT `Signature_`, `Root`, `Key`, `Name`, `Type` FROM `RegLocator`' 5 |
+      Where-Object { $_[0] -in 'SoundcraftUserDesktop', 'SoundcraftMachineDesktop' } |
+      ForEach-Object { $_ -join '|' })
+    $desktopProperties = @(Read-Rows $database 'SELECT `Property`, `Signature_` FROM `AppSearch`' 2 |
+      Where-Object { $_[0] -in 'SC_USER_DESKTOP', 'SC_MACHINE_DESKTOP' } |
+      ForEach-Object { $_ -join '|' })
+    if ($desktopSearches.Count -ne 2 -or
+        'SoundcraftUserDesktop|1|Software\SoundCraft|DesktopShortcut|2' -notin $desktopSearches -or
+        'SoundcraftMachineDesktop|2|Software\SoundCraft|DesktopShortcut|2' -notin $desktopSearches -or
+        $desktopProperties.Count -ne 2 -or
+        'SC_USER_DESKTOP|SoundcraftUserDesktop' -notin $desktopProperties -or
+        'SC_MACHINE_DESKTOP|SoundcraftMachineDesktop' -notin $desktopProperties) {
+      throw 'Desktop consent searches must read the same 32-bit registry view as the component and match the selected hive.'
+    }
+    $key = @(Read-Rows $database ("SELECT ``Root``, ``Key``, ``Name``, ``Value`` FROM ``Registry`` WHERE ``Registry`` = '{0}'" -f $component[0][1]) 4)
+    if ($key.Count -ne 1 -or ($key[0] -join '|') -ne '-1|Software\SoundCraft|DesktopShortcut|#1') {
+      throw 'Desktop consent must use a context-sensitive registry key path.'
+    }
+    $shortcut = @(Read-Rows $database 'SELECT `Directory_`, `Target`, `WkDir` FROM `Shortcut` WHERE `Component_` = ''SoundcraftDesktop''' 3)
+    if ($shortcut.Count -ne 1 -or ($shortcut[0] -join '|') -ne 'DesktopFolder|[#SoundcraftExe]|INSTALLFOLDER') {
+      throw 'Desktop shortcut must target the installed app.'
+    }
+    $check = @($controls | Where-Object { $_[0] -eq 'SoundcraftDesktopDlg' -and $_[1] -eq 'Desktop' -and $_[2] -eq 'CheckBox' })
+    if ($check.Count -ne 1 -or $properties.ContainsKey('SOUNDCRAFT_DESKTOP')) { throw 'Desktop consent must default to unchecked.' }
+    $binding = @(Read-Rows $database 'SELECT `Property` FROM `Control` WHERE `Dialog_` = ''SoundcraftDesktopDlg'' AND `Control` = ''Desktop''' 1)
+    $value = @(Read-Rows $database 'SELECT `Value` FROM `CheckBox` WHERE `Property` = ''SOUNDCRAFT_DESKTOP''' 1)
+    if ($binding.Count -ne 1 -or $binding[0][0] -ne 'SOUNDCRAFT_DESKTOP' -or $value.Count -ne 1 -or $value[0][0] -ne '1') {
+      throw 'Desktop checkbox must set the consent property.'
+    }
+    $sequence = @(Read-Rows $database 'SELECT `Sequence`, `Condition` FROM `InstallUISequence` WHERE `Action` = ''SoundcraftDesktopDlg''' 2)
+    if ($sequence.Count -ne 1 -or -not ($ui['FindRelatedProducts'] -lt [int]$sequence[0][0] -and [int]$sequence[0][0] -lt $ui['CostInitialize'])) {
+      throw 'Desktop consent must follow upgrade detection and precede costing.'
+    }
+    foreach ($case in @(
+      @('', '5', '', '', '', '', '', $false),
+      @('', '5', '1', '', '', '', '', $true),
+      @('', '2', '1', '', '', '', '', $false),
+      @('', '3', '1', '', '', '', '', $false),
+      @('1', '5', '', '', '', '', '', $false),
+      @('', '2', '', '1', '1', '#1', '', $true),
+      @('', '2', '', '1', '1', '', '#1', $false),
+      @('', '2', '', '1', '', '', '#1', $true),
+      @('', '2', '', '1', '', '#1', '', $false),
+      @('', '5', '1', '1', '', '', '', $false)
+    )) {
+      foreach ($i in 0..6) {
+        $name = @('Installed','UILevel','SOUNDCRAFT_DESKTOP','WIX_UPGRADE_DETECTED','ALLUSERS','SC_MACHINE_DESKTOP','SC_USER_DESKTOP')[$i]
+        Set-SessionProperty $session $name $case[$i]
+      }
+      $actual = $session.EvaluateCondition($component[0][0])
+      if ($actual -notin 0, 1 -or ($actual -eq 1) -ne $case[7]) { throw "Desktop consent condition failed for $($case -join ',')." }
+      $show = $session.EvaluateCondition($sequence[0][1])
+      $expectedShow = -not $case[0] -and $case[1] -eq '5' -and -not $case[3]
+      if ($show -notin 0, 1 -or ($show -eq 1) -ne $expectedShow) { throw 'Desktop dialog must be limited to new full-UI installs.' }
+    }
+  }
   $registry = @(Read-Rows $database 'SELECT `Root`, `Key`, `Name`, `Value` FROM `Registry`' 4)
   if (@($registry | Where-Object { $_[0] -in '1', '2' }).Count) { throw 'Registration must follow the selected context, not force HKCU or HKLM.' }
   if (@($registry | Where-Object { $_[0] -eq '0' -and $_[1] -match '^Software\\Classes(\\|$)' }).Count) {

@@ -31,7 +31,8 @@ fn harness(rename: bool) -> Harness<'static, SoundApp> {
 
 fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
     h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
-    h.step();
+    // The rename form is on the dialog host, whose edits reach the dialog's values in the pass after the key.
+    h.run_steps(2);
 }
 
 #[test]
@@ -55,4 +56,46 @@ fn deleting_in_the_editor_still_removes_the_selected_notes() {
         assert!(*h.state().engine.session() != before, "{key:?} left the notes");
         assert!(h.state().midi.selected.is_empty());
     }
+}
+
+/// The Step Sequencer view has no notes to delete: a note selection left from the piano roll does not swallow Delete,
+/// which clears the edit selection as it does without the editor.
+#[test]
+fn delete_over_the_step_sequencer_clears_the_edit_selection_despite_notes_selected_in_the_piano_roll() {
+    let mut h = harness(false);
+    let count = |h: &Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Keys").unwrap().clips().len();
+    let clip = h.state().engine.session().track_by_name("Keys").unwrap().clips()[0].id;
+    let clips = count(&h);
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.state_mut().run("midi.editor_view", json!({"view": "step_grid"})).unwrap();
+    h.run_steps(3);
+    h.state_mut().midi.selected = vec![0, 1];
+    press(&mut h, Key::Delete);
+    assert_eq!(count(&h), clips - 1, "Delete cleared the selected clip");
+}
+
+#[test]
+fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let run = |chords: [(Key, Modifiers); 3]| {
+        let mut h = harness(false);
+        h.ctx.set_os(egui::os::OperatingSystem::Windows);
+        // An edit range over the clip, so Cut and Paste change the session.
+        h.state_mut().run("edit.select", json!({"tracks": ["Keys"], "start": 0, "end": 48_000 * 600})).unwrap();
+        for (key, modifiers) in chords {
+            // Released each time: a second Insert press while the first is down is an auto-repeat.
+            for pressed in [true, false] {
+                h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            }
+            h.step();
+        }
+        (h.state().engine.session().clone(), h.state().midi.selected.clone())
+    };
+    let legacy = run([(Key::Insert, ctrl), (Key::Delete, shift), (Key::Insert, shift)]);
+    let standard = run([(Key::C, ctrl), (Key::X, ctrl), (Key::V, ctrl)]);
+    let untouched = run([(Key::A, shift); 3]);
+    assert!(standard.0 != untouched.0, "Ctrl+X and Ctrl+V edited the session");
+    assert!(legacy.0 == standard.0, "Ctrl+Insert, Shift+Delete and Shift+Insert edited the session differently");
+    assert_eq!(legacy.1, standard.1, "the note selection");
 }

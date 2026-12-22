@@ -1,8 +1,9 @@
-//! [`Movie`]: open an MP4/MOV, report its picture format, and decode frames at times to RGBA.
+//! [`Movie`]: open an MP4/MOV or Matroska movie, report its picture format, and decode frames at times to RGBA.
 
-use crate::convert::{Matrix, Planes, planar_to_rgba, scale_rgba};
-use crate::isobmff::{self, ByteSource, CodecConfig, Mp4File, TrackKind};
+use crate::convert::{Matrix, Planes, planar_to_rgba, scale_planar_to_rgba, scale_rgba, scale_rgba_with};
+use crate::isobmff::{self, AvcConfig, ByteSource, CodecConfig, Mp4File, TrackKind};
 use crate::{Result, VideoError};
+use craft_media::matroska;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ pub type SharedSource = Arc<dyn ByteSource + Send + Sync>;
 
 /// Largest picture we decode (bounds every allocation derived from the file).
 pub(crate) const MAX_PIXELS: u64 = 8192 * 8192;
+const SEEK_EPSILON: f64 = 1e-7;
 
 /// A decoded picture, packed RGBA (8 bits per channel, `width * height * 4` bytes).
 #[derive(Debug, Clone, PartialEq)]
@@ -73,9 +75,17 @@ pub struct MovieInfo {
     pub has_audio: bool,
     /// QuickTime (`.mov`) rather than ISO MP4 brand.
     pub quicktime: bool,
+    /// First picture time when a Matroska track begins after time zero.
+    #[serde(skip)]
+    first_picture: Option<f64>,
 }
 
 impl MovieInfo {
+    /// Whether this in-track time precedes the first Matroska picture.
+    pub fn in_leading_gap(&self, secs: f64) -> bool {
+        secs >= 0.0 && secs < self.duration && self.first_picture.is_some_and(|first| secs + SEEK_EPSILON < first)
+    }
+
     /// Display aspect ratio (width / height, including pixel aspect).
     pub fn display_aspect(&self) -> f64 {
         if self.height == 0 { 16.0 / 9.0 } else { f64::from(self.width) * self.pixel_aspect / f64::from(self.height) }
@@ -87,6 +97,26 @@ enum Codec {
     ProRes,
     Jpeg,
     Unsupported(String),
+}
+
+fn avc_codec(config: &AvcConfig) -> (Codec, String) {
+    let (supported, profile) = match config.profile {
+        66 => (true, "Baseline"),
+        77 => (true, "Main"),
+        88 => (true, "Extended"),
+        100 => (true, "High"),
+        110 => (false, "High 10"),
+        122 => (false, "High 4:2:2"),
+        244 => (false, "High 4:4:4"),
+        _ => (true, "?"),
+    };
+    let detail = format!("H.264 {profile}");
+    let codec = if supported {
+        Codec::H264 { avcc: config.to_bytes() }
+    } else {
+        Codec::Unsupported(format!("{detail} (only 8-bit 4:2:0 H.264 is supported)"))
+    };
+    (codec, detail)
 }
 
 struct H264State {
@@ -128,10 +158,55 @@ impl<K: PartialEq + Copy> Lru<K> {
     }
 }
 
+fn matroska_avc_codec(track: &matroska::Track) -> Result<(Codec, String)> {
+    if !track.frames_readable() {
+        return Err(VideoError::Unsupported("unsupported Matroska picture track encoding".into()));
+    }
+    let matroska::Codec::Avc { avcc } = &track.codec else {
+        return Err(VideoError::Unsupported(format!("{} pictures in Matroska are not supported yet", track.codec_id)));
+    };
+    let config = AvcConfig::parse(avcc).map_err(|error| VideoError::Container(format!("invalid Matroska H.264 configuration: {error}")))?;
+    if config.sps.is_empty() || config.pps.is_empty() || !matches!(config.length_size, 1 | 2 | 4) {
+        return Err(VideoError::Container("incomplete Matroska H.264 configuration".into()));
+    }
+    let (codec, detail) = avc_codec(&config);
+    if let Codec::Unsupported(reason) = codec {
+        return Err(VideoError::Unsupported(reason));
+    }
+    crate::h264::Decoder::from_avcc(avcc).map_err(|error| VideoError::Unsupported(format!("unusable Matroska H.264 configuration: {error}")))?;
+    // Configuring the decoder parses SPS/PPS but only checks picture support at the first slice.
+    for nal in &config.sps {
+        check_matroska_sps(nal)?;
+    }
+    Ok((codec, detail))
+}
+
+pub(crate) fn check_matroska_sps(nal: &[u8]) -> Result<()> {
+    let payload = nal.get(1..).ok_or_else(|| VideoError::Container("empty Matroska H.264 parameter set".into()))?;
+    let rbsp = crate::bitstream::unescape_rbsp(payload);
+    let sps = crate::h264::params::Sps::parse(&rbsp).map_err(|error| VideoError::Container(error.to_string()))?;
+    // The shared public capability check uses a lower default dimension cap than Movie's decoder.
+    if u64::from(sps.width()) * u64::from(sps.height()) > MAX_PIXELS {
+        return Err(VideoError::Unsupported("Matroska H.264 picture dimensions exceed SoundCraft's decoder limit".into()));
+    }
+    if !sps.frame_mbs_only {
+        return Err(VideoError::Unsupported("interlaced Matroska H.264 pictures are not supported".into()));
+    }
+    if sps.chroma_array_type() != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 || sps.qpprime_y_zero_transform_bypass {
+        return Err(VideoError::Unsupported("Matroska pictures require 8-bit 4:2:0 H.264 without lossless transform bypass".into()));
+    }
+    Ok(())
+}
+
+enum MovieIndex {
+    Mp4(Box<Mp4File>),
+    Matroska(Box<matroska::MkvFile>),
+}
+
 /// An opened movie: container index plus decoder state and frame caches.
 pub struct Movie {
     src: SharedSource,
-    mp4: Mp4File,
+    index: MovieIndex,
     track: usize,
     info: MovieInfo,
     codec: Codec,
@@ -164,6 +239,18 @@ impl Movie {
     /// Open a movie from any random-access source (e.g. a `std::fs::File` on native targets, so
     /// large movies are not read into memory).
     pub fn open_source(src: SharedSource) -> Result<Movie> {
+        // EBML signature. The shared Matroska reader validates the document type.
+        let mut magic = [0; 4];
+        if src.len() >= 4 {
+            src.read_at(0, &mut magic).map_err(|e| VideoError::Container(e.to_string()))?;
+        }
+        if magic == [0x1a, 0x45, 0xdf, 0xa3] {
+            return Self::open_matroska(src);
+        }
+        Self::open_mp4(src)
+    }
+
+    fn open_mp4(src: SharedSource) -> Result<Movie> {
         let mp4 = isobmff::open(&*src).map_err(|e| VideoError::Container(e.to_string()))?;
         let track = mp4
             .tracks
@@ -177,12 +264,6 @@ impl Movie {
         let n = t.samples.len();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| (t.samples.get(i).map_or(0, |s| s.pts), i));
-        let mut rank = vec![0usize; n];
-        for (p, &i) in order.iter().enumerate() {
-            if let Some(r) = rank.get_mut(i) {
-                *r = p;
-            }
-        }
         let times: Vec<f64> = order.iter().map(|&i| t.presentation_pts(i).unwrap_or(0) as f64 / ts).collect();
         let first = times.first().copied().unwrap_or(0.0);
         let end = order.iter().filter_map(|&i| Some(t.presentation_pts(i)?.saturating_add(i64::from(t.samples.get(i)?.duration)))).max().unwrap_or(0)
@@ -217,22 +298,8 @@ impl Movie {
         let pixel_aspect = vp.and_then(|v| v.pixel_aspect).filter(|&(h, v)| h > 0 && v > 0).map_or(1.0, |(h, v)| f64::from(h) / f64::from(v));
         let (codec, name, detail) = match t.codec() {
             Some(CodecConfig::Avc(c)) => {
-                let (ok, prof) = match c.profile {
-                    66 => (true, "Baseline"),
-                    77 => (true, "Main"),
-                    88 => (true, "Extended"),
-                    100 => (true, "High"),
-                    110 => (false, "High 10"),
-                    122 => (false, "High 4:2:2"),
-                    244 => (false, "High 4:4:4"),
-                    _ => (true, "?"),
-                };
-                let detail = format!("H.264 {prof}");
-                if ok {
-                    (Codec::H264 { avcc: c.to_bytes() }, "h264", detail)
-                } else {
-                    (Codec::Unsupported(format!("{detail} (only 8-bit 4:2:0 H.264 is supported)")), "h264", detail)
-                }
+                let (codec, detail) = avc_codec(c);
+                (codec, "h264", detail)
             }
             Some(CodecConfig::ProRes { fourcc }) => {
                 let f = fourcc.0;
@@ -269,8 +336,107 @@ impl Movie {
             decodable: !matches!(codec, Codec::Unsupported(_)),
             has_audio,
             quicktime: mp4.is_quicktime,
+            first_picture: None,
         };
-        Ok(Movie { src, mp4, track, info, codec, order, rank, times, h264: None, cache: Lru::new(12), thumbs: Lru::new(256), decoded: 0 })
+        Ok(Self::indexed(src, MovieIndex::Mp4(Box::new(mp4)), track, info, codec, order, times))
+    }
+
+    fn open_matroska(src: SharedSource) -> Result<Movie> {
+        let file = matroska::open(&*src).map_err(|e| VideoError::Container(e.to_string()))?;
+        if file.doc_type != "matroska" {
+            return Err(VideoError::Unsupported("only Matroska carries supported EBML pictures".into()));
+        }
+        let populated = |t: &matroska::Track| t.kind == matroska::TrackKind::Video && !t.samples.is_empty();
+        let track = file
+            .tracks
+            .iter()
+            .position(|t| populated(t) && t.enabled && t.default)
+            .or_else(|| file.tracks.iter().position(|t| populated(t) && t.enabled))
+            .ok_or(VideoError::NoVideoTrack)?;
+        let has_audio = file.tracks.iter().any(|t| t.kind == matroska::TrackKind::Audio && !t.samples.is_empty());
+        let t = &file.tracks[track];
+        let video = t.video.as_ref().ok_or_else(|| VideoError::Container("Matroska video track has no dimensions".into()))?;
+        let (width, height) = (video.pixel_width, video.pixel_height);
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+            return Err(VideoError::Unsupported(format!("{width}x{height} is outside SoundCraft's supported picture size")));
+        }
+        if video.crop != (0, 0, 0, 0) || video.display_rotation() != Some(0) || video.flag_interlaced == 1 {
+            return Err(VideoError::Unsupported("Matroska crop, projection or interlaced pictures are not supported".into()));
+        }
+        let (par_num, par_den) = video.pixel_aspect();
+        let pixel_aspect = f64::from(par_num) / f64::from(par_den.max(1));
+        let (codec, detail) = matroska_avc_codec(t)?;
+
+        // Blocks are in decode order. Sort by presentation time for seeks and display,
+        // retaining that original order for feeding the AVC decoder.
+        if t.timebase.0 == 0 || t.timebase.1 == 0 {
+            return Err(VideoError::Container("Matroska picture timebase is unavailable".into()));
+        }
+        let tick_seconds = t.timebase.0 as f64 / t.timebase.1 as f64;
+        let frame_count = t.samples.len();
+        let mut order: Vec<usize> = (0..frame_count).collect();
+        order.sort_unstable_by_key(|&i| (t.samples[i].pts, i));
+        let first_pts = t.samples[order[0]].pts;
+        // Indexed PTS already incorporates CodecDelay. The shared audio import starts decoded
+        // audio at the clip's insertion point, so this picture route handles only a common
+        // unprimed origin. Reject staggered origins instead of placing a shifted Video clip.
+        let origin = if has_audio {
+            let co_started = file
+                .tracks
+                .iter()
+                .filter(|a| a.kind == matroska::TrackKind::Audio && !a.samples.is_empty())
+                .all(|a| a.timebase == t.timebase && a.samples[0].pts == first_pts && a.codec_delay_ns == 0);
+            if !co_started || t.codec_delay_ns != 0 {
+                return Err(VideoError::Unsupported(
+                    "Matroska picture import requires audio and picture to start together without codec delay".into(),
+                ));
+            }
+            first_pts
+        } else {
+            0
+        };
+        let times: Vec<f64> = order.iter().map(|&i| (i128::from(t.samples[i].pts) - i128::from(origin)) as f64 * tick_seconds).collect();
+        let default_seconds = t.default_duration_ns.map(|ns| ns as f64 / 1e9).filter(|&d| d > 0.0);
+        let sample_seconds = |i: usize| {
+            let duration = t.samples[i].duration as f64 * tick_seconds;
+            (duration > 0.0).then_some(duration)
+        };
+        let last_sample = order[frame_count - 1];
+        let last_pts = times[frame_count - 1];
+        let frame_seconds = default_seconds.or_else(|| {
+            let mut intervals: Vec<f64> = times.windows(2).map(|pair| pair[1] - pair[0]).filter(|&d| d > 0.0).collect();
+            let median = intervals.len() / 2;
+            if intervals.is_empty() { sample_seconds(last_sample) } else { Some(*intervals.select_nth_unstable_by(median, f64::total_cmp).1) }
+        });
+        let last_end = last_pts + sample_seconds(last_sample).or(frame_seconds).unwrap_or(0.0);
+        let duration = times.iter().zip(&order).filter_map(|(&pts, &i)| Some(pts + sample_seconds(i)?)).fold(last_end, f64::max);
+        if !duration.is_finite() || duration <= 0.0 || duration <= last_pts {
+            return Err(VideoError::Container("Matroska picture duration is unavailable".into()));
+        }
+        let frame_rate = frame_seconds.map_or(0.0, f64::recip);
+        let info = MovieInfo {
+            width,
+            height,
+            pixel_aspect,
+            duration,
+            frame_rate,
+            frame_count,
+            codec: "h264".into(),
+            codec_detail: detail,
+            decodable: true,
+            has_audio,
+            quicktime: false,
+            first_picture: times.first().copied().filter(|&first| first > 0.0),
+        };
+        Ok(Self::indexed(src, MovieIndex::Matroska(Box::new(file)), track, info, codec, order, times))
+    }
+
+    fn indexed(src: SharedSource, index: MovieIndex, track: usize, info: MovieInfo, codec: Codec, order: Vec<usize>, times: Vec<f64>) -> Self {
+        let mut rank = vec![0; order.len()];
+        for (presentation, &sample) in order.iter().enumerate() {
+            rank[sample] = presentation;
+        }
+        Self { src, index, track, info, codec, order, rank, times, h264: None, cache: Lru::new(12), thumbs: Lru::new(256), decoded: 0 }
     }
 
     pub fn info(&self) -> &MovieInfo {
@@ -289,8 +455,9 @@ impl Movie {
             return None;
         }
         // Allow for rounding of `secs` computed from sample positions.
-        let k = self.times.partition_point(|&t| t <= secs + 1e-7);
-        Some(k.saturating_sub(1))
+        let k = self.times.partition_point(|&t| t <= secs + SEEK_EPSILON);
+        // A video-only Matroska stream can start after time zero without leading pictures.
+        if matches!(self.index, MovieIndex::Matroska(_)) { k.checked_sub(1) } else { Some(k.saturating_sub(1)) }
     }
 
     /// Presentation time (seconds) of frame `index`.
@@ -322,7 +489,7 @@ impl Movie {
             Codec::Unsupported(why) => return Err(VideoError::Unsupported(why.clone())),
             Codec::ProRes | Codec::Jpeg => {
                 let s = self.order.get(index).copied().ok_or(VideoError::OutOfRange)?;
-                Arc::new(self.decode_intra(s, index)?)
+                Arc::new(self.decode_intra(s, index, None)?)
             }
             Codec::H264 { .. } => self.decode_h264(index)?,
         };
@@ -338,7 +505,7 @@ impl Movie {
         let key = match self.codec {
             Codec::H264 { .. } => {
                 let s = self.order.get(i).copied().ok_or(VideoError::OutOfRange)?;
-                let k = self.mp4.tracks.get(self.track).map_or(0, |t| t.sync_sample_before(s));
+                let k = self.sync_sample_before(s);
                 self.rank.get(k).copied().unwrap_or(i)
             }
             _ => i,
@@ -346,24 +513,25 @@ impl Movie {
         if let Some(f) = self.thumbs.get((key, max_h)) {
             return Ok(f);
         }
-        let full = if let Some(f) = self.cache.get(key) {
-            f
+        let w = (f64::from(max_h) * self.info.display_aspect()).round().clamp(1.0, 4096.0) as u32;
+        let max_size = (w, max_h);
+        let thumb = if let Some(f) = self.cache.get(key) {
+            f.fit(w, max_h)
         } else {
             match &self.codec {
                 Codec::Unsupported(why) => return Err(VideoError::Unsupported(why.clone())),
                 Codec::H264 { avcc } => {
                     let avcc = avcc.clone();
                     let s = self.order.get(key).copied().ok_or(VideoError::OutOfRange)?;
-                    Arc::new(self.decode_h264_single(&avcc, s, key)?)
+                    self.decode_h264_single(&avcc, s, key, max_size)?
                 }
-                _ => {
+                Codec::ProRes | Codec::Jpeg => {
                     let s = self.order.get(key).copied().ok_or(VideoError::OutOfRange)?;
-                    Arc::new(self.decode_intra(s, key)?)
+                    self.decode_intra(s, key, Some(max_size))?
                 }
             }
         };
-        let w = (f64::from(max_h) * self.info.display_aspect()).round().clamp(1.0, 4096.0) as u32;
-        let t = Arc::new(full.fit(w, max_h));
+        let t = Arc::new(thumb);
         self.thumbs.put((key, max_h), Arc::clone(&t));
         Ok(t)
     }
@@ -380,21 +548,34 @@ impl Movie {
             .collect()
     }
 
+    fn sync_sample_before(&self, sample: usize) -> usize {
+        match &self.index {
+            MovieIndex::Mp4(file) => file.tracks.get(self.track).map_or(0, |t| t.sync_sample_before(sample)),
+            MovieIndex::Matroska(file) => file.tracks.get(self.track).map_or(0, |t| t.sync_sample_before(sample)),
+        }
+    }
+
     /// Size the sample table declares for `sample` (0 when there is none).
     fn declared_size(&self, sample: usize) -> usize {
-        self.mp4.tracks.get(self.track).and_then(|t| t.samples.get(sample)).map_or(0, |s| s.size as usize)
+        match &self.index {
+            MovieIndex::Mp4(file) => file.tracks.get(self.track).and_then(|t| t.samples.get(sample)).map_or(0, |s| s.size as usize),
+            MovieIndex::Matroska(file) => {
+                file.tracks.get(self.track).and_then(|t| t.sample_size(sample)).map_or(0, |size| usize::try_from(size).unwrap_or(usize::MAX))
+            }
+        }
     }
 
     fn read(&self, sample: usize) -> Result<Vec<u8>> {
-        let t = self.mp4.tracks.get(self.track).ok_or(VideoError::NoVideoTrack)?;
-        let size = t.samples.get(sample).map_or(0, |s| s.size);
-        if size > 256 << 20 {
+        if self.declared_size(sample) > 256 << 20 {
             return Err(VideoError::Decode("sample larger than 256 MiB".into()));
         }
-        self.mp4.read_sample(&*self.src, self.track, sample).map_err(|e| VideoError::Container(e.to_string()))
+        match &self.index {
+            MovieIndex::Mp4(file) => file.read_sample(&*self.src, self.track, sample).map_err(|e| VideoError::Container(e.to_string())),
+            MovieIndex::Matroska(file) => file.read_sample(&*self.src, self.track, sample).map_err(|e| VideoError::Container(e.to_string())),
+        }
     }
 
-    fn decode_intra(&mut self, sample: usize, index: usize) -> Result<Frame> {
+    fn decode_intra(&mut self, sample: usize, index: usize, max_size: Option<(u32, u32)>) -> Result<Frame> {
         let data = self.read(sample)?;
         let time = self.times.get(index).copied().unwrap_or(0.0);
         self.decoded += 1;
@@ -410,10 +591,22 @@ impl Movie {
                 let f = crate::prores::decode_frame_with_limits(&data, &opts, &limits).map_err(|e| VideoError::Decode(e.to_string()))?;
                 let (w, h) = (f.width as usize, f.height as usize);
                 let cw = f.chroma_width() as usize;
-                let narrow = |p: &[u16]| p.iter().map(|&v| v.min(255) as u8).collect::<Vec<u8>>();
-                let (y, u, v) = (narrow(&f.y), narrow(&f.cb), narrow(&f.cr));
                 let cx = if cw < w { 2 } else { 1 };
                 let m = Matrix::for_code(f.color.matrix, f.height, false);
+                let narrow = |v: u16| v.min(255) as u8;
+                if let Some((max_w, max_h)) = max_size {
+                    let (width, height) = fit_size(f.width, f.height, max_w, max_h);
+                    let rgba = scale_rgba_with(w, h, width as usize, height as usize, |x, y| {
+                        let chroma = y * cw + x / cx;
+                        let yy = f.y.get(y * w + x).copied().map_or(16, narrow);
+                        let cb = f.cb.get(chroma).copied().map_or(128, narrow);
+                        let cr = f.cr.get(chroma).copied().map_or(128, narrow);
+                        m.rgba(yy, cb, cr)
+                    });
+                    return Ok(Frame { width, height, rgba, index, time });
+                }
+                let narrow_plane = |p: &[u16]| p.iter().copied().map(narrow).collect::<Vec<u8>>();
+                let (y, u, v) = (narrow_plane(&f.y), narrow_plane(&f.cb), narrow_plane(&f.cr));
                 let rgba = planar_to_rgba(&Planes { width: w, height: h, y: &y, y_stride: w, u: &u, v: &v, uv_stride: cw, cx, cy: 1 }, &m);
                 Ok(Frame { width: f.width, height: f.height, rgba, index, time })
             }
@@ -425,33 +618,41 @@ impl Movie {
                     e => VideoError::Decode(e.to_string()),
                 })?;
                 let rgba = mjpeg_rgba(&decoded)?;
-                Ok(Frame { width: decoded.width, height: decoded.height, rgba, index, time })
+                let f = Frame { width: decoded.width, height: decoded.height, rgba, index, time };
+                Ok(match max_size {
+                    Some((w, h)) => f.fit(w, h),
+                    None => f,
+                })
             }
             _ => Err(VideoError::Unsupported("not an intra-frame codec".into())),
         }
     }
 
-    fn h264_to_frame(&self, p: &crate::h264::Picture, index: usize) -> Frame {
+    fn h264_to_frame(&self, p: &crate::h264::Picture, index: usize, max_size: Option<(u32, u32)>) -> Frame {
         let m = Matrix::for_code(p.color.matrix, p.height, p.color.full_range);
-        let rgba = planar_to_rgba(
-            &Planes {
-                width: p.width as usize,
-                height: p.height as usize,
-                y: &p.y,
-                y_stride: p.y_stride,
-                u: &p.u,
-                v: &p.v,
-                uv_stride: p.uv_stride,
-                cx: 2,
-                cy: 2,
-            },
-            &m,
-        );
-        Frame { width: p.width, height: p.height, rgba, index, time: self.times.get(index).copied().unwrap_or(0.0) }
+        let planes = Planes {
+            width: p.width as usize,
+            height: p.height as usize,
+            y: &p.y,
+            y_stride: p.y_stride,
+            u: &p.u,
+            v: &p.v,
+            uv_stride: p.uv_stride,
+            cx: 2,
+            cy: 2,
+        };
+        let (width, height, rgba) = match max_size {
+            Some((max_w, max_h)) => {
+                let (w, h) = fit_size(p.width, p.height, max_w, max_h);
+                (w, h, scale_planar_to_rgba(&planes, &m, w as usize, h as usize))
+            }
+            None => (p.width, p.height, planar_to_rgba(&planes, &m)),
+        };
+        Frame { width, height, rgba, index, time: self.times.get(index).copied().unwrap_or(0.0) }
     }
 
     /// Decode one sample with a fresh decoder (keyframe thumbnails).
-    fn decode_h264_single(&mut self, avcc: &[u8], sample: usize, index: usize) -> Result<Frame> {
+    fn decode_h264_single(&mut self, avcc: &[u8], sample: usize, index: usize, max_size: (u32, u32)) -> Result<Frame> {
         let mut dec = crate::h264::Decoder::from_avcc(avcc).map_err(|e| VideoError::Decode(e.to_string()))?;
         dec.set_max_picture_luma_samples(MAX_PIXELS);
         let data = self.read(sample)?;
@@ -459,7 +660,7 @@ impl Movie {
         pics.extend(dec.flush());
         self.decoded += 1;
         let p = pics.iter().find(|p| p.pts == index as i64).or(pics.first()).ok_or_else(|| VideoError::Decode("no picture decoded".into()))?;
-        Ok(self.h264_to_frame(p, index))
+        Ok(self.h264_to_frame(p, index, Some(max_size)))
     }
 
     /// Most sample bytes one frame request feeds the decoder (eight samples at the 256 MiB cap):
@@ -473,7 +674,7 @@ impl Movie {
     fn decode_h264(&mut self, index: usize) -> Result<Arc<Frame>> {
         let Codec::H264 { avcc } = &self.codec else { return Err(VideoError::Unsupported("not H.264".into())) };
         let target = self.order.get(index).copied().ok_or(VideoError::OutOfRange)?;
-        let key = self.mp4.tracks.get(self.track).map_or(0, |t| t.sync_sample_before(target));
+        let key = self.sync_sample_before(target);
         let resume = self
             .h264
             .as_ref()
@@ -491,7 +692,7 @@ impl Movie {
             let Some(st) = self.h264.as_mut() else { break };
             st.ready.retain(|q, _| *q >= index);
             if let Some(p) = st.ready.remove(&index) {
-                return Ok(Arc::new(self.h264_to_frame(&p, index)));
+                return Ok(Arc::new(self.h264_to_frame(&p, index, None)));
             }
             if st.next == usize::MAX {
                 break;
