@@ -111,6 +111,7 @@ mod tracks_scroll_bar;
 mod undo_history;
 mod unloop_dialog;
 mod value_forms;
+mod vca_menu;
 mod waveform;
 mod window_configurations;
 mod window_shortcuts;

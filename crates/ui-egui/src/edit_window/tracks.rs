@@ -559,6 +559,29 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
+/// The VCA Master that the tracks in `selection` follow: its fader, mute and solo act on them. The mixer asks no VCA for
+/// a Master, a VCA or a Video track, so for those alone, and without a VCA Master, there is no menu.
+fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
+    let s = app.engine.session();
+    let vcas: Vec<(u64, String)> = s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| (t.id.0, t.name.clone())).collect();
+    let follows = |t: &&Track| !matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video) && selection.contains(&t.id.0);
+    // A track still names the VCA Master it had when that one is deleted, and follows none then.
+    let current = |t: &Track| t.mixer.vca.filter(|id| vcas.iter().any(|(vca, _)| vca == id));
+    let followers: Vec<(u64, Option<u64>)> = s.tracks.iter().filter(follows).map(|t| (t.id.0, current(t))).collect();
+    if followers.is_empty() || vcas.is_empty() {
+        return;
+    }
+    ui.menu_button(crate::localization::text("Assign to VCA"), |ui| {
+        let none = (None, crate::localization::text("None").to_owned());
+        for (vca, name) in std::iter::once(none).chain(vcas.into_iter().map(|(vca, name)| (Some(vca), name))) {
+            if ui.selectable_label(followers.iter().all(|(_, current)| *current == vca), name).clicked() {
+                let tracks: Vec<u64> = followers.iter().map(|(track, _)| *track).collect();
+                let _ = app.run("track.vca", json!({"tracks": tracks, "vca": vca}));
+            }
+        }
+    });
+}
+
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
@@ -626,6 +649,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
+    vca_menu(app, ui, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.button(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
