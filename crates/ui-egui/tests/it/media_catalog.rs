@@ -148,7 +148,9 @@ fn recording_waits_for_the_drive_its_media_folder_was_on() {
     let mut h = harness(Services { pick_folder: Some(pick), ..Default::default() });
     let folder = dir.media().display().to_string();
     let app = h.state_mut();
+    app.take_recent_changed();
     app.run("media.configure", json!({"enabled": true, "folders": [dir.media()], "record_to": dir.media()})).unwrap();
+    assert!(app.take_recent_changed(), "the Media Folders are saved right away");
     app.run("track.new", json!({"format": "mono"})).unwrap();
     let track = app.engine.session().tracks[0].id;
     app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();

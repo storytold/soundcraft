@@ -243,20 +243,12 @@ pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
     if current.preferred.as_ref().is_some_and(|p| !current.folders.contains(p)) {
         current.preferred = None;
     }
-    // A folder removed and added again is used as it is now: what was known of its drive goes with
-    // the folder, so it is really removed first.
-    let again = |f: &PathBuf| edited.folders.contains(f) && base.mounts.contains_key(f) && !edited.mounts.contains_key(f);
-    let mut without = current.clone();
-    without.folders.retain(|f| !again(f));
-    if without != current {
-        without.preferred = without.preferred.filter(|f| !again(f));
-        without.record_to = without.record_to.filter(|f| !again(f));
-        if app.run("media.configure", json!(without)).is_err() {
-            app.media.draft = Some((base, edited, explicit));
-            return false;
-        }
-    }
-    if current != app.engine.media_catalog && app.run("media.configure", json!(current)).is_err() {
+    // A folder removed and added again is used as it is now, whatever drive it was on.
+    let again = |f: &&PathBuf| edited.folders.contains(*f) && base.mounts.contains_key(*f) && !edited.mounts.contains_key(*f);
+    let again: Vec<&PathBuf> = current.folders.iter().filter(again).collect();
+    let mut params = json!(current);
+    params["forget_drives"] = json!(again);
+    if (current != app.engine.media_catalog || !again.is_empty()) && app.run("media.configure", params).is_err() {
         app.media.draft = Some((base, edited, explicit));
         return false;
     }

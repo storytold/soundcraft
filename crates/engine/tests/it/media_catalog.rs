@@ -593,7 +593,18 @@ fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
         assert!(fs::read_dir(&media).unwrap().next().is_none());
         assert_eq!(run(&mut e, "media.refresh", json!({}))["offline_folders"], json!([media]));
     }
-    // Someone who does want the folder that is there now removes it and adds it again.
+    // Someone who does want the folder that is there now removes it and adds it again, or says so
+    // in one go. Settings that are refused change nothing.
+    let mut now = settings.clone();
+    now["forget_drives"] = json!([media]);
+    let mut refused = now.clone();
+    refused["preferred"] = json!(dir.join("elsewhere"));
+    let before = e.media_catalog.clone();
+    assert!(e.execute("media.configure", &refused).is_err());
+    assert_eq!(e.media_catalog, before);
+    let mut other = drive_left_folder(&folder(&dir, "Other"), &media);
+    run(&mut other, "media.configure", now);
+    assert_eq!(io::record_folder(&other).unwrap(), Some(media.clone()));
     run(&mut e, "media.configure", json!({"enabled": true, "folders": []}));
     run(&mut e, "media.configure", settings);
     assert_eq!(io::record_folder(&e).unwrap(), Some(media));
@@ -632,8 +643,9 @@ fn a_media_folder_on_a_mounted_drive_is_remembered_and_connected() {
     let (drive, local) = (PathBuf::from("/dev"), folder(&dir, "Local"));
     let mut e = Engine::default();
     let settings = json!({"enabled": true, "folders": [drive, local], "record_to": drive});
-    run(&mut e, "media.configure", settings.clone());
+    let set = run(&mut e, "media.configure", settings.clone());
     assert_eq!(e.media_catalog.mounts.get(&drive), Some(&drive));
+    assert!(set.get("mounts").is_none(), "a caller isn't told where drives are mounted: {set}");
     assert_eq!(io::record_folder(&e).unwrap(), Some(drive.clone()));
     // What a caller says about drives is not believed.
     let mut forged = settings;

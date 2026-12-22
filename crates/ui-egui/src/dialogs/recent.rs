@@ -67,7 +67,8 @@ impl SoundApp {
         }
     }
 
-    /// For the desktop host: whether the recent list changed since the last call (save it now).
+    /// For the desktop host: whether the recent list or the Media Folders changed since the last call (save
+    /// them now: a crash must not lose them).
     pub fn take_recent_changed(&mut self) -> bool {
         std::mem::take(&mut self.recent_changed)
     }

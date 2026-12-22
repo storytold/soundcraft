@@ -237,7 +237,11 @@ impl SoundApp {
         #[cfg(any(unix, windows))]
         if let Some(folder) = &media_folder {
             self.engine.media_catalog.remember_drive(folder);
-            self.ui.media_catalog = self.engine.media_catalog.clone();
+            if self.ui.media_catalog != self.engine.media_catalog {
+                self.ui.media_catalog = self.engine.media_catalog.clone();
+                // Saved this frame: recovering the take after a crash needs to know its drive.
+                self.recent_changed = true;
+            }
         }
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
