@@ -45,6 +45,7 @@ pub struct ClapPlugin {
     channels: usize,
     max_block: usize,
     latency: usize,
+    block_failed: bool,
     /// What the last `prepare` was asked for, to restart the plugin the same way.
     prepared: Option<(f32, usize, usize)>,
     steady: i64,
@@ -71,6 +72,7 @@ impl ClapPlugin {
             channels: 2,
             max_block: 0,
             latency: 0,
+            block_failed: false,
             prepared: None,
             steady: 0,
             transport: None,
@@ -240,6 +242,7 @@ impl Plugin for ClapPlugin {
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
+        self.block_failed = false;
         self.inst.deactivate();
         self.inst.service_callback();
         let ports = self.inst.audio_ports(true).and_then(|ins| Ok((ins, self.inst.audio_ports(false)?)));
@@ -313,6 +316,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.block_failed = false;
         if !self.inst.is_active() || self.max_block == 0 {
             return;
         }
@@ -353,7 +357,10 @@ impl Plugin for ClapPlugin {
                 (Ok(_), Some(p)) => {
                     read_output(&self.outputs, p, io, ch, (start, n));
                 }
-                (Err(e), _) => log::debug!("{}: {e}", self.info.id),
+                (Err(e), _) => {
+                    self.block_failed = true;
+                    log::debug!("{}: {e}", self.info.id);
+                }
                 _ => {}
             }
             start += n;
@@ -365,6 +372,12 @@ impl Plugin for ClapPlugin {
     }
 
     fn idle(&mut self) {
+        self.offline_idle();
+    }
+    fn offline_ready(&self) -> bool {
+        self.inst.is_active() && self.max_block > 0 && !self.block_failed
+    }
+    fn offline_idle(&mut self) -> bool {
         // A plugin that finds a new latency while processing asks for `on_main_thread`, and from
         // there for a restart (maybe after more callbacks): the new value only counts once it is
         // activated again. Run every callback it asks for here, a bounded number of them.
@@ -378,9 +391,11 @@ impl Plugin for ClapPlugin {
             if let Some((sr, mb, ch)) = self.prepared {
                 self.prepare(sr, mb, ch);
             }
+            return false;
         } else if self.inst.is_active() && self.inst.state().latency_changed.swap(false, Ordering::Relaxed) {
             self.latency = self.inst.latency() as usize;
         }
+        self.inst.is_active()
     }
 
     fn set_transport(&mut self, transport: &Transport) {

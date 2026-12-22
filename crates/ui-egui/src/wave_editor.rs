@@ -1,0 +1,654 @@
+//! A clip-local timeline. All sample changes go through the engine command so
+//! the original media, undo history, and other clips stay independent.
+use crate::{
+    SoundApp,
+    localization::text,
+    theme::{Tokens, regular},
+};
+use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use serde_json::{Value, json};
+use soundcraft_dsp::spectral_edit::{Analysis, SIZE};
+use soundcraft_model::{ClipContent, ClipId, SourceId};
+use std::ops::Range;
+
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 288;
+const FLOOR: f32 = -96.0;
+
+type EditedAudio = ((SourceId, i64, i64), std::sync::Weak<soundcraft_model::SourceAudio>);
+pub(crate) struct Editor {
+    clip: ClipId,
+    key: (SourceId, i64, i64),
+    displayed: std::sync::Weak<soundcraft_model::SourceAudio>,
+    local_edit: Option<EditedAudio>,
+    audio: Vec<Vec<f32>>,
+    selection: Range<usize>,
+    view: Range<usize>,
+    band: Option<(f32, f32)>,
+    db: f32,
+    attempts: u64,
+    anchor_sample: usize,
+    anchor: Option<egui::Pos2>,
+    spectrum: Option<egui::TextureHandle>,
+    analysis: Analysis,
+    column: usize,
+    peaks: Vec<Vec<(f32, f32)>>,
+    message: String,
+}
+
+fn scaled(i: usize, len: usize, steps: usize) -> usize {
+    (i as u64 * len as u64 / steps as u64) as usize
+}
+
+// Keep adjacent Hann windows at most half a transform apart. A single
+// transform per pixel can otherwise miss short sounds in long recordings.
+fn windows_per_column(samples: usize) -> usize {
+    samples.div_ceil(WIDTH * (SIZE / 2)).max(1)
+}
+
+fn column_peaks(analysis: &mut Analysis, audio: &[Vec<f32>], view: &Range<usize>, column: usize) -> [f32; SIZE / 2 + 1] {
+    let windows = windows_per_column(view.len());
+    let mut peaks = [0.0_f32; SIZE / 2 + 1];
+    for i in 0..windows {
+        let frame = view.start + scaled(2 * (column * windows + i) + 1, view.len(), 2 * WIDTH * windows);
+        for (peak, amplitude) in peaks.iter_mut().zip(analysis.magnitudes(audio, frame)) {
+            *peak = peak.max(amplitude);
+        }
+    }
+    peaks
+}
+
+fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
+    let (_, clip) = app.engine.session().find_clip(id)?;
+    let ClipContent::Audio { source, offset } = clip.content else { return None };
+    (clip.stretch == 1.0).then_some((source, offset, clip.length))
+}
+
+impl Editor {
+    // Retain the range only on the exact audio installed by this editor.
+    fn remember_edit(&mut self, app: &SoundApp) {
+        self.local_edit = key(app, self.clip).and_then(|current| {
+            let audio = app.engine.session().pool.get(current.0)?;
+            Some((current, std::sync::Arc::downgrade(audio)))
+        });
+    }
+    fn edit(&mut self, app: &mut SoundApp, p: Value) -> Result<Value, String> {
+        let v = app.run("clip.waveform_edit", p)?;
+        if v["unchanged"] != true {
+            self.remember_edit(app);
+        }
+        Ok(v)
+    }
+
+    fn matches_audio(&self, app: &SoundApp) -> bool {
+        app.engine.session().pool.get(self.key.0).is_some_and(|a| std::ptr::eq(std::sync::Arc::as_ptr(a), self.displayed.as_ptr()))
+    }
+}
+pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+        return Err(text("Open the waveform editor locally").to_owned());
+    }
+    if p["value"] == false {
+        app.wave_editor = None;
+        return Ok(json!({"value":false}));
+    }
+    let s = app.engine.session();
+    let id = if let Some(v) = p.get("clip") {
+        ClipId(v.as_u64().ok_or_else(|| text("Invalid clip ID").to_owned())?)
+    } else if let [id] = s.edit.selected_clips.as_slice() {
+        *id
+    } else {
+        let mut audio = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio());
+        let Some(only) = audio.next().filter(|_| audio.next().is_none() && s.edit.selected_clips.is_empty()) else {
+            return Err(text("Select one audio clip").to_owned());
+        };
+        only.id
+    };
+    let editor = Editor::new(app, id)?;
+    let n = editor.view.end;
+    app.wave_editor = Some(editor);
+    Ok(json!({"value":true,"clip":id.0,"frames":n}))
+}
+
+pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    // Defer the whole editor, including local completions, to an unscoped pass.
+    if app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+        ctx.request_repaint();
+        return;
+    }
+    let Some(mut ed) = app.wave_editor.take() else { return };
+    let Some(current) = key(app, ed.clip) else {
+        app.ui.status = text("Waveform clip is missing or stretched").to_owned();
+        app.ui.announcement.clone_from(&app.ui.status);
+        app.ui.announcements += 1;
+        return;
+    };
+    let replaced = current == ed.key && !ed.matches_audio(app);
+    if current != ed.key || replaced {
+        match Editor::new(app, ed.clip) {
+            Ok(mut fresh) => {
+                let installed = ed.local_edit.as_ref().is_some_and(|(k, a)| *k == current && a.ptr_eq(&fresh.displayed));
+                let same_samples = current.0 == ed.key.0 && fresh.displayed.ptr_eq(&ed.displayed) && current.1 == ed.key.1;
+                if (same_samples || (installed)) && fresh.audio.len() == ed.audio.len() && fresh.audio[0].len() == ed.audio[0].len() {
+                    fresh.selection = ed.selection;
+                    fresh.view = ed.view;
+                    fresh.band = ed.band;
+                } else if fresh.selection != ed.selection || ed.band.is_some() {
+                    app.ui.status =
+                        crate::localized_format!("Selection reset to all channels, samples {} to {}", fresh.selection.start, fresh.selection.end);
+                    app.ui.announce_status();
+                }
+                fresh.db = ed.db;
+                ed = fresh;
+                if replaced {
+                    app.wave_editor = Some(ed);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            Err(msg) => {
+                app.ui.announcement = msg.clone();
+                app.ui.announcements += 1;
+                app.ui.status = msg;
+                return;
+            }
+        }
+    }
+    let attempts = ed.attempts;
+    let before = (ed.selection.clone(), ed.band, ed.message.clone());
+    let mut visible = true;
+    egui::Window::new(text("Waveform Editor"))
+        .id(egui::Id::unique("waveform_editor"))
+        .open(&mut visible)
+        .default_size(vec2(940.0, 565.0))
+        .min_size(vec2(520.0, 400.0))
+        .resizable(true)
+        .show(ctx, |ui| ed.draw(ui, app));
+    if visible {
+        if (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
+            app.ui.status.clone_from(&ed.message);
+            app.ui.announcement = ed.message.clone();
+            app.ui.announcements += 1;
+        } else if before.0 != ed.selection || before.1 != ed.band {
+            let mut msg = crate::localized_format!("Waveform and spectrogram, samples {} to {}", ed.selection.start, ed.selection.end);
+            if let Some((lo, hi)) = ed.band {
+                msg.push_str(&format!(", {lo:.0} - {hi:.0} Hz"));
+            }
+            app.ui.status.clone_from(&msg);
+            app.ui.announcement = msg;
+            app.ui.announcements += 1;
+        }
+        app.wave_editor = Some(ed);
+    }
+}
+
+impl Editor {
+    fn new(app: &SoundApp, clip: ClipId) -> Result<Self, String> {
+        let key = key(app, clip).ok_or_else(|| {
+            if app.engine.session().find_clip(clip).is_some_and(|(_, c)| c.is_audio() && c.stretch != 1.) {
+                text("Consolidate stretched audio before editing its samples").to_owned()
+            } else {
+                text("Select one audio clip").to_owned()
+            }
+        })?;
+        let audio = soundcraft_engine::cmd::waveform::samples(app.engine.session(), clip).map_err(|e| e.to_string())?;
+        let n = key.2 as usize;
+        Ok(Self {
+            clip,
+            local_edit: None,
+            displayed: std::sync::Arc::downgrade(app.engine.session().pool.get(key.0).ok_or_else(|| text("Missing audio").to_owned())?),
+            key,
+            audio,
+            selection: 0..n,
+            view: 0..n,
+            band: None,
+            db: -12.0,
+            attempts: 0,
+            anchor_sample: 0,
+            anchor: None,
+            spectrum: None,
+            analysis: Analysis::default(),
+            column: 0,
+            peaks: Vec::new(),
+            message: String::new(),
+        })
+    }
+
+    fn set_view(&mut self, view: Range<usize>) {
+        if !view.is_empty() && view != self.view && view.end <= self.key.2 as usize {
+            self.view = view;
+            self.spectrum = None;
+            self.column = 0;
+            self.peaks.clear();
+        }
+    }
+
+    fn zoom(&mut self, factor: f32, pivot: f32) {
+        let n = self.key.2 as usize;
+        let width = ((self.view.len() as f32 * factor).round() as usize).max(16).min(n);
+        let x = self.view.start as f32 + (self.view.len() as f32 - width as f32) * pivot;
+        let start = (x.round() as usize).min(n - width);
+        self.set_view(start..start + width);
+    }
+
+    fn draw(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        let s = app.engine.session_arc();
+        let Some((track, c)) = s.find_clip(self.clip) else { return };
+        let rate = s.sample_rate.hz() as f32;
+        let n = self.key.2 as usize;
+        let busy = app.engine.transport.recording;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&c.name);
+            ui.weak(format!("{} Hz  /  {} ch  /  {:.3} s", rate, self.audio.len(), n as f32 / rate));
+            ui.separator();
+            let playing = app.is_playing();
+            if ui.add_enabled(!busy, egui::Button::new(text(if playing { "Stop" } else { "Play in mix" }))).clicked() {
+                if playing {
+                    app.stop_play();
+                } else {
+                    let start = c.start.saturating_add(self.selection.start as i64);
+                    let end = c.start.saturating_add(self.selection.end as i64);
+                    match app.run("edit.select", json!({"tracks":[track.0],"start":start,"end":end})) {
+                        Ok(_) => app.play_from_selection(),
+                        Err(e) => self.message = e,
+                    }
+                }
+            }
+            for (id, label, enabled) in [("edit.undo", "Undo", app.engine.can_undo()), ("edit.redo", "Redo", app.engine.can_redo())] {
+                if ui.add_enabled(enabled && !busy, egui::Button::new(text(label))).clicked()
+                    && let Err(e) = app.run(id, json!({}))
+                {
+                    self.message = e;
+                }
+            }
+            ui.separator();
+            if ui.button(text("Zoom in")).clicked() {
+                self.zoom(0.5, 0.5);
+            }
+            if ui.button(text("Zoom out")).clicked() {
+                self.zoom(2.0, 0.5);
+            }
+            if ui.button(text("Fit selection")).clicked() {
+                self.set_view(self.selection.clone());
+            }
+            if ui.button(text("Fit clip")).clicked() {
+                self.set_view(0..n);
+            }
+        });
+        if key(app, self.clip) != Some(self.key) || !self.matches_audio(app) {
+            ui.ctx().request_repaint();
+            return;
+        }
+        let width = self.view.len();
+        if width < n {
+            let mut first = self.view.start;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 120.0).max(100.0);
+                if ui.add(egui::Slider::new(&mut first, 0..=n - width).show_value(false).text(text("Scroll"))).changed() {
+                    self.set_view(first..first + width);
+                }
+            });
+        }
+        let h = (ui.available_height() - 103.0).max(200.0);
+        self.plot(ui, rate, app.position().saturating_sub(c.start), h, app.synthetic_pointer_active);
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(text("Start sample"));
+            ui.add(egui::DragValue::new(&mut self.selection.start).range(0..=self.selection.end - 1)).labelled_by(label.id);
+            let label = ui.label(text("End sample"));
+            ui.add(egui::DragValue::new(&mut self.selection.end).range(self.selection.start + 1..=n)).labelled_by(label.id);
+            ui.weak(format!("{:.4} – {:.4} s", self.selection.start as f64 / rate as f64, self.selection.end as f64 / rate as f64));
+            if ui.button(text("Select all")).clicked() {
+                self.selection = 0..n;
+                self.band = None;
+            }
+            if self.band.is_none() && ui.button(text("Select frequency band")).clicked() {
+                self.band = Some((0.0, rate * 0.5));
+            }
+            if let Some((lo, hi)) = &mut self.band {
+                let low = ui.label(text("Low"));
+                ui.add(egui::DragValue::new(lo).range(0.0..=(*hi - 1.0).max(0.0)).suffix(" Hz")).labelled_by(low.id);
+                let high = ui.label(text("High"));
+                ui.add(egui::DragValue::new(hi).range((*lo + 1.0)..=rate * 0.5).suffix(" Hz")).labelled_by(high.id);
+                if ui.button(text("Full band")).clicked() {
+                    self.band = None;
+                }
+            }
+        });
+        ui.separator();
+        let mut op = None;
+        ui.add_enabled_ui(!busy && !soundcraft_engine::edit::locked(c), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label(text("Gain"));
+                ui.add(egui::DragValue::new(&mut self.db).speed(0.25).range(-96.0..=24.0).suffix(" dB")).labelled_by(label.id);
+                if ui.button(text(if self.band.is_some() { "Apply band gain" } else { "Apply gain" })).clicked() {
+                    op = Some(if self.band.is_some() { "band" } else { "gain" });
+                }
+                if self.band.is_none() {
+                    for (id, name) in [
+                        ("silence", "Silence"),
+                        ("fade_in", "Fade In"),
+                        ("fade_out", "Fade Out"),
+                        ("reverse", "Reverse"),
+                        ("trim", "Trim to selection (all channels)"),
+                    ] {
+                        if ui.button(text(name)).clicked() {
+                            op = Some(id);
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(operation) = op {
+            let mut p = json!({"clip":self.clip.0,"start":self.selection.start,"end":self.selection.end,"operation":operation,"db":self.db});
+            if let Some((lo, hi)) = self.band {
+                p["low_hz"] = json!(lo);
+                p["high_hz"] = json!(hi);
+            }
+            self.attempts = self.attempts.wrapping_add(1);
+            self.message = self
+                .edit(app, p)
+                .map_or_else(|e| e, |v| if v["unchanged"] == true { text("No change").to_string() } else { text("Applied").to_string() });
+            ui.ctx().request_repaint();
+        }
+        let note = if busy || soundcraft_engine::edit::locked(c) {
+            "Stop recording and unlock the clip to edit"
+        } else {
+            "Drag on the waveform for time or on the spectrum for time and frequency. Scroll to zoom."
+        };
+        ui.small(if self.message.is_empty() { text(note) } else { &self.message });
+    }
+
+    // Build the texture in strips, keeping work per frame independent of the clip duration.
+    fn analyse(&mut self, ctx: &egui::Context) {
+        if self.column >= WIDTH {
+            return;
+        }
+        let tex = self.spectrum.get_or_insert_with(|| {
+            ctx.load_texture("Clip spectrum", egui::ColorImage::filled([WIDTH, HEIGHT], ink(0.0)), egui::TextureOptions::LINEAR)
+        });
+        let count = (WIDTH - self.column).min((48 / windows_per_column(self.view.len())).max(1));
+        let mut strip = egui::ColorImage::filled([count, HEIGHT], Color32::BLACK);
+        for x in 0..count {
+            let bins = column_peaks(&mut self.analysis, &self.audio, &self.view, self.column + x);
+            let edge = |i: usize| ((i as f32 / HEIGHT as f32).powi(2) * (SIZE / 2) as f32) as usize;
+            for y in 0..HEIGHT {
+                let peak = bins[edge(y)..=edge(y + 1)].iter().copied().fold(0.0, f32::max);
+                let db = soundcraft_dsp::gain_to_db(peak);
+                strip.pixels[(HEIGHT - 1 - y) * count + x] = ink((1.0 - db / FLOOR).clamp(0.0, 1.0));
+            }
+        }
+        tex.set_partial([self.column, 0], strip, egui::TextureOptions::LINEAR);
+        self.column += count;
+        if self.column < WIDTH {
+            ctx.request_repaint();
+        }
+    }
+
+    fn envelopes(&mut self) {
+        if !self.peaks.is_empty() {
+            return;
+        }
+        for ch in &self.audio {
+            let part = &ch[self.view.clone()];
+            let columns = part.len().min(WIDTH);
+            self.peaks.push(
+                (0..columns)
+                    .map(|i| {
+                        let mut lo = f32::INFINITY;
+                        let mut hi = f32::NEG_INFINITY;
+                        for &v in &part[scaled(i, part.len(), columns)..scaled(i + 1, part.len(), columns)] {
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
+                        (lo, hi)
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    fn select(
+        &mut self,
+        res: &egui::Response,
+        (wave, spec): (Rect, Rect),
+        sample: impl Fn(f32) -> usize,
+        frequency: impl Fn(f32) -> f32,
+        nyquist: f32,
+        scripted_drag: bool,
+    ) {
+        let (pressed, down, released, point) =
+            res.ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.interact_pos()));
+        // A background window can receive an early pointer release from the host.
+        // Keep the anchor until the control channel completes or cancels its drag.
+        let down = down || scripted_drag;
+        if pressed {
+            self.anchor = point.filter(|p| res.contains_pointer() && (wave.contains(*p) || spec.contains(*p)));
+            if let Some(pt) = self.anchor {
+                self.anchor_sample = sample(pt.x);
+            }
+        }
+        let end = self.view.end;
+        if let (Some(origin), Some(pt)) = (self.anchor, point)
+            && (down || released)
+            && origin.distance(pt) > 2.0
+        {
+            let (a, b) = (self.anchor_sample, sample(pt.x));
+            let limit = self.audio[0].len();
+            let start = a.min(b).min(limit - 1);
+            self.selection = start..a.max(b).max(start + 1).min(limit);
+            self.band = spec.contains(origin).then(|| {
+                let (f, v) = (frequency(origin.y), frequency(pt.y));
+                let lo = f.min(v).min(nyquist - 1.0);
+                (lo, f.max(v).max(lo + 1.0))
+            });
+        } else if res.clicked()
+            && let Some(pt) = point
+            && (wave.contains(pt) || spec.contains(pt))
+        {
+            self.selection = sample(pt.x).min(end - 1)..end;
+            self.band = None;
+        }
+        if !down {
+            self.anchor = None;
+        }
+    }
+
+    fn plot(&mut self, ui: &mut Ui, rate: f32, position: i64, height: f32, scripted_drag: bool) {
+        let t = Tokens::current();
+        let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("wave_canvas_focus"), res.id));
+        if res.drag_started() || res.clicked() {
+            res.request_focus();
+        }
+        res.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Canvas,
+                true,
+                crate::localized_format!("Waveform and spectrogram, samples {} to {}", self.selection.start, self.selection.end),
+            )
+        });
+        let paint = ui.painter_at(rect);
+        let left = rect.left() + 4.0;
+        let right = rect.right() - 68.0;
+        let area = Rect::from_min_max(pos2(left, rect.top() + 23.0), pos2(right, rect.bottom() - 4.0));
+        let mid = area.top() + area.height() * 0.40;
+        let wave = Rect::from_min_max(area.min, pos2(right, mid - 3.0));
+        let spec = Rect::from_min_max(pos2(left, mid), area.max);
+        let nyquist = rate * 0.5;
+        let fraction = |x: f32| ((x - left) / area.width()).clamp(0.0, 1.0);
+        let frequency = |y: f32| ((spec.bottom() - y) / spec.height()).clamp(0.0, 1.0).powi(2) * nyquist;
+        if let Some(point) = res.hover_pos() {
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel.abs() > 0.1 {
+                self.zoom((-wheel * 0.008).exp().clamp(0.5, 2.0), fraction(point.x));
+            }
+        }
+        let view = self.view.clone();
+        let sample = |x: f32| view.start + (fraction(x) * view.len() as f32).round() as usize;
+        let time_x = |i: usize| left + area.width() * ((i as f64 - view.start as f64) / view.len() as f64) as f32;
+        let freq_y = |f: f32| spec.bottom() - (f / nyquist).sqrt() * spec.height();
+        self.select(&res, (wave, spec), sample, frequency, nyquist, scripted_drag);
+        self.envelopes();
+        self.analyse(ui.ctx());
+        let bg = Color32::from_rgb(10, 21, 30);
+        let light = Color32::from_rgb(220, 237, 244);
+        let line = Color32::from_white_alpha(44);
+        paint.rect_filled(wave, 0.0, bg);
+        if let Some(tex) = &self.spectrum {
+            paint.image(tex.id(), spec, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        let steps = view.len().min((area.width() / 100.0).floor().max(3.0) as usize);
+        for i in 0..=steps {
+            let frame = view.start + view.len() * i / steps;
+            let x = time_x(frame);
+            let align = if i == 0 {
+                Align2::LEFT_CENTER
+            } else if i == steps {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::CENTER_CENTER
+            };
+            let tick = if view.len() < rate as usize / 8 { frame.to_string() } else { format!("{:.3} s", frame as f64 / rate as f64) };
+            paint.text(pos2(x, rect.top() + 11.0), align, tick, regular(11.0), t.text);
+            paint.line_segment([pos2(x, wave.top()), pos2(x, spec.bottom())], Stroke::new(1.0, line));
+        }
+        for (i, ch) in self.peaks.iter().enumerate() {
+            let half = wave.height() / self.peaks.len() as f32 * 0.5;
+            let center = wave.top() + (2 * i + 1) as f32 * half;
+            let y = |v: f32| center - v.clamp(-1.0, 1.0) * (half - 2.0);
+            let color = if i == 0 { Color32::from_rgb(80, 224, 184) } else { Color32::from_rgb(92, 191, 255) };
+            paint.line_segment([pos2(left, center), pos2(right, center)], Stroke::new(1.0, line));
+            let name = if self.peaks.len() == 1 {
+                "Mono"
+            } else if i == 0 {
+                "L"
+            } else {
+                "R"
+            };
+            paint.text(pos2(right + 7.0, center), Align2::LEFT_CENTER, name, regular(12.0), t.text);
+            let dx = area.width() / ch.len() as f32;
+            let mut last = None;
+            for (j, &(lo, hi)) in ch.iter().enumerate() {
+                let x = left + j as f32 * dx;
+                let pt = pos2(x, y(hi));
+                if let Some(old) = last {
+                    paint.line_segment([old, pt], Stroke::new(1.0, color));
+                }
+                last = Some(pos2(x, y(lo)));
+                paint.line_segment([pt, pos2(x, y(lo) + 0.4)], Stroke::new(dx.clamp(1.0, 2.0), color));
+                if dx > 5.0 {
+                    paint.circle_filled(pt, 2.0, color);
+                }
+            }
+        }
+        let mut previous = spec.top() - 30.0;
+        for f in [nyquist, 20000.0, 15000.0, 10000.0, 5000.0, 2000.0, 1000.0, 500.0, 100.0, 0.0] {
+            let y = freq_y(f);
+            if f > nyquist || y - previous < 15.0 {
+                continue;
+            }
+            previous = y;
+            paint.line_segment([pos2(left, y), pos2(right, y)], Stroke::new(1.0, line));
+            paint.text(pos2(right + 7.0, y.min(rect.bottom() - 8.0)), Align2::LEFT_CENTER, format!("{f:.0} Hz"), regular(11.0), t.text);
+        }
+        let (top, bottom) = self.band.map_or((area.top(), area.bottom()), |(lo, hi)| (freq_y(hi), freq_y(lo)));
+        let x1 = time_x(self.selection.start).max(left);
+        let x2 = time_x(self.selection.end).min(right);
+        if x1 < x2 {
+            let r = Rect::from_min_max(pos2(x1, top), pos2(x2, bottom));
+            paint.rect_filled(r, 0.0, Color32::from_white_alpha(22));
+            paint.rect_stroke(r, 0.0, Stroke::new(1.25, light), egui::StrokeKind::Inside);
+        }
+        if let Ok(pos) = usize::try_from(position)
+            && view.contains(&pos)
+        {
+            paint.vline(time_x(pos), area.y_range(), Stroke::new(1.5, Color32::from_rgb(255, 215, 100)));
+        }
+        if let Some(pt) = res.hover_pos().filter(|pt| area.contains(*pt)) {
+            paint.vline(pt.x, area.y_range(), Stroke::new(1.0, light));
+            let i = sample(pt.x).min(view.end - 1);
+            let value = if spec.contains(pt) {
+                paint.hline(spec.x_range(), pt.y, Stroke::new(1.0, light));
+                format!("{:.0} Hz", frequency(pt.y))
+            } else {
+                let ch = usize::from(self.audio.len() == 2 && pt.y > wave.center().y);
+                format!("{:+.5}", self.audio[ch][i])
+            };
+            res.on_hover_text(format!("#{i}   {:.5} s   {value}", i as f64 / rate as f64));
+        }
+    }
+}
+
+// Quiet bins run from ink to violet, stronger partials from red to warm white.
+fn ink(level: f32) -> Color32 {
+    const STOPS: [[u8; 3]; 6] = [[6, 7, 23], [36, 19, 82], [109, 36, 148], [212, 49, 98], [251, 135, 49], [255, 245, 171]];
+    let u = level * 5.0;
+    let k = (u as usize).min(4);
+    let at = |i: usize| (STOPS[k][i] as f32 + (STOPS[k + 1][i] as f32 - STOPS[k][i] as f32) * (u - k as f32)) as u8;
+    Color32::from_rgb(at(0), at(1), at(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn a_short_burst_between_sparse_fft_centers_is_visible() {
+        let mut analysis = Analysis::default();
+        let view = 0..WIDTH * SIZE * 2;
+        let mut audio = vec![vec![0.0; view.len()]];
+        // The first and second column starts both lie outside the burst's reach.
+        for (sample, value) in audio[0].iter_mut().enumerate().take(SIZE).skip(SIZE * 3 / 4) {
+            *value = (std::f32::consts::TAU * sample as f32 / 32.0).sin();
+        }
+        let loud = column_peaks(&mut analysis, &audio, &view, 0);
+        let quiet = column_peaks(&mut analysis, &audio, &view, 1);
+        assert!(loud[SIZE / 32] > quiet[SIZE / 32]);
+    }
+
+    #[test]
+    fn waveform_editor_exposes_band_gain_and_undo_for_the_open_clip() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let id = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
+        app.run("window.waveform_editor", json!({"clip":id.0})).unwrap();
+        let initial = key(&app, id).unwrap();
+        let mut h = Harness::builder()
+            .with_size(vec2(1220.0, 820.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        h.run_steps(3);
+        h.get_by_label("Select frequency band").click();
+        h.run_steps(3);
+        h.get_by_label("Zoom in").click();
+        h.run_steps(3);
+        let ed = h.state().wave_editor.as_ref().unwrap();
+        assert!(ed.view.len() < ed.audio[0].len());
+        let plot = h.get_by_label(&format!("Waveform and spectrogram, samples 0 to {}", ed.selection.end)).rect();
+        let from = plot.center() + vec2(-80.0, 60.0);
+        let to = from + vec2(160.0, 50.0);
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.drop_at(to);
+        h.run_steps(4);
+        let ed = h.state().wave_editor.as_ref().unwrap();
+        assert!(ed.selection.start > ed.view.start && ed.selection.end < ed.view.end);
+        let (lo, hi) = ed.band.unwrap();
+        assert!(lo > 0.0 && hi > lo);
+        let prior_range = ed.selection.clone();
+        let prior_view = ed.view.clone();
+        h.get_by_label("Apply band gain").click();
+        h.run_steps(3);
+        assert_ne!(key(h.state(), id).unwrap(), initial);
+        let next = h.state().wave_editor.as_ref().unwrap();
+        assert_eq!(next.selection, prior_range);
+        assert_eq!(next.view, prior_view);
+        assert_eq!(next.band, Some((lo, hi)));
+        h.get_by_label("Undo").click();
+        h.run_steps(3);
+        assert_eq!(key(h.state(), id).unwrap(), initial);
+        h.state_mut().run("window.hide_floating", json!({})).unwrap();
+        assert!(h.state().wave_editor.is_none());
+    }
+}

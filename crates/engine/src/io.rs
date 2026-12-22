@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+pub(crate) fn adopt_wave_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>) -> SourceId {
+    import::add_source_audio(s, name, audio, None, FileFormat::Wav)
+}
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
@@ -981,9 +984,62 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
     Ok(path)
 }
 
+// Populated only for takes on the clipboard, never on a background autosave.
+#[derive(Default)]
+struct SavedSamples {
+    digest: Option<blake3::Hash>,
+}
+type CopyDigests = std::collections::HashMap<*const SourceAudio, SavedSamples>;
+
+#[cfg(any(unix, windows))]
+pub(crate) fn same_backing_file(a: &soundcraft_mix::StreamedAudio, b: &soundcraft_mix::StreamedAudio) -> bool {
+    let (Some(left), Some(right)) = (a.backing_file(), b.backing_file()) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((left.metadata(), right.metadata()), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(windows)]
+    {
+        let handle = |f: &std::fs::File| same_file::Handle::from_file(f.try_clone()?);
+        matches!((handle(left), handle(right)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
+/// Keep verified PCM independent of the original file while a paste waits for
+/// the window. An anonymous file bounds memory and disappears with the last
+/// document/undo reference. No filesystem path can reopen this private take.
+#[cfg(any(windows, unix))]
+pub(crate) fn paste_snapshot(
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    digest: blake3::Hash,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Arc<SourceAudio>> {
+    let storage =
+        |why: String| EngineError::Io(format!("Cannot make a verified copy for Paste. Check temporary storage for the full recording. {why}"));
+    let file = tempfile::tempfile().map_err(|e| storage(e.to_string()))?;
+    let mut copy = SavedSamples::default();
+    let writer = encode_streamed_until(std::io::BufWriter::new(file), st, rate, Some(&mut copy), cancelled).map_err(storage)?;
+    if copy.digest != Some(digest) {
+        return Err(EngineError::Io("Recording changed while preparing Paste".into()));
+    }
+    let file = Arc::new(writer.into_inner().map_err(|e| storage(e.to_string()))?);
+    let decoder =
+        craft_audio::Decoder::open(file.clone(), Some("wav"), &craft_audio::DecodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+    let audio = soundcraft_mix::open_streamed_audio_until(Path::new(""), rate, 0, file.clone(), Some("wav".into()), decoder, cancelled)
+        .map_err(EngineError::Io)?
+        .ok_or_else(|| EngineError::Io("Unable to stream the private clipboard take".into()))?;
+    if let Some(snapshot) = soundcraft_mix::streamed(&audio) {
+        snapshot.bind_snapshot_origin(st);
+        snapshot.bind_file(file);
+    }
+    Ok(audio)
+}
+
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+fn write_session(session: &Session, path: &str, overwrite: bool, _copies: &mut CopyDigests) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -1094,7 +1150,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             // A take played from disk (a long import, a long recording) can be larger than memory:
             // it is copied a block at a time instead of decoded whole.
             #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?,
+            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), _copies.get_mut(&Arc::as_ptr(audio)))?,
             _ => {
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
@@ -1428,7 +1484,13 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 /// free name, through the write roots' check and never over an existing one; a failure removes the
 /// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+fn store_streamed(
+    dir: &Path,
+    stem: &str,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    mut copied: Option<&mut SavedSamples>,
+) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
@@ -1453,7 +1515,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
                 })
                 .collect();
             found.sort_unstable();
-            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate)) {
+            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate, copied.as_deref_mut())) {
                 return Ok((file, false));
             }
         }
@@ -1469,7 +1531,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
                     continue;
                 }
                 let spelt = std::fs::canonicalize(&path).is_ok_and(|c| c.file_name() == Some(std::ffi::OsStr::new(&name(k))));
-                if spelt && holds_streamed(&path, st, rate) {
+                if spelt && holds_streamed(&path, st, rate, copied.as_deref_mut()) {
                     return Ok((name(k), false));
                 }
             }
@@ -1483,7 +1545,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
         let Some(f) = create_new_file(&path)? else { continue };
         #[cfg(test)]
         STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
-        if let Err(err) = write_streamed(f, st, rate) {
+        if let Err(err) = write_streamed(f, st, rate, copied) {
             remove_written(&path);
             return Err(EngineError::Io(format!("{}: {err}", path.display())));
         }
@@ -1610,7 +1672,7 @@ pub(crate) fn streamed_outputs() -> usize {
 /// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly
 /// the bytes [`write_streamed`] would write for `st`. The comparison stops at the first difference.
 #[cfg(not(target_arch = "wasm32"))]
-fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) -> bool {
+fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32, copied: Option<&mut SavedSamples>) -> bool {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
@@ -1618,7 +1680,7 @@ fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) ->
     let Ok(meta) = file.metadata() else { return false };
     let (len, modified) = (meta.len(), meta.modified().ok());
     let mut same = SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
-    encode_streamed(&mut same, st, rate).is_ok() && same.matches()
+    encode_streamed(&mut same, st, rate, copied).is_ok() && same.matches()
 }
 
 /// How much of the start of a file [`SameBytes`] holds back: the encoder writes its header there
@@ -1729,21 +1791,50 @@ impl std::io::Seek for SameBytes {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
-    let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
+fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32, copied: Option<&mut SavedSamples>) -> std::result::Result<(), String> {
+    let w = encode_streamed(std::io::BufWriter::new(f), st, rate, copied)?;
     w.get_ref().sync_all().map_err(|e| e.to_string())
 }
 
 /// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
 #[cfg(not(target_arch = "wasm32"))]
-fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
+fn encode_streamed<W: std::io::Write + std::io::Seek>(
+    out: W,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    copied: Option<&mut SavedSamples>,
+) -> std::result::Result<W, String> {
+    encode_streamed_until(out, st, rate, copied, &|| false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_streamed_until<W: std::io::Write + std::io::Seek>(
+    out: W,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    copied: Option<&mut SavedSamples>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<W, String> {
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
     let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
     let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
-    st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
-        0 => Ok(()),
-        n => enc.write(block, n).map_err(|e| e.to_string()),
+    let mut digest = copied.as_ref().map(|_| crate::cmd::waveform::SampleDigest::new(rate, st.channels()));
+    st.for_each_block(&mut |block| {
+        if cancelled() {
+            return Err("Paste cancelled".into());
+        }
+        let n = block.first().map_or(0, Vec::len);
+        if n > 0 {
+            if let Some(h) = &mut digest {
+                h.update(block).ok_or_else(|| "Invalid recording block".to_owned())?;
+            }
+            enc.write(block, n).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     })?;
+    if let (Some(copy), Some(h)) = (copied, digest) {
+        copy.digest = usize::try_from(st.frames()).ok().and_then(|n| h.finish(n));
+    }
     let mut w = enc.finish().map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())?;
     Ok(w)
@@ -3583,5 +3674,34 @@ mod clip_tests {
         }
         assert_eq!(looked.get() - before, 1_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(any(unix, windows))]
+pub(crate) fn checked_stream_path(path: &Path) -> Result<PathBuf> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let resolved = std::fs::canonicalize(path).map_err(|err| EngineError::Io(err.to_string()))?;
+    crate::file_access::check_read_canonical(&resolved).map_err(EngineError::Io)?;
+    Ok(resolved)
+}
+pub(crate) fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<bool> {
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    let entry = std::fs::symlink_metadata(candidate).map_err(err)?;
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let open = file.metadata().map_err(err)?;
+        Ok(entry.dev() == open.dev() && entry.ino() == open.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? == same_file::Handle::from_path(candidate).map_err(err)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(true)
     }
 }
