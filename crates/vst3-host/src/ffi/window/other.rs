@@ -15,6 +15,8 @@ impl HostWindow {
     pub fn raw(&self) -> *mut c_void {
         std::ptr::null_mut()
     }
+    pub fn set_sizer(&mut self, _sizer: &std::sync::Arc<super::sizer::ViewSizer>) {}
+    pub fn set_resizable(&self, _resizable: bool) {}
     pub fn parent(&self) -> *mut c_void {
         std::ptr::null_mut()
     }

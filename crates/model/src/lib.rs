@@ -7,5 +7,7 @@
 pub use craft_scraft_format::*;
 
 mod midi_input;
+mod palette;
 
 pub use midi_input::MidiInput;
+pub use palette::{PALETTE_COLUMNS, PALETTE_LEN, PALETTE_ROWS, palette_color, palette_index_color};

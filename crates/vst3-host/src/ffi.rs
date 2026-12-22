@@ -42,10 +42,12 @@ mod process;
 /// link's `idle`, once per UI frame (the UI repaints at least every 30 ms while an editor is open).
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop;
+/// Negotiates host-window resizes with the plugin view.
+mod sizer;
 
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
-pub(crate) use instance::{Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
+pub(crate) use instance::{Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
 #[cfg(test)]
 use instance::{apply_transport, split_state};
 pub(crate) use module::{Bundle, exit_modules, hex};

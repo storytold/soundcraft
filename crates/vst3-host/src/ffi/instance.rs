@@ -27,6 +27,8 @@ pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIs
 
 pub(crate) const PARAM_BYPASS: i32 = sv::ParameterInfo_::ParameterFlags_::kIsBypass;
 
+pub(crate) const PARAM_AUTOMATABLE: i32 = sv::ParameterInfo_::ParameterFlags_::kCanAutomate;
+
 /// The audio bus layout chosen by [`Instance::configure`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Layout {
@@ -405,6 +407,21 @@ impl Instance {
             unsafe { self.component.setActive(0) };
             self.active = false;
         }
+    }
+
+    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
+    /// enters it again. The API allows this on the audio thread and means it for what a host
+    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
+    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    pub fn stop_processing(&mut self) {
+        if !self.processing {
+            return;
+        }
+        if let Some(p) = self.processor() {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+        }
+        self.processing = false;
     }
 
     /// Flushes the plugin's internal state (delay lines, filter memory, reverb tails) without
