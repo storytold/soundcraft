@@ -1,6 +1,7 @@
 //! Track menu commands.
 use super::{
     CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
+    validate_automation_target,
 };
 
 use crate::no_input::NewTrackInputs;
@@ -1530,21 +1531,21 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
 }
 
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.view", p)?;
+    let mut tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
-    let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
-        || soundcraft_model::AutoParam::parse(&v).is_some();
+    let automation = soundcraft_model::AutoParam::parse(&v);
+    let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists") || automation.is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
     }
-    // A basic folder has no audio path, so no automation lane to show or edit.
-    let mut tracks = tracks;
-    if soundcraft_model::AutoParam::parse(&v).is_some() {
+    if let Some(param) = automation {
+        // A basic folder has no audio path, so no automation lane to show or edit.
         let all = tracks.len();
         tracks.retain(|t| e.session().track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder));
         if tracks.is_empty() && all > 0 {
             return Err(bad("track.view", "a Basic Folder Track has no audio path to automate"));
         }
+        validate_automation_target(e, "track.view", &tracks, &param)?;
     }
     let s = e.session_mut();
     for t in &tracks {
