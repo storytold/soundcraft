@@ -1,6 +1,9 @@
 //! `ui.audio_device`: the audio device choice is kept only once the devices reopen with it.
-use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui::{accesskit::Role, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -26,6 +29,16 @@ fn the_audio_device_choice_is_kept_only_when_it_is_applied() {
     assert_eq!(app.ui.audio.buffer_size, Some(256));
     assert_eq!(r["config"]["buffer_size"], 256);
     assert!(r["device"].is_object(), "{r}");
+}
+
+#[test]
+fn the_reported_latency_is_null_until_an_open_stream_reports_one() {
+    // No player and no recorder: nothing is open, so nothing is reported (never a made-up zero).
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let r = app.run("ui.audio_device", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
 }
 
 fn new_app() -> SoundApp {
@@ -172,6 +185,14 @@ fn edit_buffer(h: &mut Harness<'_, SoundApp>, buffer: u32) {
     h.run_steps(2);
 }
 
+fn notice_counts(h: &Harness<'_, SoundApp>, note: &str) -> (usize, usize) {
+    let in_window = h
+        .query_by_role_and_label(Role::Window, "Playback Engine")
+        .map_or(0, |window| window.query_all_by_label(note).filter(|node| node.accesskit_node().role() == Role::Label).count());
+    let total = h.query_all_by_label(note).filter(|node| node.accesskit_node().role() == Role::Label).count();
+    (in_window, total - in_window)
+}
+
 /// Pro Tools' Playback Engine is a modal dialog, so nothing else changes the device while it has
 /// unapplied edits (Reference Guide p. 109). This window is not modal: when a command changes the
 /// choice under unapplied edits, the window takes the new choice and says the edits were replaced.
@@ -188,13 +209,13 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.state_mut().ui.audio.buffer_size = Some(1024);
     h.run_steps(3);
     assert!(shows(&h, "1024 samples"), "the window takes the current choice");
-    assert!(h.query_by_label(NOTE).is_some(), "and says the unapplied edit was replaced");
+    assert_eq!(notice_counts(&h, NOTE), (1, 1), "the window and the Edit status each expose the note");
     assert!(h.state().ui.status.contains(NOTE), "the status line says it too: {}", h.state().ui.status);
 
     // The next edit takes the note away.
     edit_buffer(&mut h, 512);
     h.run_steps(2);
-    assert!(h.query_by_label(NOTE).is_none(), "a new edit: the note goes");
+    assert_eq!(notice_counts(&h, NOTE), (0, 0), "a new edit clears both copies of the note");
     assert!(!h.state().ui.status.contains(NOTE), "and the status line too: {}", h.state().ui.status);
 
     // Closing also clears the status line.
@@ -206,12 +227,13 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.state_mut().ui.show_playback_engine = false;
     h.run_steps(2);
     assert!(!h.state().ui.status.contains(NOTE), "closing clears the status line: {}", h.state().ui.status);
+    assert_eq!(notice_counts(&h, NOTE), (0, 0), "closing clears both accessible copies");
 
     // A change made elsewhere with no unapplied edit replaces nothing, so nothing is said.
     let mut h = playback_engine_harness(256);
     h.state_mut().ui.audio.buffer_size = Some(1024);
     h.run_steps(3);
-    assert!(h.query_by_label(NOTE).is_none(), "no edit was replaced");
+    assert_eq!(notice_counts(&h, NOTE), (0, 0), "no edit was replaced");
 }
 
 /// With the buffer on Device default, the window, `setup.playback_engine` and `audio.health` name

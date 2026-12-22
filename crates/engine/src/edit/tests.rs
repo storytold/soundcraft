@@ -12,6 +12,9 @@ fn session_with_clip() -> (Session, TrackId) {
         frames: 10_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
@@ -145,6 +148,66 @@ fn split_then_heal_rejoins_stretched_clip() {
     assert_eq!(clips(&s, t), vec![(1000, 2000, 1000), (3000, 2000, 2000)]);
     assert_eq!(heal(&mut s, t, Range::new(0, 10_000)), 1);
     assert_eq!(clips(&s, t), vec![(1000, 4000, 1000)]);
+}
+
+/// The clip menu offers Heal Separation only when `can_heal` says so; it must agree with `heal`.
+#[test]
+fn can_heal_agrees_with_heal() {
+    let split = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+    };
+    let cut = |s: &mut Session, t| {
+        clear_range(s, t, Range::new(2000, 3000), false);
+    };
+    let other_file = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut())
+            && let ClipContent::Audio { source, .. } = &mut pl.clips[1].content
+        {
+            *source = SourceId(501);
+        }
+    };
+    let louder = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips[1].gain_db = 3.0;
+        }
+    };
+    // Another file's clip starts exactly at the seam and comes before the right-hand piece in the playlist, though
+    // its id is higher: Heal orders clips that start together by id, so it still joins the two pieces.
+    let layered = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        let id = s.new_clip_id();
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips.insert(1, Clip::audio(id, "over", SourceId(501), 0, 3000, 500));
+        }
+    };
+    // A fade at the seam would be lost by joining, so Heal leaves the pieces apart.
+    let faded = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips[1].fade_in.len = 100;
+        }
+    };
+    let cases: [fn(&mut Session, TrackId); 6] = [split, cut, other_file, louder, layered, faded];
+    for (i, setup) in cases.into_iter().enumerate() {
+        for range in [Range::new(0, 10_000), heal_range(Range::point(3000)), heal_range(Range::point(2500)), Range::new(6000, 7000)] {
+            let (mut s, t) = session_with_clip();
+            setup(&mut s, t);
+            let predicted = can_heal(&s, &[t], range);
+            assert_eq!(predicted, heal(&mut s, t, range) > 0, "case {i}, range {range:?}");
+        }
+    }
+    // The check must not be vacuous: a split heals at its seam, another file or a faded seam never does.
+    let (mut s, t) = session_with_clip();
+    split(&mut s, t);
+    assert!(can_heal(&s, &[t], heal_range(Range::point(3000))));
+    let (mut s, t) = session_with_clip();
+    other_file(&mut s, t);
+    assert!(!can_heal(&s, &[t], Range::new(0, 10_000)));
+    let (mut s, t) = session_with_clip();
+    faded(&mut s, t);
+    assert!(!can_heal(&s, &[t], Range::new(0, 10_000)));
 }
 
 #[test]
@@ -433,4 +496,52 @@ fn trim_clip_start_bound_scales_the_offset_by_stretch() {
     };
     let c = trim_clip(&mut s, id, Some(0), None, false).unwrap();
     assert_eq!(c.start, 8000);
+}
+
+#[test]
+fn trimmed_clip_stops_where_trim_clip_does_and_changes_nothing() {
+    // The clip plays file samples 1000..5000 at 1000..5000, so the file spans 0..10_000 on the timeline.
+    let (mut s, t) = session_with_clip();
+    let a = s.track(t).unwrap().clips()[0].id;
+    let b = s.new_clip_id();
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(b, "b", SourceId(500), 0, 8000, 1000));
+    // The preview has the expected edges, leaves the session alone, and is what the trim stores.
+    let check = |s: &Session, start: Option<Samples>, end: Option<Samples>, want: (Samples, Samples, Samples)| {
+        let before = s.clone();
+        let preview = trimmed_clip(s, a, start, end, false).unwrap();
+        assert_eq!((preview.start, preview.end(), preview.source_offset()), want, "{start:?}..{end:?}");
+        assert_eq!(s, &before, "a preview changes nothing");
+        let mut applied = before;
+        trim_clip(&mut applied, a, start, end, false);
+        assert_eq!(applied.find_clip(a).map(|(_, c)| c), Some(&preview), "the session holds what the preview showed");
+    };
+    // Past the neighbour at 8000, and before the file's first sample.
+    check(&s, None, Some(99_999), (1000, 8000, 1000));
+    check(&s, Some(-99_999), None, (0, 5000, 0));
+    // Inside the file and clear of neighbours, the edge lands where it was dragged.
+    check(&s, Some(1500), Some(4500), (1500, 4500, 1500));
+    // Past the file's end once the neighbour is gone.
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.retain(|c| c.id == a);
+    check(&s, None, Some(99_999), (1000, 10_000, 1000));
+    // An edit-locked clip has no preview, as it cannot be trimmed.
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips[0].edit_locked = true;
+    assert_eq!(trimmed_clip(&s, a, None, Some(4000), false), None);
+}
+
+#[test]
+fn trimmed_clip_scales_a_stretched_clips_offset() {
+    let (mut s, t) = session_with_clip();
+    let id = {
+        let c = s.track_mut(t).and_then(|t| t.playlist_mut()).and_then(|p| p.clips.first_mut()).unwrap();
+        c.stretch = 2.0;
+        c.start = 10_000;
+        c.length = 1000;
+        if let ClipContent::Audio { offset, .. } = &mut c.content {
+            *offset = 1000;
+        }
+        c.id
+    };
+    // 1000 file samples before the clip span 2000 timeline samples at half speed.
+    let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
+    assert_eq!((c.start, c.source_offset()), (8000, 0));
 }
