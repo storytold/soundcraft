@@ -602,6 +602,7 @@ impl Bounce {
         fold_stereo: bool,
     ) -> Result<Bounce> {
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        check_replaceable(path)?;
         let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
         // Literal ranges can bypass the command parser. Do not allow an invalid window to
         // become a zero-length render or leave no headroom for the render's latency tail.
@@ -988,6 +989,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    check_replaceable(&p)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
     let mut s = session.clone();
@@ -1140,18 +1142,28 @@ pub fn replace_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
 /// Renames `tmp` over `file` once it is `written`, or removes it when writing or renaming failed.
 /// The caller has checked both paths ([`crate::file_access::check_write`]).
 fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result<()> {
-    // rename ignores the target's read-only bit on Unix; Windows refuses, and so does `write_file`.
-    // The entry itself is looked at, not a link's target, as rename replaces the link.
-    let protected = || match std::fs::symlink_metadata(file) {
-        Ok(m) if m.permissions().readonly() => Err(std::io::ErrorKind::PermissionDenied.into()),
-        _ => Ok(()),
-    };
-    if let Err(err) = written.and_then(|()| protected()).and_then(|()| std::fs::rename(tmp, file)) {
+    if let Err(err) = written.and_then(|()| readonly_target(file)).and_then(|()| std::fs::rename(tmp, file)) {
         let _ = std::fs::remove_file(tmp);
         return Err(EngineError::Io(format!("{}: {err}", file.display())));
     }
     sync_dir(file.parent().unwrap_or(Path::new("")));
     Ok(())
+}
+
+/// Refuses a read-only `file` before anything is written for replacing it: rename ignores the read-only
+/// bit on Unix, while Windows refuses and so does `write_file`. The entry itself is looked at, not a
+/// link's target, as rename replaces the link.
+fn readonly_target(file: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(file) {
+        Ok(m) if m.permissions().readonly() => Err(std::io::ErrorKind::PermissionDenied.into()),
+        _ => Ok(()),
+    }
+}
+
+/// [`readonly_target`] for callers that would otherwise do work (backups, audio files, an encode)
+/// before the rename refuses.
+fn check_replaceable(file: &Path) -> Result<()> {
+    readonly_target(file).map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))
 }
 
 fn sync_dir(dir: &Path) {
@@ -3265,22 +3277,35 @@ mod export_replacement_tests {
     }
     #[test]
     fn replace_file_refuses_a_readonly_target_and_keeps_its_bytes() {
-        let dir = scratch("replace-readonly");
-        let path = dir.join("readonly.scraft");
-        std::fs::write(&path, b"old contents").unwrap();
-        let original = std::fs::metadata(&path).unwrap().permissions();
-        let mut readonly = original.clone();
-        readonly.set_readonly(true);
-        std::fs::set_permissions(&path, readonly).unwrap();
-        let tmp = dir.join("readonly.scraft.tmp");
+        let dir = tempfile::tempdir().unwrap();
+        let path = readonly_file(dir.path(), "readonly.scraft");
+        let tmp = dir.path().join("readonly.scraft.tmp");
         let result = replace_file(&tmp, &path, b"new");
-        let bytes = std::fs::read(&path).unwrap();
         let left_over = tmp.exists();
-        std::fs::set_permissions(&path, original).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
         assert!(result.is_err());
         assert_eq!(bytes, b"old contents");
         assert!(!left_over, "the temporary file is removed");
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A read-only `name` in `dir` holding `old contents`.
+    fn readonly_file(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"old contents").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+    /// Saving over a read-only session is refused before a backup of it is rotated or audio is written.
+    #[test]
+    fn saving_over_a_readonly_session_changes_nothing_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = readonly_file(dir.path(), "readonly.scraft");
+        let e = crate::Engine::default();
+        let refused = save_session_copy(&e, path.to_str().unwrap());
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old contents");
+        assert!(!dir.path().join("Backups").exists(), "a backup was made for a save that was refused");
     }
     #[cfg(any(unix, windows))]
     #[test]
