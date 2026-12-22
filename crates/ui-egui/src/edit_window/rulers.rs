@@ -705,6 +705,14 @@ struct RulerRow {
     bottom: bool,
 }
 
+/// The first ruler bar at or before `first` that lies on the grid of bars `1, 1 + every, ...`; at the
+/// lowest bar number, where that bar has no number, the first one after it.
+pub(super) fn first_ruler_bar(first: i64, every: i64) -> i64 {
+    let aligned = i128::from(first) - (i128::from(first) - 1).rem_euclid(i128::from(every));
+    let aligned = if aligned < i128::from(i64::MIN) { aligned + i128::from(every) } else { aligned };
+    i64::try_from(aligned).unwrap_or(first)
+}
+
 fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate) {
     let RulerRow { tl, row, view, bottom } = *place;
     let t = Tokens::current();
@@ -721,7 +729,7 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
             let every = [1i64, 2, 4, 8, 16, 32, 64, 128].into_iter().find(|n| bar_px * *n as f64 >= 60.0).unwrap_or(256);
             let first = s.tempo.bar_beat_at(view.start.max(0), sr).bar;
             // A session can number its first bar anything, up to the ends of the range.
-            let mut bar = first.saturating_sub(first.saturating_sub(1).rem_euclid(every));
+            let mut bar = first_ruler_bar(first, every);
             let mut guard = 0;
             loop {
                 let at = s.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar, beat: 1, tick: 0 }, sr);

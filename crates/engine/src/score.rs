@@ -431,6 +431,9 @@ mod tests {
     fn renumbering_the_bars_does_not_change_the_score() {
         let mut session = crate::demo::demo_engine().session().clone();
         let score = |s: &Session| layout(s, &[]).iter().map(|p| format!("{:?}", p.measures)).collect::<Vec<_>>();
+        // A later meter boundary, so renumbering is also checked against a meter change.
+        let tick = session.tempo.bar_start_tick(3);
+        session.tempo.set_meter(tick, 3, 4).expect("valid meter");
         let numbered_from_one = score(&session);
         for first in [i64::MIN, -3, 0, 5, i64::MAX - 1, i64::MAX] {
             session.tempo.set_first_bar(first);

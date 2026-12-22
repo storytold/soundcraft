@@ -4761,6 +4761,18 @@ fn first_bar_numbers_at_the_ends_of_the_range_draw() {
     }
 }
 
+/// The ruler's bars stay on one grid wherever the view starts, also at the lowest bar number.
+#[test]
+fn ruler_bars_stay_on_the_grid_at_the_lowest_bar_number() {
+    for every in [1i64, 2, 4, 16, 256] {
+        for first in [i64::MIN, i64::MIN + 1, i64::MIN + 2, -3, 0, 1, 5, i64::MAX - 1, i64::MAX] {
+            let bar = super::rulers::first_ruler_bar(first, every);
+            assert_eq!((i128::from(bar) - 1).rem_euclid(i128::from(every)), 0, "first {first}, every {every}: {bar}");
+            assert!((i128::from(first) - i128::from(bar)).abs() < i128::from(every), "first {first}, every {every}: {bar}");
+        }
+    }
+}
+
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {
     let id = s.add_marker(name, soundcraft_model::MarkerKind::Marker, at, at);
     let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
