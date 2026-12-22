@@ -34,7 +34,13 @@ use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
 use std::sync::Arc;
 
-struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
+struct App(
+    SoundApp,
+    Option<&'static logging::AppLogger>,
+    Env,
+    #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>,
+    #[cfg(target_os = "macos")] Option<HeldWindow>,
+);
 
 /// Sends the title only when it changes, remembered here as X11 and Wayland can't read it back.
 fn set_title(ctx: &egui::Context, title: String) {
@@ -45,24 +51,34 @@ fn set_title(ctx: &egui::Context, title: String) {
     }
 }
 
-/// The main window cannot be dragged while a modal dialog blocks it, as under the platform's own app-modal windows (its
-/// buttons and resizing are off from `os_dialog`). It is found by the title `set_title` gave it; all windows move again
-/// after. Set on a change only.
 #[cfg(target_os = "macos")]
-fn hold_still(ctx: &egui::Context) {
-    let key = egui::Id::unique("soundcraft.main_window_held");
-    let blocked = soundcraft_ui_egui::main_window_blocked(ctx);
-    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
-    if ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) == blocked {
+type HeldWindow = (objc2::rc::Weak<objc2_app_kit::NSWindow>, bool);
+
+/// A title change can still be queued when the modal opens. Match the root's content view instead.
+#[cfg(target_os = "macos")]
+fn hold_still(held: &mut Option<HeldWindow>, blocked: bool, frame: &eframe::Frame) {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    if !blocked {
+        if let Some((window, movable)) = held.take()
+            && let Some(window) = window.load()
+        {
+            window.setMovable(movable);
+        }
         return;
     }
-    let title = ctx.data(|d| d.get_temp::<String>(egui::Id::unique("window_title")));
+    if held.is_some() {
+        return;
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(root) = handle.as_raw() else { return };
     for window in objc2_app_kit::NSApplication::sharedApplication(mtm).windows() {
-        if !blocked || title.as_deref() == Some(window.title().to_string().as_str()) {
-            window.setMovable(!blocked);
+        if window.contentView().is_some_and(|view| std::ptr::eq(objc2::rc::Retained::as_ptr(&view).cast(), root.ns_view.as_ptr())) {
+            *held = Some((objc2::rc::Weak::from_retained(&window), window.isMovable()));
+            window.setMovable(false);
+            break;
         }
     }
-    ctx.data_mut(|d| d.insert_temp(key, blocked));
 }
 
 impl eframe::App for App {
@@ -126,7 +142,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         #[cfg(target_os = "macos")]
-        hold_still(ui.ctx());
+        hold_still(&mut self.4, soundcraft_ui_egui::main_window_blocked(ui.ctx()), frame);
         self.0.guarded(|app| app.ui(ui));
     }
     fn on_exit(&mut self) {
@@ -556,6 +572,8 @@ fn main() -> eframe::Result {
                 env,
                 #[cfg(target_os = "macos")]
                 menu,
+                #[cfg(target_os = "macos")]
+                None,
             )))
         }),
     );
