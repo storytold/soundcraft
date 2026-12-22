@@ -527,15 +527,53 @@ mod tests {
         commands
     }
 
-    /// Gives every command that documents `key?` each of `values` for it: all must be refused and leave the session alone.
+    /// What `c` needs besides its targets: without it, that is what the command refuses.
+    fn needed(c: &CommandSpec, key: &str, path: &std::path::Path) -> Value {
+        let process = if key == "tracks" { "signal_generator" } else { "normalize" };
+        let mut params = json!({});
+        for (word, value) in [
+            ("path", json!(path)),
+            ("dir", json!(path)),
+            ("process", json!(process)),
+            ("plugin", json!("eq_1band")),
+            ("group", json!("Drums")),
+            ("folder", json!("Band")),
+            ("name", json!("New")),
+            ("at", json!(0)),
+            ("db", json!(0)),
+        ] {
+            if documents(c, word) {
+                params[word] = value;
+            }
+        }
+        params
+    }
+
+    /// Commands that refuse a wrong target in other words: Duplicate and Repeat have their own, and Import Session Data
+    /// reads its file first.
+    const OTHER_WORDS: [&str; 4] = ["edit.duplicate", "edit.duplicate_extend", "edit.repeat", "file.import_session_data"];
+
+    /// Gives every command that documents `key?` each of `values` for it, with what else it needs: all must be refused
+    /// for that parameter and leave the session alone.
     fn every_command_refuses(key: &str, values: &[Value]) {
         let mut e = kick_selected();
+        for (id, params) in [
+            ("edit.room_tone_set", json!({})),
+            ("track.group", json!({"tracks": ["Snare", "Hats"], "name": "Drums"})),
+            ("track.new", json!({"name": "Band", "kind": "folder"})),
+            ("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 4_800})),
+        ] {
+            e.execute(id, &params).unwrap_or_else(|err| panic!("{id}: {err}"));
+        }
         let before = e.session().clone();
+        let path = std::env::temp_dir().join("soundcraft-refused-target");
         for c in commands_with(key) {
             for v in values {
-                let r = e.execute(c.id, &json!({key: v}));
-                assert!(r.is_err(), "{} took {v} as `{key}`: {r:?}", c.id);
-                assert_eq!(*e.session(), before, "{} with {v} as `{key}`", c.id);
+                let mut params = needed(c, key, &path);
+                params[key] = v.clone();
+                let why = e.execute(c.id, &params).expect_err(c.id).to_string();
+                assert!(why.contains(&format!("`{key}` must be ")) || OTHER_WORDS.contains(&c.id), "{params}: {why}");
+                assert_eq!(*e.session(), before, "{} with {params}", c.id);
             }
         }
     }
