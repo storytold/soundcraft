@@ -486,17 +486,18 @@ fn a_7_1_lfe_only_passage_is_not_raised() {
 fn a_loudness_target_is_reached_with_the_sound_in_any_speakers() {
     let dir = scratch("bounce-lufs-speakers");
     let surround_71 = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.41, 1.41];
-    let cases: [(&str, &str, &[usize], &[f32]); 6] = [
-        ("7.1 sides", "7.1", &[6, 7], &surround_71),
-        ("7.1 rears", "7.1", &[4, 5], &surround_71),
-        ("7.1 front", "7.1", &[0, 1], &surround_71),
-        ("5.1 surrounds", "5.1", &[4, 5], &[1.0, 1.0, 1.0, 0.0, 1.41, 1.41]),
-        ("stereo", "stereo", &[0, 1], &[1.0, 1.0]),
-        ("mono", "mono", &[0], &[1.0]),
+    // (name, main format, track format, channels with sound, weights of the main format)
+    let cases: [(&str, &str, &str, &[usize], &[f32]); 6] = [
+        ("7.1 sides", "7.1", "7.1", &[6, 7], &surround_71),
+        ("7.1 rears", "7.1", "7.1", &[4, 5], &surround_71),
+        ("7.1 front", "7.1", "7.1", &[0, 1], &surround_71),
+        ("5.1 surrounds", "5.1", "5.1", &[4, 5], &[1.0, 1.0, 1.0, 0.0, 1.41, 1.41]),
+        ("stereo", "stereo", "stereo", &[0, 1], &[1.0, 1.0]),
+        ("mono track", "stereo", "mono", &[0], &[1.0, 1.0]),
     ];
-    for (name, format, sounding, weights) in cases {
+    for (name, main, format, sounding, weights) in cases {
         let mut e = soundcraft_engine::Engine::default();
-        e.execute("setup.main_format", &serde_json::json!({"format": format})).unwrap();
+        e.execute("setup.main_format", &serde_json::json!({"format": main})).unwrap();
         let fmt = soundcraft_model::ChannelFormat::from_id(format).unwrap();
         let tone = sine(0.05, 3.0);
         let frames = tone.len();
