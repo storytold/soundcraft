@@ -78,11 +78,12 @@ impl From<&soundcraft_model::AutoName> for StripNames {
 }
 
 /// Names the audio clips that lie inside `r` on `t` with `names`, in time order, the first of them
-/// `next` places after `names.number`. Returns how many clips it named.
+/// `next` places after `names.number`. A locked clip, which Strip Silence leaves alone, keeps its
+/// name and takes no number. Returns how many clips it named.
 pub fn name_stripped_clips(s: &mut Session, t: TrackId, r: Range, names: &StripNames, next: u64) -> u64 {
     let r = bounded_to_track(s, t, r);
     let Some(pl) = s.track_mut(t).and_then(|x| x.playlist_mut()) else { return 0 };
-    let mut inside: Vec<&mut Clip> = pl.clips.iter_mut().filter(|c| c.is_audio() && c.start >= r.start && c.end() <= r.end).collect();
+    let mut inside: Vec<&mut Clip> = pl.clips.iter_mut().filter(|c| strippable(c) && c.start >= r.start && c.end() <= r.end).collect();
     inside.sort_by_key(|c| (c.start, c.id.0));
     let mut named = 0;
     for c in inside {
@@ -445,10 +446,16 @@ mod strip_tests {
             // From inside the first clip on, so it would be cut there too.
             let r = e.execute("edit.strip_silence_preview", &json!({"track": t.0, "start": 1_000, "end": 500_000})).unwrap();
             assert_eq!(r["tracks"][0]["ranges"].as_array().unwrap()[..2], [json!([1_000, 144_000]), json!([200_000, 248_000])]);
-            e.execute("edit.strip_silence", &json!({"track": t.0, "start": 1_000, "end": 500_000, "mode": mode})).unwrap();
-            let after: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+            let params = json!({"track": t.0, "start": 1_000, "end": 500_000, "mode": mode, "name": "Hit "});
+            let named = e.execute("edit.strip_silence", &params).unwrap()["named"].clone();
+            let clips = e.session().track(t).unwrap().clips();
+            let after: Vec<_> = clips.iter().map(|c| (c.start, c.end())).collect();
             assert_eq!(after[..2], [(0, 144_000), (200_000, 248_000)], "{mode}");
             assert!(after.len() > 2 && !after.contains(&(300_000, 444_000)), "{mode}: the free clip beside them is stripped: {after:?}");
+            let names: Vec<_> = clips[1..].iter().map(|c| c.name.clone()).collect();
+            let numbered = (1..names.len()).map(|n| format!("Hit {n}"));
+            assert_eq!(names, std::iter::once("silence".to_string()).chain(numbered).collect::<Vec<_>>(), "{mode}: only its pieces take the name");
+            assert_eq!(named, names.len() - 1, "{mode}");
         }
     }
 
