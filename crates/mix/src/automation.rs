@@ -161,6 +161,9 @@ fn gain(db: f32, max_db: f32) -> f32 {
 /// Fader gain over the block at `pos`, read at every frame: multiplies `buf`'s channels by the
 /// gain of the sum of `levels` (dB, at most `max_db`).
 pub(crate) fn apply_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_db: f32, buf: &mut [Vec<f32>]) {
+    if levels.is_empty() {
+        return;
+    }
     for_each_segment(levels, pos, frames, |i, j, d0, d1| {
         for c in buf.iter_mut() {
             if let Some(x) = c.get_mut(i..=j) {
@@ -232,8 +235,10 @@ fn send_level_ramp(t: &Track, i: usize, pos: Samples, frames: usize) -> Option<L
     let lane = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).filter(|_| t.mixer.automation_mode.reads())?;
     let level = Level::Lane(lane, 0.0);
     let last = pos.saturating_add(i64::try_from(frames.saturating_sub(1)).unwrap_or(i64::MAX));
-    let steady = level.next_point(pos).is_none_or(|at| at > last) && level.at(pos) == level.at(last);
-    (!steady).then_some(level)
+    let (from, to) = (lane.points.partition_point(|p| p.at <= pos), lane.points.partition_point(|p| p.at <= last));
+    // A recorded fader leaves many breakpoints on one value.
+    let held = lane.points.get(from..to).unwrap_or_default().iter().all(|p| p.value == level.at(pos));
+    (!held || level.at(pos) != level.at(last)).then_some(level)
 }
 
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
