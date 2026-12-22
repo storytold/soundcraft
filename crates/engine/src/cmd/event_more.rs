@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Linear...",
             ["Event", "Tempo Operations"],
             None,
-            "{start?, end?, start_bpm?, end_bpm, resolution?: '1/8'|ticks}",
+            "{start?, end?, start_bpm?, end_bpm, resolution?: '1/8'|ticks} — 960 ticks per quarter note",
             always,
             |e, p| tempo_curve(e, p, Curve::Linear, "event.tempo_linear")
         ),
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Parabolic...",
             ["Event", "Tempo Operations"],
             None,
-            "{start?, end?, start_bpm?, end_bpm, curvature?: -1..1 (0.5), resolution?}",
+            "{start?, end?, start_bpm?, end_bpm, curvature?: -1..1 (0.5), resolution?: '1/8'|ticks} — 960 ticks per quarter note",
             always,
             |e, p| tempo_curve(e, p, Curve::Parabolic, "event.tempo_parabolic")
         ),
@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "S-Curve...",
             ["Event", "Tempo Operations"],
             None,
-            "{start?, end?, start_bpm?, end_bpm, resolution?}",
+            "{start?, end?, start_bpm?, end_bpm, resolution?: '1/8'|ticks} — 960 ticks per quarter note",
             always,
             |e, p| tempo_curve(e, p, Curve::Sigmoid, "event.tempo_s_curve")
         ),
@@ -87,13 +87,13 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             select_split
         ),
-        cmd!(noundo "event.input_quantize", "Input Quantize...", ["Event", "MIDI Operations"], None, "{enabled?: bool, grid?: '1/16'|ticks, strength?: 0..100, swing?: 0..100}", always, input_quantize),
+        cmd!(noundo "event.input_quantize", "Input Quantize...", ["Event", "MIDI Operations"], None, "{enabled?: bool, grid?: '1/16'|ticks, strength?: 0..100, swing?: 0..100} — 960 ticks per quarter note", always, input_quantize),
         cmd!(
             "event.step_input",
             "Step Input...",
             ["Event", "MIDI Operations"],
             None,
-            "{track?, pitch?: 60 | pitches?: [..], duration?: '1/8'|ticks, velocity?: 100, rest?: bool, advance?: true}",
+            "{track?, pitch?: 60 | pitches?: [..], duration?: '1/8'|ticks, velocity?: 100, rest?: bool, advance?: true} — 960 ticks per quarter note",
             has_tracks,
             step_input
         ),
@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| performance(e, p, true)
         ),
         cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets", always, midi_offsets),
-        cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool}", always, midi_rtp),
+        cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool} — 960 ticks per quarter note", always, midi_rtp),
         cmd!(
             "event.extract_chords",
             "Extract Chords from Selection",
@@ -149,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Retrospective Record",
             ["Event"],
             None,
-            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns captured MIDI into a clip (input quantize applies)",
+            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns captured MIDI into a clip (input quantize applies); 960 ticks per quarter note",
             always,
             retro_record
         ),

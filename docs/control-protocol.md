@@ -143,6 +143,8 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
 - Positions: samples (`96000`), seconds (`{"seconds": 2.5}`), or a time string in any timebase,
   optionally prefixed: `"bars_beats:5|1|000"`, `"min_secs:0:12.500"`, `"timecode:00:00:10:00"`,
   `"samples:48000"`.
+- MIDI ticks (`start_ticks`, `length_ticks`, and wherever a command's parameters say ticks): 960 per
+  quarter note, so a 4/4 bar is 3840.
 - Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
 
 ## Examples
