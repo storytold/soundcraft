@@ -1165,9 +1165,10 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let parent = s.track(anchor).and_then(|t| t.folder);
     let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
     s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
-    // Below the anchor's block, or above the master faders beside a selected master.
+    // Below the anchor's block, or above a selected master and the masters beside it that sit directly above it.
     let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
-        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+        let other = |t: &Track| t.kind != TrackKind::Master || t.folder != parent;
+        s.track_index(anchor).map(|index| s.tracks.iter().take(index).rposition(other).map_or(0, |above| above + 1))
     } else {
         crate::folders::track_block(s, anchor).map(|block| block.end)
     };
