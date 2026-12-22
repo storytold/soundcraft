@@ -197,8 +197,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 });
                 let mut pan = send.pan;
                 ui.add_enabled_ui(is_panned(app, id), |ui| {
-                    pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)")
-                        .on_disabled_hover_text(crate::localization::text(NOT_PANNED));
+                    say_why_off(pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)"));
                 });
                 if (pan - send.pan).abs() > f32::EPSILON {
                     let _ = app.engine.execute_merged(
@@ -245,8 +244,14 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-/// Why a wider track's send has its pan off.
-const NOT_PANNED: &str = "Only a mono track's send has a left/right pan: a wider track's channels keep their places.";
+/// Says why a wider track's send has its pan off: on hover, and to a screen reader as the control's description.
+fn say_why_off(pan: egui::Response) {
+    if !pan.enabled() {
+        let why = crate::localization::text("Only a mono track's send has a left/right pan: a wider track's channels keep their places.");
+        pan.ctx.accesskit_node_builder(pan.id, |node| node.set_description(why));
+        pan.on_disabled_hover_text(why);
+    }
+}
 
 /// Whether the mixer pans this track's sends: it does for a mono signal, and sends a wider one channel by channel.
 fn is_panned(app: &SoundApp, id: TrackId) -> bool {
@@ -281,14 +286,13 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
         }
     });
     let mut pan = f64::from(send.pan);
-    ui.add_enabled_ui(is_panned(app, id), |ui| {
-        crate::widgets::FineSlider::new(&mut pan, -1.0..=1.0)
-            .text(crate::localization::text("Pan"))
-            .show(ui)
-            .on_disabled_hover_text(crate::localization::text(NOT_PANNED));
+    let panned = is_panned(app, id);
+    ui.add_enabled_ui(panned, |ui| {
+        say_why_off(crate::widgets::FineSlider::new(&mut pan, -1.0..=1.0).text(crate::localization::text("Pan")).show(ui));
     });
     let pan = pan as f32;
-    if (pan - send.pan).abs() > f32::EPSILON {
+    // A fine drag moves the value once more in the frame that turns the slider off.
+    if panned && (pan - send.pan).abs() > f32::EPSILON {
         let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "pan": pan}), &format!("send-pan:{}:{slot}", id.0));
     }
     ui.horizontal(|ui| {
