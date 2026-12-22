@@ -241,10 +241,12 @@ fn step3_damaged_session_and_audio_file_report_an_error() {
         assert!(is_refused(&result), "session {name}: expected an error, got {result:?}");
     }
     // Inside the header, so the decoder cannot read the cut file as a shorter one.
+    let audio_name = audio.file_name().unwrap().to_str().unwrap();
     for (name, damaged) in [("cut short", wav[..20].to_vec()), ("flipped", flipped(&wav))] {
         let (_, result) = with_bytes(&audio, &damaged, || open(&file));
         let missing = &result.unwrap()["missing"];
-        assert!(!missing.as_array().unwrap().is_empty(), "audio {name}: not reported");
+        let named = missing.as_array().unwrap().iter().any(|m| m.as_str().is_some_and(|m| m.contains(audio_name)));
+        assert!(named, "audio {name}: {audio_name} not reported as missing: {missing}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
