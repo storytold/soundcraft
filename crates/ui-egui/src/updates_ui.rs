@@ -298,6 +298,9 @@ mod tests {
         }
         assert_eq!(app.updates_rt.updater.status(), &Status::Updated("0.2.0".into()));
         assert!(app.updates_rt.manual_window_open);
+        assert!(app.run("setup.preferences", serde_json::json!({"value": true})).is_err());
+        assert!(!app.ui.show_preferences);
+        assert!(app.run("setup.preferences", serde_json::json!({"value": false})).is_ok());
         let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         frame(&mut app, &ctx, vec![escape]);
         // The dialog closes on the Escape; the next pass reads its answer.

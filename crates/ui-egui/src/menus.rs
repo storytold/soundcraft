@@ -952,6 +952,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         // The engine catalog already exposes this command. Handling it here keeps the menu,
         // control channel and scripted callers on the same public command id.
         "setup.preferences" => {
+            if !app.ui.show_preferences && p.get("value").and_then(Value::as_bool) != Some(false) && !preferences_menu_enabled(app) {
+                return Some(Err("Preferences are not available now".into()));
+            }
             let result = toggle(&mut app.ui.show_preferences);
             if !app.ui.show_preferences {
                 crate::preferences::discard_drafts(app);
