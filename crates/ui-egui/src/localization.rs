@@ -106,11 +106,10 @@ pub fn text(source: &str) -> &str {
 }
 
 /// Case-folds text for UI search, stripping the combining dot (`U+0307`) that Unicode
-/// `to_lowercase()` appends after Turkish `'İ'` so `"İptal"` matches `"iptal"`.
+/// `to_lowercase()` appends after Turkish `'İ'` and folding dotless `'ı'` to `'i'`, so
+/// `"İptal"` matches `"iptal"` and `"BIRAK"` matches `"Bırak"`.
 pub fn fold_case(s: &str) -> String {
-    let mut folded = s.to_lowercase();
-    folded.retain(|c| c != '\u{0307}');
-    folded
+    s.to_lowercase().chars().filter(|&c| c != '\u{0307}').map(|c| if c == 'ı' { 'i' } else { c }).collect()
 }
 
 /// Translates an engine error message for display. Messages are matched against the catalog's

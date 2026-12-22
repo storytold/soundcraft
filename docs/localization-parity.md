@@ -38,6 +38,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
+| Turkish | tr | 🟡 2,214 catalog entries (1,959 fixed UI strings and 255 engine error templates); catalog tests pass; missing strings fall back to English | 🟡 partial | Latin ✅ | no (native review pending) | partial | 0–2 | ❌ |
 
 Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.)
 
@@ -48,14 +49,14 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 ## Usage
 
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
-  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`); with no parameter it reports the
+  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"tr"`); with no parameter it reports the
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
 - Strings missing from the catalog fall back to English. The tests check placeholder parity and
   duplicate keys, and list (without failing) the strings passed to `text` / `localized_format!`
   and the menu labels that a catalog lacks.
-- How a catalog is edited depends on how it is kept. pt-BR, fr and es are hand-written: add a
+- How a catalog is edited depends on how it is kept. pt-BR, fr, es and tr are hand-written: add a
   `"English text" => "translated text"` arm to `crates/ui-egui/locales/<tag>/mod.rs`. zh-Hans is
   generated: add the row to `crates/ui-egui/src/i18n/zh-hans.tsv` and run
   `python3 docs/i18n/tools/gen_zh_hans_locale.py` — never edit the generated module by hand. See
@@ -65,6 +66,7 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | minor | Added Turkish (`tr`) catalog (`locales/tr`, 2,214 entries covering fixed UI strings and engine error templates) and Turkish `İ`/`ı` case folding in Preferences search |
 | 2026-11-27 | minor | Completed the Spanish catalog (all fixed UI strings and engine errors) with a native-speaker terminology review; Spanish menu-coverage test; the path prompt's `File path` and `Folder path` fields are translated apart from the Auto Pan `Path` parameter |
 | 2026-11-24 | minor | French and Spanish catalogs (`locales/fr`, `locales/es`, 1,368 strings each) from PR #143, on the `localization` layer; Appearance ▸ Language lists them; estimates unchanged |
 | 2026-11-22 | minor | Added the Simplified Chinese catalog on the shared `localization` module (1,383 strings, all menu labels and every `text`/`localized_format!` source covered), a Han system-font fallback ordered ahead of Hangul except for Korean, and a 1.1 MiB OFL Noto Sans SC subset for the web build; catalog and font tests added; localization estimate ~12 % → ~19 % |

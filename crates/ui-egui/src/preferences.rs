@@ -1664,12 +1664,15 @@ mod tests {
         assert!(!text_matches("Display", "   "));
     }
 
-    /// Search matches Turkish labels containing `'İ'` when queried with lowercase `'i'`.
+    /// Search matches Turkish labels containing `'İ'` and `'ı'` regardless of letter case.
     #[test]
     fn search_matches_turkish_dotted_i() {
         assert!(text_matches("İptal", "iptal"));
         assert!(text_matches("İşlem", "işlem"));
         assert!(text_matches("iptal", "İptal"));
+        assert!(text_matches("Bırak", "BIRAK"));
+        assert!(text_matches("Bırak", "bırak"));
+        assert!(text_matches("BIRAK", "Bırak"));
     }
 
     /// Page shortcuts accept only the documented primary modifier for each platform.
