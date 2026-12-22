@@ -212,6 +212,10 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// Called after the commands were read and before the callback renders, for tests of what
+    /// the UI thread does while a callback renders.
+    #[cfg(test)]
+    pub(crate) after_commands: Option<Box<dyn FnMut() + Send>>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     garbage: Sender<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<SyncSender<Arc<Session>>>,
@@ -282,6 +286,8 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
+            #[cfg(test)]
+            after_commands: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
         }
@@ -373,6 +379,7 @@ impl AudioState {
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
+                    self.moved(from);
                 }
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
@@ -393,6 +400,7 @@ impl AudioState {
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
+                    self.moved(at);
                 }
             }
         }
@@ -403,6 +411,25 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+    }
+
+    /// A Play or a Locate to `at` was read. The playhead is there from now on, also for the UI
+    /// thread before the next block is rendered. A record pass the UI has begun meanwhile, whose
+    /// start command comes after this one, was begun as the transport was sent here: its MIDI
+    /// take starts where the player hears from now on (the loop start when `at` is at the loop's
+    /// end, as the next block goes round), not where this callback's first read of the queue
+    /// placed it, before the move.
+    fn moved(&mut self, at: Samples) {
+        self.shared.take_move(at);
+        if let Some(feed) = &self.midi
+            && feed.begin_pending()
+        {
+            let heard = match self.looped {
+                Some(l) if at >= l.end => l.start,
+                _ => at,
+            };
+            feed.set_heard_begin(feed.record_from(), heard);
+        }
     }
 
     fn send_garbage(&mut self) {
@@ -848,6 +875,10 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
+        #[cfg(test)]
+        if let Some(hook) = &mut self.after_commands {
+            hook();
+        }
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);

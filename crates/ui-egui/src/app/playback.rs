@@ -1115,6 +1115,60 @@ mod tests {
         }
     }
 
+    /// A Locate and a Record press in one frame while playing, with a running audio engine: the
+    /// MIDI take starts at the Locate, whichever way it goes, and a clip it passed over stays.
+    /// The audio engine reads both in its next callback, after it took the MIDI in with the
+    /// playhead from before the Locate; the take started there (forward, it wiped the clip in
+    /// between; back, it ended before it began, and the note was lost).
+    #[test]
+    fn a_locate_and_record_in_one_frame_record_from_the_locate() {
+        use soundcraft_model::ClipContent;
+        let wait_for = |app: &mut SoundApp, what: &str, done: &dyn Fn(&SoundApp) -> bool| {
+            let start = std::time::Instant::now();
+            while !done(app) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "waited too long for {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.handle_transport(0.005);
+                app.service_midi(0.0);
+            }
+        };
+        for (from, to) in [(100_000, 480_000), (480_000, 48_000)] {
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            app.run("track.new", json!({"kind": "midi"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.run("midi.new_clip", json!({"track": track.0, "start": 200_000, "length": 50_000})).unwrap();
+            app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+            app.engine.transport_requests.push(TransportRequest::PlayFrom(from));
+            app.handle_transport(0.0);
+            wait_for(&mut app, "playback", &|a| a.player.as_ref().is_some_and(|p| p.position() > from + 4_800));
+            app.engine.transport_requests.push(TransportRequest::Locate(to));
+            app.engine.transport_requests.push(TransportRequest::Record);
+            app.handle_transport(0.0);
+            assert!(app.engine.transport.recording, "{from} -> {to}: recording: {}", app.ui.status);
+            assert_eq!(app.record_start, to, "{from} -> {to}: the punch-in is the Locate");
+            wait_for(&mut app, "the Locate", &|a| a.player.as_ref().is_some_and(|p| p.position() > to + 4_800));
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            feed.receive(0, &[0x90, 60, 100]);
+            wait_for(&mut app, "the note", &|a| a.player.as_ref().is_some_and(|p| p.position() > to + 9_600));
+            feed.receive(0, &[0x80, 60, 0]);
+            wait_for(&mut app, "the release", &|a| a.player.as_ref().is_some_and(|p| p.position() > to + 14_400));
+            app.engine.transport_requests.push(TransportRequest::Stop);
+            app.handle_transport(0.0);
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            let starts: Vec<Samples> = clips.iter().map(|c| c.start).collect();
+            assert!(starts.contains(&200_000), "{from} -> {to}: the clip passed over stays: {starts:?}: {}", app.ui.status);
+            let new = clips.iter().find(|c| c.start != 200_000);
+            let new = new.unwrap_or_else(|| panic!("{from} -> {to}: a new clip: {starts:?}: {}", app.ui.status));
+            assert!((to..to + 1_024).contains(&new.start), "{from} -> {to}: the take starts at the Locate: {}", new.start);
+            let ClipContent::Midi { sequence } = &new.content else { panic!("not a MIDI clip") };
+            assert_eq!(sequence.notes.len(), 1, "{from} -> {to}: the note is in the take");
+        }
+    }
+
     /// A Record press while recording but not playing (a player that died mid-take, say)
     /// still stops everything, from where it was.
     #[test]

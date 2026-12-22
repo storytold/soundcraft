@@ -150,6 +150,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -261,6 +262,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -325,6 +327,7 @@ fn audio_state_plays_and_stops_at_end() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -344,6 +347,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -369,6 +373,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -477,6 +482,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -511,6 +517,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -759,6 +766,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -789,6 +797,7 @@ fn looping_wraps() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -822,6 +831,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            moves: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -865,6 +875,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            moves: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -915,6 +926,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -954,6 +966,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -982,6 +995,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1019,6 +1033,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1054,6 +1069,7 @@ fn monitor_session(
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -1151,6 +1167,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -1182,6 +1199,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1350,6 +1368,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -1514,6 +1533,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        moves: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -2057,6 +2077,98 @@ fn a_note_played_after_a_punch_on_the_fly_is_not_placed_before_the_press() {
         let last = rec.last().map(|e| (e.data1, e.at));
         assert!(last.is_some_and(|(key, at)| key == 62 && at < start), "latency {latency}: after the Locate: {last:?} (start {start})");
     }
+}
+
+/// A Locate (or a Play) and a punch on the fly sent before one and the same callback: the
+/// callback takes the MIDI in before it reads them, with the playhead from before the move. The
+/// pass was begun as the transport was sent to the new place, and its MIDI take starts there, not
+/// at the old playhead (forward, it would start before the place and wipe what is in between;
+/// back, it would start after the stop, and nothing would be recorded). A note played next is in
+/// the take, where it was heard. At the end of a loop, the move goes to the loop start.
+#[test]
+fn a_locate_and_a_punch_on_the_fly_read_by_one_callback_start_the_midi_take_at_the_locate() {
+    // (where it plays, the loop, the move, where the take starts)
+    let locate = |at| Cmd::Locate(at);
+    let play = |at| Cmd::Play { from: at, end: None, looped: None };
+    let looped = Range::new(48_000, 96_000);
+    let cases: [(Samples, Option<Range>, Cmd, &str, Samples); 5] = [
+        (100_000, None, locate(480_000), "Locate 480_000", 480_000),
+        (480_000, None, locate(48_000), "Locate 48_000", 48_000),
+        (480_000, None, play(10_000), "Play 10_000", 10_000),
+        (60_000, Some(looped), locate(96_000), "Locate the loop end", 48_000),
+        (60_000, Some(looped), locate(70_000), "Locate 70_000 in the loop", 70_000),
+    ];
+    for (from, looped, moved, name, start) in cases {
+        let what = format!("{from} -> {name}");
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { from, end: None, looped }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        // In one UI frame: the move, then Record.
+        feed.set_clock(40_000);
+        tx.send(moved).unwrap();
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(45_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(start), "{what}: the MIDI take starts at the move");
+        // A key, read by the next callback: heard after the move.
+        feed.set_clock(50_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(66_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(start), "{what}: a later callback does not move it");
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let key = rec.iter().find(|e| e.status == 0x90).map(|e| e.at);
+        assert!(key.is_some_and(|at| at >= start && at < start + 4096), "{what}: the note is in the take: {key:?} from {start}");
+    }
+}
+
+/// A Locate sent while a callback renders: that callback read its commands before it, and stores
+/// its own playhead as it renders. Until the audio thread has taken the Locate, the playhead the
+/// UI thread reads (where a punch on the fly starts) is where the Locate goes; once taken, it is
+/// the audio engine's own again, from there.
+#[test]
+fn the_playhead_is_where_a_locate_goes_until_the_audio_thread_takes_it() {
+    let (mut st, tx, _feed, ..) = keyboard_session();
+    let shared = Arc::clone(&st.shared);
+    shared.request_move(400_000);
+    tx.send(Cmd::Play { from: 400_000, end: None, looped: None }).unwrap();
+    assert_eq!(shared.playhead(), 400_000, "where the Play goes, before a callback took it");
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    assert_eq!(shared.playhead(), 401_024);
+    // The UI thread locates while the next callback renders.
+    let (ui, ui_tx) = (Arc::clone(&shared), tx.clone());
+    st.after_commands = Some(Box::new(move || {
+        ui.request_move(10_000);
+        ui_tx.send(Cmd::Locate(10_000)).unwrap();
+    }));
+    st.fill(&mut out, 2);
+    assert_eq!(shared.position.load(Ordering::Relaxed), 402_048, "the callback stored its own playhead over the Locate");
+    assert_eq!(shared.playhead(), 10_000, "the punch reads where the Locate goes");
+    // The next callback takes it: before it renders, the playhead is the Locate; then its own.
+    let ui = Arc::clone(&shared);
+    let seen = Arc::new(AtomicI64::new(0));
+    let saw = Arc::clone(&seen);
+    st.after_commands = Some(Box::new(move || saw.store(ui.playhead(), Ordering::Relaxed)));
+    st.fill(&mut out, 2);
+    assert_eq!(seen.load(Ordering::Relaxed), 10_000, "taken, not rendered yet");
+    assert_eq!(shared.playhead(), 11_024, "rendered from the Locate");
+    // A Play the same way.
+    let (ui, ui_tx) = (Arc::clone(&shared), tx.clone());
+    st.after_commands = Some(Box::new(move || {
+        ui.request_move(200_000);
+        ui_tx.send(Cmd::Play { from: 200_000, end: None, looped: None }).unwrap();
+    }));
+    st.fill(&mut out, 2);
+    assert_eq!(shared.playhead(), 200_000);
+    st.after_commands = None;
+    st.fill(&mut out, 2);
+    assert_eq!(shared.playhead(), 201_024);
 }
 
 #[test]
