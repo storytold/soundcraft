@@ -401,7 +401,7 @@ pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
     match keep_held(app, id, slot, plugin) {
         None => return false,
         Some(Kept::Running | Kept::Reloading) => app.defer_open((id, slot), true, false),
-        Some(Kept::Failed(e)) => app.ui.status = e,
+        Some(Kept::Failed(e)) => app.ui.status = crate::localization::error_text(&e),
     }
     true
 }
