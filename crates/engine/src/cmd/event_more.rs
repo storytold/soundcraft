@@ -909,6 +909,9 @@ mod tests {
                 let clips = e.session().track(t).unwrap().clips();
                 assert_eq!(clips.len(), 2);
                 assert_eq!((json!(clips[0].id), clips[0].range()), (step["clip"].clone(), Range::new(0, 12_000)));
+                let ClipContent::Midi { sequence } = &clips[0].content else { panic!("a MIDI clip") };
+                let lengths: Vec<i64> = sequence.notes.iter().map(|n| n.length).collect();
+                assert_eq!(lengths, if rest { vec![] } else { vec![TICKS_PER_QUARTER] }, "the note keeps the step's length");
                 assert_eq!(clips[1], before);
             }
         }
