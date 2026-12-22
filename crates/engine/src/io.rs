@@ -1366,14 +1366,32 @@ pub fn session_file(path: &str) -> PathBuf {
     if p.extension().is_none() && !is_file { p.with_extension(soundcraft_model::SESSION_EXTENSION) } else { p }
 }
 
-/// True when `command` would write a session over the existing `file`. Save, Save As and Save
-/// Copy In may write the open session's own file; other commands never ask.
+/// The file `command` writes when given `path`: a session and a clip group file get their extension
+/// when it has none.
+pub fn written_file(command: &str, path: &str) -> PathBuf {
+    match command {
+        "file.export_clip_groups" => crate::clip_group_file::with_extension(path),
+        c if c.starts_with("session.") || c == "file.export_selected_tracks_as_session" => session_file(path),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// True when `command` would write over the existing `file` (see [`written_file`]). Save, Save As and
+/// Save Copy In may write the open session's own file; commands not named here never ask.
 pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
     match command {
         "session.save" | "session.save_as" | "session.save_copy" => {
             file.exists() && !e.path.as_deref().is_some_and(|own| same_path(Path::new(own), file))
         }
-        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" => file.exists(),
+        "session.save_template" | "file.export_selected_tracks_as_session" => file.exists(),
+        // Nothing is written over a folder, and in a path prompt it is on the way to a file inside.
+        "file.export_session_text"
+        | "file.export_midi"
+        | "file.export_sibelius"
+        | "file.send_to_sibelius"
+        | "file.print_score"
+        | "file.export_clip_groups"
+        | "track.save_preset" => file.is_file(),
         _ => false,
     }
 }

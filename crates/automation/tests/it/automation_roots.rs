@@ -484,8 +484,8 @@ fn exports_refuse_hard_links_without_changing_either_name() {
 
     // Refusal is the safe alternative allowed by #1359: neither the outside inode nor its
     // in-root alias may be truncated, and no replacement or temporary file may be left behind.
-    refused(&mut srv, "file.export_midi", json!({"path": s(&midi)}), "hard-linked");
-    refused(&mut srv, "track.save_preset", json!({"path": s(&preset), "tracks": ["Kick"]}), "hard-linked");
+    refused(&mut srv, "file.export_midi", json!({"path": s(&midi), "replace": true}), "hard-linked");
+    refused(&mut srv, "track.save_preset", json!({"path": s(&preset), "tracks": ["Kick"], "replace": true}), "hard-linked");
     for path in [&midi, &preset, &f.outside.join("secret.mid"), &f.outside.join("secret.json")] {
         assert_eq!(std::fs::read(path).unwrap(), SECRET.as_bytes());
     }

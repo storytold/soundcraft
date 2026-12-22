@@ -209,7 +209,7 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
     Ok(placed)
 }
 
-fn with_extension(path: &str) -> PathBuf {
+pub(crate) fn with_extension(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     if p.extension().is_none() { p.with_extension(EXTENSION) } else { p }
 }
