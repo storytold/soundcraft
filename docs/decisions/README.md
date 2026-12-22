@@ -6,8 +6,8 @@ rejected and how we will know it holds. Records are reviewed and accepted as des
 [0001](0001-decision-records.md).
 
 These records cover SoundCraft only. Adopting the process in other Craft repositories would
-be a separate craft-contrib RFC. 0001 is itself still Proposed: until a maintainer sponsors and
-accepts it, no record here is binding.
+be a separate craft-contrib RFC. 0001 is itself still Proposed: until a maintainer accepts it,
+no record here is binding.
 
 ## Index
 

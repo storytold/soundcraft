@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, and on 2026-12-16)
-- **Sponsor:** _to be named: a SoundCraft maintainer with merge rights (see decision 13)_
+- **Sponsor:** s0lidr0ck, SoundCraft maintainer (see decision 13)
 - **Scope:** storytold/soundcraft only
 
 ## Context
@@ -98,15 +98,12 @@ later, that is a separate craft-contrib RFC, with SoundCraft as the pilot.
 
 ## Open questions
 
-- **Sponsor.** This record needs a SoundCraft maintainer with merge rights to sponsor it
-  (decision 13). FredApps and skylartaylor have merge rights. Until a sponsor is named, the
-  objection window has not opened and no record can be accepted.
 - **Next records.** Proposed numbering, not yet written:
   - **0003. Alpha gate: session interchange.** Whether and how the alpha gate in
     `docs/roadmap.md` and the G-03 blocker in `docs/gaps.md` should change.
   - **0004. Order of foundations.** Realtime execution contracts and their verification first
-    (cross-platform CI is blocked on #1654, #1664 and #2382), then the clock architecture,
-    before the timing PRs #1735, #1736 and #1776 land.
+    (cross-platform CI still waits on #1664 and #2382), then the clock architecture,
+    before the timing PRs #1736 and #1776 land (#1735 already has).
   - **0005. Plugin isolation and deadlines.** Which plugins run in another process and when
     (scan, parameter discovery, playback), and what the renderer does when a plugin misses its
     deadline: live (drop only the affected path, discard late results safely) and offline
