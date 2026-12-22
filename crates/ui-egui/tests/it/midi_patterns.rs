@@ -30,13 +30,17 @@ fn harness_sized(width: f32, view: &str, patterns: &[(i64, i64, &str)]) -> (Harn
     app.run("edit.select", json!({"clips": [ids[0]]})).unwrap();
     app.run("midi.editor_view", json!({"view": view})).unwrap();
     app.ui.show_midi_editor = true;
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(width, 1000.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(5);
     (h, ids)
 }
@@ -72,6 +76,16 @@ fn menu<'a>(h: &'a Harness<'_, SoundApp>, name: &'a str) -> Node<'a> {
 /// The song map's block, or the open menu's row, for the pattern named so.
 fn block<'a>(h: &'a Harness<'_, SoundApp>, name: &'a str) -> Node<'a> {
     h.get_by_role_and_label(Role::RadioButton, name)
+}
+
+const STEP: &str = "Low Floor Tom (F1), step 1";
+const FRET: &str = "string 1 (E4), fret 0";
+
+/// The step or fret called `name`, whatever its state adds after it.
+fn grid_cell<'a>(h: &'a Harness<'_, SoundApp>, name: &'a str) -> Node<'a> {
+    h.get_by(move |n| {
+        matches!(n.role(), Role::Cell | Role::Button) && n.label().is_some_and(|l| l.ends_with(name) || l.contains(&format!("{name},")))
+    })
 }
 
 fn has_map(h: &Harness<'_, SoundApp>) -> bool {
@@ -144,15 +158,18 @@ fn alt_up_and_down_switch_in_every_view_and_leave_the_grid_cursor() {
         assert_eq!(edited(&h), Some(ids[0]), "{view}: the first pattern has none before it");
         assert!(said(&h).iter().any(|w| w.contains("first pattern")), "{view}: and that is said: {:?}", said(&h));
     }
-    // A focused step keeps the keyboard but not these keys: the pattern changes, the cursor stays.
-    let (mut h, ids) = harness("step_grid");
-    let step = "Low Floor Tom (F1), step 1";
-    h.get_by_role_and_label(Role::Cell, step).click();
-    h.run_steps(3);
-    assert!(h.get_by_role_and_label(Role::Cell, step).accesskit_node().is_focused());
-    press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
-    assert_eq!(edited(&h), Some(ids[1]), "next, from a step");
-    assert!(h.get_by_role_and_label(Role::Cell, step).accesskit_node().is_focused(), "the focus stays on the same step");
+    // A focused step or fret keeps the keyboard but not these keys: the pattern changes, the cursor stays.
+    for (view, cell) in [("step_grid", STEP), ("fretboard", FRET)] {
+        let (mut h, ids) = harness(view);
+        grid_cell(&h, cell).click();
+        h.run_steps(3);
+        assert!(grid_cell(&h, cell).accesskit_node().is_focused(), "{view}");
+        for (key, pattern) in [(Key::ArrowDown, ids[1]), (Key::ArrowDown, ids[2]), (Key::ArrowUp, ids[1])] {
+            press_with(&mut h, key, Modifiers::ALT);
+            assert_eq!(edited(&h), Some(pattern), "{view}: Alt with {key:?}");
+            assert!(grid_cell(&h, cell).accesskit_node().is_focused(), "{view}: the focus stays on the same cell");
+        }
+    }
 }
 
 #[test]
@@ -234,4 +251,52 @@ fn switching_brings_the_pattern_into_the_timelines_view() {
     h.state_mut().run("midi.pattern_select", json!({"clip": ids[2]})).unwrap();
     h.run_steps(2);
     assert_eq!(shown(&h), before);
+}
+
+/// From a focused step or fret, by every way there is to switch or add a pattern: playback goes on where it is.
+#[test]
+fn switching_while_playing_leaves_playback_alone() {
+    for (view, cell) in [("step_grid", STEP), ("fretboard", FRET)] {
+        let (mut h, ids) = harness(view);
+        grid_cell(&h, cell).click();
+        h.run_steps(3);
+        press(&mut h, Key::Space);
+        assert!(h.state().is_playing(), "{view}: Space plays from the focused cell");
+        // Well away from the start of any pattern, so a jump to one shows.
+        for _ in 0..600 {
+            if h.state().engine.transport.position > BAR {
+                break;
+            }
+            h.run_steps(1);
+        }
+        assert!(h.state().engine.transport.position > BAR, "{view}: playback runs");
+        type Switch = fn(&mut Harness<'_, SoundApp>);
+        let ways: [(&str, Switch, Option<ClipId>); 6] = [
+            ("Alt+Down", |h| press_with(h, Key::ArrowDown, Modifiers::ALT), Some(ids[1])),
+            ("Alt+Up", |h| press_with(h, Key::ArrowUp, Modifiers::ALT), Some(ids[0])),
+            ("the map", |h| block(h, "Chorus, bars 26 to 49").click(), Some(ids[3])),
+            (
+                "the menu",
+                |h| {
+                    menu(h, "Chorus, bars 26 to 49").focus();
+                    h.run_steps(2);
+                    for key in [Key::Enter, Key::ArrowUp, Key::Enter] {
+                        press(h, key);
+                    }
+                },
+                Some(ids[2]),
+            ),
+            ("Duplicate", |h| drop(h.state_mut().run("midi.pattern_duplicate", json!({})).unwrap()), None),
+            ("New", |h| drop(h.state_mut().run("midi.pattern_new", json!({})).unwrap()), None),
+        ];
+        for (way, switch, to) in ways {
+            let (from, before) = (edited(&h), h.state().engine.transport.position);
+            switch(&mut h);
+            h.run_steps(2);
+            assert!(to.map_or(edited(&h) != from, |to| edited(&h) == Some(to)), "{view}, {way}: the pattern changes");
+            let after = h.state().engine.transport.position;
+            assert!(h.state().is_playing(), "{view}, {way}: still playing");
+            assert!((1..BAR / 2).contains(&(after - before)), "{view}, {way}: from {before} playback went to {after}");
+        }
+    }
 }
