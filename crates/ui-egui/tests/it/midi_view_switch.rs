@@ -1,6 +1,6 @@
 //! The MIDI Editor's header holds a view switch: Piano roll, Step Sequencer and Fretboard as radio
-//! buttons. Only the piano roll exists yet, so the other two say so in their names and report
-//! disabled, and choosing one by keyboard leaves the editor on the piano roll.
+//! buttons. The fretboard doesn't exist yet, so it says so in its name and reports disabled, and
+//! choosing it by keyboard leaves the editor on the view it shows.
 use egui::accesskit::{Live, Role, Toggled};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
@@ -27,7 +27,7 @@ fn harness() -> Harness<'static, SoundApp> {
 }
 
 const PIANO: &str = "Piano roll";
-const STEPS: &str = "Step Sequencer (not available yet)";
+const STEPS: &str = "Step Sequencer";
 const FRETS: &str = "Fretboard (not available yet)";
 
 fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
@@ -38,16 +38,17 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
 }
 
 #[test]
-fn the_switch_shows_three_views_with_only_the_piano_roll_available() {
+fn the_switch_shows_three_views_with_only_the_fretboard_unavailable() {
     let h = harness();
     let piano = h.get_by_role_and_label(Role::RadioButton, PIANO);
     assert_eq!(piano.accesskit_node().toggled(), Some(Toggled::True));
     assert!(!piano.accesskit_node().is_disabled());
-    for name in [STEPS, FRETS] {
-        let node = h.get_by_role_and_label(Role::RadioButton, name);
-        assert_eq!(node.accesskit_node().toggled(), Some(Toggled::False), "{name}");
-        assert!(node.accesskit_node().is_disabled(), "{name} should report that it is not available");
-    }
+    let steps = h.get_by_role_and_label(Role::RadioButton, STEPS);
+    assert_eq!(steps.accesskit_node().toggled(), Some(Toggled::False));
+    assert!(!steps.accesskit_node().is_disabled(), "the Step Sequencer is available");
+    let frets = h.get_by_role_and_label(Role::RadioButton, FRETS);
+    assert_eq!(frets.accesskit_node().toggled(), Some(Toggled::False));
+    assert!(frets.accesskit_node().is_disabled(), "the fretboard should report that it is not available");
 }
 
 #[test]
@@ -58,6 +59,8 @@ fn arrows_walk_the_switch_and_an_unavailable_view_is_refused() {
     assert!(h.get_by_role_and_label(Role::RadioButton, PIANO).accesskit_node().is_focused());
     press(&mut h, Key::ArrowRight);
     assert!(h.get_by_role_and_label(Role::RadioButton, STEPS).accesskit_node().is_focused(), "Right moves to the next view");
+    press(&mut h, Key::ArrowRight);
+    assert!(h.get_by_role_and_label(Role::RadioButton, FRETS).accesskit_node().is_focused(), "and on to the fretboard");
     let before = h.state().engine.session().edit.values.clone();
     press(&mut h, Key::Space);
     assert_eq!(h.state().engine.session().edit.values, before, "choosing an unavailable view changes nothing");

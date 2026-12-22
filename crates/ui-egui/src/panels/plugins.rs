@@ -1,5 +1,12 @@
 use super::{SoundApp, Tokens, Ui, json, mono};
+use soundcraft_model::TrackId;
 use std::io::Write as _;
+
+#[derive(Clone, Default)]
+struct Scrub {
+    values: Vec<f32>,
+    siblings: Vec<TrackId>,
+}
 
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
 /// can be large and which the window never reads, so drawing doesn't copy it every frame.
@@ -78,9 +85,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let shown = window.show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let mut kept = role == Role::Kept;
-                let toggle = ui
-                    .checkbox(&mut kept, crate::localization::text("Keep this window"))
-                    .on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
+                let toggle = ui.checkbox(&mut kept, crate::localization::text("Keep this window"));
                 // Every plugin window has this toggle: its name also says which window it is.
                 let name = format!("{}, {place}", crate::localization::text("Keep this window"));
                 toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
@@ -91,9 +96,22 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     toggle.request_focus();
                 }
                 // A role another window took from this toggle, said where focus is.
-                if let Some((_, words)) = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, _)| *s == at) {
-                    let said = ui.label(egui::RichText::new(words).color(Tokens::current().text_dim));
-                    ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                // It is said once and then goes: the words describe a change, not a state.
+                // As the toggle's tooltip it takes no room in the window, so nothing moves when it comes or goes.
+                let now = app.last_frame.unwrap_or_default();
+                let note = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at).and_then(|(_, words, made)| {
+                    let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (now - made);
+                    (left > 0.0).then_some((words, left))
+                });
+                if let Some((words, left)) = note {
+                    // In place of the toggle's hover text, and a click on what it covers still lands there.
+                    egui::Popup::from_response(&toggle).kind(egui::PopupKind::Tooltip).interactable(false).show(|ui| {
+                        let said = ui.label(words.as_str());
+                        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    });
+                    ui.ctx().request_repaint_after_secs(left as f32);
+                } else {
+                    toggle.on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
                 }
                 // Bypass and presets act on insert slots.
                 if !instrument {
@@ -138,6 +156,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             }
             if instrument && ins.plugin == crate::sampler_window::SAMPLER {
                 crate::sampler_window::sample_strip(app, ui, tid, &ins);
+                ui.add_space(4.0);
+            }
+            if !instrument && ins.plugin == super::impulse_window::REVERB {
+                super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
                 ui.add_space(4.0);
             }
             if !instrument
@@ -239,9 +261,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             // the keyboard and the pointer is up), and so Escape can only take back the drag
                             // it ends. A drag cancelled in the same pass as a new one begins is still taken back
                             // below, so its merge is left to the cancel.
-                            if edges.began {
-                                ui.data_mut(|d| d.remove::<Vec<f32>>(wrote_id));
-                                if !matches!(entry, Entry::Cancelled(_)) && app.engine.merge_key() == Some(merge().as_str()) {
+                            if edges.began && !matches!(entry, Entry::Cancelled(_)) {
+                                ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
+                                if app.engine.merge_key() == Some(merge().as_str()) {
                                     app.engine.end_merge();
                                 }
                             }
@@ -280,7 +302,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // way back is a step of its own; one it never wrote is another edit's, which stays (the
                         // field lets go of a drag whose value changes under it, so this is a guard).
                         if let Some(before) = cancelled {
-                            let wrote = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(wrote_id)).unwrap_or_default();
+                            let wrote = ui.data_mut(|d| d.remove_temp::<Scrub>(wrote_id)).unwrap_or_default();
                             if app.engine.cancel_merge(&merge()) {
                                 let now = app
                                     .engine
@@ -288,13 +310,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                     .track(tid)
                                     .and_then(|t| if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() })
                                     .map_or(p.default, |i| i.params.get(p.id).copied().unwrap_or(p.default));
-                                let ours = wrote.iter().any(|w| (w - now).abs() <= f32::EPSILON);
+                                let ours = wrote.values.iter().any(|w| (w - now).abs() <= f32::EPSILON);
                                 if (now - before).abs() > f32::EPSILON && ours {
                                     x = before;
                                     fence = true;
-                                } else if let Some(pl) = app.player.as_ref().filter(|_| !instrument) {
-                                    // Keep the plugin's own editor in step.
-                                    pl.editor_set_param(tid, slot, p.id, before);
+                                } else if !instrument {
+                                    app.correct_editor(tid, slot, p.id, now);
+                                    app.restore_linked_editors(wrote.siblings, slot, p);
                                 }
                             } else {
                                 x = before;
@@ -302,21 +324,22 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                         // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
                         let moved = fence || (x - v).abs() > f32::EPSILON;
-                        if moved && instrument {
-                            let _ = app.engine.execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge());
-                        } else if moved {
-                            let _ = app.engine.execute_merged(
-                                "mix.insert_param",
-                                &json!({"track": tid.0, "slot": slot, "param": p.id, "value": x}),
-                                &merge(),
-                            );
-                            if let Some(pl) = &app.player {
-                                // Keep the plugin's own editor in step.
-                                pl.editor_set_param(tid, slot, p.id, x);
+                        if moved {
+                            let applied = if instrument {
+                                app.engine
+                                    .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
+                                    .ok()
+                                    .map(|_| (x, Vec::new()))
+                            } else {
+                                app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
+                            };
+                            if scrubbing && let Some((value, siblings)) = applied {
+                                ui.data_mut(|d| {
+                                    let wrote = d.get_temp_mut_or_default::<Scrub>(wrote_id);
+                                    wrote.values.push(value);
+                                    wrote.siblings = siblings;
+                                });
                             }
-                        }
-                        if moved && scrubbing {
-                            ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(wrote_id).push(x));
                         }
                         let _ = resp;
                         if fence {
@@ -324,7 +347,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                         // A drag that was let go is done: its step is no longer one a cancel can take back.
                         if committed {
-                            ui.data_mut(|d| d.remove::<Vec<f32>>(wrote_id));
+                            ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
                             if app.engine.merge_key() == Some(merge().as_str()) {
                                 app.engine.end_merge();
                             }
@@ -344,11 +367,12 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         });
         // Focus moved only if the window's body was drawn; otherwise the next frame tries again.
         let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
-        if let Some(w) = shown
-            && instrument
-            && ins.plugin == crate::sampler_window::SAMPLER
-        {
-            crate::sampler_window::drop_target(app, ctx, w.response.rect, tid);
+        if let Some(w) = shown {
+            if instrument && ins.plugin == crate::sampler_window::SAMPLER {
+                crate::sampler_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid);
+            } else if !instrument && ins.plugin == super::impulse_window::REVERB {
+                super::impulse_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid, slot);
+            }
         }
         if focus_into && body_drawn {
             app.ui.plugin_window_focus.into = None;

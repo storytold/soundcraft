@@ -4,6 +4,7 @@ use super::{
     tracks_param, tracks_required,
 };
 
+use crate::io::ImportTo;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{Session, TrackId, TrackKind};
@@ -68,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Audio...",
             ["File", "Import"],
             Some("Cmd+Shift+I"),
-            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track), link?: false (true plays the file from where it is instead of copying it into the session)}",
+            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track), link?: false (true plays the file from where it is instead of copying it into the session), media_folder?: one of the Media Folders (copies the audio there as a new recording, and plays it from there)}",
             always,
             import_audio
         ),
@@ -118,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: stereo}", always, bounce),
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = range_param(e, "file.bounce_stems", p)?;
@@ -174,6 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
+            s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
             crate::io::save_session(&mut tmp, &path)?;
             Ok(json!({"path": path}))
@@ -231,7 +233,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
         #[cfg(any(unix, windows))]
-        cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders} (this computer's Media Folders)", always, configure_media),
+        cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders} (this computer's Media Folders)", always, configure_media),
         #[cfg(any(unix, windows))]
         cmd!(noundo "media.refresh", "Scan Media Folders", [], None, "{} — list the recordings in the Media Folders and bring online those the session is missing", always, |e, _| {
             let found = match e.take_refresh() {
@@ -309,15 +311,15 @@ fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
 
 /// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
 /// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them,
-/// the sample a Sampler plays).
+/// the sample a Sampler plays, the impulse response an IR Reverb plays).
 fn strip_to_template(s: &mut Session) {
     for t in &mut s.tracks {
         for pl in &mut t.playlists {
             pl.clips.clear()
         }
-        // The sample names a source, and the sources go.
-        if let Some(ins) = t.instrument.as_mut() {
-            ins.sample = None;
+        // What a plugin plays names a source, and the sources go.
+        for plugin in crate::track_plugins_mut(t) {
+            plugin.sample = None;
         }
     }
     s.sources.clear();
@@ -378,15 +380,31 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(Value::Array(s.sources.iter().map(row).collect()))
 }
 
-/// The audio of `path`, to play from where it is.
-#[cfg(any(unix, windows))]
-fn link_audio(e: &Engine, path: &str) -> Result<crate::io::DecodedImport> {
-    crate::io::decode_link(path, e.session().sample_rate.hz(), &e.media_catalog)
+/// The audio of `path`, read for `to`.
+fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
+    let rate = e.session().sample_rate.hz();
+    match to {
+        // A file too long to hold in memory is converted into the saved session's folder; a
+        // session never saved has none here, so such a file is refused as before.
+        ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
+        #[cfg(any(unix, windows))]
+        ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
+        #[cfg(any(unix, windows))]
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, &e.media_catalog, folder),
+        #[cfg(not(any(unix, windows)))]
+        _ => Err(bad("file.import_audio", "the browser has no files to link")),
+    }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn link_audio(_: &Engine, _: &str) -> Result<crate::io::DecodedImport> {
-    Err(bad("file.import_audio", "the browser has no files to link"))
+/// What `file.import_audio` is to do with its files.
+fn import_to(p: &Value) -> Result<ImportTo<'_>> {
+    match (bool_or(p, "link", false), p.get("media_folder").filter(|f| !f.is_null())) {
+        (false, None) => Ok(ImportTo::Session),
+        (true, None) => Ok(ImportTo::Link),
+        (false, Some(Value::String(folder))) => Ok(ImportTo::MediaFolder(std::path::Path::new(folder))),
+        (false, Some(_)) => Err(bad("file.import_audio", "`media_folder` is the path of a Media Folder")),
+        (true, Some(_)) => Err(bad("file.import_audio", "`link` plays the file from where it is: it can't also go to a `media_folder`")),
+    }
 }
 
 fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -400,36 +418,44 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let at = position_param(e, "file.import_audio", p, "at")?.unwrap_or(0).max(0);
     let target = import_audio_target(e, p)?;
-    let link = bool_or(p, "link", false);
+    let to = import_to(p)?;
+    #[cfg(any(unix, windows))]
+    if let ImportTo::MediaFolder(folder) = to {
+        e.media_catalog.check_destination(folder)?;
+    }
+    #[cfg(any(unix, windows))]
+    let mut copies = Vec::new();
     let mut out = Vec::new();
     // Files converted on the way are kept only once every file is placed.
     let mut converted: Vec<crate::io::Placed> = Vec::new();
     for path in &paths {
-        let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
+        let file = std::path::Path::new(path);
+        let name = file.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
         // Audio the app decoded on a worker thread (`Engine::offer_import`) is only placed here;
         // the path is checked the same way either way.
-        crate::file_access::check_read(std::path::Path::new(path)).map_err(crate::EngineError::Io)?;
-        let mut decoded = e.take_import(std::path::Path::new(path), link);
-        if link {
-            let d = decoded.map_or_else(|| link_audio(e, path), Ok)?;
-            if let Some(why) = d.link.as_ref().and_then(|l| l.refusal(e.path.as_deref())) {
-                return Err(bad("file.import_audio", format!("a session couldn't open {path} again ({why}): import it instead of linking it")));
-            }
-            decoded = Some(d);
-        }
-        let (r, placed) = match decoded {
-            Some(d) => crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?,
-            // A file too long to hold in memory is converted into the saved session's folder;
-            // a session never saved has none here, so such a file is refused as before.
-            None => {
-                let large = crate::io::LargeImport::for_session(e, None);
-                let d = crate::io::decode_import_into(path, e.session().sample_rate.hz(), large.as_ref())?;
-                crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?
-            }
+        crate::file_access::check_read(file).map_err(crate::EngineError::Io)?;
+        let d = match e.take_import(file, to) {
+            Some(d) => d,
+            None => decode_for(e, path, to)?,
         };
+        if to == ImportTo::Link
+            && let Some(why) = d.link.as_ref().and_then(|l| l.refusal(e.path.as_deref()))
+        {
+            return Err(bad("file.import_audio", format!("a session couldn't open {path} again ({why}): import it instead of linking it")));
+        }
+        #[cfg(any(unix, windows))]
+        let d = {
+            let mut d = d;
+            copies.extend(d.take_copy()?);
+            d
+        };
+        let (r, placed) = crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?;
         out.push(r);
         converted.push(placed);
     }
+    // All of them or none, and only once every clip has its place: an error undoes the clips.
+    #[cfg(any(unix, windows))]
+    craft_media_catalog::PendingWave::publish_batch(copies).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     converted.into_iter().for_each(crate::io::Placed::keep);
     Ok(json!({"imported": out}))
 }
@@ -471,16 +497,91 @@ fn fold_down_param(p: &Value, id: &str) -> Result<bool> {
 
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     let job = bounce_job(e, p)?;
-    let (path, seconds) = (job.path().to_string_lossy().into_owned(), e.session().sample_rate.seconds(job.range().len()));
+    let path = job.path().to_string_lossy().into_owned();
+    let (sample_rate, frames) = (job.sample_rate(), job.frames());
+    let seconds = frames as f64 / sample_rate.as_f64();
+    let target = loudness_target(p)?;
     let done = job.run()?;
-    Ok(json!({
+    let mut out = json!({
         "path": path,
         "bytes": done.bytes,
         "seconds": seconds,
+        "sample_rate": sample_rate.hz(),
+        "frames": frames,
         "peak_db": done.peak_db,
         "lufs": done.lufs,
         "true_peak_db": done.true_peak_db,
-    }))
+    });
+    if let (Some(t), Some(outcome), Some(o)) = (target, done.loudness, out.as_object_mut()) {
+        o.insert("gain_db".into(), json!(done.gain_db));
+        let warning = match outcome {
+            crate::io::LoudnessOutcome::Reached => None,
+            crate::io::LoudnessOutcome::CeilingHeld if done.lufs <= soundcraft_dsp::MIN_DB => Some(format!(
+                "the {} dBTP true-peak ceiling lowered the gain until every 400 ms block fell under the -70 LUFS gate, so the file's loudness cannot be measured (target {} LUFS)",
+                t.true_peak_ceiling_db, t.lufs
+            )),
+            crate::io::LoudnessOutcome::CeilingHeld => Some(format!(
+                "the {} dBTP true-peak ceiling held the gain back: {:.1} LUFS, short of the {} LUFS target",
+                t.true_peak_ceiling_db, done.lufs, t.lufs
+            )),
+            crate::io::LoudnessOutcome::Unmeasured => Some(unmeasured("silent, or too short to measure loudness (under 400 ms)", done.gain_db, t)),
+            crate::io::LoudnessOutcome::TooQuiet => {
+                Some(unmeasured("too quiet to measure loudness (every 400 ms block is under the -70 LUFS gate)", done.gain_db, t))
+            }
+            crate::io::LoudnessOutcome::Missed if done.lufs <= soundcraft_dsp::MIN_DB => Some(format!(
+                "the gain took every 400 ms block under the -70 LUFS gate, so the file's loudness cannot be measured (target {} LUFS)",
+                t.lufs
+            )),
+            crate::io::LoudnessOutcome::CeilingExceeded => Some(format!(
+                "the written true peak, {:.2} dBTP, is over the {} dBTP ceiling: the mix rendered louder than when it was measured (a plugin that does not render the same twice)",
+                done.true_peak_db, t.true_peak_ceiling_db
+            )),
+            crate::io::LoudnessOutcome::Missed => Some(format!(
+                "{:.1} LUFS, not the {} LUFS target: the gain took the quieter parts under the -70 LUFS gate, so they no longer count",
+                done.lufs, t.lufs
+            )),
+        };
+        if let Some(w) = warning {
+            o.insert("warning".into(), json!(w));
+        }
+    }
+    Ok(out)
+}
+
+/// The warning for a bounce whose loudness could not be measured: not normalized, but lowered to the
+/// true-peak ceiling when it was over it.
+fn unmeasured(why: &str, gain_db: f32, t: crate::io::LoudnessTarget) -> String {
+    if gain_db < 0.0 {
+        format!("{why}: not normalized, but lowered {:.1} dB to the {} dBTP true-peak ceiling", -gain_db, t.true_peak_ceiling_db)
+    } else {
+        format!("{why}: written at unity gain")
+    }
+}
+
+/// `target_lufs` and `true_peak_ceiling_db` (default -1 dBTP), when a loudness was asked for.
+fn loudness_target(p: &Value) -> Result<Option<crate::io::LoudnessTarget>> {
+    let num = |k: &str| {
+        p.get(k)
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad("file.bounce_mix", format!("`{k}` must be a number"))))
+    };
+    let Some(lufs) = num("target_lufs").transpose()? else {
+        if p.get("true_peak_ceiling_db").is_some_and(|v| !v.is_null()) {
+            return Err(bad("file.bounce_mix", "`true_peak_ceiling_db` goes with `target_lufs`"));
+        }
+        return Ok(None);
+    };
+    let ceiling = num("true_peak_ceiling_db").transpose()?.unwrap_or(-1.0);
+    if !(-70.0..=0.0).contains(&lufs) {
+        return Err(bad("file.bounce_mix", "`target_lufs` must be between -70 and 0"));
+    }
+    if !(-30.0..=0.0).contains(&ceiling) {
+        return Err(bad("file.bounce_mix", "`true_peak_ceiling_db` must be between -30 and 0"));
+    }
+    if bool_or(p, "normalize", false) {
+        return Err(bad("file.bounce_mix", "`normalize` (peak) and `target_lufs` (loudness) can't be used together"));
+    }
+    Ok(Some(crate::io::LoudnessTarget { lufs: lufs as f32, true_peak_ceiling_db: ceiling as f32 }))
 }
 
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.
@@ -503,7 +604,29 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let normalize = bool_or(p, "normalize", false);
     let fold = fold_down_param(p, "file.bounce_mix")?;
     let bus = bounce_bus(e, p)?;
-    crate::io::Bounce::new(e.session_arc(), std::path::Path::new(&path), r, &opts, bus, normalize, fold)
+    let target = loudness_target(p)?;
+    let job = match p.get("sample_rate") {
+        None => crate::io::Bounce::new(e.session_arc(), std::path::Path::new(&path), r, &opts, bus, normalize, fold)?,
+        Some(value) => {
+            let hz = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| bad("file.bounce_mix", "`sample_rate` must be an integer number of Hz"))?;
+            let sample_rate = SampleRate::new(hz).map_err(|err| bad("file.bounce_mix", err.to_string()))?;
+            crate::io::Bounce::new_at_rate(
+                e.session_arc(),
+                std::path::Path::new(&path),
+                r,
+                &opts,
+                bus,
+                crate::io::BounceDelivery { sample_rate, normalize, fold_stereo: fold },
+            )?
+        }
+    };
+    Ok(match target {
+        Some(t) => job.with_loudness(t),
+        None => job,
+    })
 }
 
 /// Write the score of the chosen MIDI tracks as MusicXML (or SVG when `svg`).

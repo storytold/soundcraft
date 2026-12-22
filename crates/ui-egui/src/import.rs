@@ -44,6 +44,11 @@ struct Queued {
 const MOVIE_RETRIES: u8 = 2;
 
 impl Queued {
+    #[cfg(any(unix, windows))]
+    fn external(&self) -> bool {
+        linking(&self.params) || self.params.get("media_folder").is_some_and(Value::is_string)
+    }
+
     fn new(app: &SoundApp, kind: Kind, params: Value) -> Self {
         Self { kind, params, doc: (kind == Kind::Movie).then_some(app.doc_epoch), roots: file_access::current(), tries: 0 }
     }
@@ -111,14 +116,14 @@ impl Drop for Imports {
 }
 
 impl Imports {
-    /// A queued Link belongs to the document where it was requested.
+    /// A link or Media Folder copy belongs to the document where it was requested.
     #[cfg(any(unix, windows))]
     pub(crate) fn cancel_links(&mut self) {
-        self.queue.retain(|q| !linking(&q.params));
+        self.queue.retain(|q| !q.external());
         // A decoder may still own a large buffer. Keep its slot until it returns,
         // even if the new document immediately queues another import.
         if let Some(r) = self.running.as_mut()
-            && linking(&r.job.params)
+            && r.job.external()
         {
             r.cancelled = true;
         }
@@ -238,7 +243,9 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     // When that folder can't be made, a file that fits in memory still imports; one that doesn't
     // is refused as too large, with the reason there is nowhere to convert it. A movie's soundtrack is not
     // converted: it is decoded in memory, as the command decodes it.
-    let (unsaved, no_folder) = if kind == Kind::Movie || app.engine.path.is_some() || linking(params) {
+    // An import linked, or copied into a Media Folder, is never converted.
+    let into_media_folder = params.get("media_folder").is_some_and(Value::is_string);
+    let (unsaved, no_folder) = if kind == Kind::Movie || app.engine.path.is_some() || linking(params) || into_media_folder {
         (None, None)
     } else {
         match app.unsaved_media_dir() {
@@ -251,7 +258,9 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     #[cfg(any(unix, windows))]
-    let folders = (kind == Kind::Audio && linking(params)).then(|| app.engine.media_catalog.clone());
+    let (folders, link) = (app.engine.media_catalog.clone(), linking(params));
+    #[cfg(any(unix, windows))]
+    let media_folder = params.get("media_folder").and_then(Value::as_str).map(std::path::PathBuf::from);
     let work = move || {
         // Reading the file, writing a conversion and removing it all stay inside the folders the
         // import was asked for in, and the file is asked for before it is opened, as the command asks when it
@@ -261,8 +270,9 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
             let ready = match kind {
                 Kind::Audio => {
                     #[cfg(any(unix, windows))]
-                    let decoded = match &folders {
-                        Some(folders) => soundcraft_engine::io::decode_link(&path, rate, folders),
+                    let decoded = match &media_folder {
+                        Some(folder) => soundcraft_engine::io::decode_into(&path, rate, &folders, folder),
+                        None if link => soundcraft_engine::io::decode_link(&path, rate, &folders),
                         None => soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref()),
                     };
                     #[cfg(not(any(unix, windows)))]
@@ -374,7 +384,7 @@ fn run_now(app: &mut SoundApp, kind: Kind, params: Value) -> bool {
     match app.run(kind.command(), params) {
         Ok(_) => true,
         Err(e) => {
-            app.ui.status = e;
+            app.ui.status = crate::localization::error_text(&e);
             false
         }
     }
