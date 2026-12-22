@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use dirty::same_document;
@@ -46,6 +46,17 @@ pub(crate) fn track_plugins(t: &Track) -> impl Iterator<Item = &soundcraft_model
 /// [`track_plugins`], to change them.
 pub(crate) fn track_plugins_mut(t: &mut Track) -> impl Iterator<Item = &mut soundcraft_model::Insert> {
     t.instrument.iter_mut().chain(t.mixer.inserts.iter_mut().flatten())
+}
+
+/// The plugins that play one of `files`, each with its track. `clip.clear` takes the file from them.
+pub fn plugins_playing<'a>(
+    s: &'a Session,
+    files: &'a BTreeSet<soundcraft_model::SourceId>,
+) -> impl Iterator<Item = (&'a Track, &'a soundcraft_model::Insert)> {
+    s.tracks
+        .iter()
+        .flat_map(|t| track_plugins(t).map(move |plugin| (t, plugin)))
+        .filter(|(_, plugin)| plugin.sample.is_some_and(|f| files.contains(&f)))
 }
 
 /// Every source a track's plugins play: a Sampler's sample, an IR Reverb's impulse response. What

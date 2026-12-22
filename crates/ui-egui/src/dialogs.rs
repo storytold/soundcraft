@@ -676,21 +676,23 @@ fn delete_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) ->
     tracks.len() == names.len() && tracks.iter().zip(names).all(|(id, name)| s.track(*id).is_some_and(|t| &t.name == name))
 }
 
+/// `names` in a row, the first few of them when there are many.
+fn first_few(names: &[String]) -> String {
+    const NAMED: usize = 5;
+    let listed = names.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if names.len() > NAMED { crate::localized_format!("{names} and {n} more", names = listed, n = names.len() - NAMED) } else { listed }
+}
+
 /// The Delete Track question: the track's name, or how many tracks and the first few names. None when none of
 /// `tracks` is in the session.
 fn delete_tracks_message(s: &Session, tracks: &[TrackId]) -> Option<String> {
-    const NAMED: usize = 5;
     let names: Vec<&str> = tracks.iter().filter_map(|id| s.track(*id)).map(|t| t.name.as_str()).collect();
     let mut text = match names.as_slice() {
         [] => return None,
         [name] => crate::localized_format!("Delete the track \"{name}\"?", name = name),
         many => {
-            let quoted: Vec<String> = many.iter().take(NAMED).map(|n| format!("\"{n}\"")).collect();
-            let mut listed = quoted.join(", ");
-            if many.len() > NAMED {
-                listed = crate::localized_format!("{names} and {n} more", names = listed, n = many.len() - NAMED);
-            }
-            crate::localized_format!("Delete {n} tracks ({names})?", n = many.len(), names = listed)
+            let quoted: Vec<String> = many.iter().map(|n| format!("\"{n}\"")).collect();
+            crate::localized_format!("Delete {n} tracks ({names})?", n = many.len(), names = first_few(&quoted))
         }
     };
     // `track.delete` moves a deleted folder's other tracks out of it rather than deleting them.
@@ -734,6 +736,17 @@ fn clear_message(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> Option<
         u if u.len() == files.len() => text += &crate::localized_format!(" They are used by {users}", users = users),
         [(name, _)] => text += &crate::localized_format!(" \"{name}\" is used by {users}", name = name, users = users),
         many => text += &crate::localized_format!(" {n} of the files are used by {users}", n = many.len(), users = users),
+    }
+    let playing = soundcraft_engine::plugins_playing(s, &sources.iter().copied().collect())
+        .map(|(track, plugin)| {
+            let name = crate::mix_window::plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |p| p.name);
+            crate::localized_format!("{plugin} on {track}", plugin = name, track = track.name)
+        })
+        .collect::<Vec<_>>();
+    match playing.as_slice() {
+        [] => {}
+        [one] => text += &crate::localized_format!(" This plugin loses the audio it plays: {plugin}.", plugin = one),
+        many => text += &crate::localized_format!(" These plugins lose the audio they play: {plugins}.", plugins = first_few(many)),
     }
     if !files.is_empty() && files.iter().all(|f| !f.unsaved) {
         text += if files.len() == 1 {
@@ -2514,6 +2527,28 @@ mod tests {
             message(&d),
             "Remove 2 files from the session? They are used by 4 clips on the timeline, which are removed too. The files stay on disk."
         );
+    }
+
+    #[test]
+    fn clear_names_the_plugins_that_lose_their_audio() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let kick = e.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
+        let clips: Vec<ClipId> = e.session().clips_using(kick).map(|c| c.id).collect();
+        let ask = |e: &Engine| {
+            let mut d = Dialogs::default();
+            assert!(d.open_clear(e, clips.clone(), vec![kick]));
+            match d.open {
+                Some(Dialog::ClearClips { message, .. }) => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        let playing = |plugin| Some(soundcraft_model::Insert { sample: Some(kick), ..soundcraft_model::Insert::new(plugin) });
+        let track = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+        let (keys, verb) = (track(&e, "Keys"), track(&e, "Verb"));
+        e.session_mut().track_mut(keys).unwrap().instrument = playing("sampler");
+        assert_eq!(ask(&e), "Remove 3 clips and 1 file from the session? This plugin loses the audio it plays: Sampler on Keys.");
+        e.session_mut().track_mut(verb).unwrap().mixer.inserts[4] = playing("ir_reverb");
+        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, IR Reverb on Verb."), "{}", ask(&e));
     }
 
     #[test]
