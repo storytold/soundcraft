@@ -1386,6 +1386,20 @@ mod tests {
         assert!(app.pass_moved, "Return to Zero marks the pass moved");
     }
 
+    /// Bounce Mix started from its dialog during a punch tail (not through `run`) bounces the punch
+    /// too: the take is placed first.
+    #[test]
+    fn a_bounce_started_from_its_dialog_during_a_punch_tail_places_the_take_first() {
+        let mut app = app_punching(-480);
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let path = std::env::temp_dir().join(format!("soundcraft-dialog-bounce-tail-{}.wav", std::process::id()));
+        crate::bounce::start(&mut app, &json!({"path": path.to_string_lossy()}));
+        app.bounce = None;
+        let _ = std::fs::remove_file(&path);
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the bounce started");
+    }
+
     /// Half-Speed Playback during a punch's tail finishes the take before the pass slows down:
     /// the input would otherwise take in the output at half speed for the end of the punch.
     #[test]

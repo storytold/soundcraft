@@ -11,6 +11,9 @@ pub fn start(app: &mut SoundApp, params: &Value) {
         app.ui.status = crate::localization::text("A bounce is already running").into();
         return;
     }
+    // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
+    // without `run`, which does the same for the command).
+    app.settle_take_tail();
     // Third-party plugins keep state the session can't see: store it first.
     app.capture_plugin_states();
     match soundcraft_engine::cmd::bounce_job(&app.engine, params) {
