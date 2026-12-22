@@ -1366,15 +1366,16 @@ mod tests {
         let s = e.session_mut();
         s.edit.automation_follows_edit = true;
         s.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == ids[1]).unwrap().time_locked = true;
-        for at in [15_000, 24_000, 35_000] {
-            s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, 0.5);
+        for (at, v) in [(15_000, 0.1), (24_000, 0.2), (29_000, 0.3), (35_000, 0.4)] {
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, v);
         }
         e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
         e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
         e.execute("edit.select", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
-        let points = |e: &Engine| e.session().track(t).unwrap().automation[0].points.iter().map(|p| p.at).collect::<Vec<_>>();
+        let values = |e: &Engine| e.session().track(t).unwrap().automation[0].points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
         e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
-        assert_eq!(points(&e), [20_000, 29_000, 40_000]);
+        assert_eq!(values(&e), [(20_000, 0.1), (29_000, 0.2), (40_000, 0.4)], "29,000 is closed over, not pushed past the lock");
+        let points = |e: &Engine| e.session().track(t).unwrap().automation[0].points.iter().map(|p| p.at).collect::<Vec<_>>();
 
         // Back: with room before both runs, each run's points move back once.
         let (mut e, t, ids) = trim_session(&[(10_000, 10_000, 0), (30_000, 1_000, 0), (36_000, 10_000, 0)]);
@@ -1414,6 +1415,45 @@ mod tests {
         assert_eq!(points(&e), [(50_000, 0.9), (51_000, 0.9)], "none lands in the locked clip");
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(points(&e), original, "Undo puts the point back");
+    }
+
+    /// A gap point that would land on a point of the locked clip goes instead of replacing it: every
+    /// value on both sides of the lock is kept or the gap point is removed, never silently merged,
+    /// and two nudges end where one nudge of twice the step does.
+    #[test]
+    fn shuffle_nudge_never_merges_a_gap_point_into_a_locked_clips_point() {
+        use soundcraft_model::AutoParam;
+        let setup = || {
+            let (mut e, t, ids) = trim_session(&[(10_000, 10_000, 0), (30_000, 10_000, 20_000)]);
+            let s = e.session_mut();
+            s.edit.automation_follows_edit = true;
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == ids[1]).unwrap().time_locked = true;
+            for (at, v) in [(12_000, 0.1), (22_000, 0.3), (25_500, 0.2), (30_000, 0.7), (30_500, 0.9), (35_000, 0.6)] {
+                s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, v);
+            }
+            e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+            e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+            (e, t)
+        };
+        let points = |e: &Engine, t: TrackId| e.session().track(t).unwrap().automation[0].points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
+        let (mut e, t) = setup();
+        let original = points(&e, t);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(bounds(&e, t), [(15_000, 25_000, 0), (30_000, 40_000, 20_000)]);
+        let locked = [(30_000, 0.7), (30_500, 0.9), (35_000, 0.6)];
+        assert_eq!(points(&e, t), [&[(17_000, 0.1), (27_000, 0.3)][..], &locked].concat(), "25,500 goes; 30,500 keeps 0.9");
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        let twice = points(&e, t);
+        assert_eq!(twice, [&[(22_000, 0.1)][..], &locked].concat());
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(points(&e, t), original, "Undo puts every point back");
+
+        let (mut e, t) = setup();
+        e.execute("view.nudge", &json!({"value": {"samples": 10_000}})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(points(&e, t), twice, "one nudge of 10,000 ends where two of 5,000 do");
     }
 
     /// A selected clip past a locked one moves with its own later clips, by the step every part of
