@@ -4,7 +4,7 @@
 
 use super::*;
 use craft_audio::AudioBuffer;
-use soundcraft_model::{Insert, SourceAudio, SourceId};
+use soundcraft_model::{Insert, Mixer, SourceAudio, SourceId};
 use std::sync::Arc;
 
 fn synth_session(level_db: f32) -> Session {
@@ -315,6 +315,30 @@ fn fades_and_clip_gain_apply() {
     assert!(out[0][0].abs() < 1e-3);
     assert!((out[0][500] - 0.5 * g).abs() < 0.02, "{}", out[0][500]);
     assert!((out[0][1500] - g).abs() < 1e-3);
+}
+
+#[test]
+fn fades_shorter_than_a_gain_step_keep_their_length() {
+    let (mut s, t) = session_with_dc(1.0, 48_000);
+    {
+        let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        c.fade_in = soundcraft_model::Fade { len: 5, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+        c.fade_out = soundcraft_model::Fade { len: 5, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    }
+    let out = render_range(&s, Range::new(0, 48_000), 512);
+    // The steady level is the clip's own full gain; the fades are checked against it.
+    let g = out[0][24_000];
+    assert!((g - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "{g}");
+    for (k, v) in out[0][..=5].iter().enumerate() {
+        let want = k as f32 / 5.0 * g;
+        assert!((v - want).abs() < 1e-4, "fade-in sample {k}: {v} vs {want}");
+    }
+    assert!((out[0][6] - g).abs() < 1e-4, "{}", out[0][6]);
+    assert!((out[0][47_994] - g).abs() < 1e-4, "{}", out[0][47_994]);
+    for k in 0..5 {
+        let want = (5 - k) as f32 / 5.0 * g;
+        assert!((out[0][47_995 + k] - want).abs() < 1e-4, "fade-out sample {k}: {} vs {want}", out[0][47_995 + k]);
+    }
 }
 
 #[test]
@@ -1084,6 +1108,28 @@ fn clip_effects_gain_and_trim_automation_apply() {
     s.track_mut(t).unwrap().lane_mut(&AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }).set_point(0, -12.0);
     let out = render_range(&s, Range::new(0, 4800), 512);
     assert!(out[0][2000] < 0.2, "{}", out[0][2000]);
+}
+
+/// Changing a track's width leaves no channel without the clip effects.
+#[test]
+fn clip_effects_cover_every_channel_after_a_track_gets_wider() {
+    for (param, value) in [("eq.output_gain", 12.0), ("comp.makeup", 12.0)] {
+        let (mut s, t) = session_with_dc(0.1, 9600);
+        s.edit.click = false;
+        let cid = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{cid}.{param}"), value);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.render(&s, 0, 512, &mut out);
+        let track = s.track_mut(t).unwrap();
+        track.format = ChannelFormat::Stereo;
+        track.mixer.pan = Mixer::new(ChannelFormat::Stereo).pan;
+        eng.render(&s, 512, 512, &mut out);
+        let mut fresh = MixEngine::new(48_000.0, 512);
+        let mut expect = vec![vec![0.0f32; 512]; 2];
+        fresh.render(&s, 512, 512, &mut expect);
+        assert_eq!(out, expect, "{param}: the wider track plays as it does in an engine that never saw it mono");
+    }
 }
 
 #[test]
@@ -1874,6 +1920,67 @@ fn click_sounds_on_every_beat_only_in_playback() {
     // Blocks that start mid-beat render the same clicks as a single pass.
     let split = render_playback(&s, len, 97, false);
     assert_eq!(out, split);
+}
+
+#[test]
+fn dotted_quarter_click_in_six_eight_fires_twice_per_bar_and_preserves_default() {
+    let mut s = Session::default();
+    s.tempo.set_meter(0, 6, 8).unwrap();
+    s.edit.click = true;
+    s.edit.values.insert("click.note_value".into(), 4.0);
+    s.edit.set_flag("click.dotted", true);
+    let out = render_playback(&s, 48_000 * 3, 512, false);
+    for at in [0, 36_000, 72_000, 108_000] {
+        assert!(out[0][at..at + 200].iter().any(|v| v.abs() > 0.1), "expected dotted-quarter click at {at}");
+    }
+    for at in [18_000, 54_000, 90_000] {
+        assert!(out[0][at..at + 200].iter().all(|v| *v == 0.0), "unexpected click at {at}");
+    }
+    let mut legacy = Session::default();
+    legacy.tempo.set_meter(0, 6, 8).unwrap();
+    legacy.edit.click = true;
+    let default = render_playback(&legacy, 48_000, 512, false);
+    for at in [0, 12_000, 24_000, 36_000] {
+        assert!(default[0][at..at + 200].iter().any(|v| v.abs() > 0.1), "legacy denominator click missing at {at}");
+    }
+}
+
+#[test]
+fn eighth_note_click_accents_only_the_bar_downbeat_and_is_block_continuous() {
+    let mut s = Session::default();
+    s.tempo.set_meter(0, 4, 4).unwrap();
+    s.edit.click = true;
+    s.edit.values.insert("click.note_value".into(), 8.0);
+    let whole = render_playback(&s, 48_000, 512, false);
+    let split = render_playback(&s, 48_000, 97, false);
+    assert_eq!(whole, split, "changing callback block size preserves click timing and envelopes");
+    let peak = |start: usize| whole[0][start..start + 200].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let downbeat = peak(0);
+    let second_subdivision = peak(12_000);
+    let next_beat = peak(24_000);
+    assert!(downbeat > second_subdivision * 1.1, "bar downbeat is accented: {downbeat} vs {second_subdivision}");
+    assert!((second_subdivision - next_beat).abs() < 1e-6, "later subdivisions, including the rest of beat 1, are normal clicks");
+}
+
+#[test]
+fn click_timing_ignores_saturating_bar_numbers_across_meter_changes() {
+    let mut session = Session::default();
+    session.tempo.set_meter(4 * soundcraft_time::TICKS_PER_QUARTER, 6, 8).unwrap();
+    session.edit.click = true;
+    for (denominator, next_click) in [(None, 108_000), (Some(4.0), 132_000)] {
+        if let Some(denominator) = denominator {
+            session.edit.values.insert("click.note_value".into(), denominator);
+            session.edit.set_flag("click.dotted", true);
+        }
+        let ordinary = render_playback(&session, 144_000, 512, false);
+        for at in [0, 96_000, next_click] {
+            assert!(ordinary[0][at..at + 200].iter().any(|sample| sample.abs() > 0.1), "expected click at {at}");
+        }
+        let mut renumbered = session.clone();
+        renumbered.tempo.set_first_bar(i64::MAX);
+        let actual = render_playback(&renumbered, 144_000, 97, false);
+        assert_eq!(actual, ordinary, "display labels must not change the click grid or its accents");
+    }
 }
 
 #[test]

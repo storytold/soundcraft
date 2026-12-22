@@ -113,7 +113,9 @@ pub fn run(app: &mut SoundApp, action: &Action) {
         Action::OpenRecent(path) => crate::recent::open_session(app, path),
         Action::ClearRecent => crate::recent::clear(app),
         Action::SetInstrument { track, plugin, .. } => {
-            let _ = app.run("mix.instrument", json!({"track": track.0, "plugin": plugin}));
+            if let Err(e) = app.run("mix.instrument", json!({"track": track.0, "plugin": plugin})) {
+                app.ui.status = crate::localization::error_text(&e);
+            }
         }
         Action::EditInstrument { track, .. } => {
             let w = (*track, soundcraft_mix::INSTRUMENT_SLOT);

@@ -597,7 +597,9 @@ pub(crate) fn finish(app: &mut SoundApp) {
     if super::ask_to_save(app, &cmd, &params) {
         return;
     }
-    let _ = super::run_then(app, &cmd, params);
+    if let Err(e) = super::run_then(app, &cmd, params) {
+        app.ui.status = crate::localization::error_text(&e);
+    }
 }
 
 /// New Session's held Create, once pressed: runs `session.new` while the form waits. It closes the form when the
@@ -659,8 +661,10 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     app.dialogs.open = None;
     app.dialogs.hosted = None;
     close(app, id);
-    if let Some((cmd, params)) = command {
-        let _ = super::run_then(app, &cmd, params);
+    if let Some((cmd, params)) = command
+        && let Err(e) = super::run_then(app, &cmd, params)
+    {
+        app.ui.status = crate::localization::error_text(&e);
     }
 }
 

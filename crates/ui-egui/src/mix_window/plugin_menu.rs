@@ -358,18 +358,18 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         }
     };
     match tracks {
-        None => {
-            if app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})).is_ok() {
-                app.defer_open((id, slot), true, false);
-            }
-        }
-        Some(tracks) => {
-            if let Ok(r) = app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
+        None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
+            Ok(_) => app.defer_open((id, slot), true, false),
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
+        },
+        Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
+            Ok(r) => {
                 app.ui.status = insert_summary(&r);
                 app.ui.announcement = app.ui.status.clone();
                 app.ui.announcements += 1;
             }
-        }
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
+        },
     }
     ui.close();
 }
@@ -441,7 +441,9 @@ fn insert_summary(r: &serde_json::Value) -> String {
 
 /// Runs a menu's pick, shows its error in the status line and closes the menu.
 fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
-    let _ = app.run(cmd, params);
+    if let Err(e) = app.run(cmd, params) {
+        app.ui.status = crate::localization::error_text(&e);
+    }
     ui.close();
 }
 

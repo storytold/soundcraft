@@ -26,6 +26,10 @@ impl SoundApp {
             self.media.search_after_load();
             self.imports.cancel_links();
         }
+        // A newer status, including a device warning, may have replaced the old command error.
+        if self.document_command_status.take().is_some_and(|status| status == self.ui.status) {
+            self.ui.status.clear();
+        }
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't

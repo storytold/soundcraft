@@ -304,7 +304,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks)}",
+            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -364,6 +364,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         new_track_row(e, p, &mut inputs)?
     };
+    place_after_selection(e.session_mut(), &ids);
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
@@ -1154,6 +1155,35 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
 }
 
+/// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last. The
+/// engine then keeps each folder's block whole (see [`crate::folders`]).
+fn place_after_selection(s: &mut Session, created: &[TrackId]) {
+    let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
+        return;
+    };
+    let parent = s.track(anchor).and_then(|t| t.folder);
+    let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
+    s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
+    // Below the anchor's block, or above the master faders beside a selected master.
+    let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
+        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+    } else {
+        crate::folders::track_block(s, anchor).map(|block| block.end)
+    };
+    let at = at.unwrap_or(s.tracks.len());
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    for (offset, mut track) in moved.into_iter().enumerate() {
+        track.folder = parent;
+        if let Some(bus) = &bus
+            && track.mixer.output == Route::Main
+        {
+            track.mixer.output = bus.clone();
+        }
+        s.tracks.insert(at + offset, track);
+    }
+}
+
 fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
     s.track(folder).map(|folder| folder.mixer.input.clone()).filter(|route| matches!(route, Route::Bus(_)))
 }
@@ -1701,13 +1731,33 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
 }
 
+/// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
+/// instrument track. The input route of such a track is its choice of MIDI device and channel
+/// ([`soundcraft_model::MidiInput`]) and any other route there means every device and channel, so
+/// the choice would be lost and no audio would come in.
+fn midi_tracks_take_midi_inputs(s: &soundcraft_model::Session, tracks: &[TrackId], r: &Route) -> Result<()> {
+    if *r == Route::None || matches!(r, Route::Hardware(name) if name.starts_with("MIDI:")) {
+        return Ok(());
+    }
+    match tracks.iter().filter_map(|t| s.track(*t)).find(|t| t.kind.is_midi()) {
+        Some(t) => Err(bad(
+            "track.input",
+            format!("{}: the input of a MIDI or instrument track is a MIDI device and channel (MIDI:<channel>:<device>)", t.name),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
+    let mut r = parse_route(e.session(), &v);
+    if input {
+        midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
+    }
     let s = e.session_mut();
-    let mut r = parse_route(s, &v);
     if let Route::Hardware(name) = &r
         && create_bus
         && !name.to_ascii_lowercase().starts_with("in ")
@@ -1776,6 +1826,32 @@ mod tests {
         assert_eq!(MidiInput::of(&set(text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
         // "none" takes the choice away: all devices, all channels.
         assert_eq!(MidiInput::of(&set("none")), MidiInput::default());
+    }
+
+    #[test]
+    fn an_audio_input_or_bus_is_refused_on_a_midi_track_and_changes_nothing() {
+        let mut e = Engine::default();
+        for bus in ["Return", "MIDI:2:Pad"] {
+            e.execute("setup.io", &json!({"action": "create_bus", "name": bus})).unwrap();
+        }
+        let mut new = |kind: &str| e.execute("track.new", &json!({"name": kind, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
+        let (audio, midi, instrument) = (new("audio"), new("midi"), new("instrument"));
+        for t in [midi, instrument] {
+            e.execute("track.input", &json!({"tracks": [t], "input": "MIDI:1:Keys"})).unwrap();
+        }
+        let before = e.session_arc();
+        // A hardware input, a name `create_bus` would make a bus of, busses that exist, the main output.
+        for input in ["In 7", "Synth Return", "Return", "MIDI:2:Pad", "main"] {
+            for tracks in [vec![midi], vec![instrument], vec![audio, instrument]] {
+                let refused = e.execute("track.input", &json!({"tracks": tracks, "input": input}));
+                assert!(refused.is_err(), "{input} on {tracks:?}");
+                assert_eq!(e.session().tracks, before.tracks, "{input} on {tracks:?}: every track keeps its input");
+                assert_eq!(e.session().busses, before.busses, "{input} on {tracks:?}: no bus is made");
+            }
+        }
+        // The audio track alone still takes it.
+        e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
+        assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
     }
 
     /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.

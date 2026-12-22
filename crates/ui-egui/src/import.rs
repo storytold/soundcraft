@@ -294,7 +294,13 @@ fn linking(params: &Value) -> bool {
 
 /// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
 fn run_now(app: &mut SoundApp, params: Value) -> bool {
-    app.run("file.import_audio", params).is_ok()
+    match app.run("file.import_audio", params) {
+        Ok(_) => true,
+        Err(e) => {
+            app.ui.status = crate::localization::error_text(&e);
+            false
+        }
+    }
 }
 
 /// A small, non-blocking note while files import, with Cancel: the rest of the app stays usable.

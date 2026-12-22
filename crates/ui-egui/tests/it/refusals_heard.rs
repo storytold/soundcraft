@@ -63,7 +63,6 @@ fn a_refused_command_is_heard_each_time_it_is_refused() {
     }
 }
 
-/// Dialogs and menus wrote the reason on the status line once more, in English.
 #[test]
 fn a_refusal_from_a_dialog_or_a_menu_is_heard_in_the_interface_language() {
     let heard = |h: &Harness<'_, SoundApp>, words: &str| assert_eq!(saying(h, words).len(), 1, "{}", h.state().ui.status);
