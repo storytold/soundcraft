@@ -370,7 +370,6 @@ mod tests {
         assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
     }
 
-    /// A hosted plugin's own editor, faked: open or not.
     struct Editor(bool);
 
     impl soundcraft_dsp::PluginEditor for Editor {
@@ -389,8 +388,6 @@ mod tests {
         }
     }
 
-    /// Opening the editor of a plugin that refused its stored state lets a save replace that state,
-    /// so a pick opens the plugin's window without it.
     #[test]
     fn a_pick_leaves_the_editor_of_a_plugin_that_refused_its_state_closed() {
         for refused in [false, true] {

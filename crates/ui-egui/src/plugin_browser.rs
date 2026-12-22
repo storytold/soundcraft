@@ -620,7 +620,6 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         app.plugin_browser.note = kept_note(&kept, &plugin.name, &track, slot);
         app.ui.status.clone_from(&app.plugin_browser.note);
         if matches!(kept, crate::mix_window::Kept::Failed(_)) {
-            // As any failed pick: the slot aimed at stays the one the next pick goes to.
             return false;
         }
         app.plugin_browser.target = None;
@@ -1679,8 +1678,6 @@ mod tests {
         assert_eq!(app.ui.status, app.plugin_browser.note, "the refusal is in both places");
     }
 
-    /// A held plugin whose stored state can't be handed over is a failed pick: the Browser still aims at its slot, so the
-    /// next pick doesn't land on the selected track instead.
     #[test]
     fn a_held_plugin_that_cant_be_loaded_again_keeps_the_browsers_target() {
         let mut engine = soundcraft_engine::Engine::default();

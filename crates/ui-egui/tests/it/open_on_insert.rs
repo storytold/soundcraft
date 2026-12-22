@@ -239,8 +239,6 @@ fn a_search_typed_in_the_dot_list_does_not_carry_into_the_slot_menu() {
     assert!(h.query_by_label("no insert").is_some());
 }
 
-/// #2563: the plugin a slot already holds, picked again from the slot's menu, keeps its settings (and
-/// makes no undo step); its window opens, as any pick does.
 #[test]
 fn picking_the_plugin_the_slot_holds_keeps_its_settings() {
     let (category, first, _) = two_effects();
@@ -248,7 +246,6 @@ fn picking_the_plugin_the_slot_holds_keeps_its_settings() {
     let mut h = harness(engine, MainWindow::Mix);
     let track = vox_id(&h);
     let revision = h.state().engine.revision;
-    // From the dot: the slot's own menu lists the held plugin's name in more than one place.
     h.get_by_label("Replace Insert A for Vox").click();
     h.run_steps(3);
     h.get_by_label(&category).hover();
