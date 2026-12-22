@@ -221,8 +221,10 @@ pub(super) const BAND_INSET: f32 = 1.0;
 const NAME_INSET: f32 = 8.0;
 const NAME_PAD: f32 = 4.0;
 
-/// The least room a name that does not fit is shortened into; with less, the marker shows only
-/// its flag, and hovering it tells the name.
+/// The least of either that a name in a tight band keeps before it is shortened.
+const NAME_TIGHT: f32 = 1.5;
+
+/// The room before the next pin that a band's name held at the view's edge needs to stay there.
 const MIN_NAME_ROOM: f32 = 16.0;
 
 /// How far from a marker's start a press still reaches it.
@@ -526,21 +528,21 @@ struct RulerName {
     chip: Color32,
 }
 
-/// `text` in one line, shortened with an ellipsis when it is wider than `room`; nothing when
-/// there is no room for a shortened name either.
+/// `text` in one line, shortened when it is wider than `room`: with an ellipsis, or to the letters
+/// that fit when an ellipsis leaves room for none. Nothing when fewer than two would show.
 fn fit_name(painter: &egui::Painter, text: String, ink: Color32, room: f32) -> Option<std::sync::Arc<egui::Galley>> {
     let font = bold(11.0);
     let whole = painter.layout_no_wrap(text.clone(), font.clone(), ink);
-    // The last band is made just wide enough for its name: rounding must not shorten it.
-    if whole.size().x <= room + 0.5 {
+    if whole.size().x <= room {
         return Some(whole);
     }
-    if room < MIN_NAME_ROOM {
-        return None;
-    }
-    let mut job = egui::text::LayoutJob::simple_singleline(text, font, ink);
-    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    Some(painter.layout_job(job))
+    [Some('…'), None].into_iter().find_map(|overflow_character| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), font.clone(), ink);
+        job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character };
+        let short = painter.layout_job(job);
+        let glyphs: usize = short.rows.iter().map(|row| row.glyphs.len()).sum();
+        (glyphs > 1 && short.size().x <= room).then_some(short)
+    })
 }
 
 /// The names of everything at `stop`, joined.
@@ -674,11 +676,14 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     for name in names {
         let i = name.stop;
         let ink = ink_on(name.chip);
-        let Some(galley) = fit_name(painter, name.text, ink, name.limit - name.x - NAME_PAD) else { continue };
         // Beside its own flag the plate starts under it; the stripes of a shared pin stay clear.
         let own_flag = name.x - shown.xs[i] <= NAME_INSET && shown.stops[i].markers.len() == 1;
         let left = if own_flag { shown.xs[i] } else { name.x - (NAME_INSET - PIN_HALF_W) };
-        let right = (name.x + galley.size().x + NAME_PAD).min(name.limit);
+        // In a tight band the space around a name goes before any of its letters do.
+        let tight = (left + NAME_TIGHT).min(name.x);
+        let Some(galley) = fit_name(painter, name.text, ink, name.limit - NAME_TIGHT - tight) else { continue };
+        let text_x = name.x.min(name.limit - NAME_PAD - galley.size().x).max(tight);
+        let right = (text_x + galley.size().x + NAME_PAD).min(name.limit);
         let plate = Rect::from_min_max(pos2(left, top), pos2(right, bottom)).intersect(row);
         if galley.size().x <= 0.0 || !plate.is_positive() || left < drawn_to {
             continue;
@@ -688,7 +693,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         shown.plates[i] = Some(plate);
         let clipped = painter.with_clip_rect(plate);
         clipped.rect_filled(plate, 0.0, name.chip);
-        let at = Align2::LEFT_CENTER.anchor_size(pos2(name.x, row.center().y), galley.size());
+        let at = Align2::LEFT_CENTER.anchor_size(pos2(text_x, row.center().y), galley.size());
         clipped.galley(at.min, galley, ink);
     }
     draw_ticks(painter, &shown.ranges);

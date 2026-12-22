@@ -5122,10 +5122,32 @@ fn a_last_marker_past_the_session_end_leaves_the_view_with_its_name() {
     assert!(!description(&h).contains(name), "nor is it described: {}", description(&h));
 }
 
-/// Verse, then B close after it, then Chorus: 30 px is room for part of a long name, 12 px for none.
+#[test]
+fn a_name_that_fits_its_band_is_shown_whole() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |h: &Harness<SoundApp>, x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, far) = (at(&h, 200.0), at(&h, 500.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    point_marker(s, "Next", far, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let width = name_extent(&h, "Verse").unwrap().0.width();
+    // Next's flag reaches 5 px left of its start, so this leaves Verse's name 4 px in all to spare.
+    let near = at(&h, 200.0 + width + 9.0);
+    h.state_mut().engine.session_mut().markers.iter_mut().find(|m| m.name == "Next").unwrap().start = near;
+    h.run_steps(2);
+    let (text, clipped) = name_extent(&h, "Verse").expect("the name is painted");
+    assert!((text.width() - width).abs() < 0.01, "no letter is dropped for space around the name: {} of {width}", text.width());
+    assert_eq!(text, clipped, "and none is cut off");
+    assert!(text.max.x < x_of(h.state().engine.session(), tl, near) - 5.0, "it ends before the next marker's flag");
+    assert_one_shape(&h, "Verse", verse, rgb([200, 40, 40]));
+}
+
+/// 60 px is room for part of a long name, 24 px for a couple of letters, 12 px for none.
 #[test]
 fn a_name_is_shortened_to_its_band_and_left_out_of_one_too_short() {
-    for (gap, shown) in [(60.0, true), (12.0, false)] {
+    for (gap, shown) in [(60.0, true), (24.0, true), (12.0, false)] {
         let mut h = harness(3);
         let tl = timeline(&h);
         let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
