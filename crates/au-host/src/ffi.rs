@@ -916,8 +916,9 @@ impl Instance {
     }
 }
 
-/// The parameter edits a listener heard, until the editor's next `idle`. Bounded: once full,
-/// further edits are dropped. The queue has its whole room from the start and `push` never
+/// The parameter edits a listener heard, until the editor's next `idle`. Bounded: once full, an
+/// edit of a parameter already queued replaces that parameter's newest entry, and an edit of any
+/// other parameter is dropped. The queue has its whole room from the start and `push` never
 /// waits, so a unit that reports a change from its render callback does not allocate or block
 /// on the audio thread.
 struct Edits {
