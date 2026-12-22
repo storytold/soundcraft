@@ -656,9 +656,11 @@ mod tests {
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
-        assert!(app.run("ui.language", json!({"language": "fr"})).is_err());
+        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
         assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
+        assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
+        assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
     }
 
     #[test]
@@ -753,38 +755,48 @@ mod tests {
         }
     }
 
-    /// WCAG relative luminance.
-    fn lum(c: Color32) -> f64 {
-        let lin = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
-
-    /// WCAG contrast ratio.
-    fn contrast(a: Color32, b: Color32) -> f64 {
-        let (a, b) = (lum(a), lum(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     #[test]
     fn midi_scale_rows_are_marked_by_more_than_their_tint() {
+        let ratio = |a: Color32, b: Color32| craft_theme::contrast::contrast_ratio(a.into(), b.into());
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let m = t.midi;
             assert_ne!(m.row_in_scale, m.row_out_scale, "{name}");
             // The in-scale strip and the root line are drawn on in-scale rows.
-            let mark = contrast(m.scale_mark, m.row_in_scale);
+            let mark = ratio(m.scale_mark, m.row_in_scale);
             assert!(mark >= 3.0, "{name}: scale mark against in-scale rows {mark:.2} is below 3:1");
-            for (what, fg, bg) in [("white", m.key_label, m.key_white), ("black", m.key_label_on_black, m.key_black)] {
-                let label = contrast(fg, bg);
-                assert!(label >= 4.5, "{name}: note name on a {what} key {label:.2} is below 4.5:1");
+            let label = ratio(m.key_label_on_black, m.key_black);
+            assert!(label >= 4.5, "{name}: a root's name on a black key {label:.2} is below 4.5:1");
+        }
+    }
+
+    #[test]
+    fn the_midi_roll_is_readable_in_both_themes() {
+        let ratio = |a: Color32, b: Color32| craft_theme::contrast::contrast_ratio(a.into(), b.into());
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            let label = ratio(m.key_label, m.key_white);
+            assert!(label >= 4.5, "{name}: note names on the keys {label:.2} is below 4.5:1");
+            for (row, bg) in [("white", m.row_white), ("black", m.row_black)] {
+                let selected = ratio(m.note_selected, bg);
+                assert!(selected >= 3.0, "{name}: a selected note on a {row}-key row {selected:.2} is below 3:1");
             }
         }
     }
 
     #[test]
     fn each_edit_mode_has_its_own_readable_active_colour() {
+        // WCAG relative luminance and contrast ratio.
+        fn lum(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (a, b) = (lum(a), lum(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
         let modes = [EditMode::Shuffle, EditMode::Spot, EditMode::Slip, EditMode::Grid, EditMode::GridRelative];
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             for (i, a) in modes.into_iter().enumerate() {
