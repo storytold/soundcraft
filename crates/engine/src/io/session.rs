@@ -106,12 +106,25 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
 /// What to report of `src` when its file held less audio than the session saved for it, as a file does that
 /// was cut off while it was copied. The audio there is plays; the rest of `src` is silent.
 pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
-    let (frames, from, to) = (soundcraft_mix::source_frames(audio) as u64, u64::from(src.sample_rate), u64::from(audio.buffer.sample_rate));
-    // Audio brought into a session at another rate has another length, rounded there and here. Not `resampled_len`,
-    // which ends at the longest audio a conversion in memory gives.
-    let (expected, rounding) = if from == to || from == 0 { (src.frames, 0) } else { (src.frames.saturating_mul(to) / from, to.div_ceil(from) + 1) };
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    let (expected, rounding) = expected_frames(src, audio);
     (frames.saturating_add(rounding) < expected)
         .then(|| format!("{}: its audio is shorter than the session expects ({frames} of {expected} frames)", src.path))
+}
+
+/// The length to save for `src` when it goes on at the rate of `audio`: that of `audio`. Of a file that was cut off,
+/// the length it should have, so that opening names it again until it is whole.
+pub(crate) fn frames_to_save(src: &Source, audio: &SourceAudio) -> u64 {
+    let (expected, rounding) = expected_frames(src, audio);
+    (soundcraft_mix::source_frames(audio) as u64).max(expected.saturating_sub(rounding))
+}
+
+/// The length the session expects of `src` at the rate of `audio`, and how many frames rounding may take from it.
+/// Audio brought into a session at another rate has another length, rounded there and here. Not `resampled_len`,
+/// which ends at the longest audio a conversion in memory gives.
+fn expected_frames(src: &Source, audio: &SourceAudio) -> (u64, u64) {
+    let (from, to) = (u64::from(src.sample_rate), u64::from(audio.buffer.sample_rate));
+    if from == to || from == 0 { (src.frames, 0) } else { (src.frames.saturating_mul(to) / from, to.div_ceil(from) + 1) }
 }
 
 /// Whether a session plays `src` from a file outside it, which saving leaves where it is.
