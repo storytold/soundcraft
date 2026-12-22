@@ -240,23 +240,22 @@ exist now, as listed above; Compliance lists what is missing:
 
 ## Compliance
 
-Known gaps against this record, with their issues. Each gap marked "no issue yet" needs one filed
-and linked here before this record is accepted (0001, decision 10):
+Known gaps against this record. Each has an issue, linked here:
 
 - No crate has an interface contract yet ([#2564](https://github.com/storytold/soundcraft/issues/2564)).
 - At a listed location, `cargo xtask unsafe-locations` accepts any form of override, where
   decision 3 permits only an outer `allow`. An `expect` or a `warn` (written directly or through
   `cfg_attr`) on a listed item or statement passes, and so does an inner
   `#![allow(unsafe_code)]` in a listed `ffi` file. The
-  negative controls above that cover these cases would not fail (no issue yet; left over from
-  [#2565](https://github.com/storytold/soundcraft/issues/2565), closed by #2594).
+  negative controls above that cover these cases would not fail
+  ([#3054](https://github.com/storytold/soundcraft/issues/3054)).
 - `clippy::undocumented_unsafe_blocks` is not enabled. The 9 `unsafe` blocks in the three test
   helpers in `crates/vst3-host/tests/common/mod.rs` and the two `KillTimer` calls in the Windows
   unit tests have no `// SAFETY:` comment of their own
   ([#2566](https://github.com/storytold/soundcraft/issues/2566)).
 - `AudioUnitParameter` in `crates/au-host/src/ffi.rs` has no compile-time layout assertion, and
-  nothing checks its alignment or field offsets (no issue yet; left over from
-  [#2567](https://github.com/storytold/soundcraft/issues/2567), closed by #2580).
+  nothing checks its alignment or field offsets
+  ([#3055](https://github.com/storytold/soundcraft/issues/3055)).
 
 ## Amendments
 

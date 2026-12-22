@@ -1,7 +1,7 @@
 # 0001. Decision records
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, and on 2026-12-16)
+- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16 and on 2026-12-22)
 - **Sponsor:** s0lidr0ck, SoundCraft maintainer (see decision 13)
 - **Scope:** storytold/soundcraft only
 
@@ -44,9 +44,9 @@ later, that is a separate craft-contrib RFC, with SoundCraft as the pilot.
    the reviewer who raised it agrees, or when a maintainer with merge rights who did not write
    the record decides it, writing the decision and the reason in the PR. An unresolved
    objection blocks acceptance.
-6. **Acceptance.** A person with merge rights on storytold/soundcraft accepts a record by
-   setting its status to Accepted and merging. Rejection works the same way, with the reason
-   written in the record.
+6. **Acceptance.** A maintainer with merge rights on storytold/soundcraft who did not write the
+   record accepts it by setting its status to Accepted and merging. Rejection works the same way,
+   by a maintainer who did not write the record, with the reason written in the record.
 7. **Citing.** A PR that implements a record names it in its description (`Implements 0002`).
 8. **Amendments.** If implementation shows the design is wrong, amend the record first, in its
    own PR or as the first commit of the implementing PR, then change the code. Amendments are
@@ -68,7 +68,8 @@ later, that is a separate craft-contrib RFC, with SoundCraft as the pilot.
    accepted the pointer is non-binding (decision 13).
 13. **Adoption.** The process is adopted explicitly, not by merging this file. A SoundCraft
    maintainer with merge rights sponsors this record, is named in its header, and opens its
-   first seven-day objection window by taking its PR out of draft. Until this record is
+   first seven-day objection window by taking its PR out of draft. The sponsor may be its author,
+   but then another maintainer accepts or rejects it (decision 6). Until this record is
    accepted, no record is binding and the `AGENTS.md` pointer says so. The PR that accepts it
    changes, together, this record's status, the index in the README, and the `AGENTS.md`
    pointer (to: consult the README, read the accepted records that apply, and follow the
@@ -94,7 +95,8 @@ later, that is a separate craft-contrib RFC, with SoundCraft as the pilot.
 
 - Large changes start slower and land with fewer reworks.
 - Reviewers get a document to argue with before code exists.
-- Someone with merge rights must take on acceptance; until then records stay Proposed.
+- A maintainer with merge rights who did not write the record must take on acceptance; until then
+  it stays Proposed.
 
 ## Open questions
 

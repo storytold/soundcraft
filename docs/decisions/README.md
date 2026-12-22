@@ -6,8 +6,8 @@ rejected and how we will know it holds. Records are reviewed and accepted as des
 [0001](0001-decision-records.md).
 
 These records cover SoundCraft only. Adopting the process in other Craft repositories would
-be a separate craft-contrib RFC. 0001 is itself still Proposed: until a maintainer accepts it,
-no record here is binding.
+be a separate craft-contrib RFC. 0001 is itself still Proposed: until a maintainer who did not
+write it accepts it, no record here is binding.
 
 ## Index
 
@@ -48,8 +48,9 @@ first, renumber yours before merging.
 
 - **Proposed**: open for review. Not binding. The objection window starts when the record's PR
   leaves draft (see 0001).
-- **Accepted**: binding. PRs that implement it cite it.
-- **Rejected**: kept for the record, with the reason.
+- **Accepted**: binding. Set by a maintainer with merge rights who did not write the record (see
+  0001). PRs that implement it cite it.
+- **Rejected**: kept for the record, with the reason. Set the same way.
 - **Superseded by NNNN**: replaced by a later record, which links back.
 
 An accepted record changes only through an amendment (see 0001) or a new record that supersedes
