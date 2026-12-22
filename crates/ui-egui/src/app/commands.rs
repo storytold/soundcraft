@@ -94,6 +94,10 @@ impl SoundApp {
         if comments.chars().count() >= max {
             self.ui.say(crate::localized_format!("Comments can hold {} characters", max));
         }
+        // The box counts a key as a change also when it is full and takes none.
+        if self.engine.session().track(track).is_none_or(|t| t.comments == comments) {
+            return;
+        }
         let params = serde_json::json!({"track": track.0, "comments": comments});
         let _ = self.engine.execute_merged("track.comments", &params, &format!("comments:{}", track.0));
     }
