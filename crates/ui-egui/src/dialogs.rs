@@ -1473,7 +1473,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         && !app.engine.is_dirty()
         && let Err(e) = run_then(app, &then, params)
     {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1494,7 +1494,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
     match run_then(app, cmd, params) {
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
-            app.ui.status = e;
+            app.ui.status = crate::localization::error_text(&e);
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.
