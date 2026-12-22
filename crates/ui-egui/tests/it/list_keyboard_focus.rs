@@ -1,0 +1,142 @@
+//! #1986: Keyboard Focus for the Clip List and the Groups list.
+use egui::accesskit::{Role, Toggled};
+use egui::{Key, Modifiers, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+const CLIPS: &str = "Clip List Keyboard Focus (type a name to select its clip)";
+const GROUPS: &str = "Groups Keyboard Focus (type a group's letter to turn it on or off)";
+
+fn harness() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.engine.session_mut().groups.clear();
+    app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1600.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
+    h.key_press(key);
+    h.run_steps(2);
+}
+
+/// Presses the button `label` with the keyboard alone.
+fn take_focus(h: &mut Harness<'_, SoundApp>, label: &str) {
+    h.get_by_role_and_label(Role::Button, label).focus();
+    h.run_steps(1);
+    press(h, Key::Enter);
+}
+
+fn on(h: &Harness<'_, SoundApp>, label: &str) -> bool {
+    h.get_by_role_and_label(Role::Button, label).accesskit_node().toggled() == Some(Toggled::True)
+}
+
+fn drums(h: &Harness<'_, SoundApp>) -> bool {
+    h.state().engine.session().groups[0].active
+}
+
+#[test]
+fn only_one_place_has_the_keyboard_focus() {
+    let mut h = harness();
+    take_focus(&mut h, CLIPS);
+    assert!(on(&h, CLIPS) && !on(&h, GROUPS));
+    take_focus(&mut h, GROUPS);
+    assert!(!on(&h, CLIPS) && on(&h, GROUPS), "taking it here takes it from the other list");
+    assert_eq!(h.state().engine.session().edit.keyboard_focus, "groups");
+    take_focus(&mut h, GROUPS);
+    assert!(!on(&h, GROUPS), "a second press gives it back");
+}
+
+#[test]
+fn a_letter_turns_its_group_on_and_off_and_undo_works_from_the_button() {
+    let mut h = harness();
+    assert!(drums(&h));
+    press(&mut h, Key::A);
+    assert!(drums(&h), "without the focus a letter is no group key");
+    take_focus(&mut h, GROUPS);
+    press(&mut h, Key::A);
+    assert!(!drums(&h));
+    press(&mut h, Key::Q);
+    assert!(!drums(&h), "no group has that letter");
+    assert!(h.get_by_role_and_label(Role::Button, GROUPS).is_focused());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert!(drums(&h), "Ctrl+Z works with the button focused");
+}
+
+/// The names of the clips and files selected in the session.
+fn selected(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    let s = h.state().engine.session();
+    let clips = s.edit.selected_clips.iter().filter_map(|c| s.find_clip(*c)).map(|(_, c)| c.name.clone());
+    clips.chain(s.edit.selected_sources.iter().filter_map(|x| s.source(*x)).map(|x| x.name.clone())).collect()
+}
+
+#[test]
+fn typing_a_name_selects_its_clip_and_brings_its_row_into_view() {
+    let mut h = harness();
+    {
+        let s = h.state_mut().engine.session_mut();
+        let model = s.track_by_name("Kick").unwrap().clips()[0].clone();
+        let ids: Vec<_> = (0..120).map(|_| s.new_clip_id()).collect();
+        let last = s.tracks.iter().rposition(|t| t.kind == model_kind()).unwrap();
+        let clips = &mut s.tracks[last].playlist_mut().unwrap().clips;
+        for (i, id) in ids.into_iter().enumerate() {
+            let mut c = model.clone();
+            (c.id, c.start, c.name) = (id, 10_000_000 + i as i64 * 1_000_000, if i == 119 { "Zulu".into() } else { format!("Filler {i}") });
+            clips.push(c);
+        }
+    }
+    h.run_steps(3);
+    let painted = |h: &Harness<'_, SoundApp>| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Zulu"));
+    assert!(!painted(&h), "the row starts out of view");
+    take_focus(&mut h, CLIPS);
+    press(&mut h, Key::Z);
+    press(&mut h, Key::U);
+    h.run_steps(2);
+    assert_eq!(selected(&h), ["Zulu"]);
+    assert!(painted(&h), "its row is scrolled into view");
+}
+
+fn model_kind() -> soundcraft_model::TrackKind {
+    soundcraft_model::TrackKind::Audio
+}
+
+/// With no control focused, a letter that is also a shortcut (T zooms) is still the list's.
+#[test]
+fn a_letter_for_the_list_runs_no_shortcut() {
+    let mut h = harness();
+    let zoom = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.zoom.samples_per_px;
+    let before = zoom(&h);
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "groups"})).unwrap();
+    h.run_steps(2);
+    press(&mut h, Key::T);
+    assert_eq!(zoom(&h), before);
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
+    press(&mut h, Key::T);
+    assert_ne!(zoom(&h), before, "it zooms again once the list gives the focus back");
+}
+
+#[test]
+fn the_find_field_keeps_its_letters() {
+    let mut h = harness();
+    take_focus(&mut h, GROUPS);
+    h.get_by_role_and_label(Role::TextInput, "Find clips").focus();
+    h.run_steps(2);
+    h.event(egui::Event::Text("a".into()));
+    press(&mut h, Key::A);
+    assert!(drums(&h));
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "Find clips").value().as_deref(), Some("a"));
+}

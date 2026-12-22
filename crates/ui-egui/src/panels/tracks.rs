@@ -142,6 +142,8 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     ui.add_space(4.0);
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
     panel_header(ui, "GROUPS");
+    let focus = Rect::from_center_size(pos2(header.max.x - 60.0, header.center().y), vec2(28.0, 18.0));
+    super::list_focus::button(app, ui, focus, super::list_focus::List::Groups);
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
     let tip = crate::localized_format!("New Group… ({})", crate::shortcuts::display_shortcut("Cmd+G", ui.ctx().os().is_mac()));
     let new_group = crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip);

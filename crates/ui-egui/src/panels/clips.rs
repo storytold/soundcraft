@@ -28,10 +28,31 @@ fn clip_rows(s: &soundcraft_model::Session, needle: &str) -> Vec<ClipRow> {
     sources.chain(clips).collect()
 }
 
+/// Selects the first row of the list, as it is filtered now, whose name starts with `text` (lower case), scrolls
+/// to it and returns its name.
+pub(super) fn select_by_name(app: &mut SoundApp, ctx: &egui::Context, text: &str) -> Option<String> {
+    let filter: String = ctx.data(|d| d.get_temp(egui::Id::unique("clip_filter"))).unwrap_or_default();
+    let s = app.engine.session();
+    let rows = clip_rows(s, &filter.to_lowercase());
+    let (row, name, params) = rows.iter().enumerate().find_map(|(i, row)| {
+        let (name, params) = match *row {
+            ClipRow::Source(at) => s.sources.get(at).map(|x| (&x.name, json!({"sources": [x.id.0]})))?,
+            ClipRow::Clip { track, clip } => s.tracks.get(track)?.clips().get(clip).map(|c| (&c.name, json!({"clips": [c.id.0]})))?,
+        };
+        name.to_lowercase().starts_with(text).then(|| (i, name.clone(), params))
+    })?;
+    app.run("edit.select", params).ok()?;
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clip_scroll_to_row"), row));
+    Some(name)
+}
+
 /// Clips panel with a filter and a revision-cached list of audio sources and clips.
 pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
+    let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
     panel_header(ui, "CLIPS");
+    let focus = Rect::from_center_size(pos2(header.max.x - 18.0, header.center().y), vec2(28.0, 18.0));
+    super::list_focus::button(app, ui, focus, super::list_focus::List::Clips);
     let fkey = egui::Id::unique("clip_filter");
     let mut filter: String = ui.ctx().memory(|m| m.data.get_temp(fkey)).unwrap_or_default();
     let hint = crate::localization::text("🔍 Find clips");
@@ -53,7 +74,10 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
         }
     };
     let row_h = 17.0;
-    let clips_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("clips_scroll"), ui, "clips_scroll");
+    let mut clips_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("clips_scroll"), ui, "clips_scroll");
+    if let Some(row) = ui.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("clip_scroll_to_row"))) {
+        clips_area = clips_area.vertical_scroll_offset(row as f32 * (row_h + ui.spacing().item_spacing.y));
+    }
     clips_area.auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, shown| {
         // Only the rows in view: what they show is read now, before any of them acts on the session.
         let items: Vec<(u64, String, bool, [u8; 3], bool)> = {

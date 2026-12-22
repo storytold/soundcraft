@@ -259,6 +259,19 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
+        // Single keys go to the Clip List or the Groups list while it has the Keyboard Focus. Asked for each key,
+        // as the one before may have opened a dialog.
+        if let Some(c) = crate::panels::list_focus::typed(key, mods)
+            && !transport_only
+            && !crate::framework::overlay_open(app, ctx)
+            && let Some(list) = crate::panels::list_focus::focused_list(app, ctx)
+        {
+            if !repeat {
+                crate::panels::list_focus::type_into(app, ctx, list, c);
+            }
+            take_key(ctx, key, mods);
+            continue;
+        }
         if transport_only && key != Key::Space || chords_only && !passes_focus(key, mods) {
             continue;
         }

@@ -10,6 +10,7 @@ mod about;
 mod clips;
 mod color_palette;
 mod history;
+pub(crate) mod list_focus;
 mod memory;
 mod plugin_view;
 mod plugins;
