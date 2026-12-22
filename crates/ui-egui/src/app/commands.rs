@@ -33,13 +33,15 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
-    /// Say why Consolidate did nothing when every track it was asked for is video.
+    /// Say on the status line, and through its live region, why Consolidate did nothing when every
+    /// track it was asked for is video.
     fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
         if result["consolidated"] == 0
             && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, "edit.consolidate", params)
             && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
         {
             self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
+            self.ui.announce_status();
         }
     }
 

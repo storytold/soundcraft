@@ -45,6 +45,7 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     let result = app.run("edit.consolidate", json!({})).unwrap();
     assert_eq!(result, json!({"consolidated": 0}));
     assert_eq!(app.ui.status, "Video tracks cannot be consolidated.");
+    assert_eq!(app.ui.announcement, app.ui.status);
     assert_eq!(app.engine.session(), before.as_ref());
     assert_eq!(app.engine.undo_history().len(), undo_depth);
 
