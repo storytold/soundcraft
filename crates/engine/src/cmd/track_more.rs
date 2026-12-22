@@ -336,7 +336,8 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
 fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.load_preset";
     let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
-    let tracks = tracks_required(e, id, p)?;
+    // A basic folder has no audio path: a preset's sends, inserts and levels would do nothing there.
+    let tracks = super::mix::audible_tracks(e, id, p)?;
     let text = crate::io::read_text(&path)?;
     let v: Value = serde_json::from_str(&text).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     if v.get("format").and_then(Value::as_str) != Some(PRESET_FORMAT) {

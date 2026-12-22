@@ -315,10 +315,11 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
 /// The width of the counters' clear-solos column.
 const SOLO_COLUMN: f32 = 30.0;
 
-/// The counters' solo key: lit while any track is soloed, and a click or Space/Enter clears every solo (#2002).
+/// The counters' solo key: lit while any track is soloed (a basic folder has no audio path, so a
+/// solo flag stored on one doesn't count), and a click or Space/Enter clears every solo (#2002).
 fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let t = Tokens::current();
-    let lit = app.engine.session().tracks.iter().any(|tr| tr.mixer.solo);
+    let lit = app.engine.session().tracks.iter().any(|tr| tr.mixer.solo && tr.kind != soundcraft_model::TrackKind::BasicFolder);
     let tip = crate::localization::text("Clear All Solos");
     // The visible letter leads the name, in every language.
     let name = crate::localization::text("S, Solo: Clear All Solos");

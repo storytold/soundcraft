@@ -181,6 +181,13 @@ impl SoundApp {
         } else if midi_ready {
             // MIDI alone makes a pass.
             Vec::new()
+        } else if !midi_tracks {
+            // Everything record-enabled records neither: a connected MIDI device wouldn't help.
+            self.ui.status = crate::localization::text(
+                "Cannot record: no record-enabled track can take audio or MIDI (an inactive track or a Basic Folder records nothing)",
+            )
+            .into();
+            return;
         } else {
             self.ui.status =
                 crate::localization::text("Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)").into();

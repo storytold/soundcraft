@@ -404,15 +404,18 @@ fn set_siblings(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcr
 
 /// The targets of a mixer control without the basic folders, which have no audio path: an error
 /// when they were all basic folders, so the command never reports a change it did not make.
-fn audible_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
+pub(super) fn audible_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
     let tracks = tracks_required(e, cmd, p)?;
     let s = e.session();
     let kept: Vec<TrackId> = tracks.iter().copied().filter(|t| s.track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder)).collect();
     if kept.is_empty() && !tracks.is_empty() {
-        return Err(bad(cmd, "a Basic Folder Track has no audio path"));
+        return Err(bad(cmd, NO_AUDIO_PATH));
     }
     Ok(kept)
 }
+
+/// Why a basic folder takes no mixer control, send or preset.
+const NO_AUDIO_PATH: &str = "a Basic Folder Track has no audio path";
 
 fn mute(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = audible_tracks(e, "mix.mute", p)?;
@@ -1740,6 +1743,9 @@ pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").ok_or_else(|| bad("mix.send", "`bus` required"))?.to_string();
     let (t, explicit) = send_slot_target(e, p)?;
+    if e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::BasicFolder) {
+        return Err(bad("mix.send", NO_AUDIO_PATH));
+    }
     let s = e.session_mut();
     let bid = s.bus_by_name(&bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?;
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
@@ -2237,7 +2243,7 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "automation.copy_to_send", p)?;
+    let tracks = audible_tracks(e, "automation.copy_to_send", p)?;
     // No `send` means Send A (the menu item passes none); a given one must be valid.
     let slot = match p.get("send") {
         None | Some(Value::Null) => 0,

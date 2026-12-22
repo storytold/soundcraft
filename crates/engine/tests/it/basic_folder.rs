@@ -231,3 +231,38 @@ fn automation_mode_refuses_a_basic_folder() {
     assert_ne!(s.track(kick).unwrap().mixer.automation_mode, stored, "the member takes the mode");
     assert_eq!(s.track(drums).unwrap().mixer.automation_mode, stored, "the folder keeps its own");
 }
+
+/// A send on a basic folder would never play, so every command that puts one there refuses it and
+/// changes nothing: a move or copy from another track, a new send, a volume lane copied to a send
+/// and a track preset.
+#[test]
+fn sends_and_presets_refuse_a_basic_folder() {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let kick = dc_track(s, "Kick", 0.25);
+    let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+    s.add_bus("Verb", ChannelFormat::Stereo);
+    e.execute("mix.send", &json!({"track": kick.0, "slot": 0, "bus": "Verb"})).unwrap();
+    let dir = scratch("basic-folder-sends");
+    let preset = dir.join("kick.json");
+    let preset = preset.to_str().unwrap();
+    e.execute("track.save_preset", &json!({"path": preset, "track": kick.0})).unwrap();
+    let before = e.session().to_json().unwrap();
+    for (cmd, params) in [
+        ("mix.send_transfer", json!({"track": kick.0, "slot": 0, "to_track": drums.0, "to_slot": 0})),
+        ("mix.send_transfer", json!({"track": kick.0, "slot": 0, "to_track": drums.0, "to_slot": 0, "copy": true})),
+        ("mix.send", json!({"track": drums.0, "bus": "Verb"})),
+        ("automation.copy_to_send", json!({"tracks": [drums.0]})),
+        ("track.load_preset", json!({"path": preset, "tracks": [drums.0]})),
+    ] {
+        let err = e.execute(cmd, &params).unwrap_err().to_string();
+        assert!(err.contains("no audio path"), "{cmd} {params}: {err}");
+        assert_eq!(e.session().to_json().unwrap(), before, "{cmd} {params}");
+    }
+    // Beside an audible track, the preset goes to that track only.
+    let snare = dc_track(e.session_mut(), "Snare", 0.125);
+    e.execute("track.load_preset", &json!({"path": preset, "tracks": [drums.0, snare.0]})).unwrap();
+    let sends = |t: TrackId| e.session().track(t).unwrap().mixer.sends.iter().flatten().count();
+    assert_eq!((sends(snare), sends(drums)), (1, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

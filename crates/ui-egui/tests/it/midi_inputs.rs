@@ -279,6 +279,22 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
 }
 
+/// With only a basic folder record-enabled there is nothing to record, whatever is connected: the
+/// refusal says so instead of blaming a missing MIDI device.
+#[test]
+fn a_pass_with_only_a_basic_folder_record_enabled_does_not_blame_the_midi_device() {
+    let (mut h, _, _) = recording_harness();
+    let s = h.state_mut().engine.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Folder"));
+    s.track_mut(folder).unwrap().mixer.record_arm = true;
+    h.run_steps(2);
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    let status = &h.state().ui.status;
+    assert!(!h.state().engine.transport.recording);
+    assert!(status.starts_with("Cannot record: ") && status.contains("Basic Folder") && !status.contains("MIDI input device"), "{status}");
+}
+
 #[test]
 fn a_midi_pass_without_a_connected_device_says_so() {
     let (mut h, synth, _) = recording_harness();
