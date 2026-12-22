@@ -2247,6 +2247,18 @@ fn an_idle_main_window_keeps_a_bypass_gesture_one_undo_step() {
 }
 
 #[test]
+fn an_idle_main_window_keeps_a_surround_panner_drag_one_undo_step() {
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    let steps = app.engine.undo_history().len();
+    for x in [0.1, 0.2] {
+        app.engine.execute_merged("mix.surround_pan", &json!({"track": "One", "x": x}), "span:1").unwrap();
+        let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+    }
+    assert_eq!(app.engine.undo_history().len(), steps + 1);
+}
+
+#[test]
 fn closing_the_separate_mix_window_ends_its_bypass_gestures_undo_step() {
     let mut app = bypass_app();
     app.ui.mix_separate = true;

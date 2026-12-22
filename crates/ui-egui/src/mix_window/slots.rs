@@ -384,11 +384,10 @@ struct BypassGestureState {
 /// The start of the undo key of a mouse bypass gesture.
 const GESTURE_KEY: &str = "insert_bypass:";
 
-/// Whether a mouse bypass gesture holds the engine's undo merge. The gesture ends it itself at its
-/// release; the main window's idle pointer must not, since a gesture in the separate Mix window
+/// Whether a mouse bypass gesture or a surround panner holds the engine's undo merge. Each ends it itself; the main window's idle pointer must not, since a gesture in the separate Mix window
 /// has a pointer of its own.
 pub(crate) fn gesture_holds_merge(engine: &soundcraft_engine::Engine) -> bool {
-    engine.merge_key().is_some_and(|k| k.starts_with(GESTURE_KEY))
+    engine.merge_key().is_some_and(|k| k.starts_with(GESTURE_KEY) || k.starts_with(super::PANNER_KEY))
 }
 
 /// Each viewport (the main window, the separate Mix window) runs its own gesture.

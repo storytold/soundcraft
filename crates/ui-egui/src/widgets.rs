@@ -767,11 +767,42 @@ pub enum PannerEdit {
 
 /// Pro Tools-style X/Y surround panner: a square room with speaker dots and a draggable puck.
 /// Drag moves the puck; double-click returns it to front centre; Alt-drag (or the slider below)
-/// sets divergence; height layouts get a second slider for elevation. Returns the edit, if any.
-pub fn surround_panner(ui: &mut Ui, size: f32, speakers: &[PannerSpeaker], puck: (f32, f32), divergence: f32, z: Option<f32>) -> Option<PannerEdit> {
+/// sets divergence; height layouts get a second slider for elevation.
+///
+/// To the keyboard and to assistive technology it is one slider per value, named after `track`: left to right, back to
+/// front, divergence and height, in percent. On the square the arrow keys move the puck both ways whichever of its two
+/// sliders has the focus.
+///
+/// Returns the edit, if any, and whether a gesture on the panner begins or ends here, so that what came before it is
+/// an undo step of its own.
+pub fn surround_panner(
+    ui: &mut Ui,
+    size: f32,
+    speakers: &[PannerSpeaker],
+    puck: (f32, f32),
+    divergence: f32,
+    z: Option<f32>,
+    track: &str,
+) -> (Option<PannerEdit>, bool) {
     let t = Tokens::current();
     let mut edit = None;
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
+    let depth = ui.interact(r, resp.id.with("depth"), Sense::focusable_noninteractive());
+    let mut boundary = gesture_boundary(&resp) || gesture_boundary(&depth);
+    let across_name = crate::localized_format!("Surround pan left to right, {track}", track = track);
+    let depth_name = crate::localized_format!("Surround pan back to front, {track}", track = track);
+    let across = slider_input(ui, &resp, &across_name, puck.0, -1.0);
+    let along = slider_input(ui, &depth, &depth_name, puck.1, -1.0);
+    if across.is_some() || along.is_some() || resp.has_focus() || depth.has_focus() {
+        let (mut x, mut y) = (across.unwrap_or(puck.0), along.unwrap_or(puck.1));
+        if resp.has_focus() || depth.has_focus() {
+            let (right, up, step) = arrow_presses(ui);
+            (x, y) = (nudged(x, right, step, -1.0), nudged(y, up, step, -1.0));
+        }
+        if (x, y) != puck {
+            edit = Some(PannerEdit::Position(x, y));
+        }
+    }
     let half = size * 0.5 - 6.0;
     let c = r.center();
     let to_screen = |x: f32, y: f32| pos2(c.x + x * half, c.y - y * half);
@@ -824,15 +855,32 @@ pub fn surround_panner(ui: &mut Ui, size: f32, speakers: &[PannerSpeaker], puck:
         painter.circle(pp, 5.0 + div * half, Color32::from_rgba_unmultiplied(80, 160, 230, 28), Stroke::new(1.0, Color32::from_rgb(70, 130, 190)));
     }
     painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
+    if resp.has_focus() || depth.has_focus() {
+        focus_ring(ui.painter(), r);
+    }
     let tip = crate::localization::text("Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence");
     let _ = resp.on_hover_text(tip);
     // Sliders below: divergence, then elevation for height formats.
-    let mut sliders: Vec<(&str, f32, u8)> = vec![("div", div, 0)];
+    let mut sliders: Vec<(&str, f32, u8, String)> = vec![("div", div, 0, crate::localized_format!("Divergence, {track}", track = track))];
     if let Some(z) = z {
-        sliders.push(("z", z, 1));
+        sliders.push(("z", z, 1, crate::localized_format!("Z (height), {track}", track = track)));
     }
-    for (label, v, kind) in sliders {
+    for (label, v, kind, name) in sliders {
         let (sr, sresp) = ui.allocate_exact_size(vec2(size, 11.0), Sense::click_and_drag());
+        boundary |= gesture_boundary(&sresp);
+        let mut entered = slider_input(ui, &sresp, &name, v, 0.0);
+        if sresp.has_focus() {
+            // Close round the rail, clear of the label of the slider above.
+            focus_ring(ui.painter(), sr.shrink2(vec2(2.0, 2.0)));
+            let (right, up, step) = arrow_presses(ui);
+            let to = nudged(v, right + up, step, 0.0);
+            if to != v {
+                entered = Some(to);
+            }
+        }
+        if let Some(nv) = entered {
+            edit = Some(if kind == 0 { PannerEdit::Divergence(nv) } else { PannerEdit::Height(nv) });
+        }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
         ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
         ui.painter().rect_filled(track, 1.0, Color32::from_rgb(24, 26, 30));
@@ -853,7 +901,73 @@ pub fn surround_panner(ui: &mut Ui, size: f32, speakers: &[PannerSpeaker], puck:
         let _ =
             sresp.on_hover_text(crate::localization::text(if kind == 0 { "Divergence (0 = point source)" } else { "Elevation (height speakers)" }));
     }
-    edit
+    (edit, boundary)
+}
+
+/// Whether a drag begins or ends on `resp`, it is clicked, or the focus comes to it.
+fn gesture_boundary(resp: &Response) -> bool {
+    resp.drag_started() || resp.drag_stopped() || resp.clicked() || resp.gained_focus()
+}
+
+/// The arrow keys pressed this pass, right and up counted positive, and the step each takes: a fifth of the usual one
+/// while Ctrl (Command on a Mac) is held.
+fn arrow_presses(ui: &Ui) -> (f32, f32, f32) {
+    ui.input(|i| {
+        let net = |more, less| i.num_presses(more) as f32 - i.num_presses(less) as f32;
+        let step = if i.modifiers.command || i.modifiers.ctrl { 0.01 } else { 0.05 };
+        (net(egui::Key::ArrowRight, egui::Key::ArrowLeft), net(egui::Key::ArrowUp, egui::Key::ArrowDown), step)
+    })
+}
+
+/// `v` moved by `presses` steps, landing on whole steps so that the centre can be reached from anywhere.
+fn nudged(v: f32, presses: f32, step: f32, min: f32) -> f32 {
+    if presses == 0.0 {
+        return v;
+    }
+    let at = v / step;
+    let whole = if presses > 0.0 { (at + 0.01).floor() } else { (at - 0.01).ceil() };
+    ((whole + presses) * step).clamp(min, 1.0)
+}
+
+fn focused_panner_key() -> egui::Id {
+    egui::Id::unique("surround_panner_focused")
+}
+
+/// Whether a control of a [`surround_panner`] has the keyboard. The shortcuts then still run Undo, Redo and the
+/// Space chords, none of which it uses itself.
+pub(crate) fn surround_panner_has_keyboard(ctx: &egui::Context) -> bool {
+    let panner = ctx.data(|d| d.get_temp::<egui::Id>(focused_panner_key()));
+    panner.is_some() && ctx.memory(|m| m.focused()) == panner
+}
+
+/// Makes a painted control from `min` to 1 a slider to assistive technology, in percent, and keeps the arrow keys for
+/// it while it has the focus. Returns the value assistive technology asks for.
+fn slider_input(ui: &Ui, resp: &Response, name: &str, v: f32, min: f32) -> Option<f32> {
+    use egui::accesskit::{Action, ActionData};
+    let percent = |v: f32| f64::from((v * 100.0).round());
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), percent(v), name));
+    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_min_numeric_value(percent(min));
+        node.set_max_numeric_value(100.0);
+        node.set_numeric_value_step(5.0);
+        for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+            node.add_action(action);
+        }
+    });
+    if resp.has_focus() {
+        let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+        ui.data_mut(|d| d.insert_temp(focused_panner_key(), resp.id));
+    }
+    ui.input(|i| {
+        let set = i.accesskit_action_requests(resp.id, Action::SetValue).filter_map(|r| match r.data {
+            Some(ActionData::NumericValue(p)) if p.is_finite() => Some((p / 100.0).clamp(f64::from(min), 1.0) as f32),
+            _ => None,
+        });
+        let asked = |a| i.num_accesskit_action_requests(resp.id, a) as f32;
+        let to = nudged(set.last().unwrap_or(v), asked(Action::Increment) - asked(Action::Decrement), 0.05, min);
+        (to != v).then_some(to)
+    })
 }
 
 /// A bank of thin vertical peak meters, one per channel with its peak hold (`holds`, matched by
