@@ -441,7 +441,7 @@ impl MixEngine {
     pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64) {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
-        for t in &s.tracks {
+        for t in s.tracks.iter().filter(|t| is_live(t)) {
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
             }
