@@ -12,7 +12,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Strip Silence Rectangles",
         [],
         None,
-        "{threshold_db?: -48, min_length_ms?: 50, pad_before_ms?: 5, pad_after_ms?: 20, tracks?, start?, end?} (the ranges edit.strip_silence finds with the same settings, padded, on each track: what Strip keeps and the Strip Silence window draws as rectangles; changes nothing)",
+        "{threshold_db?: -48, min_length_ms?: 50, pad_before_ms?: 5, pad_after_ms?: 20, tracks?, start?, end?} (the ranges edit.strip_silence finds with the same settings, padded, on each track, and the clips it leaves alone: what Strip keeps and the Strip Silence window draws as rectangles; changes nothing)",
         has_range,
         strip_silence_preview
     )]

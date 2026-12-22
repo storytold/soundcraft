@@ -145,9 +145,10 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     count
 }
 
-/// Split every clip on a track's active playlist at each of `points`, in one pass over the
-/// playlist: [`separate_at_if`] once per point with `|_| false` (no piece takes an Auto Rename
-/// name here), without rebuilding the playlist per point. Returns the number of splits.
+/// Split every audio clip on a track's active playlist at each of `points`, except time- or
+/// edit-locked ones, in one pass over the playlist: [`separate_at_if`] once per point with
+/// `|_| false` (no piece takes an Auto Rename name here), without rebuilding the playlist per
+/// point. Returns the number of splits.
 /// `points` are sorted and deduplicated first, so the source offsets of stretched audio can differ
 /// from per-point calls given in another order (each trim rounds its own adjustment).
 pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -> usize {
@@ -156,8 +157,11 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
     pts.dedup();
     let tc_tempo = s.tempo.clone();
     let t = TimeCtx { tempo: &tc_tempo, sr: s.sample_rate };
-    // The points strictly inside a clip.
+    // The points strictly inside a clip that may be cut.
     let within = |c: &Clip| {
+        if !c.is_audio() || locked(c) {
+            return 0..0;
+        }
         let (lo, hi) = (pts.partition_point(|p| *p <= c.start), pts.partition_point(|p| *p < c.end()));
         lo..hi.max(lo)
     };
