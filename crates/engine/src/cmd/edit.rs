@@ -21,6 +21,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.paste", "Paste", ["Edit"], Some("Cmd+V"), "{tracks?, at?}", has_clipboard, paste),
         cmd!("edit.clear", "Clear", ["Edit"], Some("Cmd+B"), "{tracks?, start?, end?}", has_range, clear),
         cmd!("edit.cut_clip_gain", "Clip Gain", ["Edit", "Cut Special"], Some("Cmd+Ctrl+X"), "{}", has_range, |e, p| {
+            // Clips that are no list of ids are refused before the copy replaces the clipboard.
+            clip_ids_param(e, "edit.cut_clip_gain", p)?;
             super::edit_more::copy_clip_gain(e, p)?;
             reset_clip_gain(e, p, "edit.cut_clip_gain")
         }),

@@ -327,6 +327,19 @@ pub fn track_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option
     Err(bad(cmd, format!("`{key}` must be a track id or name")))
 }
 
+/// `params` without a `tracks`, `clips` or `clip` that is null, which means the same as leaving it out.
+pub fn without_null_targets(params: &Value) -> std::borrow::Cow<'_, Value> {
+    let mut params = std::borrow::Cow::Borrowed(params);
+    for key in ["tracks", "clips", "clip"] {
+        if params.get(key).is_some_and(Value::is_null)
+            && let Some(p) = params.to_mut().as_object_mut()
+        {
+            p.remove(key);
+        }
+    }
+    params
+}
+
 /// The list given as `key`, or `None` when it is left out or null. Anything else is refused: taken as left out, a
 /// single name or id would turn the command on the selection instead of what it names. `of` says what is listed.
 pub fn list_param<'a>(p: &'a Value, cmd: &str, key: &str, of: &str) -> Result<Option<&'a [Value]>> {
@@ -501,15 +514,24 @@ mod tests {
         e
     }
 
+    /// Whether the help of `c` has the parameter `word` (with its `?` when it can be left out).
+    fn documents(c: &CommandSpec, word: &str) -> bool {
+        c.params.split(|ch: char| !(ch.is_ascii_alphanumeric() || "_?".contains(ch))).any(|w| w == word)
+    }
+
+    /// The commands that document `key?`.
+    fn commands_with(key: &str) -> Vec<&'static CommandSpec> {
+        let optional = format!("{key}?");
+        let commands: Vec<_> = command_specs().iter().filter(|c| documents(c, &optional)).collect();
+        assert!(commands.len() > 3, "only {} commands document `{optional}`", commands.len());
+        commands
+    }
+
     /// Gives every command that documents `key?` each of `values` for it: all must be refused and leave the session alone.
     fn every_command_refuses(key: &str, values: &[Value]) {
         let mut e = kick_selected();
         let before = e.session().clone();
-        let optional = format!("{key}?");
-        let takes_it = |c: &&CommandSpec| c.params.split(|ch: char| !(ch.is_ascii_alphanumeric() || "_?".contains(ch))).any(|word| word == optional);
-        let commands: Vec<_> = command_specs().iter().filter(takes_it).collect();
-        assert!(commands.len() > 3, "only {} commands document `{optional}`", commands.len());
-        for c in commands {
+        for c in commands_with(key) {
             for v in values {
                 let r = e.execute(c.id, &json!({key: v}));
                 assert!(r.is_err(), "{} took {v} as `{key}`: {r:?}", c.id);
@@ -545,6 +567,50 @@ mod tests {
         ] {
             assert_eq!(e.execute(id, &params).unwrap_err().to_string(), format!("bad parameters for `{id}`: {why}"), "{params}");
         }
+    }
+
+    /// Also where leaving it out means something else than the selection, such as every MIDI track.
+    #[test]
+    fn every_command_takes_a_target_that_is_null_as_left_out() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-null-target-{}", std::process::id()));
+        let mut wrong = Vec::new();
+        for key in ["tracks", "clips", "clip"] {
+            for c in commands_with(key) {
+                let run = |null: bool| {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let mut e = kick_selected();
+                    e.execute("mix.record_arm", &json!({"tracks": ["Snare"], "value": true})).unwrap();
+                    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].range();
+                    e.session_mut().edit.selection = soundcraft_time::Range::new(clip.start + 4_800, clip.start + 100_800);
+                    let mut params = json!({});
+                    for (word, value) in [("path", json!(dir.join("out"))), ("process", json!("signal_generator"))] {
+                        if documents(c, word) || documents(c, &format!("{word}?")) {
+                            params[word] = value;
+                        }
+                    }
+                    if null {
+                        params[key] = Value::Null;
+                    }
+                    let answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let clips = |t: &soundcraft_model::Track| t.clips().iter().map(soundcraft_model::Clip::range).collect::<Vec<_>>();
+                    (answer, e.session().tracks.iter().map(clips).collect::<Vec<_>>())
+                };
+                if run(true) != run(false) {
+                    wrong.push((c.id, key));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "null isn't taken as left out by {wrong:?}");
+    }
+
+    #[test]
+    fn a_refused_cut_of_clip_gain_leaves_the_clipboard_alone() {
+        let mut e = kick_selected();
+        e.execute("edit.copy", &json!({"start": 0, "end": 48_000})).unwrap();
+        let copied = e.clipboard.clone();
+        e.execute("edit.cut_clip_gain", &json!({"start": 0, "end": 48_000, "clips": 1})).unwrap_err();
+        assert_eq!(e.clipboard, copied);
     }
 
     #[test]
