@@ -567,6 +567,13 @@ fn mods(p: &Value) -> egui::Modifiers {
     }
 }
 
+/// The button a scripted primary press arrives as. On macOS the framework makes a press with Control, and neither
+/// Option nor Command, a secondary one. Sent as primary it would come back changed, so its delivery would never be
+/// seen (`SoundApp::synthetic_event_received`) and the request would time out.
+fn primary_with(ctx: &egui::Context, m: egui::Modifiers) -> egui::PointerButton {
+    if ctx.os().is_mac() && m.ctrl && !m.alt && !m.command { egui::PointerButton::Secondary } else { egui::PointerButton::Primary }
+}
+
 /// List engine commands plus UI commands, applying the same case-insensitive id/label filter to both.
 fn command_list(app: &mut SoundApp, p: &Value) -> Value {
     let mut list = match app.engine.execute("engine.commands", p) {
@@ -673,7 +680,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.click" => {
             let button = match p.get("button").and_then(Value::as_str) {
                 Some("right") | Some("secondary") => egui::PointerButton::Secondary,
-                _ => egui::PointerButton::Primary,
+                _ => primary_with(ctx, mods(p)),
             };
             let m = mods(p);
             let count = p.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3);
@@ -687,15 +694,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.drag" => {
             let (a, b) = (pos, egui::pos2(f("to_x"), f("to_y")));
             let m = mods(p);
-            let mut events = vec![
-                egui::Event::PointerMoved(a),
-                egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: m },
-            ];
+            let button = primary_with(ctx, m);
+            let mut events = vec![egui::Event::PointerMoved(a), egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: m }];
             for i in 1..=steps {
                 let k = i as f32 / steps as f32;
                 events.push(egui::Event::PointerMoved(a + (b - a) * k));
             }
-            events.push(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
+            events.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: m });
             return queue_reply(app, req, events, json!({}));
         }
         "ui.scroll" => {
