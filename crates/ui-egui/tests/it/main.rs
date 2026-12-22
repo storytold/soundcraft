@@ -17,6 +17,7 @@ mod clip_menu;
 mod color_palette;
 mod command_reachability;
 mod commands_filter;
+mod delete_playlists_dialog;
 mod docking_columns;
 mod docking_workflows;
 mod edit_menu;

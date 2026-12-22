@@ -211,21 +211,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.playlist_new", "New Playlist", [], None, "{track?, name?}", has_selection, |e, p| new_playlist(e, p, false)),
         cmd!("track.playlist_duplicate", "Duplicate Playlist", [], None, "{track?, name?}", has_selection, |e, p| new_playlist(e, p, true)),
         cmd!("track.playlist_select", "Select Playlist", [], None, "{track?, index | name}", has_selection, select_playlist),
-        cmd!("track.playlist_delete_unused", "Delete Unused Playlists", [], None, "{track?}", has_selection, |e, p| {
-            let tracks = tracks_required(e, "track.playlist_delete_unused", p)?;
-            let s = e.session_mut();
-            let mut n = 0;
-            for t in tracks {
-                if let Some(tr) = s.track_mut(t)
-                    && let Some(active) = tr.playlists.get(tr.active_playlist).cloned()
-                {
-                    n += tr.playlists.len() - 1;
-                    tr.playlists = vec![active];
-                    tr.active_playlist = 0;
-                }
-            }
-            Ok(json!({"deleted": n}))
-        }),
+        cmd!(
+            "track.playlist_delete_unused",
+            "Delete Unused Playlists",
+            [],
+            None,
+            "{tracks? | playlists?: [{track, index, name?}]} — every unused playlist of the tracks, or the ones listed, on any tracks; refused, with nothing deleted, when one listed is in use, missing, or not called `name` → {deleted}",
+            has_tracks,
+            delete_unused_playlists
+        ),
         cmd!(noundo "track.folder_toggle", "Open/Close Folder", [], None, "{track, open?: bool}", has_tracks, |e, p| {
             let t = track_param(e, "track.folder_toggle", p, "track")?.ok_or_else(|| bad("track.folder_toggle", "`track` required"))?;
             let v = p.get("open").and_then(Value::as_bool);
@@ -1654,6 +1648,60 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
     Ok(json!({"tracks": tracks}))
 }
 
+fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.playlist_delete_unused";
+    let mut doomed: Vec<(TrackId, usize)> = Vec::new();
+    match p.get("playlists") {
+        None => {
+            for t in tracks_required(e, CMD, p)? {
+                if let Some(tr) = e.session().track(t) {
+                    doomed.extend((0..tr.playlists.len()).filter(|i| *i != tr.active_playlist).map(|i| (t, i)));
+                }
+            }
+        }
+        Some(list) => {
+            for item in list.as_array().ok_or_else(|| bad(CMD, "`playlists` must be a list of {track, index}"))? {
+                let t = track_param(e, CMD, item, "track")?.ok_or_else(|| bad(CMD, "each of `playlists` needs a `track`"))?;
+                let index = item.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+                let index = index.ok_or_else(|| bad(CMD, "each of `playlists` needs an `index`"))?;
+                let tr = e.session().track(t).ok_or_else(|| bad(CMD, "no track"))?;
+                let name =
+                    tr.playlists.get(index).map(|p| p.name.as_str()).ok_or_else(|| bad(CMD, format!("{} has no playlist {index}", tr.name)))?;
+                if item.get("name").is_some_and(|n| n.as_str() != Some(name)) {
+                    return Err(bad(CMD, format!("playlist {index} of {} is now \"{name}\"; nothing was deleted", tr.name)));
+                }
+                if index == tr.active_playlist {
+                    return Err(bad(CMD, format!("\"{name}\" is the playlist {} plays; nothing was deleted", tr.name)));
+                }
+                doomed.push((t, index));
+            }
+        }
+    }
+    // From the last playlist of a track down, so an index stays right until its turn.
+    doomed.sort_unstable_by_key(|(t, i)| (t.0, std::cmp::Reverse(*i)));
+    doomed.dedup();
+    if !doomed.is_empty() {
+        let s = e.session_mut();
+        for (t, i) in &doomed {
+            if let Some(tr) = s.track_mut(*t).filter(|tr| *i < tr.playlists.len()) {
+                tr.playlists.remove(*i);
+                if *i < tr.active_playlist {
+                    tr.active_playlist -= 1;
+                }
+                // The target and the recent playlist are kept as indices too.
+                for key in ["target", "recent"].map(|k| format!("playlist.{k}.{}", t.0)) {
+                    match s.edit.values.get_mut(&key) {
+                        Some(v) if *v == *i as f64 => _ = s.edit.values.remove(&key),
+                        Some(v) if *v > *i as f64 => *v -= 1.0,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({"deleted": doomed.len()}))
+}
+
 fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.playlist_select", p)?;
     let idx = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
@@ -2343,5 +2391,48 @@ mod tests {
         let r = e.execute("track.new", &json!({"kind": "instrument", "instrument": "drum_synth"})).unwrap();
         let id = TrackId(r["tracks"][0].as_u64().unwrap());
         assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "drum_synth");
+    }
+
+    /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
+    /// matches the session deletes nothing (#1974).
+    #[test]
+    fn delete_unused_playlists_takes_only_the_ones_listed() {
+        let mut e = Engine::default();
+        for name in ["A", "B"] {
+            e.execute("track.new", &json!({"kind": "audio", "name": name})).unwrap();
+            for _ in 0..3 {
+                e.execute("track.playlist_new", &json!({"track": name})).unwrap();
+            }
+        }
+        let names = |e: &Engine, t: &str| e.session().track_by_name(t).unwrap().playlists.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let active = |e: &Engine, t: &str| e.session().track_by_name(t).and_then(|t| t.playlists.get(t.active_playlist).map(|p| p.name.clone()));
+        e.execute("track.playlist_select", &json!({"track": "A", "index": 2})).unwrap();
+        let (a, b, playing) = (names(&e, "A"), names(&e, "B"), active(&e, "A"));
+        let row = |t: &str, i: usize, name: &str| json!({"track": t, "index": i, "name": name});
+
+        for bad in [row("A", 2, &a[2]), row("A", 0, "renamed"), row("A", 9, "x")] {
+            let steps = e.undo_history().len();
+            assert!(e.execute("track.playlist_delete_unused", &json!({"playlists": [row("B", 0, &b[0]), bad]})).is_err());
+            assert_eq!((names(&e, "A"), names(&e, "B"), e.undo_history().len()), (a.clone(), b.clone(), steps), "nothing was deleted");
+        }
+
+        assert!(e.execute("track.playlist_delete_unused", &json!({"track": "A", "playlists": null})).is_err(), "a list, or none given");
+
+        // Playlist 1 of A is its target for moved clips.
+        e.execute("track.designate_target_playlist", &json!({"tracks": ["A"], "index": 1})).unwrap();
+        // The order given, and a playlist given twice, make no difference.
+        let list = json!({"playlists": [row("A", 0, &a[0]), row("A", 3, &a[3]), row("B", 1, &b[1]), row("A", 0, &a[0])]});
+        assert_eq!(e.execute("track.playlist_delete_unused", &list).unwrap()["deleted"], 3);
+        assert_eq!(names(&e, "A"), [a[1].clone(), a[2].clone()]);
+        assert_eq!(names(&e, "B"), [b[0].clone(), b[2].clone(), b[3].clone()]);
+        assert_eq!(active(&e, "A"), playing, "the track still plays the same playlist");
+        let target = |e: &Engine| crate::cmd::more_util::target_playlist(e.session(), e.session().track_by_name("A").unwrap().id);
+        assert_eq!(target(&e), Some(0), "the target is still the same playlist");
+        assert!(e.undo());
+        assert_eq!((names(&e, "A"), names(&e, "B")), (a, b), "one undo brings them all back");
+
+        assert_eq!(e.execute("track.playlist_delete_unused", &json!({"track": "A"})).unwrap()["deleted"], 3);
+        assert_eq!(target(&e), None, "a deleted playlist is no target");
+        assert_eq!((names(&e, "A").len(), names(&e, "B").len()), (1, 4), "without a list, the track's own");
     }
 }
