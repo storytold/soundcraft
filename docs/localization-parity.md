@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-29 · **Change:** minor (Georgian (ka) catalog complete for all fixed UI strings; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-29 · **Change:** minor (Georgian (ka) catalog, the strings pt-BR covers; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
 Simplified Chinese and Georgian. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
@@ -36,7 +36,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Indonesian | id | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ❌ |
 | Japanese | ja | 0 (0 %) | ❌ | 🟡 Han fallback draws Japanese kanji, no kana face and no IME testing | no | none | 6–10 | ✅ |
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
-| Georgian | ka | ✅ 100 % of fixed UI strings (menus, dialogs, tooltips, accessibility names, formatted messages, engine errors; decimal comma); catalog tests pass | ❌ | Georgian script ✅ with an installed Georgian system font (Noto Sans Georgian, SF Georgian, Sylfaen, DejaVu Sans) | no | full | 0–4 | ❌ |
+| Georgian | ka | ✅ the strings the pt-BR catalog covers; newer ones show in English (menus, dialogs, tooltips, accessibility names, formatted messages, engine errors; decimal comma); catalog tests pass | ❌ | Georgian script ✅ with an installed Georgian system font (Noto Sans Georgian, SF Georgian, Sylfaen, DejaVu Sans) | no | as pt-BR | 0–4 | ❌ |
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 

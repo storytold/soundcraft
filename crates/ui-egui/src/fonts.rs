@@ -334,6 +334,8 @@ mod tests {
         install(&ctx, false);
         assert!(!Language::Georgian.can_show());
         assert_eq!(Language::parse("ka"), None);
+        assert_eq!(Language::refusal("ka"), "no loaded font can draw Georgian");
+        assert_eq!(Language::refusal("xx"), "unknown language `xx` (en, pt-BR, fr, es, zh-Hans)");
         {
             // A saved `ka` draws English.
             let _scope = enter(Language::Georgian);

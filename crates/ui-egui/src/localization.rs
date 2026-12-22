@@ -87,6 +87,17 @@ impl Language {
         Self::ALL.into_iter().filter(|language| language.can_show()).find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
     }
 
+    /// Why [`parse`](Self::parse) refused `tag`: no loaded font draws the language, or there is no such language.
+    pub fn refusal(tag: &str) -> String {
+        match Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim())) {
+            Some(language) => format!("no loaded font can draw {}", language.native_name()),
+            None => {
+                let offered: Vec<&str> = Self::ALL.into_iter().filter(|language| language.can_show()).map(Self::id).collect();
+                format!("unknown language `{tag}` ({})", offered.join(", "))
+            }
+        }
+    }
+
     /// Rewrites the decimal point of a rendered number for this language.
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
