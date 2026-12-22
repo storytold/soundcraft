@@ -35,6 +35,7 @@ mod insert_drag;
 mod insert_on_many_tracks;
 mod instrument_drag;
 mod key_families;
+mod lfe_lowpass;
 mod long_menu_scroll;
 mod loudness_window;
 mod marker_dialog;
