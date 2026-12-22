@@ -45,6 +45,7 @@ mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
 mod midi_panel;
+mod midi_patterns;
 mod midi_quantize;
 mod midi_tools;
 mod midi_view_switch;

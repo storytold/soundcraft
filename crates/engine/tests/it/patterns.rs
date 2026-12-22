@@ -1,0 +1,133 @@
+//! The pattern commands list, switch, add and duplicate the MIDI clips of a track (#2394).
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+
+/// One 4/4 bar at the default 120 bpm and 48 kHz.
+const BAR: i64 = 96_000;
+
+/// A drum track with a pattern per `(first bar, bars, name)`, bars counted from 0, and the first one selected.
+fn song(patterns: &[(i64, i64, &str)]) -> (Engine, Vec<u64>) {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "midi", "name": "Drums"})).unwrap();
+    let ids: Vec<u64> = patterns
+        .iter()
+        .map(|(at, bars, name)| {
+            let made = e.execute("midi.new_clip", &json!({"track": "Drums", "start": at * BAR, "length": bars * BAR})).unwrap();
+            e.execute("clip.rename", &json!({"clip": made["clip"], "name": name})).unwrap();
+            made["clip"].as_u64().unwrap()
+        })
+        .collect();
+    e.execute("edit.select", &json!({"clips": [ids[0]]})).unwrap();
+    (e, ids)
+}
+
+fn run(e: &mut Engine, id: &str, p: Value) -> Value {
+    e.execute(id, &p).unwrap()
+}
+
+/// `(name, first bar, last bar)` of every pattern on the track.
+fn listed(e: &mut Engine) -> Vec<(String, i64, i64)> {
+    let v = run(e, "midi.patterns", json!({"track": "Drums"}));
+    let row = |p: &Value| (p["name"].as_str().unwrap().to_string(), p["bars"]["first"].as_i64().unwrap(), p["bars"]["last"].as_i64().unwrap());
+    v["patterns"].as_array().unwrap().iter().map(row).collect()
+}
+
+fn named(rows: &[(&str, i64, i64)]) -> Vec<(String, i64, i64)> {
+    rows.iter().map(|(n, a, b)| (n.to_string(), *a, *b)).collect()
+}
+
+fn pitches(e: &mut Engine, clip: &Value) -> Vec<u64> {
+    run(e, "midi.notes", json!({"clip": clip}))["notes"].as_array().unwrap().iter().map(|n| n["pitch"].as_u64().unwrap()).collect()
+}
+
+#[test]
+fn patterns_are_listed_in_timeline_order_by_the_bars_they_cover() {
+    let (mut e, ids) = song(&[(8, 1, "Fill"), (0, 4, "Verse")]);
+    // Ends half-way through its second bar, so it reaches into that bar.
+    let half = run(&mut e, "midi.new_clip", json!({"track": "Drums", "start": 12 * BAR, "length": BAR + BAR / 2}));
+    run(&mut e, "clip.rename", json!({"clip": half["clip"], "name": "Outro"}));
+    run(&mut e, "edit.select", json!({"clips": [ids[0]]}));
+    assert_eq!(listed(&mut e), named(&[("Verse", 1, 4), ("Fill", 9, 9), ("Outro", 13, 14)]));
+    assert_eq!(run(&mut e, "midi.patterns", json!({}))["current"], ids[0], "the pattern the editor shows is named");
+}
+
+#[test]
+fn a_new_pattern_takes_the_first_space_it_fits_and_touches_no_other() {
+    // One free bar after the verse, too small for it; four after the chorus.
+    let (mut e, ids) = song(&[(0, 4, "Verse"), (5, 4, "Chorus"), (13, 2, "Outro")]);
+    let before = listed(&mut e);
+    let made = run(&mut e, "midi.pattern_new", json!({"clip": ids[0]}));
+    assert_eq!((made["bars"]["first"].as_i64(), made["bars"]["last"].as_i64()), (Some(10), Some(13)), "{made}");
+    let after = listed(&mut e);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(before.iter().all(|p| after.contains(p)), "nothing else moved or was cut: {after:?}");
+    assert_eq!(run(&mut e, "midi.patterns", json!({}))["current"], made["clip"], "the editor goes to the new pattern");
+    run(&mut e, "edit.undo", json!({}));
+    assert_eq!(listed(&mut e), before, "one Undo takes it back");
+}
+
+#[test]
+fn past_a_ragged_neighbour_a_new_pattern_still_starts_on_a_bar() {
+    let (mut e, ids) = song(&[(0, 2, "Verse")]);
+    run(&mut e, "midi.new_clip", json!({"track": "Drums", "start": 2 * BAR, "length": BAR + 12_345}));
+    let made = run(&mut e, "midi.pattern_new", json!({"clip": ids[0]}));
+    assert_eq!(made["start"], 4 * BAR, "{made}");
+}
+
+#[test]
+fn a_duplicate_is_independent_of_its_original() {
+    let (mut e, ids) = song(&[(0, 1, "Verse"), (8, 1, "Fill")]);
+    run(&mut e, "midi.note_add", json!({"clip": ids[0], "pitch": 36}));
+    // Looped, grouped and locked: none of it may tie the duplicate to the original.
+    run(&mut e, "clip.loop", json!({"clip": ids[0], "count": 2}));
+    run(&mut e, "clip.group", json!({"clips": ids}));
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0]]}));
+    let made = run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}));
+    assert_eq!(made["name"], "Verse 2", "its name tells it from the original");
+    let copy = e.session().find_clip(soundcraft_model::ClipId(made["clip"].as_u64().unwrap())).unwrap().1.clone();
+    assert!(copy.loop_id.is_none() && copy.group.is_none() && !copy.edit_locked, "{copy:?}");
+    run(&mut e, "midi.note_add", json!({"clip": made["clip"], "pitch": 38}));
+    assert_eq!(pitches(&mut e, &made["clip"]), [36, 38]);
+    assert_eq!(pitches(&mut e, &json!(ids[0])), [36], "editing the duplicate leaves the original alone");
+}
+
+#[test]
+fn a_duplicate_keeps_its_bars_where_the_tempo_changes() {
+    let (mut e, ids) = song(&[(0, 4, "Verse")]);
+    // From bar 5 on, a bar takes twice as long.
+    let bar_5 = e.session().tempo.bar_start_tick(5);
+    e.session_mut().tempo.set_tempo(bar_5, 60.0).unwrap();
+    let made = run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}));
+    assert_eq!((made["bars"]["first"].as_i64(), made["bars"]["last"].as_i64()), (Some(5), Some(8)), "{made}");
+}
+
+#[test]
+fn with_automation_follows_edit_a_duplicate_takes_its_automation_along() {
+    let (mut e, ids) = song(&[(0, 1, "Verse")]);
+    let track = e.session().tracks[0].id;
+    let param = soundcraft_model::AutoParam::Volume;
+    e.session_mut().track_mut(track).unwrap().lane_mut(&param).set_point(BAR / 2, -12.0);
+    for (follows, copied) in [(false, false), (true, true)] {
+        e.session_mut().edit.automation_follows_edit = follows;
+        run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}));
+        let has = e.session().track(track).unwrap().lane(&param).unwrap().points.iter().any(|p| p.at == BAR + BAR / 2);
+        assert_eq!(has, copied, "automation follows edit: {follows}");
+        run(&mut e, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn next_and_previous_walk_the_track_and_stop_at_its_ends() {
+    let (mut e, ids) = song(&[(8, 1, "Fill"), (0, 4, "Verse"), (4, 4, "Chorus")]);
+    let current = |e: &mut Engine, id: &str| {
+        let v = run(e, id, json!({}));
+        (v["clip"].as_u64().unwrap(), v["moved"].as_bool().unwrap())
+    };
+    let (fill, verse, chorus) = (ids[0], ids[1], ids[2]);
+    assert_eq!(current(&mut e, "midi.pattern_next"), (fill, false));
+    assert_eq!(current(&mut e, "midi.pattern_previous"), (chorus, true));
+    assert_eq!(current(&mut e, "midi.pattern_previous"), (verse, true));
+    assert_eq!(current(&mut e, "midi.pattern_previous"), (verse, false));
+    assert_eq!(current(&mut e, "midi.pattern_next"), (chorus, true));
+    assert_eq!(e.session().edit.selected_clips, [soundcraft_model::ClipId(chorus)], "the timeline selection goes with it");
+}

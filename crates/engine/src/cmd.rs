@@ -27,6 +27,7 @@ mod midi;
 mod mix;
 mod more_util;
 mod options;
+mod patterns;
 mod plugin_state;
 mod plugins;
 mod query;
@@ -81,6 +82,7 @@ pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
+pub use patterns::{Pattern, edited_midi_clip, patterns};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
@@ -168,6 +170,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(patterns::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());

@@ -571,6 +571,9 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         Key::ArrowLeft | Key::ArrowRight if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {
             centre_on_selection(app, key == Key::ArrowRight)
         }
+        // Previous and next pattern are the MIDI Editor's: with it out of sight the keys do nothing, rather than
+        // move the edit selection to another clip.
+        Key::ArrowUp | Key::ArrowDown if mods_match(Modifiers::ALT, m, mac) => !midi_editor_front(app),
         // Commands Keyboard Focus: single-key editing (Edit window only).
         k if !m.command
             && !m.alt
@@ -826,7 +829,13 @@ fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
-    piano_roll_shown(app)
+    piano_roll_shown(app) && midi_editor_front(app)
+}
+
+/// Whether the MIDI editor is on screen, in any of its views.
+fn midi_editor_front(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
+        && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
 }

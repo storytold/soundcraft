@@ -375,6 +375,20 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     }
 }
 
+/// Place `clip`, a copy of what `from` holds on the same track, as [`place_clip`] does. With
+/// Automation Follows Edit the automation under `from` is copied with it, as [`copy_clips`] does.
+pub fn place_copy(s: &mut Session, track: TrackId, from: Range, clip: Clip) {
+    let points = copy_automation(s, track, from);
+    if let Some(t) = s.track_mut(track) {
+        let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
+        for param in params {
+            t.lane_mut(param).clear_range(clip.start, clip.end());
+        }
+    }
+    put_automation(s, track, clip.start, &points);
+    place_clip(s, track, clip);
+}
+
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;
 /// Shuffle mode edits use [`make_room`]).
 pub fn insert_silence(s: &mut Session, track: TrackId, range: Range) {

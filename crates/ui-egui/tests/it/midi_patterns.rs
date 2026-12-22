@@ -1,0 +1,237 @@
+//! Switching patterns in the MIDI Editor (#2394): the pattern menu, the song map beside it and the
+//! Alt+Up / Alt+Down keys, by keyboard and pointer, in every view.
+use egui::accesskit::{Live, Role, Toggled};
+use egui::{Event, Key, Modifiers, vec2};
+use egui_kittest::{
+    Harness, Node,
+    kittest::{NodeT, Queryable},
+};
+use serde_json::json;
+use soundcraft_model::ClipId;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+/// One 4/4 bar at the default 120 bpm and 48 kHz.
+const BAR: i64 = 96_000;
+const VIEWS: [&str; 3] = ["piano_roll", "step_grid", "fretboard"];
+/// `(first bar counted from 0, bars, name)`.
+const SONG: [(i64, i64, &str); 4] = [(0, 8, "Intro"), (8, 16, "Verse"), (24, 1, "Fill"), (25, 24, "Chorus")];
+
+fn harness_sized(width: f32, view: &str, patterns: &[(i64, i64, &str)]) -> (Harness<'static, SoundApp>, Vec<ClipId>) {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "midi", "name": "Drums"})).unwrap();
+    let ids: Vec<ClipId> = patterns
+        .iter()
+        .map(|(at, bars, name)| {
+            let made = app.run("midi.new_clip", json!({"track": "Drums", "start": at * BAR, "length": bars * BAR})).unwrap();
+            app.run("clip.rename", json!({"clip": made["clip"], "name": name})).unwrap();
+            ClipId(made["clip"].as_u64().unwrap())
+        })
+        .collect();
+    app.run("edit.select", json!({"clips": [ids[0]]})).unwrap();
+    app.run("midi.editor_view", json!({"view": view})).unwrap();
+    app.ui.show_midi_editor = true;
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(5);
+    (h, ids)
+}
+
+fn harness(view: &str) -> (Harness<'static, SoundApp>, Vec<ClipId>) {
+    harness_sized(1600.0, view, &SONG)
+}
+
+fn press_with(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
+    h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    h.run_steps(1);
+    h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+    h.run_steps(3);
+}
+
+fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
+    press_with(h, key, Modifiers::NONE);
+}
+
+fn edited(h: &Harness<'_, SoundApp>) -> Option<ClipId> {
+    soundcraft_engine::cmd::edited_midi_clip(h.state().engine.session())
+}
+
+fn said(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    h.query_all_by_role(Role::Status).filter(|n| n.accesskit_node().live() == Live::Polite).filter_map(|n| n.accesskit_node().label()).collect()
+}
+
+/// The menu button, whose name is the current pattern's.
+fn menu<'a>(h: &'a Harness<'_, SoundApp>, name: &'a str) -> Node<'a> {
+    h.get_by_role_and_label(Role::Button, name)
+}
+
+/// The song map's block, or the open menu's row, for the pattern named so.
+fn block<'a>(h: &'a Harness<'_, SoundApp>, name: &'a str) -> Node<'a> {
+    h.get_by_role_and_label(Role::RadioButton, name)
+}
+
+fn has_map(h: &Harness<'_, SoundApp>) -> bool {
+    h.query_by_role_and_label(Role::RadioGroup, "Patterns on Drums").is_some()
+}
+
+#[test]
+fn the_menu_switches_by_keyboard_and_gives_the_focus_back() {
+    for view in VIEWS {
+        // Too narrow for the map, so every radio button named like a pattern is a row of the menu.
+        let (mut h, ids) = harness_sized(700.0, view, &SONG);
+        menu(&h, "Intro, bars 1 to 8").focus();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        let row = block(&h, "Intro, bars 1 to 8");
+        assert!(row.accesskit_node().is_focused(), "{view}: the menu opens on the current pattern");
+        assert_eq!(row.accesskit_node().toggled(), Some(Toggled::True));
+        press(&mut h, Key::ArrowDown);
+        press(&mut h, Key::ArrowDown);
+        assert_eq!(edited(&h), Some(ids[0]), "{view}: moving along the menu switches nothing");
+        press(&mut h, Key::Enter);
+        assert_eq!(edited(&h), Some(ids[2]), "{view}");
+        assert!(menu(&h, "Fill, bar 25").accesskit_node().is_focused(), "{view}: the button, now named for the new pattern, has the focus");
+        assert!(said(&h).iter().any(|w| w.contains("Fill, bar 25")), "{view}: the switch is announced: {:?}", said(&h));
+        // Esc closes without a change and gives the focus back too.
+        press(&mut h, Key::Enter);
+        press(&mut h, Key::Escape);
+        assert!(h.query_by_role_and_label(Role::RadioButton, "Intro, bars 1 to 8").is_none(), "{view}: Esc closes the menu");
+        assert!(menu(&h, "Fill, bar 25").accesskit_node().is_focused(), "{view}");
+        assert_eq!(edited(&h), Some(ids[2]), "{view}");
+    }
+}
+
+#[test]
+fn a_new_pattern_opens_its_name_to_type_over() {
+    let (mut h, ids) = harness("step_grid");
+    let name = |h: &Harness<'_, SoundApp>| {
+        let id = edited(h).unwrap();
+        h.state().engine.session().find_clip(id).unwrap().1.name.clone()
+    };
+    for (item, typed, key, renamed) in [("New", "Bridge", Key::Enter, true), ("Duplicate", "Coda", Key::Escape, false)] {
+        h.state_mut().run("midi.pattern_select", json!({"clip": ids[0]})).unwrap();
+        h.run_steps(2);
+        menu(&h, "Intro, bars 1 to 8").click();
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Button, item).click();
+        h.run_steps(4);
+        let automatic = name(&h);
+        assert!(!SONG.iter().any(|(.., n)| *n == automatic), "{item}: the automatic name is its own: {automatic}");
+        assert!(h.get_by_role_and_label(Role::TextInput, "Pattern name").accesskit_node().is_focused(), "{item}");
+        h.event(Event::Text(typed.into()));
+        h.run_steps(2);
+        press(&mut h, key);
+        assert_eq!(name(&h), if renamed { typed.to_string() } else { automatic }, "{item} then {key:?}");
+        assert!(h.query_by_role_and_label(Role::TextInput, "Pattern name").is_none(), "{item}: the field closes");
+        let focused = h.query_all_by_role(Role::Button).find(|n| n.accesskit_node().is_focused()).and_then(|n| n.accesskit_node().label());
+        assert!(focused.is_some_and(|l| l.starts_with(&name(&h))), "{item}: the menu button has the focus back");
+    }
+}
+
+#[test]
+fn alt_up_and_down_switch_in_every_view_and_leave_the_grid_cursor() {
+    for view in VIEWS {
+        let (mut h, ids) = harness(view);
+        press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(edited(&h), Some(ids[1]), "{view}: next, with nothing focused");
+        press_with(&mut h, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(edited(&h), Some(ids[0]), "{view}: previous");
+        press_with(&mut h, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(edited(&h), Some(ids[0]), "{view}: the first pattern has none before it");
+        assert!(said(&h).iter().any(|w| w.contains("first pattern")), "{view}: and that is said: {:?}", said(&h));
+    }
+    // A focused step keeps the keyboard but not these keys: the pattern changes, the cursor stays.
+    let (mut h, ids) = harness("step_grid");
+    let step = "Low Floor Tom (F1), step 1";
+    h.get_by_role_and_label(Role::Cell, step).click();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Cell, step).accesskit_node().is_focused());
+    press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(edited(&h), Some(ids[1]), "next, from a step");
+    assert!(h.get_by_role_and_label(Role::Cell, step).accesskit_node().is_focused(), "the focus stays on the same step");
+}
+
+#[test]
+fn alt_down_is_left_alone_while_typing_and_with_the_editor_closed() {
+    let (mut h, ids) = harness("piano_roll");
+    menu(&h, "Intro, bars 1 to 8").click();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Rename...").click();
+    h.run_steps(4);
+    press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(edited(&h), Some(ids[0]), "the name field has the keyboard");
+    press(&mut h, Key::Escape);
+    h.state_mut().ui.show_midi_editor = false;
+    h.run_steps(4);
+    press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(edited(&h), Some(ids[0]), "with the editor closed the keys don't move the edit selection");
+}
+
+#[test]
+fn a_click_on_the_map_edits_the_block_under_it_even_a_thin_one() {
+    let (mut h, ids) = harness("step_grid");
+    let fill = block(&h, "Fill, bar 25").rect();
+    let song = block(&h, "Intro, bars 1 to 8").rect().union(block(&h, "Chorus, bars 26 to 49").rect());
+    assert!(fill.width() > 1.3 * song.width() / 49.0, "a bar's target is wider than a bar: {} of {}", fill.width(), song.width());
+    for (name, id) in [("Fill, bar 25", ids[2]), ("Verse, bars 9 to 24", ids[1]), ("Chorus, bars 26 to 49", ids[3])] {
+        block(&h, name).click();
+        h.run_steps(3);
+        assert_eq!(edited(&h), Some(id), "{name}");
+        assert_eq!(block(&h, name).accesskit_node().toggled(), Some(Toggled::True), "{name} is the current one");
+    }
+}
+
+#[test]
+fn the_map_is_one_tab_stop_walked_with_the_arrows() {
+    let (mut h, ids) = harness("step_grid");
+    block(&h, "Intro, bars 1 to 8").focus();
+    h.run_steps(2);
+    press(&mut h, Key::ArrowRight);
+    press(&mut h, Key::ArrowRight);
+    assert!(block(&h, "Fill, bar 25").accesskit_node().is_focused(), "the arrows move along the song");
+    assert_eq!(edited(&h), Some(ids[0]), "without switching");
+    press(&mut h, Key::End);
+    press(&mut h, Key::Enter);
+    assert_eq!(edited(&h), Some(ids[3]), "Enter edits the block reached");
+    assert!(block(&h, "Chorus, bars 26 to 49").accesskit_node().is_focused(), "and it keeps the focus");
+    press(&mut h, Key::Tab);
+    let still = h.query_all_by_role(Role::RadioButton).any(|n| n.accesskit_node().is_focused());
+    assert!(!still, "Tab leaves the map");
+}
+
+/// The toolbar beside the map moves to its own row in a narrow editor, which frees room in the
+/// header. The map must not come back into it.
+#[test]
+fn as_the_editor_narrows_the_map_goes_once_and_stays_away() {
+    for view in VIEWS {
+        let shown: Vec<(u16, bool)> = (0..=14).map(|i| 2300 - i * 120).map(|w| (w, has_map(&harness_sized(f32::from(w), view, &SONG).0))).collect();
+        assert!(shown[0].1 && !shown[shown.len() - 1].1, "{view}: the sweep covers both: {shown:?}");
+        assert_eq!(shown.windows(2).filter(|w| w[0].1 != w[1].1).count(), 1, "{view}: {shown:?}");
+    }
+}
+
+#[test]
+fn switching_brings_the_pattern_into_the_timelines_view() {
+    let (mut h, ids) = harness("step_grid");
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 1000.0})).unwrap();
+    h.run_steps(2);
+    let shown = |h: &Harness<'_, SoundApp>| {
+        let [x0, _, x1, _] = h.state().edit_layout.timeline;
+        let z = &h.state().engine.session().edit.zoom;
+        z.scroll..z.scroll + (f64::from(x1 - x0) * z.samples_per_px) as i64
+    };
+    assert!(!shown(&h).contains(&(24 * BAR)), "the fill starts out of view: {:?}", shown(&h));
+    block(&h, "Fill, bar 25").click();
+    h.run_steps(3);
+    assert_eq!(edited(&h), Some(ids[2]));
+    assert!(shown(&h).contains(&(24 * BAR)) && shown(&h).contains(&(25 * BAR - 1)), "{:?}", shown(&h));
+    // One already in view moves nothing.
+    let before = shown(&h);
+    h.state_mut().run("midi.pattern_select", json!({"clip": ids[2]})).unwrap();
+    h.run_steps(2);
+    assert_eq!(shown(&h), before);
+}

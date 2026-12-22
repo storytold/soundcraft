@@ -52,6 +52,16 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say what command `id` did, where the change may be away from focus.
+    fn announce_result(&mut self, id: &str, v: &Value) {
+        match id {
+            "edit.move_clips" => self.announce_clip_move(v),
+            "edit.invert_clip_mute" => self.announce_clip_mute_inversion(v),
+            _ if id.starts_with("midi.pattern_") => midi_editor::patterns::report(self, id, v),
+            _ => {}
+        }
+    }
+
     /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
@@ -177,11 +187,7 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                match id {
-                    "edit.move_clips" => self.announce_clip_move(&v),
-                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    _ => {}
-                }
+                self.announce_result(id, &v);
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }

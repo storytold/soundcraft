@@ -1,0 +1,567 @@
+//! The pattern menu and the song map in the MIDI Editor's header (#2394). A pattern is a MIDI clip
+//! on the edited clip's track. The menu names the current one with its bars and lists them all,
+//! with New, Duplicate and Rename. The map draws one block per pattern where it sits in the song.
+//! Both run the `midi.pattern_*` commands; [`report`] says what they did, whoever ran them.
+use super::{HEADER_H, SWITCH_GAP, announce, target_clip};
+use crate::SoundApp;
+use crate::localization::text;
+use crate::theme::{Tokens, bold, regular};
+use egui::{Align, Color32, Event, EventFilter, Id, Key, Popup, Rangef, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use serde_json::{Value, json};
+use soundcraft_engine::cmd::{Pattern, patterns};
+use soundcraft_model::{ClipId, TrackId};
+use std::sync::Arc;
+
+/// The menu button's height, as the header's other buttons.
+const BUTTON_H: f32 = 18.0;
+const ROW_H: f32 = 24.0;
+const MENU_W: f32 = 260.0;
+/// The most pattern rows the open menu shows before it scrolls.
+const MENU_ROWS: f32 = 12.0;
+/// The narrowest map worth showing.
+const MAP_MIN: f32 = 120.0;
+/// The widest map beside the piano roll's and the fretboard's hints, which get the rest.
+const MAP_MAX: f32 = 420.0;
+/// How wide a block's click target is when its neighbours leave it the room.
+const TARGET: f32 = 24.0;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PatternUi {
+    rename: Option<Rename>,
+    /// The menu has just opened: put the focus on the current pattern's row.
+    opening: bool,
+    /// The map block the arrow keys have reached. Reaching one switches nothing; Enter does.
+    reached: Option<ClipId>,
+}
+
+/// The name field over the menu button.
+#[derive(Debug, Clone)]
+struct Rename {
+    clip: ClipId,
+    text: String,
+    focused: bool,
+}
+
+/// What was picked in the menu.
+enum Pick {
+    Edit(ClipId),
+    New,
+    Duplicate,
+    Rename,
+}
+
+/// The track's patterns, and the one being edited.
+struct Shown {
+    track: TrackId,
+    current: usize,
+    all: Arc<Vec<Pattern>>,
+}
+
+impl Shown {
+    /// `None` when no clip is edited. The list is read again only when the document changes.
+    fn read(app: &SoundApp, ctx: &egui::Context) -> Option<Shown> {
+        let s = app.engine.session();
+        let clip = target_clip(app)?;
+        let (track, _) = s.find_clip(clip)?;
+        let (key, now) = (Id::unique("midi_patterns_cache"), (track, app.engine.revision));
+        let all = match ctx.data(|d| d.get_temp::<((TrackId, u64), Arc<Vec<Pattern>>)>(key)) {
+            Some((at, all)) if at == now => all,
+            _ => {
+                let all = Arc::new(patterns(s, track));
+                ctx.data_mut(|d| d.insert_temp(key, (now, Arc::clone(&all))));
+                all
+            }
+        };
+        let current = all.iter().position(|p| p.clip == clip)?;
+        Some(Shown { track, current, all })
+    }
+}
+
+/// The bars as the menu shows them beside the name.
+fn bars(p: &Pattern) -> String {
+    if p.first_bar == p.last_bar {
+        crate::localized_format!("bar {bar}", bar = p.first_bar)
+    } else {
+        crate::localized_format!("bars {first}–{last}", first = p.first_bar, last = p.last_bar)
+    }
+}
+
+/// The name and bars as they are spoken.
+fn spoken(name: &str, first: i64, last: i64) -> String {
+    if first == last {
+        crate::localized_format!("{name}, bar {bar}", name = name, bar = first)
+    } else {
+        crate::localized_format!("{name}, bars {first} to {last}", name = name, first = first, last = last)
+    }
+}
+
+fn spoken_pattern(p: &Pattern) -> String {
+    spoken(&p.name, p.first_bar, p.last_bar)
+}
+
+fn keys_tip(ui: &Ui) -> String {
+    let mac = ui.ctx().os().is_mac();
+    let key = |s| crate::shortcuts::display_shortcut(s, mac);
+    crate::localized_format!("{previous} / {next}: previous / next pattern", previous = key("Alt+Up"), next = key("Alt+Down"))
+}
+
+/// `words` on one line, cut with an ellipsis at `width`.
+fn line(ui: &Ui, words: &str, font: egui::FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(words.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    ui.painter().layout_job(job)
+}
+
+/// The menu button's width: the same for every name, so switching moves nothing in the header.
+fn button_width(header: f32) -> f32 {
+    (header * 0.16).clamp(150.0, 220.0)
+}
+
+/// The pattern menu (or the name field while renaming) at `left`. Returns where the header goes on.
+pub(super) fn menu(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
+    let Some(shown) = Shown::read(app, ui.ctx()) else { return left };
+    let Some(now) = shown.all.get(shown.current) else { return left };
+    let r = Rect::from_min_size(pos2(left, header.center().y - BUTTON_H / 2.0), vec2(button_width(header.width()), BUTTON_H));
+    let next = r.max.x + SWITCH_GAP;
+    let Some(give_focus) = rename_field(app, ui, r, now.clip) else { return next };
+    let resp = ui.interact(r, ui.scope_id().with("midi_pattern_menu"), Sense::click());
+    if give_focus {
+        resp.request_focus();
+    }
+    let popup = Popup::default_response_id(&resp);
+    let was_open = Popup::is_id_open(ui.ctx(), popup);
+    paint_button(ui, r, now, resp.hovered() || was_open, resp.has_focus());
+    let name = spoken_pattern(now);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
+    let keys = keys_tip(ui);
+    let resp = resp.on_hover_ui(|ui| {
+        ui.label(&name);
+        ui.label(&keys);
+    });
+    if resp.clicked() && !was_open {
+        app.midi.patterns.opening = true;
+    }
+    let picked = Popup::menu(&resp).show(|ui| rows(app, ui, &shown)).and_then(|out| out.inner);
+    if picked.is_some() {
+        // A click closes the menu by itself; Enter on a row doesn't.
+        Popup::close_id(ui.ctx(), popup);
+    }
+    let open = Popup::is_id_open(ui.ctx(), popup);
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+        node.set_description(keys.as_str());
+    });
+    if was_open && !open && (picked.is_some() || ui.input(|i| i.key_pressed(Key::Escape))) {
+        resp.request_focus();
+    }
+    if let Some(picked) = picked {
+        pick(app, now, picked);
+    }
+    next
+}
+
+fn paint_button(ui: &Ui, r: Rect, now: &Pattern, lit: bool, focused: bool) {
+    let t = Tokens::current();
+    ui.painter().rect(r, 3.0, t.panel_bg, Stroke::new(1.0, if lit { t.text } else { t.text_dim }), StrokeKind::Inside);
+    let caret = pos2(r.max.x - 10.0, r.center().y);
+    let arrow = vec![caret + vec2(-3.5, -2.0), caret + vec2(3.5, -2.0), caret + vec2(0.0, 2.5)];
+    ui.painter().add(egui::Shape::convex_polygon(arrow, t.text, Stroke::NONE));
+    let bars = line(ui, &bars(now), regular(11.0), t.text_dim, r.width() / 2.0);
+    let end = caret.x - 8.0 - bars.size().x;
+    ui.painter().galley(pos2(end, r.center().y - bars.size().y / 2.0), bars, t.text_dim);
+    let name = line(ui, &now.name, bold(11.0), t.text, end - 8.0 - r.min.x - 7.0);
+    ui.painter().galley(pos2(r.min.x + 7.0, r.center().y - name.size().y / 2.0), name, t.text);
+    if focused {
+        crate::widgets::focus_ring(ui.painter(), r);
+    }
+}
+
+/// The open menu: every pattern on the track, then the actions.
+fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<Pick> {
+    let mut picked = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.set_width(MENU_W);
+    let height = (MENU_ROWS * ROW_H).min(ui.ctx().content_rect().height() / 2.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        for (i, p) in shown.all.iter().enumerate() {
+            let on = i == shown.current;
+            let resp = row(ui, Some(on), &p.name, &bars(p), &spoken_pattern(p));
+            if on && app.midi.patterns.opening && !ui.is_sizing_pass() {
+                app.midi.patterns.opening = false;
+                resp.request_focus();
+                resp.scroll_to_me(Some(Align::Center));
+            }
+            if resp.gained_focus() {
+                resp.scroll_to_me(None);
+            }
+            if resp.clicked() {
+                picked = Some(Pick::Edit(p.clip));
+            }
+        }
+    });
+    ui.separator();
+    for (label, action) in [(text("New"), Pick::New), (text("Duplicate"), Pick::Duplicate), (text("Rename..."), Pick::Rename)] {
+        if row(ui, None, label, "", label).clicked() {
+            picked = Some(action);
+        }
+    }
+    picked
+}
+
+/// One line of the menu. `on` is given for a pattern, a radio item with a dot when it is current.
+fn row(ui: &mut Ui, on: Option<bool>, name: &str, end: &str, spoken: &str) -> egui::Response {
+    let t = Tokens::current();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    resp.widget_info(|| match on {
+        Some(on) => WidgetInfo::selected(Role::RadioButton, true, on, spoken),
+        None => WidgetInfo::labeled(Role::Button, true, spoken),
+    });
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(r, 3.0, t.row_selected);
+    }
+    if on == Some(true) {
+        ui.painter().circle_filled(pos2(r.min.x + 10.0, r.center().y), 3.5, t.text);
+    }
+    let end = line(ui, end, regular(12.0), t.text, r.width() / 2.0);
+    let at = r.max.x - 8.0 - end.size().x;
+    let name = line(ui, name, if on == Some(true) { bold(12.0) } else { regular(12.0) }, t.text, at - 8.0 - r.min.x - 20.0);
+    ui.painter().galley(pos2(r.min.x + 20.0, r.center().y - name.size().y / 2.0), name, t.text);
+    ui.painter().galley(pos2(at, r.center().y - end.size().y / 2.0), end, t.text);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.shrink(1.0), 3.0, Stroke::new(1.5, t.text), StrokeKind::Inside);
+    }
+    resp
+}
+
+/// Run what the menu picked on the pattern `now`. New and Duplicate open the name field on the new
+/// pattern, whose automatic name stands unless another is typed.
+fn pick(app: &mut SoundApp, now: &Pattern, picked: Pick) {
+    let done = match picked {
+        Pick::Edit(clip) => app.run("midi.pattern_select", json!({"clip": clip})).map(drop),
+        Pick::New => app.run("midi.pattern_new", json!({"clip": now.clip})).map(|v| rename(app, &v)),
+        Pick::Duplicate => app.run("midi.pattern_duplicate", json!({"clip": now.clip})).map(|v| rename(app, &v)),
+        Pick::Rename => {
+            app.midi.patterns.rename = Some(Rename { clip: now.clip, text: now.name.clone(), focused: false });
+            Ok(())
+        }
+    };
+    if let Err(e) = done {
+        announce(app, crate::localization::error_text(&e));
+    }
+}
+
+fn rename(app: &mut SoundApp, made: &Value) {
+    if let Some(clip) = made["clip"].as_u64() {
+        app.midi.patterns.rename = Some(Rename { clip: ClipId(clip), text: made["name"].as_str().unwrap_or_default().to_string(), focused: false });
+    }
+}
+
+/// The name field, in the menu button's place. `None` while it is open; once it is closed (or none
+/// was open), whether the button takes the focus back: after Enter and Esc it does. Leaving the
+/// field keeps what was typed, as Enter does; Esc keeps the old name.
+fn rename_field(app: &mut SoundApp, ui: &mut Ui, r: Rect, current: ClipId) -> Option<bool> {
+    let Some(mut rename) = app.midi.patterns.rename.take() else { return Some(false) };
+    if rename.clip != current {
+        apply_name(app, &rename);
+        return Some(false);
+    }
+    let id = ui.scope_id().with("midi_pattern_name");
+    let edit = egui::TextEdit::singleline(&mut rename.text).id(id).font(regular(11.0)).margin(egui::Margin::symmetric(6, 1));
+    let t = Tokens::current();
+    let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r));
+    // The selected name in the colour for text on the accent: the theme's own is hard to read in Light. The same
+    // stroke would outline the field, so the outline is drawn here.
+    field.visuals_mut().selection.bg_fill = t.accent;
+    field.visuals_mut().selection.stroke.color = t.on_selection;
+    let resp = field.add_sized(r.size(), edit);
+    ui.painter().rect_stroke(r, 3.0, Stroke::new(1.5, t.text), StrokeKind::Inside);
+    ui.ctx().accesskit_node_builder(id, |node| node.set_label(text("Pattern name")));
+    if !rename.focused {
+        // The whole name is selected, so typing replaces it.
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(rename.text.chars().count()));
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), id);
+        resp.request_focus();
+        rename.focused = true;
+    } else if !resp.has_focus() {
+        let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        if !escape {
+            apply_name(app, &rename);
+        }
+        return Some(enter || escape);
+    }
+    app.midi.patterns.rename = Some(rename);
+    None
+}
+
+fn apply_name(app: &mut SoundApp, rename: &Rename) {
+    let name = rename.text.trim();
+    let same = app.engine.session().find_clip(rename.clip).is_none_or(|(_, c)| c.name == name);
+    if name.is_empty() || same {
+        return;
+    }
+    let said = match app.run("clip.rename", json!({"clip": rename.clip, "name": name})) {
+        Ok(_) => crate::localized_format!("Renamed to {name}", name = name),
+        Err(e) => crate::localization::error_text(&e),
+    };
+    announce(app, said);
+}
+
+/// The map's width in the piano roll and the fretboard, where it shares the header with a toolbar
+/// `toolbar` wide and at least `count` of text; `None` when it doesn't fit. It counts the toolbar
+/// even after a narrow editor has moved it to a row of its own: the map would otherwise go, and
+/// come back in the room the toolbar left, as the editor narrows.
+pub(super) fn map_width(header: Rect, left: f32, toolbar: f32, count: f32) -> Option<f32> {
+    let room = header.max.x - 6.0 - toolbar - 8.0 - count - SWITCH_GAP - left;
+    (room >= MAP_MIN).then(|| room.min(MAP_MAX))
+}
+
+/// The map in what the Step Sequencer's header has left, when that is enough.
+pub(super) fn map_to_edge(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) {
+    let width = header.max.x - 8.0 - left;
+    if width >= MAP_MIN {
+        map(app, ui, header, left, width);
+    }
+}
+
+/// The part of the header, in x, where a click picks each block. A block thinner than [`TARGET`]
+/// reaches past its edges into its neighbours, which give way in proportion to their own width.
+/// `blocks` are the drawn edges in timeline order; the zones never overlap.
+fn click_zones(blocks: &[(f32, f32)], well: Rangef) -> Vec<(f32, f32)> {
+    let middle = |(a, b): (f32, f32)| (a + b) / 2.0;
+    let reach = |(a, b): (f32, f32)| ((b - a) / 2.0).max(TARGET / 2.0);
+    let zone = |i: usize, block: (f32, f32)| {
+        let (c, h) = (middle(block), reach(block));
+        let split = |other: Option<&(f32, f32)>| other.map(|o| (c * reach(*o) + middle(*o) * h) / (h + reach(*o)));
+        let lo = split(i.checked_sub(1).and_then(|j| blocks.get(j))).map_or(c - h, |x| x.max(c - h));
+        let hi = split(blocks.get(i + 1)).map_or(c + h, |x| x.min(c + h));
+        (lo.min(c).max(well.min), hi.max(c).min(well.max))
+    };
+    blocks.iter().enumerate().map(|(i, b)| zone(i, *b)).collect()
+}
+
+/// The song map: the whole song from left to right, a block per pattern, the current one filled,
+/// outlined and taller, and a line under the part the timeline shows. A click edits the pattern.
+/// It is one Tab stop: arrows, Home and End move the focus along the blocks, and Enter edits.
+pub(super) fn map(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32, width: f32) {
+    let Some(Shown { track, current, all }) = Shown::read(app, ui.ctx()) else { return };
+    let t = Tokens::current();
+    let area = Rect::from_min_size(pos2(left, header.min.y), vec2(width, HEADER_H));
+    let well = Rect::from_min_max(area.min + vec2(0.0, 2.0), area.max - vec2(0.0, 5.0));
+    ui.painter().rect_stroke(well, 2.0, Stroke::new(1.0, t.border_light), StrokeKind::Outside);
+    let s = app.engine.session();
+    let song = s.content_end().max(1) as f64;
+    let x_of = |at: i64| well.min.x + (at.max(0) as f64 / song).min(1.0) as f32 * well.width();
+    let blocks: Vec<(f32, f32)> = all.iter().map(|p| (x_of(p.range.start), x_of(p.range.end))).collect();
+    // The part the timeline shows.
+    let zoom = &s.edit.zoom;
+    let [x0, _, x1, _] = app.edit_layout.timeline;
+    let shows = (x_of(zoom.scroll), x_of(zoom.scroll.saturating_add(soundcraft_time::to_samples(f64::from(x1 - x0) * zoom.samples_per_px))));
+    if x1 > x0 && shows.1 > shows.0 {
+        let line = Rect::from_x_y_ranges(shows.0..=shows.1.max(shows.0 + 2.0), well.max.y + 2.0..=well.max.y + 4.0);
+        ui.painter().rect_filled(line, 1.0, t.text_dim);
+    }
+
+    let group = ui.scope_id().with("midi_song_map");
+    let track_name = s.track(track).map(|t| t.name.clone()).unwrap_or_default();
+    let mut child = ui.new_child(egui::UiBuilder::new().scope_id(group).max_rect(area));
+    let ui = &mut child;
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+        node.set_role(egui::accesskit::Role::RadioGroup);
+        node.set_label(crate::localized_format!("Patterns on {track}", track = track_name));
+        node.set_size_of_set(all.len());
+    });
+    let block_id = |i: usize| all.get(i).map(|p| group.with(p.clip.0));
+    let stop = app.midi.patterns.reached.and_then(|c| all.iter().position(|p| p.clip == c)).unwrap_or(current);
+    let keys = keys_tip(ui);
+    let (mut chosen, mut focused, mut current_lit) = (None, None, false);
+    for (i, ((p, block), zone)) in all.iter().zip(&blocks).zip(click_zones(&blocks, well.x_range())).enumerate() {
+        let hit = Rect::from_x_y_ranges(zone.0..=zone.1, area.y_range());
+        // Only one block takes the keyboard's focus; the others still click.
+        let resp = ui.interact(hit, group.with(p.clip.0), if i == stop { Sense::click() } else { Sense::CLICK });
+        let name = || spoken_pattern(p);
+        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, i == current, name()));
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_position_in_set(i);
+        });
+        let tip = |ui: &mut Ui| {
+            ui.label(name());
+            ui.label(&keys);
+        };
+        let resp = resp.on_hover_ui(tip);
+        if resp.has_focus() {
+            focused = Some(i);
+            resp.show_tooltip_ui(tip);
+        }
+        if resp.clicked() {
+            chosen = Some(p.clip);
+        }
+        let lit = resp.hovered() || resp.has_focus();
+        if i == current {
+            current_lit = lit;
+        } else {
+            paint_block(ui, well, *block, lit);
+        }
+    }
+    if let Some(b) = blocks.get(current) {
+        // Last, so no neighbour covers it.
+        let r = Rect::from_x_y_ranges(b.0..=b.1.max(b.0 + 4.0), well.y_range());
+        ui.painter().rect(
+            r,
+            2.0,
+            if current_lit { t.accent.lerp_to_gamma(t.text, 0.25) } else { t.accent },
+            Stroke::new(1.5, t.text),
+            StrokeKind::Outside,
+        );
+    }
+    if let Some(b) = focused.and_then(|i| blocks.get(i)) {
+        crate::widgets::focus_ring(ui.painter(), Rect::from_x_y_ranges(b.0..=b.1.max(b.0 + 4.0), well.y_range()).expand(1.0));
+    }
+    if let (Some(at), Some(id)) = (focused, focused.and_then(block_id)) {
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, EventFilter { horizontal_arrows: true, ..Default::default() }));
+        let to = map_key(ui).map(|key| match key {
+            Key::ArrowLeft => at.saturating_sub(1),
+            Key::ArrowRight => (at + 1).min(all.len().saturating_sub(1)),
+            Key::Home => 0,
+            _ => all.len().saturating_sub(1),
+        });
+        if let Some(to) = to {
+            app.midi.patterns.reached = all.get(to).map(|p| p.clip);
+            if let Some(id) = block_id(to) {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+        }
+    } else if !block_id(stop).is_some_and(|id| ui.memory(|m| m.has_focus(id))) {
+        app.midi.patterns.reached = None;
+    }
+    if let Some(clip) = chosen {
+        app.midi.patterns.reached = None;
+        // The clicked block stays the one the keyboard is on.
+        if focused.is_some() {
+            ui.memory_mut(|m| m.request_focus(group.with(clip.0)));
+        }
+        if let Err(e) = app.run("midi.pattern_select", json!({"clip": clip})) {
+            announce(app, crate::localization::error_text(&e));
+        }
+    }
+}
+
+fn map_key(ui: &Ui) -> Option<Key> {
+    ui.input_mut(|i| {
+        let plain = i.modifiers.is_none();
+        [Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End].into_iter().find(|k| plain && i.consume_key(egui::Modifiers::NONE, *k))
+    })
+}
+
+fn paint_block(ui: &Ui, well: Rect, (a, b): (f32, f32), lit: bool) {
+    let t = Tokens::current();
+    // A point of space tells neighbours apart; the thinnest block is still seen.
+    let r = Rect::from_x_y_ranges(a..=(b - 1.0).max(a + 2.0), well.shrink2(vec2(0.0, 2.0)).y_range());
+    let fill = if lit { t.accent } else { t.panel_bg2.lerp_to_gamma(t.accent, 0.4) };
+    ui.painter().rect(r, 1.5, fill, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+}
+
+/// Alt+Up and Alt+Down while a control of the editor in `editor` has the keyboard (a step, a fret,
+/// a header button): the app's shortcuts leave those keys to it. Taken out of the input, so the
+/// control doesn't move too. A text field keeps them, and with nothing focused the shortcuts run.
+pub(super) fn keys(app: &mut SoundApp, ui: &Ui, editor: Rect) {
+    let ctx = ui.ctx();
+    let here =
+        ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == ui.layer_id() && editor.intersects(r.rect));
+    if !here || !crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused() {
+        return;
+    }
+    let mut step = None;
+    ui.input_mut(|i| {
+        i.events.retain(|e| match e {
+            Event::Key { key: key @ (Key::ArrowUp | Key::ArrowDown), pressed: true, repeat, modifiers, .. } if *modifiers == egui::Modifiers::ALT => {
+                if !repeat {
+                    step = Some(*key);
+                }
+                false
+            }
+            _ => true,
+        });
+    });
+    let id = match step {
+        Some(Key::ArrowUp) => "midi.pattern_previous",
+        Some(_) => "midi.pattern_next",
+        None => return,
+    };
+    if let Err(e) = app.run(id, json!({})) {
+        announce(app, crate::localization::error_text(&e));
+    }
+}
+
+/// After a `midi.pattern_*` command, from the editor, a key or an agent: say what happened, on the
+/// status line and to screen readers, and scroll the timeline to the pattern if it is out of view.
+pub(crate) fn report(app: &mut SoundApp, id: &str, v: &Value) {
+    let bar = |key: &str| v["bars"][key].as_i64().unwrap_or(0);
+    let pattern = spoken(v["name"].as_str().unwrap_or_default(), bar("first"), bar("last"));
+    app.ui.status = match id {
+        "midi.pattern_new" => crate::localized_format!("New pattern: {pattern}", pattern = pattern),
+        "midi.pattern_duplicate" => crate::localized_format!("Duplicated to {pattern}", pattern = pattern),
+        "midi.pattern_next" if v["moved"] == false => crate::localized_format!("{pattern} is the last pattern", pattern = pattern),
+        "midi.pattern_previous" if v["moved"] == false => crate::localized_format!("{pattern} is the first pattern", pattern = pattern),
+        _ => crate::localized_format!("Editing {pattern}", pattern = pattern),
+    };
+    app.ui.announce_status();
+    let (Some(start), Some(end)) = (v["start"].as_i64(), v["end"].as_i64()) else { return };
+    let [x0, _, x1, _] = app.edit_layout.timeline;
+    let zoom = &app.engine.session().edit.zoom;
+    let shown = soundcraft_time::to_samples(f64::from(x1 - x0) * zoom.samples_per_px);
+    if shown > 0 && (start < zoom.scroll || end.min(start.saturating_add(shown)) > zoom.scroll.saturating_add(shown)) {
+        // A little of what comes before it stays in view, when the pattern leaves the room.
+        let lead = (shown / 10).min(shown.saturating_sub(end.saturating_sub(start)).max(0));
+        let _ = app.engine.execute("view.scroll", &json!({"to": start.saturating_sub(lead).max(0)}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bar-long fill between two eight-bar patterns, on a map where it is 5 points wide.
+    #[test]
+    fn a_short_pattern_is_easier_to_click_than_it_is_wide() {
+        let blocks = [(0.0, 40.0), (40.0, 45.0), (45.0, 85.0)];
+        let zones = click_zones(&blocks, Rangef::new(0.0, 85.0));
+        let width = |i: usize| zones[i].1 - zones[i].0;
+        assert!(width(1) > 3.0 * 5.0, "the fill's target is {} wide", width(1));
+        assert!(width(0) > width(1) && width(2) > width(1), "its neighbours keep most of theirs: {zones:?}");
+        assert!(zones.windows(2).all(|z| z[0].1 <= z[1].0 + 0.001), "a click picks one pattern: {zones:?}");
+    }
+
+    #[test]
+    fn a_crowded_map_shares_its_width_and_leaves_no_block_out() {
+        let blocks: Vec<(f32, f32)> = (0u16..100).map(|i| (f32::from(i) * 2.0, f32::from(i) * 2.0 + 2.0)).collect();
+        let zones = click_zones(&blocks, Rangef::new(0.0, 200.0));
+        assert!(zones.iter().all(|z| z.1 - z.0 > 1.0), "{zones:?}");
+    }
+
+    /// The map's blocks and marks against what they are drawn on, in both themes.
+    #[test]
+    fn the_map_and_the_menu_button_meet_contrast_in_both_themes() {
+        for (theme, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let pairs = [
+                ("a block's edge on the map", t.accent, t.panel_bg2, 3.0),
+                ("the current block's outline on the map", t.text, t.panel_bg2, 3.0),
+                ("the line under the shown part on the header", t.text_dim, t.panel_bg2, 3.0),
+                ("the name on the button", t.text, t.panel_bg, 4.5),
+                ("the bars on the button", t.text_dim, t.panel_bg, 4.5),
+                ("the button's edge on the header", t.text_dim, t.panel_bg2, 3.0),
+                ("a menu row under the pointer", t.text, t.row_selected, 4.5),
+                ("the selected name in the name field", t.on_selection, t.accent, 4.5),
+            ];
+            for (what, fg, bg, min) in pairs {
+                let got = crate::theme::contrast_ratio(fg, bg);
+                assert!(got >= min, "{theme}: {what} has contrast {got}, needs {min}");
+            }
+        }
+    }
+}
