@@ -133,6 +133,26 @@ fn enter_toggles_the_step_through_the_command() {
     assert!(h.state().engine.can_undo(), "the toggle is an undoable engine edit");
 }
 
+/// Play/Stop moved to another key (#2080) plays from the grid by that key, and Space with no command left does not.
+#[test]
+fn a_key_given_to_play_plays_from_a_focused_cell() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "P"})).unwrap();
+    press(&mut h, Key::ArrowRight);
+    press(&mut h, Key::P);
+    assert!(h.state().is_playing(), "P starts playback from the grid");
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 2")), "the cell keeps the focus");
+    press(&mut h, Key::P);
+    assert!(!h.state().is_playing(), "and stops it");
+    // Play and Stop have Space by default too: without them it has no command left.
+    for id in ["transport.play", "transport.stop"] {
+        h.state_mut().run("ui.shortcut", json!({"command": id, "shortcut": null})).unwrap();
+    }
+    press(&mut h, Key::Space);
+    assert!(!h.state().is_playing(), "Space was let go");
+    assert_eq!(notes(&h).len(), 1, "with no command it presses the focused cell, as on any control");
+}
+
 /// While a pattern is programmed Space stays Play/Stop, as everywhere else in the session: it never edits a step.
 #[test]
 fn space_on_a_focused_cell_plays_and_stops_and_leaves_the_step_alone() {

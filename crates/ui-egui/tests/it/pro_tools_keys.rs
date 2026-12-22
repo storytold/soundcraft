@@ -60,7 +60,7 @@ fn control_n_toggles_insertion_only_on_mac_and_leaves_new_session_available() {
     for (os, cmd) in OSES {
         let (ctx, mut app) = rig(os);
         let mac = os == OperatingSystem::Mac;
-        assert_eq!(shortcuts::shortcut_label(shortcut, mac), if mac { "Ctrl+N" } else { "" });
+        assert_eq!(shortcuts::shortcut_label(&shortcut, mac), if mac { "Ctrl+N" } else { "" });
         app.run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
         let follows = app.engine.session().edit.insertion_follows_playback;
         press(&ctx, &mut app, Key::N, Modifiers::NONE);

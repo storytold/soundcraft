@@ -343,3 +343,68 @@ fn a_column_title_sorts_the_list_by_it_and_the_other_way_round_the_second_time()
     click(&mut h, "Sort by Tags");
     assert_eq!(h.state().ui.shortcut_edit.sort, keymap::Sort { column: keymap::Column::Tags, descending: false });
 }
+
+/// Off macOS the track height keys are Ctrl+Up and Ctrl+Down, which the registry writes as the Mac Control key.
+#[test]
+fn a_cleared_track_height_shortcut_runs_nothing_off_macos_either() {
+    for os in [egui::os::OperatingSystem::Windows, egui::os::OperatingSystem::Nix, egui::os::OperatingSystem::Mac] {
+        let ctx = egui::Context::default();
+        ctx.set_os(os);
+        let mut app = demo();
+        let ctrl = if os == egui::os::OperatingSystem::Mac { Modifiers::CTRL } else { Modifiers { ctrl: true, command: true, ..Modifiers::NONE } };
+        let press = |app: &mut SoundApp| {
+            let keys =
+                [true, false].map(|pressed| egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: ctrl });
+            let events = [egui::Event::ModifiersChanged(ctrl)].into_iter().chain(keys).collect();
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(app, ui.ctx()))
+                .textures_delta
+                .clear();
+        };
+        let track = app.engine.session().tracks[0].id;
+        app.run("edit.select", json!({"tracks": [track]})).unwrap();
+        let height = |app: &SoundApp| app.engine.session().tracks[0].height;
+        let before = height(&app);
+        press(&mut app);
+        let taller = height(&app);
+        assert_ne!(taller, before, "{os:?}: Ctrl+Up makes the track taller by default");
+        app.run("ui.shortcut", json!({"command": "track.height_up", "shortcut": null})).unwrap();
+        keymap::sync(&app.ui.shortcuts);
+        press(&mut app);
+        assert_eq!(height(&app), taller, "{os:?}: cleared, Ctrl+Up changes no height");
+    }
+}
+
+/// Windows' older clipboard chords can be given to a command like any other keys.
+#[test]
+fn an_older_clipboard_chord_can_be_given_away_on_windows() {
+    let ctx = egui::Context::default();
+    ctx.set_os(egui::os::OperatingSystem::Windows);
+    let mut app = demo();
+    app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Shift+Insert"})).unwrap();
+    keymap::sync(&app.ui.shortcuts);
+    let keys =
+        [true, false].map(|pressed| egui::Event::Key { key: Key::Insert, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT });
+    let events = [egui::Event::ModifiersChanged(Modifiers::SHIFT)].into_iter().chain(keys).collect();
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
+        .textures_delta
+        .clear();
+    assert!(app.ui.show_shortcuts, "Shift+Insert opens the window it was given to");
+    assert!(!app.engine.can_undo(), "and pastes nothing");
+}
+
+/// A command that needs a choice (which tool, which rating) cannot run from one shortcut, so its keys stay.
+#[test]
+fn a_command_that_needs_a_choice_is_refused_and_keeps_its_keys() {
+    let mut app = demo();
+    for id in ["edit.tool", "clip.rating"] {
+        let refused = app.run("ui.shortcut", json!({"command": id, "shortcut": "K"})).unwrap_err();
+        assert!(refused.contains("fixed"), "{id}: {refused}");
+        assert!(!app.ui.shortcuts.is_changed(id));
+    }
+    let mut h = harness(app);
+    press(&mut h, Modifiers::NONE, Key::F8);
+    let tool = h.state().engine.session().edit.tool;
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert_eq!(h.state().engine.session().edit.tool, tool, "K picks no tool");
+    assert!(!h.state().ui.status.contains("bad parameters"), "and nothing fails: {}", h.state().ui.status);
+}

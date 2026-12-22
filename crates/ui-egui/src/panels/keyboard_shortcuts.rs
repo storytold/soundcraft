@@ -154,6 +154,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui, mac: bool) -> Option<Close> {
 fn apply(app: &mut SoundApp, action: Action, mac: bool) {
     let edit = &mut app.ui.shortcut_edit;
     match action {
+        Action::Listen(id) if !keymap::takes_keys(id) => keymap::say(app, keymap::fixed_keys(id)),
         Action::Listen(id) => {
             edit.conflict = None;
             edit.listening = Some(id);

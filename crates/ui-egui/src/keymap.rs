@@ -60,6 +60,19 @@ pub fn default_of(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map_or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
 }
 
+/// Whether one shortcut can run `id`. It cannot run a command that needs a choice: one whose default keys are a
+/// family ("F5-F9" picks the tool by the key), or whose menu items each run it with their own choice (a rating, a
+/// ruler). Such a command keeps the keys it has.
+pub fn takes_keys(id: &str) -> bool {
+    let one_chord = default_of(id).is_none_or(|keys| parse(keys).is_some());
+    one_chord && crate::menus::params_for("", id).as_object().is_none_or(serde_json::Map::is_empty)
+}
+
+/// What the person is told when they ask for the keys of a command [`takes_keys`] refuses.
+pub fn fixed_keys(id: &str) -> String {
+    crate::localized_format!("The keys of {command} are fixed: one shortcut cannot say which of its choices to run.", command = label_of(id))
+}
+
 /// The id as the registry holds it, for a command that exists.
 fn known(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map(|c| c.id).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.0))
@@ -104,6 +117,9 @@ impl Rebinds {
     /// that is no chord.
     pub fn set(&mut self, id: &str, chord: Option<&str>) -> Result<(), String> {
         let id = known(id).ok_or_else(|| format!("no command `{id}`"))?;
+        if !takes_keys(id) {
+            return Err(fixed_keys(id));
+        }
         let Some(chord) = chord else {
             if default_of(id).is_some() {
                 self.0.insert(id.to_owned(), Vec::new());
@@ -268,7 +284,7 @@ pub fn label_of(id: &str) -> String {
 }
 
 /// Tell the person what a change did: on the status line and to a screen reader.
-fn say(app: &mut crate::SoundApp, words: String) {
+pub(crate) fn say(app: &mut crate::SoundApp, words: String) {
     app.ui.status.clone_from(&words);
     app.ui.announcement = words;
     app.ui.announcements += 1;
@@ -288,7 +304,7 @@ pub fn give(app: &mut crate::SoundApp, id: &'static str, chord: Option<&str>, ma
             };
             say(app, words);
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => say(app, e),
     }
     sync(&app.ui.shortcuts);
 }
@@ -506,6 +522,18 @@ mod tests {
         assert!(r.set("no.such_command", Some("F9")).is_err());
         assert!(r.set("session.save", Some("F1-F4")).is_err());
         assert!(r.set("session.save", Some("Cmd+")).is_err());
+        assert_eq!(r, Rebinds::default());
+    }
+
+    #[test]
+    fn a_command_that_needs_a_choice_keeps_its_keys() {
+        let mut r = Rebinds::default();
+        for id in ["edit.tool", "clip.rating", "view.zoom_preset", "view.ruler", "options.scrolling"] {
+            assert!(!takes_keys(id), "{id} runs with a choice one shortcut cannot make");
+            assert!(r.set(id, Some("K")).is_err(), "{id} takes no key");
+            assert!(r.set(id, None).is_err(), "and its own keys cannot be cleared: {id}");
+        }
+        assert!(takes_keys("session.save") && takes_keys("window.shortcuts"));
         assert_eq!(r, Rebinds::default());
     }
 

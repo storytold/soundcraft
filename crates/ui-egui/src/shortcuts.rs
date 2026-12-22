@@ -257,7 +257,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && key != Key::Space {
+        if transport_only && !transport_key(ctx, key, mods, mac) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -269,15 +269,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let ran = if repeat {
             repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+        } else if rebound(app, key, mods, mac) {
+            // A shortcut the person set comes before the keys with a meaning of their own, the older clipboard
+            // chords among them.
+            true
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
             }
             true
         } else {
-            // A shortcut the person set comes before the keys with a meaning of their own.
-            rebound(app, key, mods, mac)
-                || shifted_symbol_base(key, physical, mods).is_some_and(|base| rebound(app, base, mods, mac))
+            shifted_symbol_base(key, physical, mods).is_some_and(|base| rebound(app, base, mods, mac))
                 || (!released(key, mods, mac) && fixed(app, key, mods, mac))
                 || registered(app, key, mods, mac)
                 || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
@@ -289,7 +291,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // but the key is play/stop's, so they stay away from the control too: no space typed into
         // a value box, no repeated press of a focused button.
         let held_play = repeat && key == Key::Space && !mods.command && !mods.alt;
-        if (ran || held_play) && focused {
+        if (ran || held_play) && (focused || transport_only) {
             take_key(ctx, key, mods);
         }
     }
@@ -392,6 +394,19 @@ fn released(key: Key, mods: Modifiers, mac: bool) -> bool {
 /// The command a shortcut the person set (`keymap`) runs for this press.
 fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
     crate::keymap::rebound_command(|m, k| k == key && mods_match(m, mods, mac))
+}
+
+/// The commands whose keys reach the session from a plugin window or the Step Sequencer.
+const TRANSPORT: [&str; 5] = ["transport.toggle", "transport.play", "transport.stop", "transport.half_speed", "transport.record"];
+
+/// Whether a press reaches the session from a plugin window or the Step Sequencer: the Space chords, or the keys
+/// the person gave play, stop, half speed or record instead. A key without Cmd, Ctrl or Alt that was given to one of them
+/// stays text while a text field is typed in.
+fn transport_key(ctx: &egui::Context, key: Key, mods: Modifiers, mac: bool) -> bool {
+    match rebound_for(key, mods, mac) {
+        Some(id) => TRANSPORT.contains(&id) && (mods.command || mods.ctrl || mods.alt || !ctx.text_edit_focused()),
+        None => key == Key::Space,
+    }
 }
 
 /// Run the command a shortcut the person set names for this press. Returns true when there is one.
@@ -590,9 +605,13 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         // Pro Tools' Control+Up/Down track height, on Ctrl off macOS too (its Start key isn't available there).
         Key::ArrowUp | Key::ArrowDown if m.ctrl && (m.alt || !m.shift) => {
+            let id = if key == Key::ArrowUp { "track.height_up" } else { "track.height_down" };
+            // Off macOS these keys are not the registry's chord, so `released` does not know them.
+            if !crate::keymap::keeps_default(id) {
+                return false;
+            }
             let s = app.engine.session();
             let tracks = crate::edit_window::height_targets(s, m, &s.edit.selected_tracks);
-            let id = if key == Key::ArrowUp { "track.height_up" } else { "track.height_down" };
             let _ = app.run(id, if tracks.is_empty() { json!({}) } else { json!({"tracks": tracks}) });
             true
         }
@@ -604,6 +623,9 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // Ctrl+Shift+Up/Down nudge clip gain off macOS too (the registry's Ctrl is the Mac Control key).
         Key::ArrowUp | Key::ArrowDown if !mac && m.ctrl && m.shift && !m.alt => {
             let id = if key == Key::ArrowUp { "clip.gain_nudge_up" } else { "clip.gain_nudge_down" };
+            if !crate::keymap::keeps_default(id) {
+                return false;
+            }
             let _ = app.run(id, json!({}));
             true
         }
