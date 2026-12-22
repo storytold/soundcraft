@@ -76,6 +76,10 @@ enum Backing {
 /// A PCM file played from disk: blocks are read on demand into a bounded cache, and a worker
 /// thread reads ahead of what the audio thread plays, so the audio thread never waits on a file.
 pub struct StreamedAudio {
+    identity: std::sync::OnceLock<Arc<std::fs::File>>,
+    // A private PCM copy has no pathname. Its read grant is still bound
+    // to the original recording. Never use that file for decoding or save.
+    snapshot_origin: std::sync::OnceLock<(PathBuf, Arc<std::fs::File>)>,
     path: PathBuf,
     /// The file as opened when the take was registered. Every read (playback blocks, whole-file
     /// and span decodes) goes through this handle with positional reads, so a file replaced at the
@@ -145,6 +149,35 @@ impl StreamedAudio {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// Retain the file used by a verified external decoder for scoped reads.
+    pub fn bind_file(&self, file: Arc<std::fs::File>) {
+        let _ = self.identity.set(file);
+    }
+    /// The open file behind this stream, when its decoder supplied one.
+    pub fn backing_file(&self) -> Option<&std::fs::File> {
+        self.identity.get().map(Arc::as_ref)
+    }
+
+    /// Propagate only the original read identity to a verified anonymous copy.
+    pub fn bind_snapshot_origin(&self, source: &Self) {
+        if self.path.as_os_str().is_empty() && self.identity.get().is_none() {
+            if let Some(origin) = source.snapshot_origin.get() {
+                let _ = self.snapshot_origin.set(origin.clone());
+            } else if let Some(file) = source.identity.get()
+                && !source.path.as_os_str().is_empty()
+            {
+                let _ = self.snapshot_origin.set((source.path.clone(), file.clone()));
+            }
+        }
+    }
+
+    /// Path and file to authorize together before a scoped read.
+    pub fn read_identity(&self) -> Option<(&Path, &std::fs::File)> {
+        if let Some((path, file)) = self.snapshot_origin.get() {
+            return Some((path, file));
+        }
+        Some((self.path(), self.backing_file()?))
+    }
 
     /// Per channel, the (min, max) of each run of [`OVERVIEW_FRAMES`] frames.
     pub fn overview(&self) -> &[Vec<(f32, f32)>] {
@@ -200,6 +233,26 @@ impl StreamedAudio {
     fn open_decoder(&self) -> Result<Decoder<'static>, String> {
         let Backing::Audio { file, ext } = &self.backing else { return Err("not a decoder-backed stream".into()) };
         Decoder::open(Arc::clone(file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
+    }
+
+    /// Reopen a WAV or AIFF on its retained handle and read one packet without
+    /// consulting the playback cache. External mono readers have no PCM decoder.
+    pub fn check_pcm_decoder(&self) -> bool {
+        if matches!(&self.backing, Backing::Mono(_)) {
+            return true;
+        }
+        let Ok(mut decoder) = self.open_decoder() else { return false };
+        let info = decoder.info();
+        if !matches!(info.container, Container::Wav | Container::Aiff)
+            || info.codec != CodecId::Pcm
+            || !decoder.length_known()
+            || info.frames != self.frames
+            || info.sample_rate != self.rate
+            || usize::from(info.channels) != self.channels
+        {
+            return false;
+        }
+        matches!(decoder.next_block(), Ok(Some(block)) if block.frames() > 0 && block.channels.len() == self.channels)
     }
 
     fn read_block(&self, idx: u64) -> Option<Block> {
@@ -786,7 +839,11 @@ pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn 
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, stop)
+    let audio = open_streamed_audio_until(path, rate, min_samples, file.clone(), ext, dec, stop)?;
+    if let Some(st) = audio.as_deref().and_then(streamed) {
+        st.bind_file(file);
+    }
+    Ok(audio)
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
@@ -802,7 +859,7 @@ pub fn open_streamed_audio(
 }
 
 /// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
-fn open_streamed_audio_until(
+pub fn open_streamed_audio_until(
     path: &Path,
     rate: u32,
     min_samples: u64,
@@ -899,6 +956,8 @@ fn register(
     }
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
     let st = Arc::new(StreamedAudio {
+        identity: Default::default(),
+        snapshot_origin: Default::default(),
         path: path.to_path_buf(),
         backing,
         rate,
