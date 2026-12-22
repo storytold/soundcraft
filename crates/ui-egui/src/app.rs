@@ -329,6 +329,7 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
+        self.tell_plugin_trouble();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();

@@ -1225,6 +1225,8 @@ pub(crate) struct Side {
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     failed: Vec<(TrackId, usize)>,
+    /// Plugins `prepare` couldn't start as the session has them (see [`Side::take_trouble`]).
+    trouble: Vec<((TrackId, usize), super::PluginTrouble)>,
 }
 
 impl Side {
@@ -1241,6 +1243,7 @@ impl Side {
             old_sessions: None,
             tracks: HashSet::new(),
             failed: Vec::new(),
+            trouble: Vec::new(),
         }
     }
 
@@ -1355,6 +1358,11 @@ impl Side {
         Ok(())
     }
 
+    /// The plugins that didn't start as the session has them, each told once.
+    pub(crate) fn take_trouble(&mut self) -> Vec<((TrackId, usize), super::PluginTrouble)> {
+        std::mem::take(&mut self.trouble)
+    }
+
     /// The slots the last `prepare` could not make a new instance of the plugin they run for.
     pub(crate) fn take_failed(&mut self) -> Vec<(TrackId, usize)> {
         std::mem::take(&mut self.failed)
@@ -1420,6 +1428,11 @@ impl Side {
             self.forget(key);
             self.made_for.insert(key, generation);
             let made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
+            match &made {
+                None => self.trouble.push((key, super::PluginTrouble::NotLoaded)),
+                Some(new) if new.refused_state => self.trouble.push((key, super::PluginTrouble::SettingsRefused)),
+                Some(_) => {}
+            }
             if let Some(impulse) = impulse {
                 self.impulses.insert(key, Arc::downgrade(impulse));
             }

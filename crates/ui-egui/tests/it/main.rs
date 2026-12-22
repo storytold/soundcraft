@@ -78,6 +78,7 @@ mod plugin_eq_view;
 mod plugin_fine_sliders;
 mod plugin_manager;
 mod plugin_slot;
+mod plugin_trouble;
 mod plugin_typed_values;
 mod plugin_window;
 mod plugin_window_reuse;

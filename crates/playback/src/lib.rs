@@ -151,6 +151,15 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
 
+/// Why a third-party plugin doesn't play as the session has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginTrouble {
+    /// It isn't installed, or didn't load.
+    NotLoaded,
+    /// It refused its stored settings and plays with its defaults.
+    SettingsRefused,
+}
+
 enum Cmd {
     /// A new snapshot plus the third-party instances it needs (created on the UI thread).
     Session(Arc<Session>, Vec<PreparedInstance>),
@@ -493,6 +502,12 @@ impl Player {
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }
+    }
+
+    /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
+    /// last call.
+    pub fn take_plugin_trouble(&self) -> Vec<((TrackId, usize), PluginTrouble)> {
+        self.side().take_trouble()
     }
 
     /// The state generation the live instance in this slot was made for (`None` when it has

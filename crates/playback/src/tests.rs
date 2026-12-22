@@ -926,6 +926,19 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
 }
 
 #[test]
+fn a_plugin_that_is_not_installed_is_reported_once() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    for reported in [vec![((t, 0), PluginTrouble::NotLoaded)], vec![]] {
+        side.prepare(&s, &StateGenerations::new());
+        assert_eq!(side.take_trouble(), reported);
+    }
+}
+
+#[test]
 fn side_creates_each_missing_instance_once() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut side = Side::new(48_000.0, channel().1);
