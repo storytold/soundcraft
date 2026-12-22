@@ -292,14 +292,51 @@ fn locked_clips_over_both_edges_keep_their_rides_and_undo_brings_the_gap_back() 
         for p in &kept {
             assert!(points(&e, t).contains(p), "{what}: the point {p:?} under a locked clip went: {:?}", points(&e, t));
         }
-        if mode == "slip" {
-            for (at, v) in &under {
-                assert!(close(value(&e, t, *at), *v), "{what}: under a locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
-            }
+        // In Shuffle a locked clip in the range keeps everything after it in place, so the curve
+        // under both locked clips plays as before in every mode.
+        for (at, v) in &under {
+            assert!(close(value(&e, t, *at), *v), "{what}: under a locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
         }
         assert!(!points(&e, t).iter().any(|p| p.0 > CLIP.1 && p.0 < late.0), "{what}: the gap between the locked clips keeps no inner points");
         run(&mut e, "edit.undo", json!({}));
         assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+    }
+}
+
+#[test]
+fn a_cut_that_ends_past_a_locked_clip_keeps_the_line_into_its_tail() {
+    // A locked clip over [50k, 150k), a point under it and two past it, and a Cut over [100k, 200k):
+    // the point at 160k goes, but the line from 120k to the clip's end still heads for it.
+    for time in [true, false] {
+        for mode in ["slip", "shuffle", "grid"] {
+            let what = format!("cut in {mode}, {} lock", if time { "time" } else { "edit" });
+            let (mut e, t, id) = setup(true);
+            let s = e.session_mut();
+            let c = s.find_clip_mut(id).unwrap();
+            c.start = 50_000;
+            c.length = 100_000;
+            let lane = s.track_mut(t).unwrap().automation.iter_mut().find(|l| l.param == AutoParam::Volume).unwrap();
+            lane.points.clear();
+            for (at, v) in [(120_000, -6.0), (160_000, -20.0), (300_000, 0.0)] {
+                lane.set_point(at, v);
+            }
+            lock(&mut e, id, time);
+            run(&mut e, "edit.mode", json!({"mode": mode}));
+            let before = points(&e, t);
+            let under: Vec<(i64, f32)> = (50_000..150_000).step_by(5_000).chain([149_999]).map(|at| (at, value(&e, t, at))).collect();
+            let after: Vec<(i64, f32)> = [200_000, 250_000, 300_000].iter().map(|&at| (at, value(&e, t, at))).collect();
+            run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 100_000, "end": 200_000}));
+            assert!(e.session().find_clip(id).is_some_and(|(_, c)| (c.start, c.end()) == (50_000, 150_000)), "{what}: the locked clip stays");
+            for (at, v) in &under {
+                assert!(close(value(&e, t, *at), *v), "{what}: under the locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
+            }
+            for (at, v) in &after {
+                assert!(close(value(&e, t, *at), *v), "{what}: past the range, {at} reads {} instead of {v}", value(&e, t, *at));
+            }
+            assert_flat(&e, t, (150_000, 200_000), (value(&e, t, 150_000), value(&e, t, 200_000)), &what);
+            run(&mut e, "edit.undo", json!({}));
+            assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+        }
     }
 }
 
