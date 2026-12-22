@@ -249,19 +249,30 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (T
     if let Some((at, by_keyboard)) = chosen {
         app.midi.fret = at;
         ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
-        // A pointer heard the fret while it held it, unless it pressed and let go in one frame;
-        // Enter or Space hears it now.
-        if by_keyboard {
-            audition::tap(app, track, at.pitch(), 100);
-        } else {
-            audition::clicked(app, track, at.pitch());
-        }
-        if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
-            write(app, cid, at);
-        } else {
-            // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
-            announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
-        }
+        choose(app, (track, cid), at, by_keyboard);
+    }
+}
+
+/// Write the fret chosen with a click or, `by_keyboard`, with Enter or Space, then sound it.
+fn choose(app: &mut SoundApp, (track, cid): (TrackId, ClipId), at: FretCursor, by_keyboard: bool) {
+    let mut refused = None;
+    if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
+        refused = write(app, cid, at).err();
+    } else {
+        // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
+        announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
+    }
+    // After the write: while playing, its Locate resets the instruments and cancels every note
+    // asked for before it. A pointer heard the fret while it held it, unless it pressed and let go
+    // in one frame; Enter or Space hears it now.
+    if by_keyboard {
+        audition::tap(app, track, at.pitch(), 100);
+    } else {
+        audition::clicked(app, track, at.pitch());
+    }
+    // Why the fret was not written matters more than a note that could not sound.
+    if let Some(status) = refused {
+        app.ui.status = status;
     }
 }
 
@@ -356,12 +367,19 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 ///
 /// `SoundApp::run` carries the piano roll's selection over the new note and remembers its string,
 /// for every caller.
-fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
-    let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
-        Ok(_) => crate::localized_format!("Wrote {fret}", fret = fret_name(at, None)),
-        Err(e) => e,
-    };
-    announce(app, words);
+///
+/// A refusal gives the status line `run` left, which says why.
+fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) -> Result<(), String> {
+    match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
+        Ok(_) => {
+            announce(app, crate::localized_format!("Wrote {fret}", fret = fret_name(at, None)));
+            Ok(())
+        }
+        Err(e) => {
+            announce(app, e);
+            Err(app.ui.status.clone())
+        }
+    }
 }
 
 /// The wood, nut, fret wires, inlays, strings and fret numbers.
@@ -551,6 +569,34 @@ fn status_line(app: &SoundApp, ui: &Ui, at: Rect, shown: FretCursor, written: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While playing, the write moves the insertion point, whose Locate resets the instruments and
+    /// cancels the auditions before it: the fret's note has to come after it to be heard.
+    #[test]
+    fn a_fret_written_during_playback_still_sounds() {
+        for by_keyboard in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 192_000})).unwrap()["clip"].as_u64().unwrap();
+            app.run("transport.locate", json!({"at": 0})).unwrap();
+            let clip = ClipId(clip);
+            let track = app.engine.session().find_clip(clip).unwrap().0;
+            let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+            player.silent = false;
+            app.player = Some(player);
+            app.engine.live_audio = true;
+            app.engine.transport_requests.clear();
+            app.last_rev = app.engine.revision;
+            app.engine.transport.playing = true;
+            let at = FretCursor { string: 1, fret: 2 };
+            choose(&mut app, (track, clip), at, by_keyboard);
+            assert!(app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Locate(_))), "the write locates");
+            // The rest of the frame: the transport, the session update, then the auditions.
+            app.handle_transport(0.0);
+            app.last_rev = app.engine.revision;
+            app.forward_auditions_in_frame();
+            assert_eq!(app.midi.audition.sounding(track), Some(at.pitch()), "by keyboard {by_keyboard}: the write cut its own note");
+        }
+    }
 
     #[test]
     fn the_keyboard_holds_every_pitch_the_neck_shows() {

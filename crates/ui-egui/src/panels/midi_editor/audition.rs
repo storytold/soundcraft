@@ -6,7 +6,8 @@
 //! Every note sounded is released. A pointer-held note has to be claimed again by its widget on
 //! every UI pass ([`hold`]); [`settle`], at the end of each pass, releases one nobody claimed, so
 //! the note also ends when its widget is no longer drawn: another view, another clip or track, the
-//! editor closed. The window losing focus ends whatever sounds. Sounding a note releases the one
+//! editor closed. The window losing focus ends whatever sounds; a key still held then stays silent
+//! until it is pressed again. Sounding a note releases the one
 //! before, so at most one note is held at a time.
 
 use crate::SoundApp;
@@ -25,7 +26,8 @@ struct Held {
     until: Option<f64>,
     /// The pass a pointer last claimed it in.
     claimed: u64,
-    /// A Stop or Locate cut it off while a pointer still holds its key: it no longer sounds, and
+    /// A Stop or Locate, or the window losing focus, cut it off while a pointer still holds its key
+    /// (egui reports the button as down without the focus too): it no longer sounds, and
     /// the pointer's claims keep it (dark) without striking it again until the key is let go.
     cut: bool,
 }
@@ -143,12 +145,22 @@ pub(crate) fn release(app: &mut SoundApp) {
     }
 }
 
+/// End the note that sounds because the window lost the focus or was hidden. A key the pointer
+/// holds stays claimed, dark, so the passes that go on claiming it do not strike it again.
+fn silence(app: &mut SoundApp) {
+    let held = app.midi.audition.held.filter(|h| h.until.is_none());
+    release(app);
+    app.midi.audition.held = held.map(|h| Held { cut: true, ..h });
+}
+
 /// A logic tick, also while the window is hidden and no UI pass runs: a timed note whose time is
 /// up ends, and so does any note while the window is hidden, as no pass can claim it then.
 /// Passes are counted by [`settle`] only.
 pub(crate) fn tick(app: &mut SoundApp, hidden: bool) {
     let Some(h) = app.midi.audition.held else { return };
-    if hidden || h.until.is_some_and(|t| app.uptime >= t) {
+    if hidden {
+        silence(app);
+    } else if h.until.is_some_and(|t| app.uptime >= t) {
         release(app);
     }
 }
@@ -164,8 +176,10 @@ pub(crate) fn settle(app: &mut SoundApp, ctx: &egui::Context) {
         None => h.claimed != pass,
         Some(t) => app.uptime >= t,
     };
-    if over || !focused {
+    if over {
         release(app);
+    } else if !focused {
+        silence(app);
     } else if let Some(t) = h.until {
         // No input may come to wake the next pass: ask for one when the note is due to end.
         ctx.request_repaint_after_secs((t - app.uptime).max(0.0) as f32);
@@ -232,6 +246,31 @@ mod tests {
         pass(&mut app, &ctx, false, |app| hold(app, a, 62));
         assert_eq!(app.midi.audition.sounding(a), None);
         assert_eq!(calls(&app).last(), Some(&(a.0, Some(62), false)));
+    }
+
+    /// egui goes on reporting the button as down while the window is unfocused, so the key's
+    /// widget goes on claiming the note.
+    #[test]
+    fn a_key_still_held_when_the_window_loses_focus_is_struck_once_and_waits_for_a_new_press() {
+        let (mut app, a, _) = app();
+        let ctx = egui::Context::default();
+        let ons = |app: &SoundApp| calls(app).iter().filter(|c| c.2).count();
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        for _ in 0..10 {
+            pass(&mut app, &ctx, false, |app| hold(app, a, 60));
+            assert_eq!(app.midi.audition.sounding(a), None, "silent and dark without the focus");
+        }
+        assert_eq!(calls(&app), [(a.0, Some(60), true), (a.0, Some(60), false)], "struck once, released once");
+        // The focus comes back with the button still down: silent until a new press.
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(ons(&app), 1);
+        pass(&mut app, &ctx, true, |_| {});
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!((app.midi.audition.sounding(a), ons(&app)), (Some(60), 2), "a new press sounds");
+        // Hidden with the button down, and shown again: the same.
+        tick(&mut app, true);
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!((app.midi.audition.sounding(a), ons(&app)), (None, 2), "not struck again when the window is back");
     }
 
     #[test]

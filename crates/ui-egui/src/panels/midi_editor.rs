@@ -1273,8 +1273,9 @@ fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
 
 /// The piano keys left of the roll. Pressing one sounds its note on the track's instrument until the
 /// button goes up or the pointer leaves the keys; sliding to another key plays that one instead.
-/// The keys are one stop in the Tab order: Up and Down (Shift: an octave) choose a key, which is
-/// announced, and Enter or Space sounds it for a moment. The key that sounds is lit, so the sound is
+/// The pointer does not give them the keyboard, which stays with the roll and the transport. They
+/// are one stop in the Tab order: with the focus, Up and Down (Shift: an octave) choose a key, which
+/// is announced, and Enter or Space sounds it for a moment. The key that sounds is lit, so the sound is
 /// not the only sign that it played.
 fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     let t = Tokens::current();
@@ -1314,9 +1315,6 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
         && let Some(p) = resp.interact_pointer_pos().filter(|p| g.keys.contains(*p))
         && let Ok(pitch) = u8::try_from(g.pitch_at(p.y).clamp(0, 127))
     {
-        if !resp.has_focus() {
-            resp.request_focus();
-        }
         app.midi.key = Some(pitch);
         audition::hold(app, track, pitch);
     } else if resp.clicked() && !resp.clicked_by(PointerButton::Primary) {
