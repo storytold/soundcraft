@@ -16,6 +16,8 @@ mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
+pub(crate) use instrument_drag::{drop_instrument, instrument_targets};
+pub(crate) use plugin_menu::instrument_choices;
 mod route_context;
 mod routing;
 mod send_drag;

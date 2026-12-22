@@ -162,7 +162,8 @@ fn controls(h: &Harness<'_, SoundApp>) -> Vec<Rect> {
     let strip_w = soundcraft_ui_egui::mix_window::strip_width(h.state().ui.narrow_mix);
     h.root()
         .children_recursive()
-        .filter(|n| n.accesskit_node().role() != Role::Group)
+        // The menu bar's titles sit above the Mix and are not a strip's controls.
+        .filter(|n| !matches!(n.accesskit_node().role(), Role::Group | Role::MenuBar | Role::Menu | Role::MenuItem | Role::MenuItemCheckBox))
         .filter_map(|n| n.accesskit_node().bounding_box())
         .map(|b| Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
         .filter(|r| r.min.x >= mix_left && r.width() > 0.0 && r.height() > 0.0 && r.width() <= strip_w + 0.5 && r.height() < 300.0)

@@ -78,11 +78,26 @@ fn activation_flags(app: &SoundApp) -> [bool; 2] {
     activation_tracks(app).map(|id| app.engine.session().track(id).unwrap().inactive)
 }
 
+/// A mouse click at `at` in frames of their own, in the host's order: a row picked in the shared menu bar reaches the
+/// app through the runtime's frame output, which `before_input` reads at the start of the next frame.
+fn host_click(h: &mut Harness<SoundApp>, at: Pos2) {
+    let pressed = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for frame in [vec![Event::PointerMoved(at)], vec![pressed(true)], vec![pressed(false)], vec![], vec![], vec![]] {
+        h.input_mut().events.extend(frame);
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
+}
+
 fn open_activation_menu(h: &mut Harness<SoundApp>, context_track: Option<TrackId>) {
     h.run_steps(4);
     let Some(id) = context_track else {
-        h.get_by_label("Track").click();
-        h.run_steps(3);
+        let title = h.get_by_label("Track").rect().center();
+        host_click(h, title);
         return;
     };
     let at = match h.state().ui.window {
@@ -112,9 +127,8 @@ fn check_activation(h: &mut Harness<SoundApp>, selected: &[TrackId], context_tra
     open_activation_menu(h, context_track);
     assert_eq!(h.state().engine.session().edit.selected_tracks.as_slice(), selected);
     if context_track.is_none() {
-        // Track menu buttons include the shortcut text atom in their accessible name, even when empty.
-        let menu_label = format!("{label} ");
-        h.get_by_role_and_label(Role::Button, &menu_label).click();
+        let row = h.get_by_role_and_label(Role::MenuItem, label).rect().center();
+        host_click(h, row);
     } else {
         h.get_by_label(label).click();
     }

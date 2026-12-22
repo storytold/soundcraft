@@ -114,10 +114,13 @@ impl SoundApp {
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));
     }
 
-    /// The root values of this frame. SoundCraft registers its commands with the runtime only for the command palette
-    /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
-    /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, _output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+    /// The root values of this frame. SoundCraft registers its commands with the runtime (keys stay SoundCraft's own),
+    /// so the command palette lists them and the menu bar leaves their Alt+letter chords alone; of the output it acts
+    /// only on the menu bar's picked rows (`menubar::take_fired`), and it lets the runtime toggle no chrome. The
+    /// interface scale is the one SoundCraft applied last (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
+    fn frame_input(&mut self, output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+        crate::menubar::take_fired(self, &output.fired);
+        self.end_agent_input();
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
         // take SoundCraft's own theme, so they draw with its colours in both modes.
@@ -126,11 +129,13 @@ impl SoundApp {
             .mode(mode)
             .scale(Scale::new(self.extra.applied_scale()))
             .ctrl_wheel_pinch(false);
-        let mut commands = CommandInput::new().overrides(command_overrides());
+        let host = Arc::clone(&self.framework_host);
+        let states = crate::menubar::edit_states(self);
+        let mut commands = CommandInput::new().overrides(command_overrides()).states(states);
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
         }
-        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host))
+        FrameInput::new(root).commands(commands).host(host)
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app

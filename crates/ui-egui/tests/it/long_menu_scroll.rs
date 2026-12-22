@@ -41,8 +41,17 @@ fn a_long_main_menu_scrolls_to_its_last_item() {
     for _ in 0..6 {
         step(&mut h);
     }
-    let bottom = |h: &Harness<'_, SoundApp>| h.get_by_label_contains(&last).rect().bottom();
-    assert!(bottom(&h) > SIZE.y, "the Options menu is taller than the window, so `{last}` starts out of view");
+    // In view: drawn with some height (a row clipped by the menu's scroll area keeps a zero-height rect) and ending
+    // inside the window.
+    let in_view = |h: &Harness<'_, SoundApp>| {
+        let r = h.get_by_label_contains(&last).rect();
+        r.height() > 0.0 && r.bottom() <= SIZE.y
+    };
+    assert!(
+        !in_view(&h),
+        "the Options menu is taller than the window, so `{last}` starts out of view (rect {:?})",
+        h.get_by_label_contains(&last).rect()
+    );
 
     // Over the top of the open menu, which drops down below its title.
     h.state_mut().synthetic.push(Event::PointerMoved(at + vec2(80.0, 120.0)));
@@ -60,5 +69,5 @@ fn a_long_main_menu_scrolls_to_its_last_item() {
     for _ in 0..10 {
         step(&mut h);
     }
-    assert!(bottom(&h) <= SIZE.y, "scrolling the menu brings `{last}` into view (bottom at {})", bottom(&h));
+    assert!(in_view(&h), "scrolling the menu brings `{last}` into view (rect {:?})", h.get_by_label_contains(&last).rect());
 }

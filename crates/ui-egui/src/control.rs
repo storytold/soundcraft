@@ -349,7 +349,7 @@ fn queue_reply(app: &mut SoundApp, req: &ControlRequest, events: Vec<egui::Event
 /// the gesture changed the UI.
 pub(crate) struct GestureAck {
     remaining: usize,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     reply: Option<Sender<Value>>,
     response: Value,
 }
@@ -357,7 +357,7 @@ pub(crate) struct GestureAck {
 /// A `ui.key` request whose reply waits for the framework's injected input to run: the runtime owns the key's path
 /// (it takes keys such as Escape out of egui's event list), so only its own idle signal says the key was delivered.
 pub(crate) struct InjectedAck {
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     reply: Option<Sender<Value>>,
     response: Value,
 }
@@ -419,6 +419,8 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = tx.send(err("synthetic input was not delivered"));
             }
         }
+        // No UI pass will apply it: its agent's folders need not wait for one (`SoundApp::end_agent_input`).
+        app.agent_input_hold &= gesture_pending(app);
     }
     if !app.gesture_acks.iter().any(|ack| now >= ack.deadline) {
         return;
@@ -459,6 +461,7 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = tx.send(err("synthetic input was not delivered"));
         }
     }
+    app.agent_input_hold &= gesture_pending(app);
 }
 
 fn ok(v: Value) -> Value {
@@ -481,8 +484,10 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     let mut n = 0;
     loop {
         // Do not let a request behind an undelivered gesture observe or mutate the state the
-        // gesture is about to change. The request stays in the bounded transport queue.
-        if gesture_pending(app) {
+        // gesture is about to change. The request stays in the bounded transport queue. The same goes for a menu bar
+        // row an agent's applied input may have picked, which runs in that agent's folders at the start of the next
+        // frame (`SoundApp::end_agent_input`): a request in a later pass of this frame would replace them.
+        if gesture_pending(app) || (app.agent_input_roots.is_some() && !app.agent_input_hold) {
             break;
         }
         let req = match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -529,6 +534,8 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     app.remote_request = false;
     if agent_roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = agent_roots;
+        // Until a UI pass has applied the input (`release_agent_input`) or it expired (`expire_gestures`).
+        app.agent_input_hold = true;
     }
     match outcome {
         Ok(Some(v)) => {

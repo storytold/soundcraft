@@ -98,23 +98,25 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
     Ok(())
 }
 
+/// The tracks the instrument of `id` can move or copy to: the other instrument tracks the Mix window shows.
+pub(crate) fn instrument_targets(s: &soundcraft_model::Session, id: TrackId) -> Vec<(TrackId, String)> {
+    s.tracks
+        .iter()
+        .filter(|t| t.kind == soundcraft_model::TrackKind::Instrument && t.id != id && super::in_mix(s, t))
+        .map(|t| (t.id, t.name.clone()))
+        .collect()
+}
+
 /// `Move to` and `Copy to` for the instrument of `id`: the other instrument tracks the Mix window
 /// shows.
 pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let from = InstrumentDrag { track: id };
-    let targets = |s: &soundcraft_model::Session| -> Vec<(TrackId, String)> {
-        s.tracks
-            .iter()
-            .filter(|t| t.kind == soundcraft_model::TrackKind::Instrument && t.id != id && super::in_mix(s, t))
-            .map(|t| (t.id, t.name.clone()))
-            .collect()
-    };
-    let any = !targets(app.engine.session()).is_empty();
+    let any = !instrument_targets(app.engine.session(), id).is_empty();
     for (label, copy) in [(crate::localization::text("Move to"), false), (crate::localization::text("Copy to"), true)] {
         ui.add_enabled_ui(any, |ui| {
             ui.menu_button(label, |ui| {
                 super::scrolled_menu(ui, |ui| {
-                    for (t, name) in targets(app.engine.session()) {
+                    for (t, name) in instrument_targets(app.engine.session(), id) {
                         let entry = ui.button(name.as_str());
                         super::keep_in_view(&entry);
                         if entry.clicked() {

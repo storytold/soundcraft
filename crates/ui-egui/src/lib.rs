@@ -31,6 +31,7 @@ pub mod import;
 pub mod localization;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
+pub mod menubar;
 pub mod menus;
 pub mod mix_window;
 mod name_fit;
@@ -484,6 +485,14 @@ pub struct SoundApp {
     recent_changed: bool,
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
+    /// The in-window menu bar's model as last built (`menubar::show`).
+    menu_model: Option<menubar::ModelCache>,
+    /// The edit commands' state for the runtime as last sent, with what it was built from (`menubar::edit_states`).
+    #[allow(clippy::type_complexity)]
+    edit_states: Option<(
+        (Vec<(&'static str, bool, Option<String>)>, Vec<(&'static str, bool)>),
+        craft_ui::contract::Tracked<craft_ui::runtime::commands::CommandStates>,
+    )>,
     pub player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
@@ -608,6 +617,9 @@ pub struct SoundApp {
     /// The folders of the agent whose queued input is still being applied: what that input runs is
     /// the agent's, and stays inside them ([`SoundApp::ui`]).
     agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// The agent's input has not been through a UI pass yet, so `agent_input_roots` stay. After that pass they stay
+    /// only until the next frame has run a menu bar row the input picked (`menubar::take_fired`).
+    agent_input_hold: bool,
     /// A control request (an agent's, or `--control`'s) is running: it may not change who lets
     /// agents in (`ui.agent_settings`).
     remote_request: bool,

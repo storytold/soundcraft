@@ -447,6 +447,35 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
     ui.close();
 }
 
+/// The instruments the in-window bar's Track › Instrument lists (`menubar`), as `(plugin id, label)`: those matching
+/// `query` (any case, in the name or the vendor), favorites first, then built-in, then hosted, each by name. Hidden
+/// plugins are left out unless `query` is set, when they show marked, as in the Mix window's picker. `id` keys the
+/// menu's host lists; `opened` reads the marks and the hosts' lists again, as when that picker opens.
+/// Also returns the host formats switched on that have not been scanned yet ("CLAP", "VST3"), whose plugins are
+/// missing from the list until they are.
+pub(crate) fn instrument_choices(app: &mut SoundApp, ui: &Ui, id: egui::Id, query: &str, opened: bool) -> (Vec<(String, String)>, Vec<&'static str>) {
+    let marks = MenuMarks::for_menu(app, ui, id, opened);
+    let unscanned = [("CLAP", marks.hosts.clap.is_none()), ("VST3", marks.hosts.vst3.is_none())]
+        .into_iter()
+        .filter(|(format, missing)| *missing && marks.on(format))
+        .map(|(format, _)| format)
+        .collect();
+    let query = query.trim().to_lowercase();
+    let searching = !query.is_empty();
+    let hit = |text: &str| text.to_lowercase().contains(&query);
+    let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
+        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument && hit(p.name)).collect();
+    built_in.sort_by_cached_key(|p| p.name.to_lowercase());
+    marks.arrange(&mut built_in, |p| p.id, searching);
+    let mut hosted: Vec<&Hosted> = marks.hosted().filter(|d| d.instrument && (hit(&d.name) || hit(&d.vendor))).collect();
+    hosted.sort_by_cached_key(|p| (p.name.to_lowercase(), p.format));
+    marks.arrange(&mut hosted, |p| p.id.as_str(), searching);
+    let built_in = built_in.into_iter().map(|p| (p.id.to_string(), marks.label(p.id, p.name)));
+    let hosted = hosted.into_iter().map(|p| (p.id.clone(), marks.label(&p.id, &p.full_name())));
+    let (favorite, rest): (Vec<_>, Vec<_>) = built_in.chain(hosted).partition(|(id, _)| marks.favorite(id));
+    (favorite.into_iter().chain(rest).collect(), unscanned)
+}
+
 /// The plugins whose name or vendor holds the search text: the built-in ones, then Audio Units
 /// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with a
 /// button to scan each of the others. Returns the id picked.

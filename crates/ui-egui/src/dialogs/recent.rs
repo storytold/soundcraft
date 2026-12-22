@@ -44,7 +44,7 @@ pub fn note(list: &mut Vec<String>, path: &str) -> bool {
 }
 
 /// "name — folder" for a session path.
-fn label(path: &str) -> String {
+pub(crate) fn label(path: &str) -> String {
     let p = Path::new(path);
     let name = p.file_stem().and_then(OsStr::to_str).unwrap_or(path);
     match p.parent().and_then(Path::file_name).and_then(OsStr::to_str) {
@@ -75,7 +75,7 @@ impl SoundApp {
     /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`]. Timed by
     /// the app's monotonic clock, not egui's input time, which stands still on the logic-only
     /// ticks of a hidden window, when the macOS menu bar still reads this.
-    fn recent_exists(&mut self) -> Vec<bool> {
+    pub(crate) fn recent_exists(&mut self) -> Vec<bool> {
         let now = self.clock_now();
         let stale = self
             .recent_checked
@@ -89,40 +89,8 @@ impl SoundApp {
     }
 }
 
-/// The File › Open Recent submenu.
-pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
-    ui.menu_button(crate::localization::text("Open Recent"), |ui| {
-        if app.ui.recent_sessions.is_empty() {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("No Recent Sessions")));
-            return;
-        }
-        let exists = app.recent_exists();
-        let mut open = None;
-        for (i, path) in app.ui.recent_sessions.iter().enumerate() {
-            let here = exists.get(i).copied().unwrap_or(true);
-            let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
-            let r = ui
-                .add_enabled(here, egui::Button::new(text))
-                .on_hover_text(path.as_str())
-                .on_disabled_hover_text(crate::localized_format!("{path}\nnot found", path = path));
-            if r.clicked() {
-                open = Some(path.clone());
-            }
-        }
-        ui.separator();
-        if ui.button(crate::localization::text("Clear Recent")).clicked() {
-            clear(app);
-            ui.close();
-        }
-        if let Some(path) = open {
-            ui.close();
-            open_session(app, &path);
-        }
-    });
-}
-
 /// File › Open Recent as data, for a menu bar the host draws (see `menus::dynamic`): the same
-/// entries as [`menu`].
+/// entries as the in-window bar's Open Recent submenu (`menubar`).
 pub(crate) fn entries(app: &mut SoundApp) -> Vec<crate::menus::dynamic::Entry> {
     use crate::menus::dynamic::{Action, Entry};
     if app.ui.recent_sessions.is_empty() {

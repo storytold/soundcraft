@@ -1651,8 +1651,21 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        harness.get_by_label("Preferences...").click();
-        harness.run_steps(2);
+        // A pointer press and release in frames of their own, as a mouse gives them; a picked menu row reaches the app
+        // through the runtime's frame output, which `before_input` reads at the start of each frame, as the host does.
+        let at = harness.get_by_label("Preferences...").rect().center();
+        let pressed =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let events = [vec![egui::Event::PointerMoved(at)], vec![pressed(true)], vec![pressed(false)], vec![], vec![], vec![], vec![]];
+        for frame in events {
+            harness.input_mut().events.extend(frame);
+            let mut raw = std::mem::take(harness.input_mut());
+            let ctx = harness.ctx.clone();
+            harness.state_mut().before_input(&ctx, &raw);
+            harness.state_mut().raw_input_hook(&ctx, &mut raw);
+            *harness.input_mut() = raw;
+            harness.step();
+        }
         assert!(harness.state().ui.show_preferences);
     }
 
