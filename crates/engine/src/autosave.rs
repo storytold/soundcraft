@@ -659,6 +659,25 @@ fn is_take_header(head: &[u8], block: u64, header: impl Fn(u64) -> std::io::Resu
     data_len.filter(|n| block > 0 && n % block == 0).and_then(|n| header(n / block).ok()).is_some_and(|written| written == head)
 }
 
+/// Done with `left`, now recovered as `session` and autosaved again: delete it, unless it holds
+/// audio that `session` names but couldn't load. That may be the only copy, so the folder stays
+/// for good, without the lock file that has [`leftovers`] offer it, or delete it as outdated.
+pub fn retire(left: &Leftover, session: &Session) {
+    let audio = left.dir.join("Audio Files");
+    // By name: the folder may have moved since (a portable install on another drive letter).
+    let kept = session.sources.iter().filter(|src| session.pool.get(src.id).is_none()).any(|src| {
+        let name = Path::new(&src.path).file_name();
+        name.is_some_and(|name| audio.join(name).try_exists().unwrap_or(true))
+    });
+    if !kept {
+        return discard(left);
+    }
+    log::warn!("kept {}: it holds audio the recovery couldn't load", audio.display());
+    if let Err(err) = std::fs::remove_file(left.dir.join(LOCK)) {
+        log::warn!("{}: {err}", left.dir.display());
+    }
+}
+
 /// Delete a leftover autosave.
 pub fn discard(left: &Leftover) {
     let _ = std::fs::remove_dir_all(&left.dir);

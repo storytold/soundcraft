@@ -180,3 +180,59 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     assert!(next.engine.session().track_by_name("Vocal").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The audio in the only autosave folder under `root`.
+fn copied_audio(root: &Path) -> Vec<PathBuf> {
+    let folders = std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("Audio Files"));
+    folders.flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path())).collect()
+}
+
+#[test]
+fn recovering_keeps_audio_it_could_not_load() {
+    let _one = one_at_a_time();
+    for case in ["loaded", "moved", "damaged"] {
+        let dir = folder(&format!("recovery-audio-{case}"));
+        let mut root = dir.join("Autosave");
+        let mut first = launch(&root);
+        first.engine = soundcraft_engine::demo::demo_engine();
+        first.run("track.new", json!({"name": "Vocal"})).unwrap();
+        first.close_autosave();
+        drop(first);
+        let mut audio = copied_audio(&root);
+        assert!(!audio.is_empty());
+        match case {
+            // One file whose header went bad: its samples are all still there.
+            "damaged" => {
+                audio.truncate(1);
+                let mut bytes = std::fs::read(&audio[0]).unwrap();
+                bytes[..4].fill(0);
+                std::fs::write(&audio[0], bytes).unwrap();
+            }
+            // A portable install on a drive that comes back under another letter or mount point.
+            "moved" => {
+                let now = dir.join("Other drive");
+                std::fs::rename(&root, &now).unwrap();
+                root = now;
+                audio = copied_audio(&root);
+            }
+            _ => {}
+        }
+
+        let mut next = launch(&root);
+        let left = next.leftovers[0].clone();
+        next.recover(&left);
+        let s = next.engine.session();
+        assert!(s.track_by_name("Vocal").is_some());
+        let unloaded = s.sources.iter().filter(|src| s.pool.get(src.id).is_none()).count();
+        assert_eq!((unloaded > 0, next.ui.status.contains("missing")), (case != "loaded", case != "loaded"), "{case}: {}", next.ui.status);
+        assert_eq!(audio.iter().all(|f| f.exists()), case != "loaded", "{case}: after recovering");
+
+        // Saved elsewhere and started again, the project still names that audio.
+        next.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+        next.close_autosave();
+        drop(next);
+        assert!(leftovers(&root).is_empty(), "{case}: recovered work is not offered again");
+        assert_eq!(audio.iter().all(|f| f.exists()), case != "loaded", "{case}: at the next launch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

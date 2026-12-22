@@ -189,7 +189,7 @@ impl SoundApp {
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
                 if self.write_autosave() && keep_plan.is_none() {
-                    soundcraft_engine::autosave::discard(left);
+                    soundcraft_engine::autosave::retire(left, self.engine.session());
                 }
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
