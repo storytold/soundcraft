@@ -1332,9 +1332,11 @@ fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
 fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_to_current", p)?;
     let r = range_param(e, "automation.write_to_current", p)?;
-    let s = e.session_mut();
+    // What to write is settled first: only a real change may touch the session, so a call that
+    // skips every lane leaves no undo step and keeps Redo.
+    let mut writes = Vec::new();
     for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
+        if let Some(tr) = e.session().track(*t) {
             let params: Vec<AutoParam> = if all {
                 let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
                 v.extend(tr.automation.iter().map(|l| l.param.clone()));
@@ -1344,8 +1346,13 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             } else {
                 vec![AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume)]
             };
-            for param in params {
-                let Some(v) = stored_current(tr, &param) else { continue };
+            writes.extend(params.into_iter().filter_map(|param| Some((*t, stored_current(tr, &param)?, param))));
+        }
+    }
+    if !writes.is_empty() {
+        let s = e.session_mut();
+        for (t, v, param) in writes {
+            if let Some(tr) = s.track_mut(t) {
                 tr.lane_mut(&param).write_range(r.start, r.end, v, v);
             }
         }

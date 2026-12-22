@@ -883,11 +883,9 @@ fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
     params
 }
 
-/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
-/// False, leaving it alone, for a plugin parameter the insert doesn't store: there's no current
-/// value to trim or glide to (see `stored_current`).
-fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) -> bool {
-    let Some(cur) = super::mix::stored_current(tr, param) else { return false };
+/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane
+/// to `cur`, the parameter's current value.
+fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, cur: f32, r: Range, glide: bool) {
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
@@ -914,23 +912,27 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
             pt.value = (pt.value + delta).clamp(lo, hi);
         }
     }
-    true
 }
 
 fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
+    // A plugin parameter the insert doesn't store has no current value to go to (see
+    // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
+    let mut lanes = Vec::new();
     for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        for param in trim_params(tr, pan_only) {
-            if trim_lane(tr, &param, r, glide) {
-                lanes += 1;
+        let Some(tr) = e.session().track(*t) else { continue };
+        lanes.extend(trim_params(tr, pan_only).into_iter().filter_map(|param| Some((*t, super::mix::stored_current(tr, &param)?, param))));
+    }
+    if !lanes.is_empty() {
+        let s = e.session_mut();
+        for (t, cur, param) in &lanes {
+            if let Some(tr) = s.track_mut(*t) {
+                trim_lane(tr, param, *cur, r, glide);
             }
         }
     }
-    Ok(json!({"lanes": lanes}))
+    Ok(json!({"lanes": lanes.len()}))
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {

@@ -1894,11 +1894,20 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
     // A lane the user drew on the unstored key stays as drawn through Trim and Glide to Current.
     e.execute("automation.write_range", &json!({"track": open.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": stored})).unwrap();
     let drawn = lane(&e, open);
-    for id in ["edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+    // An edit to redo: a call that skips every lane changes nothing, so it adds no undo step and
+    // keeps Redo.
+    e.execute("mix.mute", &json!({"track": open.0})).unwrap();
+    assert!(e.undo());
+    let steps = e.undo_history().len();
+    for id in ["automation.write_to_current", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
         let r = e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
-        assert_eq!(r["lanes"], 0, "{id} counts no lane");
+        if id != "automation.write_to_current" {
+            assert_eq!(r["lanes"], 0, "{id} counts no lane");
+        }
         assert_eq!(lane(&e, open), drawn, "{id} leaves the lane alone");
+        assert_eq!(e.undo_history().len(), steps, "{id} adds no undo step");
     }
+    assert!(e.redo(), "the mute can still be redone");
 }
 
 /// A plugin inserted on many tracks at once is a new instance on each, as on one track.
