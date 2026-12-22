@@ -54,6 +54,8 @@ impl SoundApp {
                 v["sent"] = Value::Bool(false);
                 v["reason"] = Value::from("queue_full");
                 v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
+                // The note of a key held in the editor may be among those released.
+                midi_editor::audition_dropped(self);
             }
         }
     }

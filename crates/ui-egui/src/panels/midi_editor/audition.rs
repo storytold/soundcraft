@@ -367,6 +367,26 @@ mod tests {
         assert!(app.ui.status.contains("not heard"), "and the status line says so: {}", app.ui.status);
     }
 
+    /// A full queue makes the engine release every auditioned note, whoever's note did not fit.
+    #[test]
+    fn a_held_key_goes_dark_when_someone_elses_note_overflows_the_queue() {
+        let (mut app, a, b) = app();
+        with_player(&mut app);
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        // The audio thread empties the queue on its own schedule: fill it right before each try.
+        let overflowed = (0..5).any(|_| {
+            pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+            let p = app.player.as_ref().expect("a player");
+            while p.audition(b, soundcraft_mix::AuditionEvent::AllOff) {}
+            app.run("midi.audition", json!({"track": b.0, "note": 64, "on": true})).unwrap()["reason"] == "queue_full"
+        });
+        assert!(overflowed, "an agent's note does not fit in the queue");
+        assert_eq!(app.midi.audition.sounding(a), None, "the key's own note was released with it");
+        assert!(app.ui.status.contains("not heard"), "and the status line says so: {}", app.ui.status);
+    }
+
     #[test]
     fn a_note_asked_for_after_a_stop_goes_out_after_it_and_is_not_told_as_sent_before() {
         let (mut app, a, _) = app();
