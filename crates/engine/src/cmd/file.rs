@@ -59,6 +59,11 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"path": file}))
         }),
+        cmd!("session.comments", "Session Comments", [], None, "{comments}", always, |e, p| {
+            let comments = str_param(p, "comments").ok_or_else(|| bad("session.comments", "`comments` required"))?.to_string();
+            e.session_mut().comments = comments;
+            Ok(json!({}))
+        }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
             crate::io::open_session(e, &path)?;

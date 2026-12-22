@@ -85,6 +85,7 @@ mod scroll_into_view;
 mod send_drag;
 mod send_fine_adjustment;
 mod send_window;
+mod session_comments;
 mod session_view_focus;
 mod setup_forms;
 mod shared_controls;
