@@ -407,26 +407,40 @@ fn midi_export_keeps_controllers_and_honours_tracks() {
 
 #[test]
 fn import_surround_creates_a_matching_track() {
-    let channels: Vec<Vec<f32>> = (0..6).map(|ch| vec![0.1 * (ch as f32 + 1.0); 32]).collect();
-    let buf = AudioBuffer { sample_rate: 48_000, channels };
-    let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
-    let mut e = Engine::default();
-    let v = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
-    assert_eq!(v["channels"], 6);
-    assert_eq!(e.session().tracks.len(), 1);
-    assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-    let src = e.session().sources[0].id;
-    let audio = e.session().pool.get(src).unwrap();
-    assert_eq!(audio.buffer.channels.len(), 6);
-    assert!((audio.buffer.channels[5][0] - 0.6).abs() < 1e-3);
+    for (channel_count, auto_format, target_format) in
+        [(6, ChannelFormat::Surround51, ChannelFormat::Surround51), (12, ChannelFormat::Atmos714, ChannelFormat::Stereo)]
+    {
+        let channels = (1..=channel_count).map(|ch| vec![0.05 * ch as f32; 32]).collect();
+        let buf = AudioBuffer { sample_rate: 48_000, channels };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
 
-    let mut e = Engine::default();
-    e.execute("track.new", &json!({"name": "Bed", "format": "5.1"})).unwrap();
-    let id = e.session().tracks[0].id;
-    crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, Some(id), 0).unwrap();
-    assert_eq!(e.session().tracks.len(), 1);
-    assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-    assert_eq!(e.session().tracks[0].clips().len(), 1);
+        for explicit_format in [None, Some(target_format)] {
+            let mut e = Engine::default();
+            let target = explicit_format.map(|format| {
+                e.execute("track.new", &json!({"name": "Bed", "format": format.label()})).unwrap();
+                e.session().tracks[0].id
+            });
+            let imported = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, target, 0).unwrap();
+            let session = e.session();
+            assert_eq!(session.tracks.len(), 1);
+            let track = &session.tracks[0];
+            assert_eq!(track.format, explicit_format.unwrap_or(auto_format));
+            assert_eq!(imported["track"], track.id.0);
+            if let Some(target) = target {
+                assert_eq!(track.id, target);
+            }
+            assert_eq!(track.clips().len(), 1);
+
+            assert_eq!(imported["channels"], channel_count);
+            assert_eq!(session.sources.len(), 1);
+            let audio = session.pool.get(session.sources[0].id).unwrap();
+            assert_eq!(audio.buffer.channels.len(), buf.channels.len());
+            for (actual, expected) in audio.buffer.channels.iter().zip(&buf.channels) {
+                assert_eq!(actual.len(), expected.len());
+                assert!(actual.iter().zip(expected).all(|(actual, expected)| (actual - expected).abs() < 1e-3));
+            }
+        }
+    }
 }
 
 #[test]
@@ -504,5 +518,815 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     let mut opened = Engine::default();
     opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two seconds of a stereo tone at 44.1 kHz as FLAC: a compressed file that is "long" once a test
+/// lowers the import limit (issue #675).
+fn tone_flac(dir: &std::path::Path, name: &str) -> String {
+    let left: Vec<f32> = (0..88_200).map(|i| (i as f32 * 0.03).sin() * 0.3).collect();
+    let right: Vec<f32> = left.iter().map(|v| -v * 0.5).collect();
+    let buf = AudioBuffer { sample_rate: 44_100, channels: vec![left, right] };
+    let bytes = craft_audio::encode(&buf, &EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn fresh_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A folder of its own under the temp directory, emptied first.
+fn template_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sc-template-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn files_in(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |d| d.count())
+}
+
+/// Issue #675: a compressed file whose audio would not fit the in-memory import limit is decoded a
+/// block at a time into a WAV in the session's Audio Files folder and played from there, with the
+/// same samples an in-memory import gives.
+#[test]
+fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_disk() {
+    let dir = fresh_dir("import-large");
+    let flac = tone_flac(&dir, "long.flac");
+    let rate = 48_000;
+    let whole = crate::io::decode_import(&flac, rate).unwrap();
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
+    // Refused as before when there is nowhere to convert it to.
+    assert!(crate::io::decode_import(&flac, rate).is_err());
+    let d = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    assert_eq!(d.frames(), whole.frames());
+    assert_eq!(files_in(&large.dir), 1);
+
+    let mut e = Engine::default();
+    e.offer_import(d);
+    let r = e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    assert_eq!(r["imported"][0]["frames"], whole.frames());
+    let src = &e.session().sources[0];
+    assert!(std::path::Path::new(&src.path).starts_with(&large.dir), "the source plays the converted file: {}", src.path);
+    let audio = e.session().pool.get(src.id).unwrap();
+    assert!(soundcraft_mix::streamed(audio).is_some(), "played from disk");
+    assert!(audio.buffer.channels.iter().all(Vec::is_empty), "no samples held in memory");
+    let played = soundcraft_mix::whole(audio).unwrap();
+    let held = &whole.audio.buffer;
+    assert_eq!(played.buffer.channels.len(), held.channels.len());
+    for (a, b) in played.buffer.channels.iter().zip(&held.channels) {
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6), "the converted file holds the in-memory import's samples");
+    }
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Files that fit in memory import as before: nothing is written.
+#[test]
+fn a_short_compressed_import_stays_in_memory() {
+    let dir = fresh_dir("import-short");
+    let flac = tone_flac(&dir, "short.flac");
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    assert!(!large.dir.exists());
+    assert!(soundcraft_mix::streamed(&d.audio).is_none());
+    assert!(d.audio.frames() > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without the app (CLI, MCP), `file.import_audio` converts a long file into a saved session's
+/// own Audio Files folder, and saving keeps that file instead of writing the audio again. A
+/// session never saved has no folder to convert into, so the file is refused with the reason.
+#[test]
+fn import_audio_converts_a_long_file_into_the_saved_sessions_folder() {
+    let dir = fresh_dir("import-large-cmd");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let err = e.execute("file.import_audio", &json!({"path": flac})).unwrap_err().to_string();
+    assert!(err.contains("too large") || err.contains("limit"), "{err}");
+    let session = dir.join("Song").join("Song.scraft");
+    crate::io::save_session(&mut e, &session.to_string_lossy()).unwrap();
+    let audio_dir = dir.join("Song").join("Audio Files");
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    assert_eq!(files_in(&audio_dir), 1);
+    crate::io::save_session(&mut e, &session.to_string_lossy()).unwrap();
+    assert_eq!(files_in(&audio_dir), 1, "saving keeps the converted file");
+    assert!(e.session().sources[0].path.starts_with("Audio Files/"), "{}", e.session().sources[0].path);
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tone_flac` with its header's sample count cleared, as a stream written without knowing its
+/// length leaves it: the file no longer says how long it is.
+fn unknown_length_flac(dir: &std::path::Path, name: &str) -> String {
+    let path = tone_flac(dir, name);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // "fLaC", the block header, then STREAMINFO: the 36-bit sample count ends at byte 26.
+    assert_eq!(&bytes[..4], b"fLaC");
+    bytes[21] &= 0xF0;
+    bytes[22..26].fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    let dec = craft_audio::Decoder::open(std::sync::Arc::new(std::fs::File::open(&path).unwrap()), Some("flac"), &Default::default()).unwrap();
+    assert!(!dec.length_known(), "the test file still says how long it is");
+    path
+}
+
+fn large_in(dir: &std::path::Path) -> crate::io::LargeImport {
+    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() }
+}
+
+fn same_samples(a: &AudioBuffer, b: &AudioBuffer) -> bool {
+    a.channels.len() == b.channels.len()
+        && a.channels.iter().zip(&b.channels).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 1e-6))
+}
+
+/// A file that does not say how long it is decodes into memory while it fits, giving what an
+/// in-memory import gives, and into a file played from disk once it outgrows the limit, instead
+/// of decoding up to the limit in memory first.
+#[test]
+fn a_compressed_import_of_unknown_length_moves_to_a_file_once_it_outgrows_memory() {
+    let dir = fresh_dir("import-unknown");
+    let flac = unknown_length_flac(&dir, "stream.flac");
+    let rate = 48_000;
+    let whole = crate::io::decode_import(&flac, rate).unwrap();
+    let large = large_in(&dir);
+
+    let held = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    assert!(!large.dir.exists(), "a file that fits is not written");
+    assert!(soundcraft_mix::streamed(&held.audio).is_none());
+    assert!(same_samples(&held.audio.buffer, &whole.audio.buffer), "held in memory as an in-memory import is");
+
+    let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 3);
+    let d = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    assert_eq!(files_in(&large.dir), 1);
+    assert!(soundcraft_mix::streamed(&d.audio).is_some(), "played from disk");
+    let played = soundcraft_mix::whole(&d.audio).unwrap();
+    assert!(same_samples(&played.buffer, &whole.audio.buffer), "the file holds the in-memory import's samples");
+    drop(_limit);
+    drop((d, played));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A converted file whose clip is never placed (the import was dropped, or decoded again for
+/// another session) is removed rather than left in the session's folder.
+#[test]
+fn a_converted_file_that_is_never_placed_is_removed() {
+    let dir = fresh_dir("import-dropped");
+    let flac = tone_flac(&dir, "long.flac");
+    let large = large_in(&dir);
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    assert_eq!(files_in(&large.dir), 1);
+    let copy = d.clone();
+    drop(d);
+    assert_eq!(files_in(&large.dir), 1, "a copy still holds it");
+    let mut e = Engine::default();
+    e.offer_import(copy);
+    e.drop_offered_imports();
+    assert_eq!(files_in(&large.dir), 0, "dropped unplaced, it is removed");
+
+    // Placed, it stays.
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    e.drop_offered_imports();
+    assert_eq!(files_in(&large.dir), 1);
+    drop(_limit);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import of several files that fails part way keeps none of them, so a file it converted is
+/// removed with the clips it would have placed.
+#[test]
+fn a_failed_import_removes_the_files_it_converted() {
+    let dir = fresh_dir("import-partial");
+    let flac = tone_flac(&dir, "long.flac");
+    let missing = dir.join("missing.flac").to_string_lossy().into_owned();
+    let media = dir.join("Audio Files");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine { path: Some(dir.join("song.scs").to_string_lossy().into_owned()), ..Default::default() };
+    assert!(e.execute("file.import_audio", &json!({"paths": [flac, missing]})).is_err());
+    assert!(e.session().sources.is_empty());
+    assert_eq!(files_in(&media), 0, "nothing plays the converted file");
+
+    e.execute("file.import_audio", &json!({"paths": [flac]})).unwrap();
+    assert_eq!(files_in(&media), 1, "imported, it stays");
+    drop(_limit);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long import in a session never saved plays from a file in the unsaved session's folder.
+/// Saving to a folder of its own copies that file into the new Audio Files a block at a time,
+/// never decoding it whole, and the saved folder opens on its own copy.
+#[test]
+fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
+    let dir = fresh_dir("import-save-elsewhere");
+    let flac = tone_flac(&dir, "long.flac");
+    let held = crate::io::decode_import(&flac, 48_000).unwrap();
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let unsaved = dir.join("unsaved");
+    let large = crate::io::LargeImport::for_session(&e, Some(&unsaved)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let id = e.session().sources[0].id;
+    let first = soundcraft_mix::streamed(e.session().pool.get(id).unwrap()).unwrap();
+    assert!(first.path().starts_with(&unsaved), "{}", first.path().display());
+
+    let _threshold = crate::io::StreamThreshold::set(1);
+    let song = dir.join("Song");
+    let path = song.join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut e, &path).unwrap();
+    assert_eq!(first.whole_reads(), 0, "the save never held the whole take in memory");
+    assert_eq!(files_in(&song.join("Audio Files")), 1);
+    assert!(e.session().sources[0].path.starts_with("Audio Files/"), "{}", e.session().sources[0].path);
+    drop(first);
+
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    let audio = r.session().pool.get(r.session().sources[0].id).unwrap();
+    let copy = soundcraft_mix::streamed(audio).expect("played from disk");
+    assert!(copy.path().starts_with(song.join("Audio Files")), "{}", copy.path().display());
+    assert!(same_samples(&soundcraft_mix::whole(audio).unwrap().buffer, &held.audio.buffer), "the copy holds the imported audio");
+    drop((_threshold, _limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy of the session saved again into the same folder reuses the copy of a take played from
+/// disk that it wrote the first time, rather than writing the take again beside it.
+#[test]
+fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
+    let dir = fresh_dir("import-copy-twice");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let opened = crate::io::streamed_outputs();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the second copy writes no audio");
+    assert_eq!(crate::io::streamed_outputs(), opened, "the match is found before any new file is made");
+    assert_eq!(files_in(&copy.join("Audio Files")), 1, "one copy of the take");
+    assert_eq!(st.whole_reads(), 0);
+    // A file of that name that differs anywhere, in its header or far into its audio, is not it.
+    let saved = std::fs::read_dir(copy.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    let bytes = std::fs::read(&saved).unwrap();
+    for at in [8, bytes.len() - 3] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        std::fs::write(&saved, &changed).unwrap();
+        assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1, "a changed file at byte {at} is not reused");
+        assert_eq!(files_in(&copy.join("Audio Files")), 2);
+        for f in std::fs::read_dir(copy.join("Audio Files")).unwrap() {
+            let f = f.unwrap().path();
+            if f != saved {
+                std::fs::remove_file(f).unwrap();
+            }
+        }
+    }
+    std::fs::write(&saved, &bytes).unwrap();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the file put back is reused");
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    drop((st, _limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy of the take already in the destination under a later name (its first name free) is
+/// found and reused before any new file is made.
+#[test]
+fn a_copy_of_a_long_import_under_a_later_name_is_reused() {
+    let dir = fresh_dir("import-copy-later-name");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let saved = std::fs::read_dir(copy.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    std::fs::rename(&saved, saved.with_file_name(format!("{stem}_01.wav"))).unwrap();
+    let opened = crate::io::streamed_outputs();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the copy under the later name is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&copy.join("Audio Files")), 1);
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    drop((_limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A destination folder that may be entered but not listed (Unix mode 0300) still has its copy
+/// of the take found, by name, and reused.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("import-copy-unlisted");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&media).is_ok() {
+        // A process allowed past file permissions (root) still lists it: the save would never
+        // reach the name-by-name search this test is about. That search is also tested, without
+        // permissions, in a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted.
+        std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: this process may list a folder of mode 0300");
+        drop((_limit, e));
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let opened = crate::io::streamed_outputs();
+    let written = crate::io::save_session_copy(&e, &path);
+    std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(written.unwrap(), 0, "the copy is found by name and reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), 1);
+    drop((_limit, e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where a folder may not be listed, a copy of the take under a later name, its first name free,
+/// is still found by name and reused.
+#[test]
+fn a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted() {
+    let dir = fresh_dir("import-copy-unlisted-gap");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    std::fs::rename(&saved, saved.with_file_name(format!("{stem}_01.wav"))).unwrap();
+    let opened = crate::io::streamed_outputs();
+    let unlisted = crate::io::Unlisted::set();
+    let written = crate::io::save_session_copy(&e, &path);
+    drop(unlisted);
+    assert_eq!(written.unwrap(), 0, "the copy past the free first name is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), 1);
+    drop((_limit, e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On a volume that matches names whatever their case (the default on Windows and macOS), a copy
+/// of the take whose name differs only in case is the file its own name finds, and is reused
+/// rather than passed over as a name in use, the session recording it as it is spelt on disk so
+/// the folder still opens where case matters. Where the folder may not be listed and that spelling
+/// cannot be confirmed, the take is written again instead. (Skipped where names match only in
+/// their own case.)
+#[test]
+fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
+    let dir = fresh_dir("import-copy-case");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    let upper = format!("{}.WAV", stem.to_uppercase());
+    std::fs::rename(&saved, saved.with_file_name(&upper)).unwrap();
+    if !saved.exists() {
+        eprintln!("skipped: this volume matches names only in their own case");
+        drop((_limit, e));
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let opened = crate::io::streamed_outputs();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the copy named in another case is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), 1);
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    assert_eq!(r.session().sources[0].path, format!("Audio Files/{upper}"), "recorded as spelt on disk");
+
+    let unlisted = crate::io::Unlisted::set();
+    let written = crate::io::save_session_copy(&e, &path);
+    drop(unlisted);
+    assert_eq!(written.unwrap(), 1, "a spelling that cannot be confirmed is not reused");
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    let recorded = r.session().sources[0].path.clone();
+    let file = recorded.strip_prefix("Audio Files/").unwrap();
+    assert!(std::fs::read_dir(&media).unwrap().any(|f| f.unwrap().file_name() == file), "{recorded} is spelt as on disk");
+    drop((_limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On a volume that ignores Unicode normalization (as macOS volumes do), a copy of the take whose
+/// name is spelt decomposed on disk is the file the composed name finds, though the listing gives
+/// only the decomposed spelling, which matches no name of the take as a string. It is reused, by
+/// file identity, rather than passed over as a name in use. Here the composed name is a hard link
+/// to the decomposed file left out of the listing, which is what such a volume shows; where the
+/// volume itself ignores normalization the link is that same file already.
+#[test]
+fn a_copy_of_a_long_import_spelt_decomposed_on_disk_is_reused() {
+    let dir = fresh_dir("import-copy-nfd");
+    let flac = tone_flac(&dir, "Caf\u{e9}.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    assert!(saved.contains('\u{e9}'), "the take keeps its composed name: {saved}");
+    let decomposed = saved.replace('\u{e9}', "e\u{301}");
+    std::fs::rename(media.join(&saved), media.join(&decomposed)).unwrap();
+    match std::fs::hard_link(media.join(&decomposed), media.join(&saved)) {
+        Ok(()) => {}
+        // The volume finds the composed name under the decomposed spelling already.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            eprintln!("skipped: this volume can't make the hard link: {err}");
+            drop((_limit, e));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+    let files = files_in(&media);
+    let opened = crate::io::streamed_outputs();
+    let hidden = crate::io::ListedWithout::set(&saved);
+    let written = crate::io::save_session_copy(&e, &path);
+    drop(hidden);
+    assert_eq!(written.unwrap(), 0, "the copy spelt decomposed is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), files);
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    assert_eq!(r.session().sources[0].path, format!("Audio Files/{decomposed}"), "recorded as spelt on disk");
+    drop((_limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A take whose name lowercases differently alone than inside a file name (a capital sigma ends
+/// a word on its own but not before ".wav") is still found again by a repeated save.
+#[test]
+fn a_copy_of_a_long_import_named_with_a_sigma_is_reused() {
+    let dir = fresh_dir("import-copy-sigma");
+    let flac = tone_flac(&dir, "\u{39f}\u{3a3}.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().file_name();
+    assert!(saved.to_string_lossy().contains('\u{3a3}'), "the take keeps its name: {saved:?}");
+    let opened = crate::io::streamed_outputs();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the identical copy is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), 1);
+    drop((_limit, e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link left in the destination that names the file a save is about to write is never taken
+/// for a copy of the take, and its name is passed over. (Skipped where links cannot be made.)
+#[test]
+fn a_link_to_the_new_copy_is_never_reused_for_a_long_import() {
+    copy_beside_a_dangling_link("import-copy-link", false);
+}
+
+/// The same with the automation roots in force: a link whose target is missing is passed over
+/// before the write roots are asked about it, so it never fails the save.
+#[test]
+fn a_dangling_link_is_passed_over_under_the_automation_roots() {
+    copy_beside_a_dangling_link("import-copy-link-roots", true);
+}
+
+fn copy_beside_a_dangling_link(tag: &str, confined: bool) {
+    let dir = fresh_dir(tag);
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    // The name the take is saved under, from a first copy elsewhere.
+    let first = dir.join("First").join("Song.scraft");
+    crate::io::save_session_copy(&e, &first.to_string_lossy()).unwrap();
+    let saved = std::fs::read_dir(dir.join("First").join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    let media = dir.join("Copy").join("Audio Files");
+    std::fs::create_dir_all(&media).unwrap();
+    let link = media.join(format!("{stem}.wav"));
+    let target = media.join(format!("{stem}_01.wav"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&target, &link);
+    #[cfg(not(any(unix, windows)))]
+    let made: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
+    if made.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let path = dir.join("Copy").join("Song.scraft").to_string_lossy().into_owned();
+    let roots = if confined { crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap() } else { None };
+    let written = crate::file_access::confine(roots.as_ref(), || crate::io::save_session_copy(&e, &path));
+    assert_eq!(written.unwrap(), 1, "the take is written");
+    assert!(target.is_file(), "the take is written under the next free name");
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new(), "the copy opens with its take");
+    drop((_limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancelled conversion stops, fails as cancelled and leaves no part file behind.
+#[test]
+fn a_cancelled_conversion_leaves_nothing_behind() {
+    let dir = fresh_dir("import-cancel");
+    let large = large_in(&dir);
+    let _limit = crate::io::ImportLimit::set(10_000);
+    large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    for flac in [tone_flac(&dir, "long.flac"), unknown_length_flac(&dir, "stream.flac")] {
+        let err = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap_err().to_string();
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(files_in(&large.dir), 0);
+    }
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pipe named for import is refused without waiting for a writer, as before the conversion
+/// probe opened files (Linux: the coreutils tool makes it).
+#[cfg(target_os = "linux")]
+#[test]
+fn importing_a_pipe_is_refused_without_waiting() {
+    let dir = fresh_dir("import-pipe");
+    let pipe = dir.join("pipe.flac");
+    if !std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let err = crate::io::decode_import_into(&pipe.to_string_lossy(), 48_000, Some(&large_in(&dir))).unwrap_err().to_string();
+    assert!(err.contains("not a regular file"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import longer, at the session rate, than an in-memory rate conversion gives is never cut
+/// short: it is converted to a file at its full length, or refused when there is nowhere to put
+/// one, though its sample count is within the import limit.
+#[test]
+fn an_import_longer_than_an_in_memory_conversion_is_never_cut_short() {
+    let dir = fresh_dir("import-cap");
+    let flac = tone_flac(&dir, "long.flac");
+    let whole = crate::io::decode_import(&flac, 48_000).unwrap();
+    let large = large_in(&dir);
+    let _cap = crate::io::ImportLimit::set(usize::MAX).with_resample_cap(whole.frames() / 2);
+    let err = crate::io::decode_import(&flac, 48_000).unwrap_err().to_string();
+    assert!(err.contains("too large"), "{err}");
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    assert_eq!(d.frames(), whole.frames(), "the whole file, not the first part");
+    assert!(soundcraft_mix::streamed(&d.audio).is_some());
+    // At its own rate nothing is converted, so it still fits in memory.
+    let same = crate::io::decode_import_into(&flac, 44_100, Some(&large)).unwrap();
+    assert!(soundcraft_mix::streamed(&same.audio).is_none());
+    assert_eq!(same.frames(), 88_200);
+    drop(_cap);
+    drop((d, same));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opening or starting another session changes the session serial an import is tied to; saving
+/// the same session does not.
+#[test]
+fn the_session_serial_changes_with_the_session_not_with_a_save() {
+    let dir = fresh_dir("session-serial");
+    let mut e = Engine::default();
+    let first = e.session_serial();
+    assert_ne!(Engine::default().session_serial(), first, "two engines share a serial");
+    crate::io::save_session(&mut e, &dir.join("A.scraft").to_string_lossy()).unwrap();
+    assert_eq!(e.session_serial(), first, "saving changed it");
+    e.replace_session(soundcraft_model::Session::default());
+    assert_ne!(e.session_serial(), first, "another session kept it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file whose audio fits in memory at the session rate but not at its own (a high-rate file
+/// imported into a lower-rate session) is decoded a block at a time from the start: the decoder
+/// could not hold it, so the compressed file is never read into memory whole first.
+#[test]
+fn a_file_too_long_at_its_own_rate_is_never_read_whole() {
+    let dir = fresh_dir("import-high-rate");
+    let flac = tone_flac(&dir, "high.flac");
+    let large = large_in(&dir);
+    // 88,200 stereo frames: 176,400 samples at 44.1 kHz, 88,200 at 22.05 kHz.
+    let _limit = crate::io::ImportLimit::set(100_000);
+    let before = crate::io::WHOLE_READS.with(std::cell::Cell::get);
+    let d = crate::io::decode_import_into(&flac, 22_050, Some(&large)).unwrap();
+    assert_eq!(crate::io::WHOLE_READS.with(std::cell::Cell::get), before, "the file was read whole before decoding");
+    assert_eq!(d.frames(), 44_100);
+    assert!(soundcraft_mix::streamed(&d.audio).is_some());
+    drop(_limit);
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips() {
+    let dir = template_dir("new");
+    let file = dir.join("Band.scraft");
+    let mut e = crate::demo::demo_engine();
+    let rate = e.session().sample_rate.hz();
+    e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+    let names = |e: &Engine| e.session().tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let tracks = names(&e);
+    assert!(!tracks.is_empty() && e.session().tracks.iter().any(|t| !t.clips().is_empty()), "the demo has tracks with clips");
+
+    // Open something else first, saved to a path, so the template visibly replaces it.
+    let other = dir.join("Other.scraft");
+    let mut opened = Engine::default();
+    opened.execute("track.new", &json!({"name": "Old"})).unwrap();
+    opened.execute("session.save_as", &json!({"path": other.to_string_lossy()})).unwrap();
+    let got = opened.execute("session.new", &json!({"name": "Song B", "template": file.to_string_lossy()})).unwrap();
+
+    let s = opened.session();
+    assert_eq!(names(&opened), tracks, "the template's tracks, in order");
+    assert!(s.tracks.iter().all(|t| t.playlists.iter().all(|p| p.clips.is_empty())), "no clips");
+    assert!(s.sources.is_empty() && s.videos.is_empty());
+    assert_eq!(s.name, "Song B", "the requested name, not the template's");
+    assert_eq!(s.sample_rate.hz(), rate, "the template's rate when none is asked for");
+    assert!(opened.path.is_none(), "the first Save asks where to save");
+    assert!(s.folder.is_none());
+    assert!(!opened.is_dirty() && !opened.can_undo());
+    assert_eq!(got["name"], "Song B");
+    // The template itself is untouched by saving the new session elsewhere.
+    let before = std::fs::read(&file).unwrap();
+    let song = dir.join("Song B.scraft");
+    opened.execute("session.save", &json!({"path": song.to_string_lossy()})).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_keeps_its_own_rate_and_refuses_a_different_one() {
+    let dir = template_dir("rate");
+    let file = dir.join("At44.scraft");
+    let mut e = Engine::default();
+    e.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
+    e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100, "bit_depth": 16})).unwrap();
+    assert_eq!(opened.session().sample_rate.hz(), 44_100);
+    assert_eq!(opened.session().bit_depth, soundcraft_model::BitDepthSetting::Int16, "an explicit bit depth still applies");
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 48_000})).unwrap_err().to_string();
+    assert!(err.contains("44100") && err.contains("48000"), "the refusal names both rates: {err}");
+    // `null` names no rate; a string is not a rate, and is not taken for the default one.
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": null})).unwrap();
+    assert_eq!(opened.session().sample_rate.hz(), 44_100);
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": "44100"})).unwrap_err().to_string();
+    assert!(err.contains("must be a") && !err.contains("48000"), "{err}");
+    // A fraction is not taken for the whole rate it rounds to; the same rate written as a float is.
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100.4})).unwrap_err().to_string();
+    assert!(err.contains("whole number"), "{err}");
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100.0})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
+    let dir = template_dir("refused");
+    let malformed = dir.join("Broken.scraft");
+    std::fs::write(&malformed, b"{ not a session").unwrap();
+    let large = dir.join("Large.scraft");
+    let mut e = crate::demo::demo_engine();
+    e.execute("session.save_template", &json!({"path": large.to_string_lossy()})).unwrap();
+    let open = dir.join("Open.scraft");
+    e.execute("session.save_as", &json!({"path": open.to_string_lossy()})).unwrap();
+    e.execute("mix.mute", &json!({"track": "Kick"})).unwrap();
+    let revision = e.revision;
+    let before = e.session().to_json().unwrap();
+
+    let missing = dir.join("Missing.scraft");
+    let cases = [
+        (missing.to_string_lossy().into_owned(), "Missing.scraft"),
+        (dir.to_string_lossy().into_owned(), "not a regular file"),
+        (malformed.to_string_lossy().into_owned(), "Broken.scraft"),
+    ];
+    for (path, needle) in cases {
+        let err = e.execute("session.new", &json!({"template": path})).unwrap_err().to_string();
+        assert!(err.contains("template") && err.contains(needle), "{path}: {err}");
+    }
+    {
+        let _limit = crate::io::SessionLimit::set(100);
+        let err = e.execute("session.new", &json!({"template": large.to_string_lossy()})).unwrap_err().to_string();
+        assert!(err.contains("too large to open"), "{err}");
+    }
+    assert_eq!(e.revision, revision, "the open session was not replaced");
+    assert_eq!(e.session().to_json().unwrap(), before);
+    assert_eq!(e.path.as_deref(), Some(open.to_string_lossy().as_ref()));
+    assert!(e.is_dirty(), "the unsaved change is still there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_carries_no_midi_performances_or_selected_clips() {
+    let dir = template_dir("midi");
+    // A session holding what is kept for its clips and files: an original MIDI performance, a selection, and a
+    // Sampler playing one of its sources.
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
+    let source = e.session().sources[0].id;
+    {
+        let s = e.session_mut();
+        s.midi_originals.insert(clip.0, soundcraft_midi::Sequence::default());
+        s.edit.selected_clips = vec![clip];
+        s.edit.selected_sources = vec![source];
+        let mut sampler = soundcraft_model::Insert::new("sampler");
+        sampler.sample = Some(source);
+        s.tracks[0].instrument = Some(sampler);
+    }
+    let empty = |s: &Session| {
+        s.midi_originals.is_empty()
+            && s.edit.selected_clips.is_empty()
+            && s.edit.selected_sources.is_empty()
+            && s.tracks.iter().all(|t| t.instrument.as_ref().is_none_or(|i| i.sample.is_none()))
+    };
+    // Save As Template leaves them out of the file.
+    let template = dir.join("T.scraft");
+    e.execute("session.save_template", &json!({"path": template.to_string_lossy()})).unwrap();
+    assert!(empty(&Session::from_json(&std::fs::read_to_string(&template).unwrap()).unwrap()), "Save As Template kept them");
+    // A full session used as a template doesn't bring them into the new session either.
+    let full = dir.join("Full.scraft");
+    e.execute("session.save_as", &json!({"path": full.to_string_lossy()})).unwrap();
+    assert!(!empty(&Session::from_json(&std::fs::read_to_string(&full).unwrap()).unwrap()), "the full session has them");
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": full.to_string_lossy()})).unwrap();
+    assert!(empty(opened.session()), "the new session kept them");
+    assert!(opened.session().tracks[0].instrument.is_some(), "the Sampler itself is part of the template");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Copying a file too long for memory into a Media Folder is refused with a message that offers
+/// the session import instead, and leaves nothing in the folder.
+#[test]
+fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy() {
+    let dir = fresh_dir("import-long-media-folder");
+    let flac = tone_flac(&dir, "long.flac");
+    let media = dir.join("Media");
+    std::fs::create_dir(&media).unwrap();
+    let mut e = Engine { catalog_index: Some(dir.join("index.sqlite")), ..Engine::default() };
+    e.execute("media.configure", &json!({"enabled": true, "folders": [media]})).unwrap();
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let err = e.execute("file.import_audio", &json!({"path": flac, "media_folder": media})).unwrap_err().to_string();
+    assert!(err.contains("too long to copy into a Media Folder") && err.contains("into the session"), "{err}");
+    assert_eq!(files_in(&media), 0);
+    drop(_limit);
     let _ = std::fs::remove_dir_all(&dir);
 }

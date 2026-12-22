@@ -155,6 +155,8 @@ pub struct LoudnessMeter {
     tp_pos: Vec<usize>,
     true_peak: f32,
     max_momentary: f32,
+    /// Frames fed since the last reset.
+    frames: u64,
 }
 
 /// Loudness from mean-square energy (BS.1770 eq. 2).
@@ -190,17 +192,6 @@ fn k_weighting(sr: f32) -> [Coeffs; 2] {
 }
 
 impl LoudnessMeter {
-    /// A meter with one BS.1770 weight per channel, for a caller that knows the speakers: 0 leaves
-    /// a channel out (the LFE), 1.41 weights the 5.1 surrounds. A weight that is not a finite
-    /// number from 0 to 2 counts as 1.
-    pub fn with_weights(sample_rate: f32, weights: &[f32]) -> Self {
-        let mut m = Self::new(sample_rate, weights.len());
-        for (w, &g) in m.weights.iter_mut().zip(weights) {
-            *w = if (0.0..=2.0).contains(&g) { g } else { 1.0 };
-        }
-        m
-    }
-
     /// Creates a meter. Channel weights default to 1.0, except a 6-channel (5.1: L R C LFE Ls Rs)
     /// layout which uses 0 for LFE and 1.41 for the surrounds.
     pub fn new(sample_rate: f32, channels: usize) -> Self {
@@ -244,6 +235,7 @@ impl LoudnessMeter {
             tp_pos: vec![0; channels],
             true_peak: 0.0,
             max_momentary: MIN_DB,
+            frames: 0,
         }
     }
 
@@ -274,12 +266,19 @@ impl LoudnessMeter {
         self.tp_pos.iter_mut().for_each(|p| *p = 0);
         self.true_peak = 0.0;
         self.max_momentary = MIN_DB;
+        self.frames = 0;
+    }
+
+    /// How much audio the readings cover: the seconds fed since the last reset.
+    pub fn measured_secs(&self) -> f64 {
+        self.frames as f64 / f64::from(self.sr)
     }
 
     /// Feeds planar audio. Channels beyond the meter's channel count are ignored.
     pub fn process(&mut self, io: &[Vec<f32>], frames: usize) {
         let ch = self.filters.len().min(io.len());
         let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
+        self.frames = self.frames.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
         for n in 0..frames {
             for c in 0..ch {
                 let x = io.get(c).and_then(|b| b.get(n)).copied().filter(|v| v.is_finite()).unwrap_or(0.0);

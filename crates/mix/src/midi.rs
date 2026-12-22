@@ -18,6 +18,20 @@ fn midi_offset(s: &Session, t: &Track) -> i64 {
         .map_or(0, |v| v as i64)
 }
 
+/// The track's MIDI Real-Time Properties delay (`rtp.<id>.delay` in the edit values), in ticks.
+pub fn rtp_delay(s: &Session, track: super::TrackId) -> i64 {
+    if s.edit.values.is_empty() {
+        return 0;
+    }
+    Key::new(format_args!("rtp.{}.delay", track.0)).map_or(0.0, |k| s.edit.value(k.as_str(), 0.0)).clamp(-1e7, 1e7) as i64
+}
+
+/// Where an event at `tick` of a MIDI clip plays after the track's `delay` ([`rtp_delay`]), in
+/// ticks from the clip's start: never before the clip's own start.
+pub fn delayed_tick(tick: i64, delay: i64) -> i64 {
+    tick.saturating_add(delay).max(0)
+}
+
 /// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
 /// first block after a start or seek), notes already sounding at `pos` are struck at the block
 /// start too, so a chord that began before a seek is heard rather than skipped until the next one.
@@ -58,16 +72,16 @@ pub(crate) fn schedule_notes(
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
         let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
-        let (dv, dp, dur, delay) = if s.edit.values.is_empty() {
-            (0i64, 0i64, 1.0f64, 0i64)
+        let (dv, dp, dur) = if s.edit.values.is_empty() {
+            (0i64, 0i64, 1.0f64)
         } else {
             (
                 rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64,
                 rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
                 rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
-                rtp("delay", 0.0).clamp(-1e7, 1e7) as i64,
             )
         };
+        let delay = rtp_delay(s, t.id);
         // The block in clip ticks, one tick wider on each side so rounding never drops an event.
         let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
             ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
@@ -76,7 +90,7 @@ pub(crate) fn schedule_notes(
             n.velocity = (i64::from(n.velocity) + dv).clamp(1, 127) as u8;
             n.pitch = (i64::from(n.pitch) + dp).clamp(0, 127) as u8;
             n.length = ((n.length as f64 * dur) as i64).max(1);
-            n.start = n.start.saturating_add(delay).max(0);
+            n.start = delayed_tick(n.start, delay);
             // A note whose on and off both fall outside the block sends nothing: skip it before
             // converting its positions, so a long sequence costs a comparison per note per block.
             if n.start > *near.end() || n.start.saturating_add(n.length) < *near.start() {
@@ -105,7 +119,7 @@ pub(crate) fn schedule_notes(
         }
         // Events before tick 0 are what a start trim hid: they don't play.
         for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
-            let tick = c.tick.saturating_add(delay).max(0);
+            let tick = delayed_tick(c.tick, delay);
             if !near.contains(&tick) {
                 continue;
             }
@@ -144,11 +158,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
     const PROGRAM: usize = 130;
     // MIDI Real-Time Properties: the delay moves the track's controllers as it does when they
     // are played (`schedule_notes`), so a value is in the past here when it was already sent.
-    let delay = if s.edit.values.is_empty() {
-        0i64
-    } else {
-        Key::new(format_args!("rtp.{}.delay", t.id.0)).map_or(0.0, |k| s.edit.value(k.as_str(), 0.0)).clamp(-1e7, 1e7) as i64
-    };
+    let delay = rtp_delay(s, t.id);
     let mut last = [(i64::MIN, 0i32); 131];
     let mut sent = 0u128;
     let sr = s.sample_rate;
@@ -167,7 +177,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
                 CtrlKind::Program => PROGRAM,
                 CtrlKind::PolyPressure(_) => continue,
             };
-            let at = s.tempo.tick_to_samples(base.saturating_add(c.tick.saturating_add(delay).max(0)), sr);
+            let at = s.tempo.tick_to_samples(base.saturating_add(delayed_tick(c.tick, delay)), sr);
             if at < until
                 && let Some(l) = last.get_mut(slot)
                 && at >= l.0
@@ -194,7 +204,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
 }
 
 /// Session audio shared with a sample-playing instrument.
-struct PoolSample(Arc<SourceAudio>);
+pub(crate) struct PoolSample(pub(crate) Arc<SourceAudio>);
 
 impl SampleSource for PoolSample {
     fn sample_rate(&self) -> f32 {
@@ -206,6 +216,33 @@ impl SampleSource for PoolSample {
     fn channel(&self, ch: usize) -> Option<&[f32]> {
         self.0.channel(ch)
     }
+}
+
+/// Hands an insert that plays an impulse response (the IR Reverb) the audio of its
+/// insert's source when it changed: a new response, a cleared one, or a new instance. The plugin
+/// works the response out here, so this belongs to [`MixEngine::sync`](crate::MixEngine::sync),
+/// which may allocate, and never to a render. Missing media plays no reverb.
+pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &soundcraft_model::Insert, s: &Session, external: bool) {
+    let audio = want.sample.and_then(|id| s.pool.get(id));
+    let same = match (slot.impulse.as_ref(), audio) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if same {
+        return;
+    }
+    // A realtime host makes the instance for each response, and for none, off the audio thread
+    // (`create_spec_instance`), and `sync` adopts it: nothing is worked out or freed here. Until
+    // that instance arrives the slot plays what it has.
+    if external {
+        slot.impulse = audio.cloned();
+        return;
+    }
+    let taken = slot.plugin.load_impulse(audio.map(|a| PoolSample(Arc::clone(a))).as_ref().map(|p| p as &dyn SampleSource));
+    // A plugin that plays no impulse response is not asked again for the same audio.
+    let _ = taken;
+    slot.impulse = audio.cloned();
 }
 
 /// Hands a strip's instrument the audio of its insert's sample source when it changed (a new
