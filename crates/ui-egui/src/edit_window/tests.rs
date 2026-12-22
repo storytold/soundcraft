@@ -3559,6 +3559,104 @@ fn alt_click_on_a_marker_deletes_it() {
     assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Alt-delete me"));
 }
 
+/// #1685: dragging a marker on its ruler moves it, as one undo step; a drag from empty ruler moves none.
+#[test]
+fn dragging_a_marker_on_its_ruler_moves_it() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.execute("markers.add", &json!({"at": 48_000, "name": "Drag me"})).unwrap();
+    let mut h = harness_with(engine);
+    let start_of = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Drag me").map(|m| m.start);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), 48_000);
+    let y = timeline(&h).min.y - 11.5;
+    let before: Vec<_> = s.markers.iter().map(|m| m.start).collect();
+
+    // From empty ruler, well clear of every marker and its name: nothing moves.
+    let on_a_name = |px: f32| s.markers.iter().any(|m| name_extent(&h, &m.name).is_some_and(|(text, _)| text.expand(8.0).x_range().contains(px)));
+    let clear = (0..)
+        .map(|k| x + 40.0 + 30.0 * k as f32)
+        .find(|cx| {
+            !on_a_name(*cx)
+                && s.markers
+                    .iter()
+                    .all(|m| (x_of(&s, timeline(&h), m.start) - cx).abs() > 20.0 && (x_of(&s, timeline(&h), m.start) - cx - 120.0).abs() > 20.0)
+        })
+        .unwrap();
+    drag(&mut h, pos2(clear, y), pos2(clear + 120.0, y));
+    let after: Vec<_> = h.state().engine.session().markers.iter().map(|m| m.start).collect();
+    assert_eq!(after, before, "a drag that grabs no marker moves none");
+
+    // Escape cancels the drag: the release that follows does not drop the marker.
+    start_drag(&mut h, pos2(x, y));
+    h.hover_at(pos2(x + 120.0, y));
+    h.step();
+    h.key_press(egui::Key::Escape);
+    h.drop_at(pos2(x + 120.0, y));
+    h.step();
+    assert_eq!(start_of(&h), Some(48_000), "a drag cancelled with Escape leaves the marker where it was");
+
+    // Only the primary button drags a marker: a right-button drag leaves it where it was.
+    let button = |h: &mut Harness<SoundApp>, pos: Pos2, pressed: bool| {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    };
+    h.hover_at(pos2(x, y));
+    button(&mut h, pos2(x, y), true);
+    for k in 1..=8 {
+        h.hover_at(pos2(x + 15.0 * k as f32, y));
+    }
+    button(&mut h, pos2(x + 120.0, y), false);
+    assert_eq!(start_of(&h), Some(48_000), "a right-button drag leaves the marker where it was");
+
+    drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
+    let moved = start_of(&h).unwrap();
+    assert!(moved > 48_000, "the marker follows the drag to the right: {moved}");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(start_of(&h), Some(48_000), "one undo puts the marker back");
+}
+
+/// A press between two close markers drags the one nearest the pointer, not the first one in reach.
+#[test]
+fn dragging_between_close_markers_moves_the_nearest() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    let spp = engine.session().edit.zoom.samples_per_px;
+    let near_at = 48_000 + (4.0 * spp) as i64;
+    engine.execute("markers.add", &json!({"at": 48_000, "name": "Earlier"})).unwrap();
+    engine.execute("markers.add", &json!({"at": near_at, "name": "Later"})).unwrap();
+    let mut h = harness_with(engine);
+    let start_of = |h: &Harness<SoundApp>, name: &str| h.state().engine.session().markers.iter().find(|m| m.name == name).map(|m| m.start);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), near_at);
+    assert!((x - x_of(&s, timeline(&h), 48_000)).abs() < 8.0, "both markers are in reach of the press");
+    let y = timeline(&h).min.y - 11.5;
+
+    drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
+    assert!(start_of(&h, "Later").unwrap() > near_at, "the marker under the pointer moves");
+    assert_eq!(start_of(&h, "Earlier"), Some(48_000), "the other marker in reach stays put");
+}
+
+/// In Grid mode a drag that slides only a pixel or two sideways leaves an off-grid marker where it was.
+#[test]
+fn a_nearly_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.session_mut().edit.edit_mode = soundcraft_model::EditMode::Grid;
+    let at = 48_123;
+    assert_ne!(engine.session().snap_to_grid(at), at, "the marker starts off the grid");
+    engine.execute("markers.add", &json!({"at": at, "name": "Off grid"})).unwrap();
+    let mut h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let x = x_of(&s, timeline(&h), at);
+    let y = timeline(&h).min.y - 11.5;
+
+    drag(&mut h, pos2(x, y), pos2(x + 2.0, y + 40.0));
+    let start = h.state().engine.session().markers.iter().find(|m| m.name == "Off grid").map(|m| m.start);
+    assert_eq!(start, Some(at), "a drag that wobbles a little on its way down does not snap the marker");
+}
+
 /// An Alt-click deletes the marker; it doesn't pick it for the Color Palette, so the one picked before stays picked.
 /// A plain click, which recalls the marker, does pick it.
 #[test]
@@ -3882,6 +3980,91 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// The live regions announcing `message`: polite status nodes, as screen readers hear them.
+fn said(h: &Harness<SoundApp>, message: &str) -> Vec<String> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    h.query_all_by_role(egui::accesskit::Role::Status)
+        .filter(|n| n.accesskit_node().label().is_some_and(|l| l == message) && n.accesskit_node().live() == egui::accesskit::Live::Polite)
+        .map(|n| format!("{:?}", n.accesskit_node().id()))
+        .collect()
+}
+
+#[test]
+fn a_status_said_away_from_focus_is_announced() {
+    let mut h = harness(1);
+    let message = "The sampler's sample isn't in this session: load kick.wav again";
+    h.state_mut().ui.say(message.into());
+    h.run_steps(2);
+    assert_eq!(said(&h, message).len(), 1, "a message said away from focus is read out, once");
+}
+
+/// The same message said again is read out again, in the Edit and the Mix window, even when a
+/// frame is laid out twice (a pass discarded and run again): it arrives as a new live region.
+#[test]
+fn the_same_status_again_is_announced_again() {
+    for window in ["window.edit", "window.mix"] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run(window, json!({})).unwrap();
+        let discard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let again = discard.clone();
+        let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+                if again.take() {
+                    ctx.request_discard("a second layout pass in this frame");
+                }
+            },
+            app,
+        );
+        let message = "The sampler's sample isn't in this session: load kick.wav again";
+        h.state_mut().ui.say(message.into());
+        h.run_steps(3);
+        let first = said(&h, message);
+        assert_eq!(first.len(), 1, "{window}: the message is read out");
+        h.state_mut().ui.say(message.into());
+        discard.set(true);
+        h.run_steps(2);
+        let second = said(&h, message);
+        assert_eq!(second.len(), 1, "{window}: said again, it is read out once");
+        assert_ne!(first, second, "{window}: as a new live region, so screen readers say it again");
+    }
+}
+
+/// In a narrow Edit window a long status stays left of the Undo text on the right of the status
+/// bar, instead of running into it.
+#[test]
+fn a_long_status_stops_before_the_undo_text_in_a_narrow_edit_window() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    let mut app = SoundApp::new(engine, None, crate::Services::default());
+    let names = (1..=6).map(|i| format!("a long sample file name {i}.wav")).collect::<Vec<_>>().join(", ");
+    app.ui.say(format!("The sampler's sample isn't in this session: load {names} again"));
+    let width = 700.0;
+    let mut h = Harness::builder().with_size(vec2(width, 600.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let text = |needle: &str| {
+        h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(needle) => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+    let status = text("isn't in this session").expect("the status bar shows the status");
+    let undo = text("Undo").expect("the status bar shows the Undo text");
+    assert!(status.max.x < undo.min.x, "the status stops before the Undo text: {status:?} {undo:?}");
+    assert!(status.max.x <= width, "and inside the window: {status:?}");
 }
 
 /// The Edit window's open/close button for `folder`: named for what it does, described by the
@@ -5224,6 +5407,30 @@ fn right_clicking_anywhere_on_a_marker_offers_to_delete_it_in_one_undo_step() {
         h.run_steps(3);
         assert!(has_verse(&h), "one undo brings it back");
     }
+}
+
+#[test]
+fn a_marker_drags_by_its_name_and_a_right_click_that_slips_opens_its_menu_in_place() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let start = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().start;
+    let at = name_extent(&h, "Verse").unwrap().0.center();
+    h.hover_at(at);
+    h.step();
+    for (pos, pressed) in [(at, true), (at + vec2(4.0, 0.0), false)] {
+        h.hover_at(pos);
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Delete").is_some(), "the menu opens");
+    assert_eq!(start(&h), verse, "and the marker stays where it was");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    drag(&mut h, at, at + vec2(80.0, 0.0));
+    let moved = x_of(h.state().engine.session(), timeline(&h), start(&h)) - x_of(h.state().engine.session(), timeline(&h), verse);
+    assert!((moved - 80.0).abs() <= 1.0, "the marker follows the pointer from where its name was grabbed: {moved}");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(start(&h), verse, "one undo puts it back");
 }
 
 #[test]

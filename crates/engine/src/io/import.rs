@@ -857,7 +857,7 @@ fn place_import(
     Ok(json!({"track": track, "clip": cid, "source": src, "frames": frames, "channels": channels}))
 }
 
-/// Loads an audio file's bytes into an instrument track's Sampler as one undo step ("Load
+/// Loads an audio file's bytes into an instrument or MIDI track's Sampler as one undo step ("Load
 /// Sampler Sample"): for files that have no path, such as one dropped into the browser. The same
 /// checks as `mix.sampler_load`; not journaled, since the bytes can be large.
 pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u8]) -> Result<Value> {

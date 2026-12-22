@@ -122,7 +122,10 @@ works across the suite) keep the agent to the folders you give it:
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
-  root. `session.templates` lists only a folder inside a read root.
+  root. `session.templates` lists only a folder inside a read root. `track.save_preset` writes, and
+  may also read a sampler sample's file to record its identity at the file's own rate; where that
+  file is outside the read roots, the preset is saved without it, and finds its sample only in a
+  session at the rate it was saved at.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
