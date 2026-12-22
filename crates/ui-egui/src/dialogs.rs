@@ -1064,6 +1064,14 @@ fn dialog_title(d: &Dialog) -> &str {
     }
 }
 
+fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<crate::batch_rename::BatchRename>, first_frame: bool) {
+    if dialog.modal(app, ctx, first_frame) {
+        app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
+    } else {
+        no_dialog_open(app, ctx);
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -1092,12 +1100,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             m.data.remove::<String>(attribute_preset_outcome_key());
         });
     }
-    if let Dialog::BatchRenameTracks(mut dialog) = d {
-        if dialog.modal(app, ctx, first_frame) {
-            app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
-        } else {
-            no_dialog_open(app, ctx);
-        }
+    if let Dialog::BatchRenameTracks(dialog) = d {
+        show_batch_rename(app, ctx, dialog, first_frame);
         return;
     }
     if let Dialog::ClipGain { id, pending_db, last_live_db, focus_slider } = &mut d {
