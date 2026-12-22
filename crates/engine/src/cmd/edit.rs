@@ -120,8 +120,20 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.trim_end_to_insertion", "End to Insertion", ["Edit", "Trim"], Some("Alt+Shift+8"), "{tracks?, at?}", has_selection, |e, p| {
             trim_edge(e, p, false)
         }),
-        cmd!("edit.trim_to_file_boundaries", "To File Boundaries", ["Edit", "Trim"], None, "{clips?}", has_selection, trim_to_file),
-        cmd!("edit.trim_to_fill_selection", "To Fill Selection", ["Edit", "Trim"], None, "{}", has_range, trim_to_fill),
+        cmd!("edit.trim_to_file_start", "To File Start", ["Edit", "Trim"], None, "{clips?}", has_selection, |e, p| trim_to_file(e, p, true, false)),
+        cmd!("edit.trim_to_file_end", "To File End", ["Edit", "Trim"], None, "{clips?}", has_selection, |e, p| trim_to_file(e, p, false, true)),
+        cmd!("edit.trim_to_file_boundaries", "To File Boundaries", ["Edit", "Trim"], None, "{clips?}", has_selection, |e, p| trim_to_file(
+            e, p, true, true
+        )),
+        cmd!("edit.trim_start_to_fill_selection", "Start to Fill Selection", ["Edit", "Trim"], None, "{clips?, start?, end?}", has_range, |e, p| {
+            trim_to_fill(e, p, "edit.trim_start_to_fill_selection", true, false)
+        }),
+        cmd!("edit.trim_end_to_fill_selection", "End to Fill Selection", ["Edit", "Trim"], None, "{clips?, start?, end?}", has_range, |e, p| {
+            trim_to_fill(e, p, "edit.trim_end_to_fill_selection", false, true)
+        }),
+        cmd!("edit.trim_to_fill_selection", "To Fill Selection", ["Edit", "Trim"], None, "{}", has_range, |e, p| {
+            trim_to_fill(e, p, "edit.trim_to_fill_selection", true, true)
+        }),
         cmd!("edit.mute_clips", "Mute", ["Edit"], None, "{clips?}", has_selection, mute_clips),
         cmd!("edit.invert_clip_mute", "Invert Clip Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, invert_clip_mute),
         cmd!(
@@ -739,7 +751,8 @@ fn trim_edge(e: &mut Engine, p: &Value, start: bool) -> Result<Value> {
     Ok(json!({"trimmed": n}))
 }
 
-fn trim_to_file(e: &mut Engine, p: &Value) -> Result<Value> {
+/// Moves the `start` and the `end` of each clip to that of its file, or as far as its neighbours leave room.
+fn trim_to_file(e: &mut Engine, p: &Value, start: bool, end: bool) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
     let mut n = 0;
@@ -748,16 +761,22 @@ fn trim_to_file(e: &mut Engine, p: &Value) -> Result<Value> {
             && let Some(c) = s.find_clip_mut(id)
         {
             let (file_start, file_end) = file_span(c, frames);
-            c.trim_start_to(file_start.max(lo));
-            c.trim_end_to(file_end.min(hi));
+            if start {
+                c.trim_start_to(file_start.max(lo));
+            }
+            if end {
+                c.trim_end_to(file_end.min(hi));
+            }
             n += 1;
         }
     }
     Ok(json!({"trimmed": n}))
 }
 
-fn trim_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
-    let r = range_param(e, "edit.trim_to_fill_selection", p)?;
+/// Moves the `start` and the `end` of each clip to that of the selection, or as far as its file reaches and its
+/// neighbours leave room. A trim of one end leaves a clip outside the selection alone: nothing of it would be left.
+fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) -> Result<Value> {
+    let r = range_param(e, cmd, p)?;
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
     let mut n = 0;
@@ -765,9 +784,16 @@ fn trim_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some((frames, lo, hi)) = trim_limits(s, id)
             && let Some(c) = s.find_clip_mut(id)
         {
+            if start != end && !c.range().overlaps(&r) {
+                continue;
+            }
             let (file_start, file_end) = file_span(c, frames);
-            c.trim_start_to(r.start.max(file_start).max(lo));
-            c.trim_end_to(r.end.min(file_end).min(hi));
+            if start {
+                c.trim_start_to(r.start.max(file_start).max(lo));
+            }
+            if end {
+                c.trim_end_to(r.end.min(file_end).min(hi));
+            }
             n += 1;
         }
     }
@@ -1436,6 +1462,26 @@ mod tests {
         let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 20_000)]);
         e.execute("edit.trim_to_fill_selection", &json!({"clips": [ids[0].0], "start": 5_000, "end": 45_000})).unwrap();
         assert_eq!(bounds(&e, t), vec![(5_000, 45_000, 5_000)]);
+    }
+
+    /// Each moves the end it names and leaves the other, and a clip outside the selection, where they are.
+    #[test]
+    fn a_trim_of_one_end_leaves_the_other_end_alone() {
+        for (id, trimmed) in [
+            ("edit.trim_to_file_start", (0, 30_000, 0)),
+            ("edit.trim_to_file_end", (20_000, 60_000, 20_000)),
+            ("edit.trim_start_to_fill_selection", (5_000, 30_000, 5_000)),
+            ("edit.trim_end_to_fill_selection", (20_000, 45_000, 20_000)),
+        ] {
+            let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 20_000)]);
+            e.execute(id, &json!({"clips": ids, "start": 5_000, "end": 45_000})).unwrap();
+            assert_eq!(bounds(&e, t), [trimmed], "{id}");
+        }
+        for (id, start) in [("edit.trim_start_to_fill_selection", 40_000), ("edit.trim_end_to_fill_selection", 0)] {
+            let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 20_000)]);
+            let r = e.execute(id, &json!({"clips": ids, "start": start, "end": start + 5_000})).unwrap();
+            assert_eq!((bounds(&e, t), &r["trimmed"]), (vec![(20_000, 30_000, 20_000)], &json!(0)), "{id}");
+        }
     }
 
     #[test]

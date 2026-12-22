@@ -249,6 +249,24 @@ pub fn specs() -> Vec<CommandSpec> {
             coalesce_clip_gain_to_volume
         ),
         cmd!(
+            "edit.automation_trim_to_current",
+            "Trim to Current",
+            ["Edit", "Automation"],
+            None,
+            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter)",
+            has_range,
+            |e, p| trim_glide_shown(e, p, false, "edit.automation_trim_to_current")
+        ),
+        cmd!(
+            "edit.automation_glide_to_current",
+            "Glide to Current",
+            ["Edit", "Automation"],
+            None,
+            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter)",
+            has_range,
+            |e, p| trim_glide_shown(e, p, true, "edit.automation_glide_to_current")
+        ),
+        cmd!(
             "edit.automation_trim_to_all",
             "Trim to All Enabled",
             ["Edit", "Automation"],
@@ -929,6 +947,23 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     Ok(json!({"lanes": lanes}))
 }
 
+/// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
+fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
+    let tracks = tracks_required(e, id, p)?;
+    let r = nonempty_range(e, p, id)?;
+    let s = e.session_mut();
+    let mut lanes = 0;
+    for t in &tracks {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
+        if trim_params(tr, false).contains(&shown) {
+            trim_lane(tr, &shown, r, glide);
+            lanes += 1;
+        }
+    }
+    Ok(json!({"lanes": lanes}))
+}
+
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {
     if e.clipboard.markers.is_empty() { Err("no markers on the clipboard".into()) } else { Ok(()) }
 }
@@ -1133,6 +1168,32 @@ mod tests {
         let l = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
         assert!((l.value_at(450, 0.0)).abs() < 1e-3);
         assert!((l.value_at(700, 0.0) + 10.0).abs() < 1e-3);
+    }
+
+    /// Trim keeps the shape of the curve in the selection and Glide ramps through it, on the lane the track shows only.
+    #[test]
+    fn trim_and_glide_to_current_change_the_shown_lane_only() {
+        for (id, want) in [("edit.automation_trim_to_current", [0.0, 4.0]), ("edit.automation_glide_to_current", [-10.0, -5.0])] {
+            let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+            for (param, at, value) in [("volume", 0, -10.0), ("volume", 100, -10.0), ("volume", 300, -2.0), ("pan", 0, -1.0)] {
+                e.execute("automation.set_point", &json!({"track": t.0, "param": param, "at": at, "value": value})).unwrap();
+            }
+            e.execute("mix.volume", &json!({"db": 0.0})).unwrap();
+            let pan = e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).unwrap().clone();
+            let r = e.execute(id, &json!({"start": 100, "end": 300})).unwrap();
+            let volume = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+            let got = [100, 200].map(|at| volume.value_at(at, 0.0));
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.1), "{id}: {got:?}");
+            assert_eq!(e.session().track(t).unwrap().lane(&AutoParam::Pan(0)), Some(&pan), "{id}");
+            assert_eq!(r["lanes"], 1, "{id}");
+
+            // A mute is on or off, so there is nothing to shift or ramp.
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "mute", "at": 0, "value": 1.0})).unwrap();
+            e.execute("track.view", &json!({"track": t.0, "view": "mute"})).unwrap();
+            let before = e.session_arc();
+            assert_eq!(e.execute(id, &json!({"start": 100, "end": 300})).unwrap()["lanes"], 0, "{id}");
+            assert_eq!(e.session_arc(), before, "{id}");
+        }
     }
 
     #[test]

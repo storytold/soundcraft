@@ -1620,6 +1620,24 @@ mod tests {
         assert!(!shown.iter().any(|v| v == "object"), "All leaves the unavailable Object view off: {shown:?}");
     }
 
+    /// If two menu items ran a command with the same parameters, one of them wouldn't do what it says.
+    #[test]
+    fn no_two_menu_items_do_the_same() {
+        let extra = ui_aliases();
+        let mut seen = std::collections::BTreeMap::new();
+        for path in catalog::catalog() {
+            let Some(id) = command_for_path(path, &extra) else { continue };
+            // Several items may lead to one window or stand for one of our processors, and Solo Mode has its own issue (#2718).
+            if id.starts_with("window.") || matches!(id.as_str(), "audiosuite.process" | "options.solo_mode") {
+                continue;
+            }
+            let params = params_for(path, &id).to_string();
+            if let Some(other) = seen.insert((id, params), path) {
+                panic!("`{other}` and `{path}` do the same");
+            }
+        }
+    }
+
     #[test]
     fn display_guard_rejects_retired_labels_without_rejecting_own_processors() {
         for label in ["Beat Detective", "QuickPunch", "Activate HEAT", "BF-76", "Dyn3 De-Esser", "Lo-Fi"] {
