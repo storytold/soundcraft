@@ -208,8 +208,8 @@ pub struct Recorder {
     /// Takes waiting to be armed ([`Recorder::arm`] said [`Armed::Waiting`]).
     arming: Option<Arming>,
     /// The count of an input callback that took the input as armed and had not ended when it was
-    /// disarmed: no arming arms the input before it has ended, also after the takes that waited
-    /// for it were given up.
+    /// disarmed (as an arming tried again, or as a take ended): no arming arms the input before it
+    /// has ended, also after the takes that waited for it were given up.
     stalled: Option<u64>,
 }
 
@@ -436,7 +436,7 @@ impl Recorder {
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
             Ok(w) => self.writer = Some((w, live)),
             Err(e) => {
-                self.shared.armed.store(false, Ordering::Release);
+                self.disarm();
                 return Err(e.to_string());
             }
         }
@@ -474,9 +474,21 @@ impl Recorder {
         (frames as u64).saturating_mul(1000) / u64::from(self.sample_rate.max(1))
     }
 
+    /// Disarm the input. An input callback that took it as armed and does not end within a little
+    /// while ([`Shared::await_callback`]) still holds its block: it is kept in `stalled`, so the
+    /// next arming waits for it. Nothing is waited for when the input was not armed.
+    fn disarm(&mut self) {
+        if self.shared.armed.swap(false, Ordering::SeqCst)
+            && let Some(stalled) = self.shared.await_callback()
+        {
+            log::info!("recording: an input callback still runs as the take ends; the next arming waits for it");
+            self.stalled = Some(stalled);
+        }
+    }
+
     pub fn finish(&mut self) -> Takes {
         self.cancel_arm();
-        self.shared.armed.store(false, Ordering::Release);
+        self.disarm();
         let (takes, problem) = self.writer.take().and_then(|(w, _)| w.join().ok()).unwrap_or_default();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
@@ -891,6 +903,38 @@ mod tests {
             assert_eq!(shared.ring.tail.load(Ordering::Acquire), shared.ring.head.load(Ordering::Acquire), "{way}: nothing held is kept");
             r.finish();
         }
+    }
+
+    /// An input callback that starts while a take records, takes the input as armed and is still
+    /// held up when the take ends (punched out) holds its block: the next arming (punched in
+    /// again at once, the playhead standing still) waits for it, so that block never starts the
+    /// next take early. A second finish, with nothing armed, waits for nothing.
+    #[test]
+    fn a_callback_held_up_across_the_end_of_a_take_holds_off_the_next_arming() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        let path = std::env::temp_dir().join(format!("soundcraft-held-across-finish-{}.wav", std::process::id()));
+        let next = path.with_extension("next.wav");
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&next));
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &|| 5_000), Ok(Armed::At(5_000)));
+        // A callback starts, takes the input as armed and is held up.
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert!(shared.armed.load(Ordering::SeqCst));
+        assert_eq!(r.finish(), (Vec::new(), None));
+        assert!(!shared.armed.load(Ordering::SeqCst));
+        let start = Instant::now();
+        assert_eq!(r.finish(), (Vec::new(), None), "a second finish");
+        assert!(start.elapsed() < Duration::from_millis(15), "a second finish waits for nothing");
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], next.clone())], ONE_FILE, &|| 7_000), Ok(Armed::Waiting), "the next take waits");
+        assert!(!shared.armed.load(Ordering::SeqCst), "the input stays unarmed");
+        assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::Waiting));
+        // The held callback hands its block on and ends; then the input is armed, clean.
+        shared.capture(&[0.5; 256], &mut 0);
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::At(7_000)));
+        assert_eq!(shared.ring.tail.load(Ordering::Acquire), shared.ring.head.load(Ordering::Acquire), "nothing held is kept");
+        assert_eq!(r.finish(), (Vec::new(), None), "nothing from the held callback is in the next take");
+        assert!(!next.exists());
     }
 
     /// A held-up callback found ended only on a try after [`ARM_WAIT`] (a late UI frame): there is
