@@ -24,8 +24,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| move_to(e, 0, TransportRequest::ReturnToZero)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
-        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, false)),
-        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, true)),
+        cmd!(noundo "transport.rewind", "Rewind", [], None, "{from?: position, seconds?: number} (default: previous bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, false)),
+        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{from?: position, seconds?: number} (default: next bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, true)),
         cmd!(noundo "transport.locate", "Locate", [], None, "{at: position}", always, |e, p| {
             let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?;
             locate(e, at.max(0))
@@ -38,8 +38,13 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
     let counter = params.get("seconds").is_none().then_some(session.edit.main_counter);
     let stopped_step = counter.is_some() && !e.transport.playing;
-    // An explicit duration still starts at the stopped insertion.
-    let position = if counter.is_none() && !e.transport.playing { session.edit.selection.start } else { e.counter_position() };
+    let command = if forward { "transport.fast_forward" } else { "transport.rewind" };
+    let position = match position_param(e, command, params, "from")? {
+        // Leaving an audition can supply the parked project playhead.
+        Some(at) => at.max(0),
+        None if counter.is_none() && !e.transport.playing => session.edit.selection.start,
+        None => e.counter_position(),
+    };
     let sr = session.sample_rate;
     let rate = session.frame_rate;
     let at = match counter {
@@ -259,6 +264,18 @@ mod tests {
         e.transport.playing = true;
         e.transport.position = 15_000;
         assert_eq!(e.counter_position(), 15_000);
+    }
+
+    #[test]
+    fn explicit_step_origin_keeps_the_counter_and_continues_inside_a_selection() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "feet_frames"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps24;
+        let selection = Range::new(0, 80_000);
+        e.execute("edit.select", &json!({"start": 0, "end": 80_000})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({"from": 7_000}), 39_000, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 71_000, selection);
+        assert_step_with_selection(&mut e, "transport.rewind", json!({"from": 31_000, "seconds": 0.25}), 19_000, selection);
     }
 
     #[test]

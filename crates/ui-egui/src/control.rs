@@ -39,6 +39,7 @@ pub struct ControlRequest {
     /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
+    wave_request: Option<(Option<u64>, Arc<std::sync::atomic::AtomicBool>, web_time::Instant)>,
 }
 
 /// What an agent's requests may do in the open window: the files they, and the input they queue
@@ -57,15 +58,53 @@ pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 /// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders.
 const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
 
+fn revision_key() -> egui::Id {
+    egui::Id::unique("soundcraft.control.document_revision")
+}
+pub fn publish_revision(app: &SoundApp, ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(revision_key(), app.engine.waveform_revision()));
+}
+
 impl ControlRequest {
+    /// Bind personal-channel waveform work to the last observed document revision.
+    /// The UI and a queued timeout compete for one admission, never both.
+    pub fn bind_waveform(&mut self, ctx: &egui::Context) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let waveform = match self.method.as_str() {
+            "engine.execute" | "command" => self
+                .params
+                .get("command")
+                .or_else(|| self.params.get("id"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("clip.wave") || id.starts_with("file.wave") || id == "window.waveform_editor"),
+            "ui.menu.invoke" => self.params.get("id").and_then(Value::as_str).map_or_else(
+                || {
+                    self.params
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(|path| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()))
+                        .as_deref()
+                        == Some("window.waveform_editor")
+                },
+                |id| id == "window.waveform_editor",
+            ),
+            _ => false,
+        };
+        if !waveform {
+            return None;
+        }
+        let pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.wave_request = Some((ctx.data(|d| d.get_temp::<u64>(revision_key())), pending.clone(), web_time::Instant::now()));
+        Some(pending)
+    }
+
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
         let (tx, rx) = channel();
-        (ControlRequest { method: method.into(), params, reply: tx, agent: None }, rx)
+        (ControlRequest { method: method.into(), params, reply: tx, agent: None, wave_request: None }, rx)
     }
 
     /// An agent's request answered on `reply`, which may do what `scope` allows.
     pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
-        ControlRequest { method, params, reply, agent: Some(scope) }
+        ControlRequest { method, params, reply, agent: Some(scope), wave_request: None }
     }
 }
 
@@ -118,6 +157,7 @@ pub(crate) struct PendingShot {
     /// The roots the request ran under (an agent's folders), in force again when the file is
     /// written after the frame.
     roots: Option<Arc<AutomationRoots>>,
+    agent: bool,
     /// Geometry the request was admitted with; a change before completion cancels and retries.
     geometry: CaptureGeometry,
     /// Session identity at admission. A different document never receives these pixels.
@@ -423,6 +463,16 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     if !app.gesture_acks.iter().any(|ack| now >= ack.deadline) {
         return;
     }
+    // The click's UI pass already ran. Only the deferred Spot dialog
+    // is cancelled here. Do not invite a retry of an applied selection.
+    let mut spot_applied = ctx.data_mut(|d| {
+        if d.remove_temp::<usize>(egui::Id::unique("audio_spot_delivery")).is_some() {
+            d.remove::<(f64, u64, u64)>(egui::Id::unique("audio_spot"));
+            true
+        } else {
+            false
+        }
+    });
     // A batch that the hook already appended to a pass may still be sitting in that pass's
     // `InputState`. Mark it so `ui` drops it before shortcuts or widgets dispatch it.
     if !app.injected_events.is_empty() {
@@ -455,10 +505,37 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
         app.gesture = None;
     }
     for mut ack in std::mem::take(&mut app.gesture_acks) {
+        let message = if std::mem::take(&mut spot_applied) {
+            "Spot click was delivered but the dialog timed out. Inspect the selection before retrying."
+        } else {
+            "synthetic input was not delivered"
+        };
         if let Some(tx) = ack.reply.take() {
-            let _ = tx.send(err("synthetic input was not delivered"));
+            let _ = tx.send(err(message));
         }
     }
+}
+
+fn inspect_for_control(app: &SoundApp, ctx: &egui::Context, scoped: bool) -> Value {
+    let mut v = app.inspect(ctx);
+    // Older layouts can still carry status text from an earlier operation.
+    if scoped && let Some(configs) = v.pointer_mut("/ui/configurations").and_then(Value::as_array_mut) {
+        for config in configs {
+            if let Some(status) = config.pointer_mut("/1/status") {
+                *status = json!("");
+            }
+        }
+    }
+    if scoped {
+        for path in ["/status", "/ui/status", "/ui/announcement"] {
+            if let Some(field) = v.pointer_mut(path)
+                && field.as_str().is_some_and(|s| local_report(app, s))
+            {
+                *field = json!("");
+            }
+        }
+    }
+    v
 }
 
 fn ok(v: Value) -> Value {
@@ -476,6 +553,9 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(agents) = app.agents.as_mut() {
         agents.sync(&WindowHost::of(ctx));
+    }
+    if app.control_rx.is_some() {
+        publish_revision(app, ctx);
     }
     let rx = app.control_rx.take();
     let mut n = 0;
@@ -520,6 +600,14 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 /// a path written as a network or device path ([`AutomationRoots::local`], which lists what that
 /// check can't see, such as a mapped drive).
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
+    if let Some((revision, pending, queued)) = &req.wave_request
+        && ((cfg!(target_arch = "wasm32") && queued.elapsed().as_secs() >= 29)
+            || *revision != Some(app.engine.waveform_revision())
+            || !pending.swap(false, std::sync::atomic::Ordering::AcqRel))
+    {
+        let _ = req.reply.send(err("Waveform request expired or the document changed. Inspect it again."));
+        return;
+    }
     let agent_roots = req.agent.as_ref().map(|scope| scope.roots.clone());
     let roots = Some(agent_roots.clone().unwrap_or_else(AutomationRoots::local));
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
@@ -527,8 +615,9 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     app.remote_request = true;
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
     app.remote_request = false;
-    if agent_roots.is_some() && gesture_pending(app) {
-        app.agent_input_roots = agent_roots;
+    publish_revision(app, ctx);
+    if gesture_pending(app) {
+        app.agent_input_roots = roots;
     }
     match outcome {
         Ok(Some(v)) => {
@@ -595,14 +684,73 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
     {
         return Some(err(e));
     }
+    if req.agent.is_some() && app.wave_editor.is_some() && matches!(req.method.as_str(), "ui.key" | "ui.text") {
+        return Some(err("Use a revision-bound command while the waveform editor is open"));
+    }
     let p = &req.params;
     let f = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let pos = egui::pos2(f("x"), f("y"));
+    if req.agent.is_some() && app.wave_editor.is_some() && matches!(req.method.as_str(), "ui.move" | "ui.click" | "ui.drag" | "ui.scroll" | "ui.zoom")
+    {
+        let end = if req.method == "ui.drag" { egui::pos2(f("to_x"), f("to_y")) } else { pos };
+        let touches = |r: egui::Rect| {
+            let (mut enter, mut exit) = (0f32, 1f32);
+            for (a, b, lo, hi) in [(pos.x, end.x, r.left(), r.right()), (pos.y, end.y, r.top(), r.bottom())] {
+                if a == b {
+                    if a < lo || a > hi {
+                        return false;
+                    }
+                    continue;
+                }
+                let (x, y) = ((lo - a) / (b - a), (hi - a) / (b - a));
+                enter = enter.max(x.min(y));
+                exit = exit.min(x.max(y));
+            }
+            enter <= exit
+        };
+        let windows = [egui::Id::unique("waveform_editor"), egui::Id::unique("wave-studio")];
+        if ctx.memory(|m| m.area_rect(windows[0]).is_none() || windows.into_iter().any(|id| m.area_rect(id).is_some_and(&touches))) {
+            return Some(err("Use a waveform command or operate the editor locally"));
+        }
+    }
     let steps = p.get("steps").and_then(Value::as_u64).unwrap_or(8).clamp(1, 200);
     Some(match req.method.as_str() {
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if id == "window.waveform_editor" && req.agent.is_some() {
+                return Some(err("Open the waveform editor locally"));
+            }
+            if id == "file.wave_batch" && params["clips"].as_array().is_some_and(|ids| ids.len() > 128) {
+                return Some(err("Select 1 to 128 clips"));
+            }
+            if id == "file.wave_batch"
+                && req.agent.is_some()
+                && params["clips"].as_array().is_some_and(|ids| soundcraft_engine::cmd::waveform::batch::exceeds_budget(app.engine.session(), ids))
+            {
+                return Some(err("Analyze smaller groups of clips"));
+            }
+            if (cfg!(target_arch = "wasm32") || req.agent.is_some() || params.get("waveform_revision").is_some())
+                && (id.starts_with("clip.wave") || id.starts_with("file.wave") || id == "window.waveform_editor")
+                && params["waveform_revision"].as_u64() != Some(app.engine.waveform_revision())
+            {
+                return Some(err("Inspect the session again and include waveform_revision in command params"));
+            }
+            let uses_worker = matches!(id, "clip.wave_process" | "clip.wave_analyze")
+                || (id == "clip.wave_stems" && matches!(params["backend"].as_str(), Some("demucs" | "extended")));
+            if uses_worker && (req.agent.is_some() || std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1")) {
+                return Some(err("Start audio processors in the local editor or explicitly enable personal control workers"));
+            }
+            if id == "clip.wave_stems"
+                && (!matches!((params["start"].as_u64(),params["end"].as_u64()),(Some(a),Some(b)) if a<b)
+                    || params["whole"] == true
+                    || params["end"].as_u64().unwrap_or(u64::MAX).saturating_sub(params["start"].as_u64().unwrap_or(0))
+                        > u64::from(app.engine.session().sample_rate.hz()) * 30)
+            {
+                return Some(err(
+                    "For long selections use the cancellable editor separation queue. Select up to 30 seconds with explicit bounds here.",
+                ));
+            }
             match app.run(id, params) {
                 Ok(v) => ok(v),
                 Err(e) => err(e),
@@ -611,7 +759,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.commands" => command_list(app, p),
         "engine.parity" => ok(crate::menus::parity()),
         "session.inspect" | "document.inspect" => {
-            ok(soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full")))
+            let mut state = soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full"));
+            state["waveform_revision"] = json!(app.engine.waveform_revision());
+            ok(state)
         }
         "audio.health" => match &app.player {
             Some(player) => {
@@ -629,7 +779,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             None => err("no audio output"),
         },
         "ui.inspect" => {
-            let mut v = app.inspect(ctx);
+            let mut v = inspect_for_control(app, ctx, req.agent.is_some());
             v["edit_layout"] = json!(app.edit_layout);
             ok(v)
         }
@@ -647,7 +797,15 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if id == "clip.wave_stems" => err("Use a bounded clip.wave_stems command or start separation locally"),
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
+                Some(id) if id == "window.waveform_editor" && req.agent.is_some() => err("Open the waveform editor locally"),
+                Some(id) if matches!(id.as_str(), "window.waveform_editor" | "window.close" | "window.hide_floating") => {
+                    if let Err(msg) = app.run(&id, json!({})) {
+                        return Some(err(msg));
+                    }
+                    ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
+                }
                 Some(id) => {
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
@@ -746,6 +904,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Ok(()) => return None,
             Err(e) => err(e),
         },
+        "app.quit" if app.wait_for_master_delivery() => err(app.ui.status.clone()),
         "app.quit" => {
             app.quit_requested = true;
             ok(json!({}))
@@ -789,6 +948,7 @@ fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Resul
         reply: Some(req.reply.clone()),
         path: path.map(str::to_string),
         roots: file_access::current(),
+        agent: req.agent.is_some(),
         geometry,
         document: app.doc_epoch,
         deadline: app.clock_now() + SHOT_TIMEOUT,
@@ -800,6 +960,31 @@ fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Resul
     });
     ctx.request_repaint();
     Ok(())
+}
+
+fn local_pixels_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("soundcraft.control.local_pixels", ctx.viewport_id()))
+}
+
+/// Mark the pass that actually paints local output. A later widget can
+/// replace the status or close the report before captures are issued.
+pub(crate) fn local_pixels(ctx: &egui::Context) {
+    let (key, pass) = (local_pixels_key(ctx), ctx.cumulative_pass_nr());
+    ctx.data_mut(|d| d.insert_temp(key, pass));
+}
+
+fn local_report(app: &SoundApp, value: &str) -> bool {
+    [&app.local_batch_status, &app.local_master_status].into_iter().any(|message| !message.is_empty() && value.contains(message))
+}
+
+pub(crate) fn report_pixels(app: &SoundApp, ctx: &egui::Context, message: &str) {
+    if local_report(app, message) {
+        local_pixels(ctx);
+    }
+}
+
+pub(crate) fn status_pixels(app: &SoundApp, ctx: &egui::Context) {
+    report_pixels(app, ctx, &app.ui.status);
 }
 
 /// Issue admitted screenshots from a known UI pass: after layout, with fonts ready and only when the
@@ -816,6 +1001,8 @@ pub fn issue_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.clock_now();
     let geometry = app.capture_geometry(ctx);
     let document = app.doc_epoch;
+    let key = local_pixels_key(ctx);
+    let local = ctx.data(|d| d.get_temp::<u64>(key)) == Some(ctx.cumulative_pass_nr());
     let mut in_flight = app.pending_shots.iter().filter(|s| s.issued).count();
     let mut remaining: usize = app.pending_shots.iter().map(|s| s.reserved_bytes).sum();
     let mut keep = Vec::with_capacity(app.pending_shots.len());
@@ -835,6 +1022,10 @@ pub fn issue_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if geometry.focused != shot.geometry.focused {
             shot.fail("screenshot canceled: focus changed");
+            continue;
+        }
+        if local && shot.agent {
+            shot.fail("screenshot unavailable: local details are visible");
             continue;
         }
         if in_flight >= MAX_IN_FLIGHT_SHOTS {
