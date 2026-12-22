@@ -185,10 +185,16 @@ fn group_dialog_attributes_are_reached_by_tab() {
     assert!(!g.attributes.iter().any(|a| a == "solo"), "Space on the focused box unticked Solo: {:?}", g.attributes);
 }
 
+fn preset_announcements(h: &Harness<'_, SoundApp>, text: &str) -> usize {
+    h.query_all_by_label(text).filter(|node| node.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite)).count()
+}
+
 /// #2230: the group dialog saves its Attributes boxes as a preset in the user's preset folder,
 /// and picking that preset later sets the boxes back to it.
 #[test]
 fn group_dialog_saves_and_loads_attribute_presets() {
+    const SAVE_REFUSAL: &str = "Another preset already uses this file name";
+    const LOAD_FAILURE: &str = "Could not load the preset";
     let dir = std::env::temp_dir().join(format!("soundcraft-group-attribute-presets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -220,8 +226,17 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     std::fs::write(&saved[0], other.to_string()).unwrap();
     h.get_by_role_and_label(Role::Button, "Save preset").click();
     h.run_steps(2);
-    let refusal = h.get_by_label("Another preset already uses this file name");
-    assert_eq!(refusal.accesskit_node().live(), egui::accesskit::Live::Polite, "the refusal is announced");
+    assert_eq!(preset_announcements(&h, SAVE_REFUSAL), 1, "the dialog announces the refusal once");
+    assert_eq!(
+        h.query_all_by_label(SAVE_REFUSAL)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                node.role() == Role::Label && node.data().live().is_none()
+            })
+            .count(),
+        1,
+        "the Edit status also keeps a readable passive copy"
+    );
     assert!(std::fs::read_to_string(&saved[0]).unwrap().contains("Another name"), "the other preset is kept");
 
     // A preset this build can't read: the dialog says so in its live region, and the boxes stay.
@@ -234,8 +249,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     h.run_steps(3);
     h.query_all_by_label("newer").last().expect("the newer preset is listed").click();
     h.run_steps(3);
-    let failed = h.get_by_label("Could not load the preset");
-    assert_eq!(failed.accesskit_node().live(), egui::accesskit::Live::Polite, "the failure is announced");
+    assert_eq!(preset_announcements(&h, LOAD_FAILURE), 1, "the failure is announced once");
 
     // Change the boxes, then pick the preset: it puts them back.
     h.get_by_role_and_label(Role::CheckBox, "Main pan").click();
@@ -245,7 +259,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     h.run_steps(3);
     h.query_all_by_label(&stem).last().expect("the preset is listed").click();
     h.run_steps(3);
-    assert!(h.query_by_label("Could not load the preset").is_none(), "a good load clears the failure");
+    assert_eq!(preset_announcements(&h, LOAD_FAILURE), 0, "a good load clears the dialog's failure");
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(2);
     let mut got = h.state().engine.session().groups.last().cloned().expect("OK made no group").attributes;
@@ -255,13 +269,13 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     menus::invoke_menu(h.state_mut(), "track.group", "Track > Group...");
     h.run_steps(3);
     h.get_by_role_and_label(Role::Button, "Save preset");
-    assert!(h.query_by_label("Another preset already uses this file name").is_none(), "a closed dialog's outcome is gone");
+    assert_eq!(preset_announcements(&h, SAVE_REFUSAL), 0, "a closed dialog's outcome is gone");
 
     // Refused again, then the session is replaced, which closes the dialog without Cancel: the
     // next group dialog still starts clean.
     h.get_by_role_and_label(Role::Button, "Save preset").click();
     h.run_steps(2);
-    h.get_by_label("Another preset already uses this file name");
+    assert_eq!(preset_announcements(&h, SAVE_REFUSAL), 1, "the reopened dialog announces a new refusal");
     h.state_mut().run("session.new", json!({})).unwrap();
     h.state_mut().run("track.new", json!({"count": 1, "name": "Solo", "format": "mono"})).unwrap();
     let solo = h.state().engine.session().tracks[0].id.0;
@@ -270,7 +284,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     menus::invoke_menu(h.state_mut(), "track.group", "Track > Group...");
     h.run_steps(3);
     h.get_by_role_and_label(Role::Button, "Save preset");
-    assert!(h.query_by_label("Another preset already uses this file name").is_none(), "a replaced session's dialog outcome is gone");
+    assert_eq!(preset_announcements(&h, SAVE_REFUSAL), 0, "a replaced session's dialog outcome is gone");
 
     // A blank name saves as "untitled", and saving it again updates that preset, not a clash.
     h.get_by_role_and_label(Role::TextInput, "Preset name").focus();
@@ -283,7 +297,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
         h.run_steps(2);
     }
     let untitled = dir.join("Group Attributes").join("untitled.json").exists();
-    let clash = h.query_by_label("Another preset already uses this file name").is_some();
+    let clash = preset_announcements(&h, SAVE_REFUSAL) != 0;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(untitled && !clash, "saved: {untitled}, refused: {clash}");
 }
