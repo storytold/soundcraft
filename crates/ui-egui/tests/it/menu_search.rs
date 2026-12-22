@@ -253,3 +253,49 @@ fn scripted_keys_reach_the_search_with_the_window_in_the_background() {
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().expect("Enter works without window focus, as typing does");
     assert_eq!(insert.plugin, plates[0].id);
 }
+
+/// The `rows` of the open menu that are drawn in bold; a screen reader hears of the same ones that another track uses them.
+fn in_use<'a>(h: &Harness<SoundApp>, rows: &[&'a str]) -> Vec<&'a str> {
+    let bold = egui::FontFamily::Name("bold".into());
+    let mut found = rows.to_vec();
+    found.retain(|label| {
+        let row = h.get_by_role_and_label(Role::Button, label);
+        let is_bold = h.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == *label && row.rect().contains(t.visual_bounding_rect().center()) => {
+                t.galley.job.sections[0].format.font_id.family == bold
+            }
+            _ => false,
+        });
+        assert_eq!(row.accesskit_node().description().as_deref(), is_bold.then_some("Used by another track"), "{label}");
+        is_bold
+    });
+    found
+}
+
+/// A menu in which two tracks could be given one input or output unnoticed shows which ones other tracks have (#1920).
+#[test]
+fn a_path_another_track_uses_is_bold_in_the_io_menus() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for (name, format, input, output) in [("Vox", "mono", "In 3", "Verb"), ("Drums", "stereo", "In 5-6", "main"), ("Keys", "mono", "In 1", "Delay")] {
+        let track = engine.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].clone();
+        engine.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+    }
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Input for Keys");
+    let inputs = ["no input", "In 1", "In 2", "In 3", "In 4", "In 5", "In 6", "In 7", "In 8", "Verb", "Delay"];
+    assert_eq!(in_use(&h, &inputs), ["In 3", "In 5", "In 6"], "neither the track's own input nor a bus that no track reads");
+    press(&mut h, Key::Escape);
+
+    open(&mut h, "Output for Keys");
+    assert_eq!(in_use(&h, &["no output"]), [""; 0]);
+    for (submenu, rows, used) in [("Output", vec![main.as_str()], main.as_str()), ("Bus", vec!["Verb", "Delay"], "Verb")] {
+        h.get_by_label(submenu).hover();
+        h.run_steps(3);
+        assert_eq!(in_use(&h, &rows), [used]);
+    }
+    type_text(&mut h, "e");
+    assert_eq!(in_use(&h, &["Verb", "Delay"]), ["Verb"], "the search's rows, too");
+}

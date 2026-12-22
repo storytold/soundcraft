@@ -615,8 +615,13 @@ impl MenuSearch {
 }
 
 pub(super) fn menu_row(ui: &mut Ui, selected: bool, text: &str) -> bool {
-    let text = if selected { egui::RichText::new(text).color(Color32::WHITE) } else { egui::RichText::new(text) };
-    ui.add(egui::Button::selectable(selected, text).min_size(vec2(0.0, ui.spacing().interact_size.y))).clicked()
+    styled_menu_row(ui, selected, egui::RichText::new(text)).clicked()
+}
+
+/// [`menu_row`] for a text with a style of its own.
+pub(super) fn styled_menu_row(ui: &mut Ui, selected: bool, text: egui::RichText) -> egui::Response {
+    let text = if selected { text.color(Color32::WHITE) } else { text };
+    ui.add(egui::Button::selectable(selected, text).min_size(vec2(0.0, ui.spacing().interact_size.y)))
 }
 
 /// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments, from the menu's own lists;

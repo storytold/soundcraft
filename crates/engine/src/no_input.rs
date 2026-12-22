@@ -48,6 +48,11 @@ fn occupied_input_start(name: &str) -> Option<usize> {
     })
 }
 
+/// The numbered hardware inputs a track `width` channels wide takes from the input path `name`: from the one it names on.
+pub fn numbered_inputs(name: &str, width: usize) -> std::ops::Range<usize> {
+    occupied_input_start(name).map_or(0..0, |start| start.saturating_add(1)..start.saturating_add(1).saturating_add(width))
+}
+
 /// Whether an existing route's channel range overlaps an aligned picker path.
 fn overlaps_input_path(start: usize, path: usize, width: usize) -> bool {
     let path_start = path.saturating_mul(width);
