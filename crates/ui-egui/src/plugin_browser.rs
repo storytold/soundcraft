@@ -563,7 +563,7 @@ pub(crate) fn slot_letter(slot: usize) -> String {
 /// Insert the plugin (with a preset applied, when one is given) on the slot the browser was opened for, else on the
 /// selected track: an effect in its first free insert, an instrument as the track's instrument. The result, or why
 /// not, goes to the live region and the status line.
-/// Returns whether the plugin went in (or was already in the slot aimed at, which keeps it as it is).
+/// Returns whether the plugin went in, or was already there and is kept: false when that one couldn't be loaded again.
 pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) -> bool {
     let instrument = plugin.instrument();
     if preset.is_some() && instrument {
@@ -590,7 +590,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         app.plugin_browser.note = kept_note(&kept, &plugin.name, &track, slot);
         app.ui.status.clone_from(&app.plugin_browser.note);
         if matches!(kept, crate::mix_window::Kept::Failed(_)) {
-            // As any failed pick: still aimed at the slot, so the next pick replaces the plugin there.
+            // As any failed pick: the slot aimed at stays the one the next pick goes to.
             return false;
         }
         app.plugin_browser.target = None;
