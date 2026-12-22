@@ -214,6 +214,7 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    midi_editor::patterns::forget_gone_name(self);
                 }
                 self.announce_result(id, &params, &v);
                 if id == "track.clear_clip_indicators" {

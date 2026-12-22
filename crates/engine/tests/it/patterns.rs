@@ -118,23 +118,46 @@ fn with_automation_follows_edit_a_duplicate_takes_its_automation_along() {
 
 #[test]
 fn a_duplicate_at_another_tempo_keeps_its_automation_on_the_beat() {
-    let (mut e, ids) = song(&[(0, 4, "Verse")]);
-    // From bar 5 on, a bar takes half as long.
-    let bar_5 = e.session().tempo.bar_start_tick(5);
-    e.session_mut().tempo.set_tempo(bar_5, 240.0).unwrap();
+    let param = soundcraft_model::AutoParam::Volume;
+    // The tempo from a bar on: twice as fast from bar 5, or another way through the same length of time.
+    for tempos in [&[(5, 240.0)][..], &[(3, 240.0), (5, 160.0)]] {
+        let (mut e, ids) = song(&[(0, 4, "Verse")]);
+        let track = e.session().tracks[0].id;
+        for (bar, bpm) in tempos {
+            let tick = e.session().tempo.bar_start_tick(*bar);
+            e.session_mut().tempo.set_tempo(tick, *bpm).unwrap();
+        }
+        let s = e.session_mut();
+        // The clip is still four bars long, and the point is at the start of its third.
+        let (at, end) =
+            (s.tempo.tick_to_samples(s.tempo.bar_start_tick(3), s.sample_rate), s.tempo.tick_to_samples(s.tempo.bar_start_tick(5), s.sample_rate));
+        let clip = soundcraft_model::ClipId(ids[0]);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.iter_mut().filter(|c| c.id == clip).for_each(|c| c.length = end);
+        s.track_mut(track).unwrap().lane_mut(&param).set_point(at, -12.0);
+        e.session_mut().edit.automation_follows_edit = true;
+        let made = run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}));
+        let (start, end) = (made["start"].as_i64().unwrap(), made["end"].as_i64().unwrap());
+        let s = e.session();
+        let copied: Vec<i64> = s.track(track).unwrap().lane(&param).unwrap().points.iter().map(|p| p.at).filter(|at| *at >= start).collect();
+        assert_eq!(copied.len(), 1, "{copied:?}");
+        assert!(copied[0] < end, "the copy stays inside the duplicate: {copied:?} of {start}..{end}");
+        let into = |at, from| s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(from, s.sample_rate);
+        assert!((into(copied[0], start) - into(at, 0)).abs() <= 1, "the same beat of the pattern: {copied:?}");
+    }
+}
+
+#[test]
+fn a_duplicate_at_a_slightly_faster_tempo_keeps_its_last_automation_inside_it() {
+    let (mut e, ids) = song(&[(0, 1, "Verse")]);
+    let bar_2 = e.session().tempo.bar_start_tick(2);
+    e.session_mut().tempo.set_tempo(bar_2, 120.05).unwrap();
     let track = e.session().tracks[0].id;
     let param = soundcraft_model::AutoParam::Volume;
-    // On the third beat of the last bar.
-    e.session_mut().track_mut(track).unwrap().lane_mut(&param).set_point(3 * BAR + BAR / 2, -12.0);
+    e.session_mut().track_mut(track).unwrap().lane_mut(&param).set_point(BAR - 1, -12.0);
     e.session_mut().edit.automation_follows_edit = true;
     let made = run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}));
-    let (start, end) = (made["start"].as_i64().unwrap(), made["end"].as_i64().unwrap());
-    let s = e.session();
-    let copied: Vec<i64> = s.track(track).unwrap().lane(&param).unwrap().points.iter().map(|p| p.at).filter(|at| *at >= start).collect();
-    assert_eq!(copied.len(), 1, "{copied:?}");
-    assert!(copied[0] < end, "the copy stays inside the duplicate: {copied:?} of {start}..{end}");
-    let into = |at, from| s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(from, s.sample_rate);
-    assert!((into(copied[0], start) - into(3 * BAR + BAR / 2, 0)).abs() <= 1, "the same beat of the pattern: {copied:?}");
+    let last = e.session().track(track).unwrap().lane(&param).unwrap().points.iter().map(|p| p.at).max().unwrap();
+    assert!(last >= BAR && last < made["end"].as_i64().unwrap(), "{last} in {made}");
 }
 
 #[test]

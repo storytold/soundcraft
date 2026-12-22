@@ -36,6 +36,8 @@ fn harness_sized(width: f32, view: &str, patterns: &[(i64, i64, &str)]) -> (Harn
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
             |ui, app: &mut SoundApp| {
+                // Playback moves by the frames, however fast this machine draws them.
+                app.advance_test_clock(std::time::Duration::from_secs(1) / 60);
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
             },
@@ -162,9 +164,11 @@ fn a_name_being_typed_is_kept_when_the_editor_goes_out_of_sight() {
     h.event(Event::Text("Bridge".into()));
     h.run_steps(2);
     h.state_mut().run("window.midi_back", json!({})).unwrap();
-    h.run_steps(2);
+    // Before another frame: a script may save next.
     let id = edited(&h).unwrap();
     assert_eq!(h.state().engine.session().find_clip(id).unwrap().1.name, "Bridge");
+    h.run_steps(2);
+    assert!(said(&h).iter().any(|w| w.contains("Bridge")), "said although the editor is gone: {:?}", said(&h));
 }
 
 #[test]
