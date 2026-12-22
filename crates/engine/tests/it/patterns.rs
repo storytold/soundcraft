@@ -117,6 +117,29 @@ fn with_automation_follows_edit_a_duplicate_takes_its_automation_along() {
 }
 
 #[test]
+fn a_duplicate_says_when_it_replaced_automation() {
+    let param = soundcraft_model::AutoParam::Volume;
+    // Automation in the bar the duplicate goes to, and past it, where nothing is touched.
+    for (at, replaced) in [(BAR + BAR / 4, true), (3 * BAR, false)] {
+        let (mut e, ids) = song(&[(0, 1, "Verse")]);
+        let track = e.session().tracks[0].id;
+        e.session_mut().edit.automation_follows_edit = true;
+        let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&param);
+        lane.set_point(BAR / 2, -12.0);
+        lane.set_point(at, -3.0);
+        let made = run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}));
+        let kept = e.session().track(track).unwrap().lane(&param).unwrap().points.iter().any(|p| p.at == at);
+        assert_eq!((made["replaced_automation"].as_bool(), kept), (Some(replaced), !replaced), "{made}");
+    }
+}
+
+#[test]
+fn a_duplicate_counts_on_from_the_number_of_its_original() {
+    let (mut e, ids) = song(&[(0, 1, "Verse 3"), (8, 1, "Verse 4")]);
+    assert_eq!(run(&mut e, "midi.pattern_duplicate", json!({"clip": ids[0]}))["name"], "Verse 5", "past the one that is taken");
+}
+
+#[test]
 fn a_duplicate_at_another_tempo_keeps_its_automation_on_the_beat() {
     let param = soundcraft_model::AutoParam::Volume;
     // The tempo from a bar on: twice as fast from bar 5, or another way through the same length of time.
