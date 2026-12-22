@@ -921,6 +921,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.midi_back" => {
             app.ui.show_midi_editor = false;
+            crate::midi_editor::patterns::close_name(app);
             json!({})
         }
         "window.automation" => toggle(&mut app.ui.show_automation),

@@ -271,7 +271,7 @@ fn rename(app: &mut SoundApp, made: &Value) {
 fn rename_field(app: &mut SoundApp, ui: &mut Ui, r: Rect, current: ClipId) -> Option<bool> {
     let Some(mut rename) = app.midi.patterns.rename.take() else { return Some(false) };
     if rename.clip != current {
-        apply_name(app, &rename);
+        keep_name(app, &rename);
         return Some(false);
     }
     let id = ui.scope_id().with("midi_pattern_name");
@@ -296,7 +296,7 @@ fn rename_field(app: &mut SoundApp, ui: &mut Ui, r: Rect, current: ClipId) -> Op
     } else if !resp.has_focus() {
         let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
         if !escape {
-            apply_name(app, &rename);
+            keep_name(app, &rename);
         }
         return Some(enter || escape);
     }
@@ -305,28 +305,50 @@ fn rename_field(app: &mut SoundApp, ui: &mut Ui, r: Rect, current: ClipId) -> Op
     None
 }
 
-/// End of a UI pass: a name field that is no longer drawn (the editor was closed, or another tab or
-/// window is in front) keeps what was typed, as leaving the field does.
-pub(crate) fn keep_hidden_name(app: &mut SoundApp) {
-    let Some(rename) = app.midi.patterns.rename.as_mut() else { return };
-    if !std::mem::take(&mut rename.drawn)
-        && let Some(rename) = app.midi.patterns.rename.take()
-    {
-        apply_name(app, &rename);
+/// Rename the clip as typed and say so in the editor.
+fn keep_name(app: &mut SoundApp, rename: &Rename) {
+    if let Some(said) = apply_name(app, rename) {
+        announce(app, said);
     }
 }
 
-fn apply_name(app: &mut SoundApp, rename: &Rename) {
+/// End of a UI pass: a name field that is no longer drawn (the editor was closed, or another tab or
+/// window is in front) keeps what was typed, as leaving the field does.
+pub(crate) fn keep_hidden_name(app: &mut SoundApp) {
+    if app.midi.patterns.rename.as_mut().is_some_and(|r| !std::mem::take(&mut r.drawn)) {
+        close_name(app);
+    }
+}
+
+/// The editor goes out of sight: a name being typed is kept, and said on the status line, as the
+/// editor's own live region is gone.
+pub(crate) fn close_name(app: &mut SoundApp) {
+    if let Some(rename) = app.midi.patterns.rename.take()
+        && let Some(said) = apply_name(app, &rename)
+    {
+        app.ui.say(said);
+    }
+}
+
+/// After Undo or Redo: a name being typed for a clip that is gone goes with it, as a new clip can
+/// get the same id.
+pub(crate) fn forget_gone_name(app: &mut SoundApp) {
+    if app.midi.patterns.rename.as_ref().is_some_and(|r| app.engine.session().find_clip(r.clip).is_none()) {
+        app.midi.patterns.rename = None;
+    }
+}
+
+/// Rename the clip as typed; what to say about it, when there was something to do.
+fn apply_name(app: &mut SoundApp, rename: &Rename) -> Option<String> {
     let name = rename.text.trim();
     let same = app.engine.session().find_clip(rename.clip).is_none_or(|(_, c)| c.name == name);
     if name.is_empty() || same {
-        return;
+        return None;
     }
-    let said = match app.run("clip.rename", json!({"clip": rename.clip, "name": name})) {
+    Some(match app.run("clip.rename", json!({"clip": rename.clip, "name": name})) {
         Ok(_) => crate::localized_format!("Renamed to {name}", name = name),
         Err(e) => crate::localization::error_text(&e),
-    };
-    announce(app, said);
+    })
 }
 
 /// The map's width in the piano roll and the fretboard, where it shares the header with a toolbar

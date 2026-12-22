@@ -377,17 +377,19 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
 
 /// Place `clip`, a copy of what `from` holds on the same track, as [`place_clip`] does. With
 /// Automation Follows Edit the automation under `from` is copied with it, as [`copy_clips`] does.
-/// Where the copy lasts longer or shorter than `from`, as it does at another tempo, each point keeps its
-/// musical place in it.
+/// Where the tempo differs, each point keeps its musical place in the copy, as its notes do.
 pub fn place_copy(s: &mut Session, track: TrackId, from: Range, clip: Clip) {
     let mut points = copy_automation(s, track, from);
-    if clip.length != from.len() {
-        let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
-        let moved = tick(clip.start).saturating_sub(tick(from.start));
-        let last = clip.end().saturating_sub(1).max(clip.start);
-        for (_, p) in &mut points {
-            let at = s.tempo.tick_to_samples(tick(from.start.saturating_add(p.at)).saturating_add(moved), s.sample_rate);
-            p.at = at.clamp(clip.start, last).saturating_sub(clip.start);
+    let samples = |tick| s.tempo.tick_to_samples(tick, s.sample_rate);
+    let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+    let moved = tick(clip.start).saturating_sub(tick(from.start));
+    let last = clip.end().saturating_sub(1).max(clip.start);
+    for (_, p) in &mut points {
+        let to = tick(from.start.saturating_add(p.at)).saturating_add(moved);
+        let at = samples(to).clamp(clip.start, last).saturating_sub(clip.start);
+        // Up to two ticks away is only the rounding to ticks: at the same tempo a point stays put.
+        if at.saturating_sub(p.at).abs() > samples(to.saturating_add(2)).saturating_sub(samples(to)) {
+            p.at = at;
         }
     }
     if let Some(t) = s.track_mut(track) {
