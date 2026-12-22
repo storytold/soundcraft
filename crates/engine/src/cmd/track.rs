@@ -1,4 +1,5 @@
 //! Track menu commands.
+use super::more_util::midi_settings_of_copy;
 use super::{
     CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
     validate_automation_target,
@@ -930,6 +931,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.mixer.sends.iter_mut().for_each(|i| *i = None);
         }
         out.push(nt.id);
+        let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
+        s.edit.values.extend(midi);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
