@@ -75,17 +75,25 @@ fn assigned(h: &Harness<SoundApp>) -> Vec<String> {
 fn the_track_menu_assigns_the_selected_tracks_to_a_vca() {
     for window in [MainWindow::Edit, MainWindow::Mix] {
         let mut h = harness(window);
-        h.state_mut().run("edit.select", json!({"tracks": ["Voice A", "Sum"]})).unwrap();
+        h.state_mut().run("edit.select", json!({"tracks": ["Voice A", "Voice B", "Sum"]})).unwrap();
         assert_eq!(choices(&mut h, "Voice A"), [Some(Toggled::True), Some(Toggled::False)]);
         item(&h, "Voices").click();
         h.run_steps(3);
-        assert_eq!(assigned(&h), ["Voice A"]);
+        assert_eq!(assigned(&h), ["Voice A", "Voice B"]);
+        assert_eq!(choices(&mut h, "Voice B"), [Some(Toggled::False), Some(Toggled::True)]);
 
-        assert_eq!(choices(&mut h, "Voice B"), [Some(Toggled::True), Some(Toggled::False)], "each track shows its own");
-        assert_eq!(choices(&mut h, "Voice A"), [Some(Toggled::False), Some(Toggled::True)]);
+        h.state_mut().run("track.vca", json!({"tracks": ["Voice B"], "vca": null})).unwrap();
+        assert_eq!(choices(&mut h, "Voice A"), [Some(Toggled::False), Some(Toggled::False)], "the selected tracks differ");
         item(&h, "None").click();
         h.run_steps(3);
         assert!(assigned(&h).is_empty());
+
+        h.state_mut().run("edit.select", json!({"tracks": ["Voice A"]})).unwrap();
+        assert_eq!(choices(&mut h, "Voice B"), [Some(Toggled::True), Some(Toggled::False)]);
+        item(&h, "Voices").click();
+        h.run_steps(3);
+        assert_eq!(assigned(&h), ["Voice B"], "a track that is not selected is assigned alone");
+        assert_eq!(choices(&mut h, "Voice A"), [Some(Toggled::True), Some(Toggled::False)], "each track shows its own");
     }
 }
 
