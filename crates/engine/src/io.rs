@@ -488,17 +488,26 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
-#[cfg(any(unix, windows))]
-pub use import::decode_link;
-pub use import::{DecodedImport, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos};
+pub use import::{
+    DecodedImport, ImportTo, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos,
+};
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, place_decoded};
+#[cfg(any(unix, windows))]
+pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
+    records_midi,
 };
-pub use record::{Recording, Take, add_recording, finish_recording, live_span, place_recording, take_file_samples, take_part};
+#[cfg(test)]
+pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
+pub use record::{
+    Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, take_file_samples,
+    take_header, take_into, take_part,
+};
+pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
@@ -785,6 +794,18 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
 }
 
+/// An error unless files can be written to Media Folder `dir` now: inside the automation write root
+/// when there is one, and connected. It isn't made when it's missing: that would hide that its
+/// drive is away.
+#[cfg(any(unix, windows))]
+pub(crate) fn check_folder(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    if !dir.is_dir() {
+        return Err(EngineError::Io(format!("the Media Folder isn't connected: {}", dir.display())));
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
@@ -1044,13 +1065,19 @@ impl Bounce {
         normalize: bool,
         fold_stereo: bool,
     ) -> Result<Bounce> {
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
+        // Literal ranges can bypass the command parser. Do not allow an invalid window to
+        // become a zero-length render or leave no headroom for the render's latency tail.
+        if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
+            return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
+        }
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
-            return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
+            return Err(bad("bounces are limited to 4 hours"));
         }
         let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
         let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
         let part = path.with_file_name(format!("{name}.part"));
-        crate::file_access::check_write(path).map_err(EngineError::Io)?;
         crate::file_access::check_write(&part).map_err(EngineError::Io)?;
         // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
         // so post and broadcast tools can place it (only WAV has a `bext` chunk to say it in).

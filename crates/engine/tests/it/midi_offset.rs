@@ -96,3 +96,35 @@ fn export_midi_keeps_the_notes_of_a_clip_trimmed_at_both_ends_in_place() {
     // The note cut by the start trim is gone; the others keep their place and the last stops at the end.
     assert_eq!(notes, vec![(62, 1000, 960), (64, 2000, 880)]);
 }
+
+#[test]
+fn midi_bounce_respects_tick_positions_at_different_tempos() {
+    use serde_json::json;
+
+    for bpm in [60, 120] {
+        let mut e = soundcraft_engine::Engine::default();
+        e.session_mut().tempo.set_tempo(0, f64::from(bpm)).unwrap();
+        let sr = e.session().sample_rate.hz() as usize;
+        let ticks_per_second = 960 * bpm / 60;
+        let track = e.execute("track.new", &json!({"kind": "instrument", "instrument": "subtractive_synth"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": sr * 8})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start) in [(60, 0), (67, 6 * ticks_per_second)] {
+            e.execute(
+                "midi.note_add",
+                &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": ticks_per_second / 2, "velocity": 100}),
+            )
+            .unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("soundcraft-midi-timing-{}-{bpm}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Mix.wav");
+        e.execute("file.bounce_mix", &json!({"path": path, "bit_depth": 16, "dither": false, "start": 0, "end": sr * 8})).unwrap();
+        let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+        assert!(file.frames() >= sr * 8, "{bpm}: truncated bounce");
+        let peak = |start: usize, end: usize| file.channels.iter().flat_map(|ch| &ch[start..end]).fold(0.0_f32, |p, x| p.max(x.abs()));
+        assert!(peak(sr / 10, sr * 4 / 10) > 0.001, "{bpm}: early note");
+        assert!(peak(sr * 3, sr * 4) < 0.0001, "{bpm}: quiet gap");
+        assert!(peak(sr * 6 + sr / 10, sr * 6 + sr * 4 / 10) > 0.001, "{bpm}: late note");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

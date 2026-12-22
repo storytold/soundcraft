@@ -58,6 +58,22 @@ fn deleting_in_the_editor_still_removes_the_selected_notes() {
     }
 }
 
+/// The Step Sequencer view has no notes to delete: a note selection left from the piano roll does not swallow Delete,
+/// which clears the edit selection as it does without the editor.
+#[test]
+fn delete_over_the_step_sequencer_clears_the_edit_selection_despite_notes_selected_in_the_piano_roll() {
+    let mut h = harness(false);
+    let count = |h: &Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Keys").unwrap().clips().len();
+    let clip = h.state().engine.session().track_by_name("Keys").unwrap().clips()[0].id;
+    let clips = count(&h);
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.state_mut().run("midi.editor_view", json!({"view": "step_grid"})).unwrap();
+    h.run_steps(3);
+    h.state_mut().midi.selected = vec![0, 1];
+    press(&mut h, Key::Delete);
+    assert_eq!(count(&h), clips - 1, "Delete cleared the selected clip");
+}
+
 #[test]
 fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
     let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
