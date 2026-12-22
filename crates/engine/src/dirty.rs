@@ -149,6 +149,8 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         flags,
         values,
     } = edit;
+    // The clip the MIDI Editor stays on follows the selection, so it is navigation too.
+    let values: Vec<_> = values.iter().filter(|(key, _)| key.as_str() != crate::cmd::MIDI_HELD_CLIP).collect();
     // Borrow the saved navigation on both sides instead of overwriting a document clone.
     // Keeping these values in the comparison also preserves PartialEq for non-finite zooms.
     (

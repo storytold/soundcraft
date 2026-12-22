@@ -52,7 +52,7 @@ const STRENGTH_KEY: &str = "midi.quantize_strength";
 const SWING_KEY: &str = "midi.quantize_swing";
 const FOLLOW_KEY: &str = "midi.follow_track";
 /// The clip the editor stays on while it does not follow the track selection.
-const HELD_KEY: &str = "midi.held_clip";
+pub(crate) const HELD_KEY: &str = "midi.held_clip";
 
 /// Settings Undo and Redo leave as they are, as `midi::KEPT_BY_UNDO`.
 pub(crate) const KEPT_BY_UNDO: [&str; 6] = [COLOR_KEY, LENGTH_KEY, STRENGTH_KEY, SWING_KEY, FOLLOW_KEY, HELD_KEY];
@@ -115,6 +115,10 @@ impl MidiNoteLength {
     fn from_id(id: &str) -> Option<Self> {
         if id.trim().eq_ignore_ascii_case("grid") {
             return Some(MidiNoteLength::Grid);
+        }
+        // `grid_param` reads only the last of these marks.
+        if [".t", "t."].iter().any(|both| id.trim().to_ascii_lowercase().ends_with(both)) {
+            return None;
         }
         match grid_param(&json!({"v": id}), "v")? {
             GridValue::Note { value, dotted, triplet } if Self::VALUES.contains(&value) && !(dotted && triplet) => {
@@ -303,7 +307,7 @@ mod tests {
         let mut e = Engine::default();
         for (cmd, good, bad) in [
             ("midi.note_color", json!({"by": "channel"}), [json!({"by": "mood"}), json!({"by": 2})]),
-            ("midi.note_length", json!({"length": "1/8t"}), [json!({"length": "1 bar"}), json!({"length": 480})]),
+            ("midi.note_length", json!({"length": "1/8t"}), [json!({"length": "1/8.t"}), json!({"length": 480})]),
             ("midi.quantize_settings", json!({"strength": 60, "swing": 30}), [json!({"strength": 50, "swing": 101}), json!({"strength": 0})]),
             ("midi.follow_track", json!({"on": false}), [json!({"on": "no"}), json!({"on": 1})]),
         ] {
@@ -382,6 +386,27 @@ mod tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(edited_midi_clip(e.session()), None);
         assert_eq!(held_clip(e.session()), None);
+    }
+
+    #[test]
+    fn a_length_is_neither_a_bar_nor_dotted_and_triplet_at_once() {
+        for id in ["1 bar", "1/8.t", "1/8t."] {
+            assert_eq!(MidiNoteLength::from_id(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn selecting_another_clip_leaves_a_saved_session_clean() {
+        let (mut e, a, b) = two_tracks();
+        e.execute("midi.follow_track", &json!({"on": false})).unwrap();
+        e.mark_clean();
+        for id in [b, a] {
+            e.execute("edit.select", &json!({"clips": [id]})).unwrap();
+            assert_eq!(held_clip(e.session()), Some(id));
+            assert!(!e.is_dirty(), "the clip kept is navigation, as the selection is");
+        }
+        e.execute("midi.follow_track", &json!({"on": true})).unwrap();
+        assert!(e.is_dirty(), "the setting itself is saved");
     }
 
     #[test]

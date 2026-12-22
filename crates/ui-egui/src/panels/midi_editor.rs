@@ -876,7 +876,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
         // Unlike pitch and velocity, nothing else in the roll tells the channel, so it is written too.
         if color == MidiNoteColor::Channel && r.width() >= 12.0 {
-            painter.text(r.left_center() + vec2(2.5, 0.0), Align2::LEFT_CENTER, n.channel + 1, bold(7.0), t.text_on(fill));
+            painter.text(r.left_center() + vec2(2.5, 0.0), Align2::LEFT_CENTER, u16::from(n.channel) + 1, bold(7.0), t.text_on(fill));
         }
     }
 }

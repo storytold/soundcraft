@@ -248,6 +248,8 @@ enum Run {
     Set(&'static str, Value),
     /// An operation on the clip's notes, named so its result can be announced.
     Notes { label: &'static str, id: &'static str, params: Value },
+    /// Quantize the clip, once a percentage still being typed is set.
+    Quantize,
     /// A step of the selected notes' velocity.
     Velocity { label: &'static str, add: i64 },
 }
@@ -269,7 +271,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
     let bar = Rect::from_min_max(pos2(full.min.x, top), pos2(full.max.x, top + rows(&placed) as f32 * size.row()));
     ui.painter().rect_filled(bar, 0.0, t.panel_bg2);
     ui.painter().hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0, t.border));
-    let mut run = None;
+    let mut runs = Vec::new();
     let mut before: Option<usize> = None;
     for ((group, widths), placed) in groups.iter().zip(&widths).zip(&placed) {
         for (i, ((item, width), (row, x))) in group.iter().zip(widths).zip(placed).enumerate() {
@@ -279,17 +281,47 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
                 ui.painter().vline(r.min.x - GROUP_GAP / 2.0, r.y_range(), Stroke::new(1.0, t.border_light));
             }
             before = Some(*row);
-            run = control(app, ui, *item, r, size, grid_ticks).or(run);
+            runs.extend(control(app, ui, *item, r, size));
         }
     }
+    for run in runs {
+        run_one(app, ui, run, clip);
+    }
+    // Quantize clicked in the frame before: by now a percentage that was being typed is set.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let key = quantize_key(ui);
+    if let Some((clicked, cid)) = ui.data(|d| d.get_temp::<(u64, Option<ClipId>)>(key))
+        && clicked < frame
+    {
+        ui.data_mut(|d| d.remove_temp::<(u64, Option<ClipId>)>(key));
+        if let Some(cid) = cid.filter(|_| clicked + 1 == frame && cid == clip) {
+            let MidiQuantize { strength, swing } = MidiQuantize::current(app.engine.session());
+            let params = json!({"grid": grid_ticks, "strength": strength, "swing": swing});
+            run_on_notes(app, cid, text("Quantize"), "event.quantize", params);
+        }
+    }
+    bar.max.y
+}
+
+/// Where a click on Quantize waits for the next frame: the frame it came in and its clip.
+fn quantize_key(ui: &Ui) -> Id {
+    ui.scope_id().with("midi_quantize_clicked")
+}
+
+fn run_one(app: &mut SoundApp, ui: &Ui, run: Run, clip: Option<ClipId>) {
     match (run, clip) {
-        (Some(Run::Set(id, params)), _) => {
+        (Run::Set(id, params), _) => {
             if let Err(e) = app.run(id, params) {
                 announce(app, e);
             }
         }
-        (Some(Run::Notes { label, id, params }), Some(cid)) => run_on_notes(app, cid, label, id, params),
-        (Some(Run::Velocity { label, add }), Some(cid)) => {
+        (Run::Quantize, _) => {
+            let clicked = (ui.ctx().cumulative_frame_nr(), clip);
+            ui.data_mut(|d| d.insert_temp(quantize_key(ui), clicked));
+            ui.ctx().request_repaint();
+        }
+        (Run::Notes { label, id, params }, Some(cid)) => run_on_notes(app, cid, label, id, params),
+        (Run::Velocity { label, add }, Some(cid)) => {
             match app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": add})) {
                 Ok(reply) => {
                     app.midi.follow_moves(&reply);
@@ -300,10 +332,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
         }
         _ => {}
     }
-    bar.max.y
 }
 
-fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, grid_ticks: i64) -> Option<Run> {
+fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Option<Run> {
     let s = app.engine.session();
     match item {
         Item::View(view) => {
@@ -370,7 +401,7 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, grid_ti
                 } else {
                     picked.map(|(value, dotted, triplet)| MidiNoteLength::Note { value, dotted, triplet })
                 };
-                (length.map(|l| Run::Set("midi.note_length", json!({"length": l.id()}))), focus.or(Some(grid.id)))
+                (length.map(|l| Run::Set("midi.note_length", json!({"length": l.id()}))), if current.is_none() { Some(grid.id) } else { focus })
             })
         }
         Item::Quantize => {
@@ -379,13 +410,11 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, grid_ti
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
             let color = paint_button(ui, r, false, resp.hovered(), resp.has_focus());
             ui.painter().text(r.center(), Align2::CENTER_CENTER, text("Q"), bold(11.0), color);
-            let MidiQuantize { strength, swing } = MidiQuantize::current(s);
-            let params = json!({"grid": grid_ticks, "strength": strength, "swing": swing});
             let resp = resp.on_hover_ui(|ui| {
                 ui.label(label);
                 ui.label(text("Moves the notes toward the grid"));
             });
-            resp.clicked().then_some(Run::Notes { label, id: "event.quantize", params })
+            resp.clicked().then_some(Run::Quantize)
         }
         Item::Strength | Item::Swing => percent(app, ui, item, r, size),
         Item::FollowTrack => {
@@ -490,14 +519,15 @@ fn menu(ui: &mut Ui, r: Rect, key: &str, words: &str, name: &str, items: impl Fn
 type NoteLength = (NoteValue, bool, bool);
 
 /// The items for a note value: one for each of `values`, then Triplet and Dotted, which are
-/// disabled without `modify`. Returns the choice and the current value's item.
+/// disabled without `modify`. Returns the choice and the current value's item: the sixteenth the
+/// editor snaps to when there is none.
 fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, modify: bool) -> (Option<NoteLength>, Option<Id>) {
     let (value, mut dotted, mut triplet) = current.unwrap_or((NoteValue::Sixteenth, false, false));
     let (mut picked, mut focus) = (None, None);
     for v in values {
         let on = current.is_some_and(|(c, _, _)| c == *v);
         let resp = ui.radio(on, note_value_name(*v));
-        if on {
+        if value == *v {
             focus = Some(resp.id);
         }
         if resp.clicked() {
@@ -565,7 +595,9 @@ fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
     } else {
         ("strength", now.strength, 1, text("How much of the way to the grid Quantize moves a note"))
     };
-    let mut value = was;
+    // While dragged the value is only shown; it is set once, at the end.
+    let dragged = ui.scope_id().with(("midi_quantize_dragged", key));
+    let mut value = ui.data(|d| d.get_temp::<u8>(dragged)).unwrap_or(was);
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("midi_quantize", key)).max_rect(field));
     let widgets = &mut child.visuals_mut().widgets;
     for w in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
@@ -583,6 +615,11 @@ fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
         crate::widgets::focus_ring(ui.painter(), field);
     }
     ui.ctx().accesskit_node_builder(resp.id, |node| node.set_label(label));
+    if resp.dragged() {
+        ui.data_mut(|d| d.insert_temp(dragged, value));
+        return None;
+    }
+    ui.data_mut(|d| d.remove_temp::<u8>(dragged));
     resp.on_hover_text(tip);
     (value != was).then(|| Run::Set("midi.quantize_settings", json!({key: value})))
 }

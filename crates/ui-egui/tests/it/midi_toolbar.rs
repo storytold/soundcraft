@@ -178,6 +178,56 @@ fn strength_and_swing_step_with_the_arrow_keys() {
     }
 }
 
+/// A typed percentage counts when Quantize is clicked straight after, without Enter.
+#[test]
+fn quantize_uses_a_strength_just_typed() {
+    let (mut h, [clip, _]) = harness(1500.0, 320.0, "piano_roll");
+    h.state_mut().run("view.grid", json!({"value": "1/4"})).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 60, "start_ticks": 200, "length_ticks": 100})).unwrap();
+    h.run_steps(2);
+    let field = control(&h, "Strength").rect().center();
+    click(&mut h, field);
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+    h.event(Event::Text("50".into()));
+    h.run_steps(2);
+    let quantize = control(&h, "Quantize").rect().center();
+    click(&mut h, quantize);
+    h.run_steps(3);
+    assert_eq!(setting(&mut h, "midi.quantize_settings")["strength"], 50);
+    let start = h.state_mut().run("midi.notes", json!({"clip": clip.0})).unwrap()["notes"][0]["start"].as_i64().unwrap();
+    assert_eq!(start, 100, "half the way to the grid, once");
+}
+
+/// A drag of a percentage is one command, not one for every frame.
+#[test]
+fn dragging_a_percentage_sets_it_once_at_the_end() {
+    let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
+    let at = control(&h, "Strength").rect().center();
+    let strength = |h: &mut Harness<'_, SoundApp>| setting(h, "midi.quantize_settings")["strength"].as_i64().unwrap();
+    let press = |pressed, pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    h.event(press(true, at));
+    for step in 1..=10 {
+        h.event(Event::PointerMoved(at - vec2(4.0 * step as f32, 0.0)));
+        h.run_steps(1);
+        assert_eq!(strength(&mut h), 100, "not before the drag ends");
+    }
+    h.event(press(false, at - vec2(40.0, 0.0)));
+    h.run_steps(2);
+    assert!(strength(&mut h) < 100);
+}
+
+#[test]
+fn the_grid_menu_can_be_worked_when_the_grid_is_no_note() {
+    let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
+    h.state_mut().run("view.grid", json!({"value": {"samples": 1000}})).unwrap();
+    h.run_steps(2);
+    choose(&mut h, "Grid: ", "1/8 note");
+    control(&h, "Grid: 1/8");
+}
+
 fn click(h: &mut Harness<'_, SoundApp>, at: Pos2) {
     h.event(Event::PointerMoved(at));
     h.run_steps(1);
