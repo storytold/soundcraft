@@ -1492,10 +1492,17 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
     }
+    let views = tracks
+        .iter()
+        .map(|t| {
+            let tr = e.session().track(*t).ok_or_else(|| bad("track.view", "no track"))?;
+            Ok((*t, super::mix::stored_view(tr, &v, "track.view")?))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            tr.view = v.clone();
+    for (t, view) in views {
+        if let Some(tr) = s.track_mut(t) {
+            tr.view = view;
         }
     }
     Ok(json!({"view": v}))

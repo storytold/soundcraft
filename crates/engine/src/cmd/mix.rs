@@ -1815,6 +1815,24 @@ pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &Auto
     Ok(AutoParam::Plugin { slot: *slot, param: resolved.id.to_string() })
 }
 
+/// The view string `tr` stores for `view`. A plugin parameter given by name is stored by its id, the
+/// key its lane has, so the lane on show is the one that gets written.
+pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -> Result<String> {
+    let Some(param @ AutoParam::Plugin { .. }) = soundcraft_model::parse_auto_param(view) else {
+        return Ok(view.to_string());
+    };
+    let lane = match resolve_automation_lane(tr, &param, cmd) {
+        // A lane left behind by a plugin since replaced goes by its exact stored id.
+        Err(_) if tr.lane(&param).is_some() => param,
+        resolved => resolved?,
+    };
+    Ok(match lane {
+        AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param } => format!("plugin:instrument:{param}"),
+        AutoParam::Plugin { slot, param } => format!("plugin:{}:{param}", char::from(b'a'.saturating_add(slot))),
+        _ => view.to_string(),
+    })
+}
+
 fn resolve_automation_lanes(session: &Session, tracks: &[TrackId], param: &AutoParam, cmd: &str) -> Result<Vec<(TrackId, AutoParam)>> {
     let mut out = Vec::with_capacity(tracks.len());
     for id in tracks {

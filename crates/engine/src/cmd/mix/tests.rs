@@ -1417,6 +1417,33 @@ fn automation_names_resolve_per_track_before_anything_is_stored() {
     assert_eq!(e.revision, depth);
 }
 
+/// A view set by a parameter's name shows the lane that edits by name write to.
+#[test]
+fn a_view_by_parameter_name_shows_the_lane_that_is_written() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "eq_7band"})).unwrap();
+    let synth = soundcraft_dsp::plugin_info("subtractive_synth").unwrap().params.iter().find(|p| !p.name.eq_ignore_ascii_case(p.id)).unwrap();
+    for view in ["plugin:a:MF Gain".to_string(), format!("plugin:instrument:{}", synth.name)] {
+        e.execute("track.view", &json!({"track": t.0, "view": view})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t.0, "param": view, "at": 0, "value": 0.5})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let shown = soundcraft_model::parse_auto_param(&tr.view).unwrap();
+        assert!(tr.lane(&shown).is_some_and(|l| !l.points.is_empty()), "{view} is shown as {}", tr.view);
+    }
+
+    let before = e.session().track(t).unwrap().view.clone();
+    assert!(e.execute("track.view", &json!({"track": t.0, "view": "plugin:a:no such parameter"})).is_err());
+    assert_eq!(e.session().track(t).unwrap().view, before);
+
+    // A lane whose parameter the plugin now in the slot lacks can still be shown.
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:mid_gain", "at": 0, "value": 1.0})).unwrap();
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+    e.execute("track.view", &json!({"track": t.0, "view": "plugin:a:mid_gain"})).unwrap();
+    assert_eq!(e.session().track(t).unwrap().view, "plugin:a:mid_gain");
+}
+
 /// Apple's Delay unit: a parameter is set by the name `plugin_info` reports.
 #[cfg(target_os = "macos")]
 #[test]

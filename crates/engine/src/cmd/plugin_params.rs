@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "List Plugin Parameters",
         [],
         None,
-        "{track?, slot: 0..9 | a..j | \"instrument\", filter?: string (max 200 characters), offset?: 0, limit?: 200 (1..1000), probe?: false} → {plugin, name, total, offset, limit, has_more, next_offset (null on the last page), params: [{id, name, min, max, default, unit, taper, steps, values, value, value_source, display, display_min?, display_max?}]}. Filter is a Unicode-lowercase substring of id or name; total is the filtered count before pagination. Unit is None|Db|Hz|Ms|Percent|Ratio|Semitones|Cents|Seconds|Toggle|Choice; taper is Linear|Log. Toggle/Choice value is a numeric index into values; Toggle values are always [\"Off\",\"On\"] (host-provided toggle strings are not yet read), and continuous values is []. Non-finite min/max/default/value is null. Without probe, value/value_source come from the session map or default; display uses SoundCraft formatting for built-ins and is null for hosted plugins. With probe, a parameter stored in the session is authoritative: value is that stored value and value_source is \"session\", because the live instance only receives the new value on the next UI frame or audio block. Its display is the plugin's own text for that stored value — the live instance's value_text when the app has the same plugin loaded in the slot (no temporary instance is created), otherwise a temporary instance's value_text, otherwise SoundCraft formatting. A parameter that is not stored is read from that same instance with value_source \"plugin\". display_min and display_max are the plugin's text at the endpoints. Probing is read-only with no session side effects. A temporary instance of a large hosted instrument can take seconds; the live instance does not.",
+        "{track?, slot: 0..9 | a..j | \"instrument\", filter?: string (max 200 characters), offset?: 0, limit?: 200 (1..1000), probe?: false} → {plugin, name, total, offset, limit, has_more, next_offset (null on the last page), params: [{id, name, min, max, default, unit, taper, steps, values, value, value_source, display, display_min?, display_max?}], warnings?}. Filter is a Unicode-lowercase substring of id or name; total is the filtered count before pagination. Unit is None|Db|Hz|Ms|Percent|Ratio|Semitones|Cents|Seconds|Toggle|Choice; taper is Linear|Log. Toggle/Choice value is a numeric index into values; Toggle values are always [\"Off\",\"On\"] (host-provided toggle strings are not yet read), and continuous values is []. Non-finite min/max/default/value is null. Without probe, value/value_source come from the session map or default; display uses SoundCraft formatting for built-ins and is null for hosted plugins. With probe, a parameter stored in the session is authoritative: value is that stored value and value_source is \"session\", because the live instance only receives the new value on the next UI frame or audio block. Its display is the plugin's own text for that stored value — the live instance's value_text when the app has the same plugin loaded in the slot (no temporary instance is created), otherwise a temporary instance's value_text, otherwise SoundCraft formatting. A parameter that is not stored is read from that same instance with value_source \"plugin\". display_min and display_max are the plugin's text at the endpoints. Probing is read-only with no session side effects. A temporary instance of a large hosted instrument can take seconds; the live instance does not. The desktop app loads no temporary instance of a hosted plugin: until the plugin runs in its slot, a probe there answers as without probe, and warnings says so.",
         has_selection,
         plugin_params
     )]
@@ -193,7 +193,17 @@ fn plugin_params(e: &mut Engine, p: &Value) -> Result<Value> {
         let mut source = LiveProbe { live, at: crate::LiveSlot { track, slot: index, plugin: &insert.plugin } };
         return Ok(response(info, &insert, filter.as_deref(), offset, limit, Some(&mut source)));
     }
-    let mut instance = if probe && page_has_params(info, filter.as_deref(), offset) {
+    let wants_instance = probe && page_has_params(info, filter.as_deref(), offset);
+    // The desktop app loads no hosted plugin here: a large one would stall the window.
+    if wants_instance && soundcraft_mix::is_third_party(&insert.plugin) && !e.plugin_sources().temporary {
+        let mut reply = response(info, &insert, filter.as_deref(), offset, limit, None);
+        reply["warnings"] = json!([format!(
+            "not probed: `{}` is not running in this slot yet, and the app does not load a plugin just to read its parameters; these are the session's values and the defaults. Probe again once it runs",
+            insert.plugin
+        )]);
+        return Ok(reply);
+    }
+    let mut instance = if wants_instance {
         let state = insert.state_bytes();
         let sample_rate = e.session().sample_rate.as_f64() as f32;
         let mut instance = soundcraft_mix::create_instance(&insert.plugin, state.as_deref(), sample_rate, 512, 2)
@@ -485,6 +495,28 @@ mod tests {
         assert!(params.iter().all(|param| param.get("display").and_then(Value::as_str).is_some()));
         assert!(params.iter().all(|param| param.get("display_min").and_then(Value::as_str).is_some()));
         assert!(params.iter().all(|param| param.get("display_max").and_then(Value::as_str).is_some()));
+    }
+
+    /// The desktop app: a hosted plugin that isn't running in its slot is not loaded to be probed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_temporary_plugins_a_probe_loads_no_hosted_plugin_and_says_so() {
+        let mut e = Engine::default();
+        e.set_temporary_plugins(false);
+        e.execute("track.new", &json!({"kind": "instrument", "instrument": "au:aumu:dls :appl"})).unwrap();
+        let track = e.session().tracks[0].id.0;
+        let query = json!({"track": track, "slot": "instrument", "probe": true});
+        let reply = e.execute(CMD, &query).unwrap();
+        let params = listed_params(&reply);
+        assert!(!params.is_empty(), "the parameters are still listed");
+        assert!(params.iter().all(|param| param["value_source"] != "plugin" && param["display"].is_null()), "nothing was read from a plugin");
+        assert!(reply["warnings"][0].as_str().is_some_and(|w| w.contains("not running in this slot")), "{}", reply["warnings"]);
+
+        // A built-in is cheap to make, so it still answers.
+        let eq = insert_eq(&mut e);
+        let reply = e.execute(CMD, &json!({"track": eq, "slot": 0, "filter": "mid_gain", "probe": true})).unwrap();
+        assert!(listed_params(&reply)[0]["display_min"].is_string());
+        assert!(reply.get("warnings").is_none());
     }
 
     /// Surge XT reports 775 parameters: more than one default page.
