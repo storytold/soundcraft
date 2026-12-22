@@ -983,7 +983,7 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+fn write_session(session: &Session, path: &str, overwrite: bool, confirm: Option<ConfirmDirectory>) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -1109,7 +1109,13 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         }
         written += usize::from(new);
     }
-    if written > 0 {
+    // A previous attempt can have created a matching WAV but failed to
+    // publish its directory entry. Check reused files on a retry as well.
+    if let Some(sync) = confirm
+        && !pending.is_empty()
+    {
+        sync(&audio_dir)?;
+    } else if written > 0 {
         sync_dir(&audio_dir);
     }
     let text = match checked {
@@ -1125,26 +1131,69 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     if !overwrite && read_file(&p).is_ok_and(|old| old != text.as_bytes()) {
         back_up(&p);
     }
-    replace_file(&tmp, &p, text.as_bytes())?;
+    replace_file_checked(&tmp, &p, text.as_bytes(), confirm)?;
     Ok((s, written, p))
 }
 
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the
 /// old or the new contents, never a mix.
 pub fn replace_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file_checked(tmp, file, bytes, None)
+}
+
+type ConfirmDirectory = fn(&Path) -> Result<()>;
+
+/// Publish a checkpoint marker with the same durability as a recovered project.
+pub(crate) fn replace_recovery_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file_checked(tmp, file, bytes, Some(confirm_directory))
+}
+
+fn replace_file_checked(tmp: &Path, file: &Path, bytes: &[u8], confirm: Option<ConfirmDirectory>) -> Result<()> {
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     crate::file_access::check_write(tmp).map_err(EngineError::Io)?;
-    replace_with(tmp, file, write_synced(tmp, bytes))
+    publish_written(tmp, file, write_synced(tmp, bytes), confirm)
 }
 
 /// Renames `tmp` over `file` once it is `written`, or removes it when writing or renaming failed.
 /// The caller has checked both paths ([`crate::file_access::check_write`]).
 fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result<()> {
+    publish_written(tmp, file, written, None)
+}
+
+fn publish_written(tmp: &Path, file: &Path, written: std::io::Result<()>, confirm: Option<ConfirmDirectory>) -> Result<()> {
+    let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Err(err) = written.and_then(|()| std::fs::rename(tmp, file)) {
         let _ = std::fs::remove_file(tmp);
         return Err(EngineError::Io(format!("{}: {err}", file.display())));
     }
-    sync_dir(file.parent().unwrap_or(Path::new("")));
+    if let Some(sync) = confirm {
+        // Windows cannot flush directories through File::open. Flush the
+        // published file handle after replacement as well as the staging file.
+        #[cfg(windows)]
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.sync_all())
+            .map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
+        sync(dir)?;
+    } else {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
+fn confirm_directory(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        // Save As can create the project folder and its parents as well.
+        // Confirm their names too, including on a retry after a failed sync.
+        let full = dir.canonicalize().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+        for folder in full.ancestors() {
+            std::fs::File::open(folder).and_then(|d| d.sync_all()).map_err(|err| EngineError::Io(format!("{}: {err}", folder.display())))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 

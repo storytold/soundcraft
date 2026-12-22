@@ -20,9 +20,11 @@ when power fails.
    project. Once that save is independent of the old recovery folder, a
    complete recovery retires its history. A saved history with a recording
    plan can stay on disk marked as handled so it stops prompting on startup.
+   An older, unnumbered backup also stays on disk marked as handled.
    A fresh autosave can replace a single fully recovered checkpoint.
 4. Saving an earlier edit leaves the newer work available. If a Media Folder
-   is offline, reconnect it and recover again to place the missing take.
+   is offline, save your work, reconnect the folder and restart SoundCraft.
+   Choose **Recover** again to place the missing take.
    A failed save or incomplete recovery leaves the original history available.
    **Discard** followed by **Delete all recovery versions** removes the whole
    history. Use it only when you no longer need any version or take.
@@ -39,10 +41,10 @@ project, recordings and externally linked media on another device.
 The writer syncs new audio before publishing a numbered directory containing
 the session, its original path, the project file length and any recording
 plan. A BLAKE3 checksum covers all four fields. Recovery skips incomplete
-staging directories and
-checkpoints that fail verification. An earlier checkpoint can still reference
-a previous take after undo. The writer retires shared audio only when the last
-retained checkpoint referencing it expires.
+staging directories and checkpoints that fail verification.
+An earlier checkpoint can still reference a previous take after undo. The
+writer retires shared audio only when the last retained checkpoint referencing
+it expires.
 
 Audio already stored on disk and externally linked files remain references.
 The checkpoint checksum does not cover those files or the audio samples.

@@ -16,7 +16,12 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
     }
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    save_with_confirmation(e, path, super::confirm_directory)
+}
+
+fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirectory) -> Result<usize> {
+    let recovery = e.recovered.is_some() && crate::file_access::current().is_none();
+    let (fresh, written, p) = write_session(e.session(), path, false, recovery.then_some(sync))?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
@@ -24,7 +29,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     e.mark_clean();
     // Saving a recovered document as a copy also completes recovery. A
     // background copy, a failed write or a scoped agent must not retire it.
-    if crate::file_access::current().is_none()
+    if recovery
         && let Some(left) = e.recovered.as_ref()
         && left.retire_saved(&p, e.session())
     {
@@ -56,13 +61,13 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, None).map(|(_, n, _)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    write_session(e.session(), path, false, None).map(|(_, n, _)| n)
 }
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
@@ -382,6 +387,38 @@ mod save_tests {
         open_session(&mut r, &p).unwrap();
         assert_eq!(r.session().track_by_name("Kick").unwrap().mixer.volume_db, -7.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_survives_directory_sync_failures_and_retries_reused_audio() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-sync");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let mut e = Engine::default();
+        let left = leftovers(&root).remove(0);
+        recover(&mut e, &left).unwrap();
+        let path = scratch.0.join("Song.scraft");
+        let name = path.to_str().unwrap();
+        let fail_audio = |dir: &Path| {
+            if dir.ends_with("Audio Files") { Err(EngineError::Io("could not sync audio".into())) } else { Ok(()) }
+        };
+        let fail_project = |dir: &Path| {
+            if dir.ends_with("Audio Files") { Ok(()) } else { Err(EngineError::Io("could not sync project".into())) }
+        };
+        for sync in [fail_audio as super::super::ConfirmDirectory, fail_audio, fail_project] {
+            assert!(save_with_confirmation(&mut e, name, sync).is_err());
+            assert!(e.is_dirty() && e.recovered.is_some());
+            assert_eq!(leftovers(&root), std::slice::from_ref(&left));
+        }
+        assert!(path.is_file(), "the rename succeeded before its directory sync failed");
+        save_session(&mut e, name).unwrap();
+        assert!(e.recovered.is_none() && leftovers(&root).is_empty());
+        assert!(open_session(&mut e, &path).unwrap().is_empty());
+        assert!(!e.session().sources.is_empty());
     }
 
     fn with_take(level: f32) -> Engine {

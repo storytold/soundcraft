@@ -132,18 +132,22 @@ mod history {
         legacy: bool,
     }
 
-    fn checked(path: &Path) -> Option<Checkpoint> {
+    // Old, unnumbered autosaves have no published digest. Compute one so
+    // saving a recovery acknowledges only the exact files that were opened.
+    fn snapshot(path: &Path) -> Option<Checkpoint> {
         let origin = read_small(&path.join(ORIGIN))?;
         let len = path.join(ORIGIN_LEN);
         let length = if len.try_exists().ok()? { Some(read_small(&len)?) } else { None };
-        let plan = if path.join(RECORDING).try_exists().ok()? { read_small(&path.join(RECORDING))? } else { String::new() };
+        let plan = if path.join(RECORDING).try_exists().ok()? { read_small(&path.join(RECORDING)).filter(|s| !s.is_empty())? } else { String::new() };
         let text = crate::io::read_session_text(path.join(SESSION)).ok()?;
-        let sum = read_small(&path.join(DIGEST))?;
-        if digest(&text, &origin, &plan, length.as_deref()) != sum {
-            return None;
-        }
+        let sum = digest(&text, &origin, &plan, length.as_deref());
         let origin_len = length.as_deref().and_then(|s| s.parse().ok());
         Some(Checkpoint { origin, origin_len, recording: !plan.is_empty(), digest: sum, legacy: length.is_none() })
+    }
+
+    fn checked(path: &Path) -> Option<Checkpoint> {
+        let checkpoint = snapshot(path)?;
+        (checkpoint.digest == read_small(&path.join(DIGEST))?).then_some(checkpoint)
     }
 
     fn mirrored_len(dir: &Path) -> Option<u64> {
@@ -179,14 +183,16 @@ mod history {
             self.latest && self.digest.as_ref().is_some_and(|sum| read_small(&self.location().join("saved")).as_ref() == Some(sum))
         }
         pub(crate) fn validate(&self) -> Result<()> {
-            if self.number != 0
-                && !checked(&self.location()).is_some_and(|c| {
-                    self.digest.as_ref() == Some(&c.digest)
-                        && self.origin.as_deref().unwrap_or_default() == c.origin
-                        && self.origin_len == c.origin_len
-                        && self.recording == c.recording
-                })
-            {
+            if self.number == 0 && self.digest.is_none() {
+                return Ok(());
+            }
+            let current = if self.number == 0 { snapshot(&self.dir) } else { checked(&self.location()) };
+            if !current.is_some_and(|c| {
+                self.digest.as_ref() == Some(&c.digest)
+                    && self.origin.as_deref().unwrap_or_default() == c.origin
+                    && self.origin_len == c.origin_len
+                    && self.recording == c.recording
+            }) {
                 return Err(EngineError::Io("Damaged or changed backup. Choose another version.".into()));
             }
             Ok(())
@@ -207,7 +213,7 @@ mod history {
                 for entry in fs::read_dir(&folder).ok()? {
                     let entry = entry.ok()?;
                     if !entry.file_type().ok()?.is_file()
-                        || !matches!(entry.file_name().to_str()?, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | DIGEST | "saved")
+                        || !matches!(entry.file_name().to_str()?, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | DIGEST | "saved" | ".saved.tmp")
                     {
                         return None;
                     }
@@ -242,12 +248,16 @@ mod history {
             let candidate = |(index, number): (usize, u64)| {
                 let path = if number == 0 { dir.clone() } else { dir.join(format!("version-{number:016}")) };
                 let mut copy = index != 0;
-                let (origin, origin_len, recording, digest) = if number == 0 {
-                    (read_small(&path.join(ORIGIN)).unwrap_or_default(), mirrored_len(&path), path.join(RECORDING).is_file(), None)
-                } else {
-                    let c = checked(&path)?;
-                    copy |= c.legacy;
+                let checkpoint = match (index, number) {
+                    (0, 0) => snapshot(&path),
+                    (_, 0) => None,
+                    _ => Some(checked(&path)?),
+                };
+                let (origin, origin_len, recording, digest) = if let Some(c) = checkpoint {
+                    copy |= number != 0 && c.legacy;
                     (c.origin, c.origin_len, c.recording, Some(c.digest))
+                } else {
+                    (read_small(&path.join(ORIGIN)).unwrap_or_default(), mirrored_len(&path), path.join(RECORDING).is_file(), None)
                 };
                 let origin = (!origin.is_empty()).then_some(origin);
                 let session = path.join(SESSION);
@@ -258,18 +268,18 @@ mod history {
                     name,
                     origin,
                     origin_len,
+                    latest: index == 0 && digest.is_some(),
                     digest,
                     saved,
                     recording,
                     number,
                     copy,
-                    latest: number != 0 && index == 0,
                     earlier: Vec::new(),
                 };
                 left.copy = left.requires_copy();
                 Some(left)
             };
-            let legacy = ids.is_empty() && dir.join("lock").is_file();
+            let legacy = ids.is_empty() && dir.join("lock").is_file() && matches!(dir.join(super::LOCK).try_exists(), Ok(false));
             let mut found = ids.into_iter().enumerate().filter_map(candidate).take(KEEP);
             let Some(mut newest) = found.next() else {
                 // The compatibility files weren't published together. Never
@@ -602,7 +612,7 @@ pub struct Leftover {
 }
 
 impl Leftover {
-    /// This version is the newest published checkpoint, not a fallback or earlier choice.
+    /// The newest published checkpoint or a complete, unnumbered legacy autosave.
     pub fn is_latest(&self) -> bool {
         self.latest
     }
@@ -630,16 +640,14 @@ impl Leftover {
         if !self.independent(Some(saved), session) {
             return false;
         }
-        if self.recording || self.earlier.iter().any(|older| older.recording) {
+        if self.number == 0 || self.recording || self.earlier.iter().any(|older| older.recording) {
             let Some(sum) = &self.digest else { return false };
-            let marker = self.location().join("saved");
-            return self.handled()
-                || std::fs::File::create_new(marker)
-                    .and_then(|mut f| {
-                        f.write_all(sum.as_bytes())?;
-                        f.sync_all()
-                    })
-                    .is_ok();
+            let dir = self.location();
+            if self.handled() {
+                // A previous rename may have succeeded but its directory sync failed.
+                return history::sync(&dir).is_ok();
+            }
+            return crate::io::replace_recovery_file(&dir.join(".saved.tmp"), &dir.join("saved"), sum.as_bytes()).is_ok();
         }
         discard(self).is_ok()
     }
@@ -647,16 +655,22 @@ impl Leftover {
     // Recheck the published versions under the writer lock. Don't recursively
     // remove a folder with an incomplete write or unrecognized contents.
     fn lock_current(&self) -> Option<std::fs::File> {
-        let lock = std::fs::OpenOptions::new().write(true).open(self.dir.join(LOCK)).ok()?;
+        let marker = if self.number == 0 { "lock" } else { LOCK };
+        let lock = std::fs::OpenOptions::new().write(true).open(self.dir.join(marker)).ok()?;
         lock.try_lock().ok()?;
         let current = Self::newest(self.dir.clone())?;
         if !self.latest
+            || !current.latest
             || current.number != self.number
             || current.digest != self.digest
             || current.saved != self.saved
             || current.earlier != self.earlier
         {
             return None;
+        }
+        // Legacy folders are only marked as saved. Never remove their files.
+        if self.number == 0 {
+            return Some(lock);
         }
         for entry in std::fs::read_dir(&self.dir).ok()? {
             let entry = entry.ok()?;
@@ -2078,6 +2092,46 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_autosave_is_offered_until_an_independent_save_and_again_if_changed() {
+        for with_length in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("Old autosave");
+            let path = root.path().join("Song.scraft");
+            let mut e = Engine::default();
+            crate::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+            backdate(&path);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("lock"), "").unwrap();
+            std::fs::write(dir.join(ORIGIN), path.to_str().unwrap()).unwrap();
+            if with_length {
+                std::fs::write(dir.join(ORIGIN_LEN), path.metadata().unwrap().len().to_string()).unwrap();
+            }
+            let mut old = Session { name: "Old session".into(), ..Session::default() };
+            std::fs::write(dir.join(SESSION), old.to_json().unwrap()).unwrap();
+            let left = leftovers(root.path()).remove(0);
+            recover(&mut e, &left).unwrap();
+            assert_eq!(e.path.is_some(), with_length);
+            let blocked = path.join("Blocked.scraft");
+            assert!(crate::io::save_session(&mut e, blocked.to_str().unwrap()).is_err());
+            assert!(!leftovers(root.path()).is_empty());
+            let copy = root.path().join("Copy.scraft");
+            let saved = if with_length { &path } else { &copy };
+            crate::io::save_session(&mut e, saved.to_str().unwrap()).unwrap();
+            assert!(leftovers(root.path()).is_empty());
+            assert!(dir.join(SESSION).is_file());
+
+            old.name = "Changed session".into();
+            std::fs::write(dir.join(SESSION), old.to_json().unwrap()).unwrap();
+            assert!(recover(&mut e, &left).is_err());
+            let changed = leftovers(root.path()).remove(0);
+            recover(&mut e, &changed).unwrap();
+            assert_eq!(e.session().name, old.name);
+            crate::io::save_session(&mut e, copy.to_str().unwrap()).unwrap();
+            assert!(leftovers(root.path()).is_empty());
+        }
+    }
+
+    #[test]
     fn compatibility_copy_survives_a_broken_numbered_version() {
         let root = tempfile::tempdir().unwrap();
         let mut writer = Autosave::create(root.path(), "Song").unwrap();
@@ -2092,6 +2146,8 @@ mod tests {
         assert!(fallback.is_copy());
         recover(&mut engine, &fallback).unwrap();
         assert_eq!(levels(&engine), [0.5]);
+        crate::io::save_session(&mut engine, root.path().join("Copy.scraft").to_str().unwrap()).unwrap();
+        assert!(!leftovers(root.path()).is_empty());
         discard(&fallback).unwrap();
         discard(&fallback).unwrap();
     }
@@ -2151,6 +2207,34 @@ mod tests {
         assert_eq!(levels(&e), [0.5]);
         open_session(&mut e, &latest).unwrap();
         assert_eq!(levels(&e), [-0.25]);
+    }
+
+    #[test]
+    fn saving_retries_a_torn_recording_marker_without_writing_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let mut writer = Autosave::create(&root, "Song").unwrap();
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![] };
+        writer.write(&Session::default(), None, Some(&plan)).unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        let marker = left.location().join("saved");
+        let project = dir.path().join("Song.scraft");
+        std::fs::create_dir(&marker).unwrap();
+        crate::io::save_session(&mut e, project.to_str().unwrap()).unwrap();
+        assert!(e.recovered.is_some());
+        std::fs::remove_dir(&marker).unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, "partial").unwrap();
+        std::fs::hard_link(&other, &marker).unwrap();
+        std::fs::hard_link(&other, left.location().join(".saved.tmp")).unwrap();
+        crate::io::save_session(&mut e, project.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "partial");
+        assert!(e.recovered.is_none() && leftovers(&root).is_empty());
+        assert!(left.location().join(RECORDING).exists());
+        assert!(left.retire_saved(&project, e.session()));
     }
 
     #[test]
