@@ -1306,6 +1306,15 @@ fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
 fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_to_current", p)?;
     let r = range_param(e, "automation.write_to_current", p)?;
+    if !all {
+        // The lane written is the one in each track's view, which can name a parameter the plug-in
+        // in that slot has since stopped offering for automation.
+        for t in &tracks {
+            let Some(tr) = e.session().track(*t) else { continue };
+            let param = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
+            validate_automation_target(e, "automation.write_to_current", &[*t], &param)?;
+        }
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
