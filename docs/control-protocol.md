@@ -29,8 +29,9 @@ While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences
 `AI-MCP` flag, the ArtCraft Launcher's switch instead), the open window serves a second control channel for agents
 (loopback only, `agent-connection.json` in the settings folder, a challenge handshake with the
 token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
-agent folders; `agent.folders` returns them, and `ui.agent_settings` is refused. `soundcraft-cli
-mcp` is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
+agent folders; `agent.folders` returns them, and `ui.agent_settings` and `ui.set` are refused.
+`ui.set` can change paths that later UI frames read outside the agent folders. `soundcraft-cli mcp`
+is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
 
 ## Isolated automation profiles
 
@@ -127,7 +128,7 @@ computer's own disks:
 | `session.inspect` | `{detail?: "summary"|"full"}` | The document: tracks, clips (with times), inserts (+params when full), sends, routing, automation, markers, groups, busses, sources (`loaded` true when decoded audio is in the pool), selection, zoom (`samples_per_px`, `scroll`), transport, undo and redo labels (each null when there is no step). |
 | `ui.inspect` | `{}` | UI state (`window`, panels, dialogs), window size, playing/position, audio device, MIDI inputs (`midi_inputs`: name, enabled, open; `midi_events`: messages received so far; `midi_events_dropped`: messages a full input queue dropped), and `edit_layout` (timeline rect and every track row's rect, for clicking). |
 | `audio.health` | `{reset?: bool}` | How the realtime audio path keeps up since the output opened (or the last reset): `health` holds `callbacks`, `xruns` (underruns the device reported), `late_callbacks` (callbacks that overran their buffer period; not every one is audible, and the device may report the same overrun as an xrun) and `worst_load` (slowest callback as a share of its buffer period, to 0.001; 1.0 = it overran). Also `device`, `silent`, `sample_rate`, `buffer_frames` (the buffer in use: the chosen size, or on the device default the size the stream runs at; `null` when the device reports none) and `buffer_default` (true when a non-silent output is open in Device default mode, that is with no fixed size chosen; on Core Audio the size it runs at can still be an earlier fixed size, #1779). The first blocks create plugins and may read late, so a stress run resets once playback is under way. `reset: true` returns the reading and counts afresh from it; no event falls between the two. |
-| `ui.set` | any `UiState` fields | e.g. `{"window": "Mix", "narrow_mix": true}`. |
+| `ui.set` | any `UiState` fields | e.g. `{"window": "Mix", "narrow_mix": true}`. Available to the person's control channel; refused for agents because UI paths can affect later reads outside their folders. |
 | `ui.menu.list` | `{}` | Every catalog menu path and the command that implements it (or null). |
 | `ui.menu.invoke` | `{path}` or `{id}` | Like clicking the menu item: may open its dialog (e.g. `"Track > New..."`). |
 | `ui.click` | `{x, y, button?, count?, cmd?, shift?, alt?, ctrl?}` | Synthetic click (window points). The reply is sent only after a UI pass has applied the press/release. |
@@ -242,6 +243,21 @@ System to Dark, or on Linux to the desktop's portal setting when one is availabl
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown. With `"reveal":true`, a hidden track, or one in a closed folder, is
 shown first (`track.reveal`), as the Groups list's Tracks submenu does.
+
+`meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
+master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
+`max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
+readings cover. A value is `null` until it has been measured; `momentary_lufs` and `short_term_lufs` are
+also `null` while the transport is stopped. `available` is `false` when the app has no audio output to
+measure with, and then every value is `null`. `meters.loudness_reset` starts the measurement again and
+answers the cleared reading, so "reset, play the range, read" measures that range.
+`window.loudness {"value"?: bool}` shows or hides the Loudness window, which shows the same readings.
+Hide All Floating Windows (`window.hide_floating`) hides it too.
+Without the app there is no playing mix to measure: `file.bounce` reports the `lufs` of the range it
+renders. The two can differ a little: a bounce of a range also renders the tail that plugin latency
+leaves after the range's end, which playback of the range stops before; and for a main of 7.1 or wider
+the bounce does not yet weight the speakers as this meter does (#2257), so there the readings agree
+exactly only for stereo and 5.1.
 
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
