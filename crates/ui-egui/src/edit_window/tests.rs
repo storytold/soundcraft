@@ -5241,7 +5241,8 @@ fn a_right_click_on_the_band_above_a_stored_selection_reaches_the_band() {
     h.state_mut().engine.session_mut().add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
     h.run_steps(2);
     let row = marker_ruler(&h);
-    let x = x_of(h.state().engine.session(), timeline(&h), (from + to) / 2);
+    // Near the selection's end, clear of its name, which covers the band's full height.
+    let x = x_of(h.state().engine.session(), timeline(&h), to) - 8.0;
     for (y, name) in [(row.min.y + rulers::BAND_INSET + 0.5, "Verse"), (row.center().y, "Take")] {
         right_click(&mut h, pos2(x, y));
         h.get_by_role_and_label(Role::Button, "Delete").click();
@@ -5301,6 +5302,7 @@ fn the_keyboard_reaches_each_marker_and_its_menu() {
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
     assert_eq!(selection(&h), Range::point(verse), "Go To goes there");
+    assert!(h.state().ui.announcement.starts_with("Verse at "), "and says so: {}", h.state().ui.announcement);
 
     menu_key(&mut h);
     h.get_by_role_and_label(Role::Button, "Edit…").focus();

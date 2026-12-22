@@ -303,7 +303,7 @@ impl<'a> MarkerRow<'a> {
         let plate = self.plates[i]
             .filter(|_| k == 0 || pin.is_none())
             .map(|r| if markers.len() == 1 { r } else { Rect::from_x_y_ranges(r.x_range(), top..=bottom) });
-        let range = || self.ranges.iter().find(|(_, m)| m.id == markers[k].id).map(|(r, _)| *r);
+        let range = || self.ranges.iter().find(|(_, m)| m.id == markers[k].id).map(|(r, _)| r.expand2(vec2(TICK_W / 2.0, 0.0)));
         match (pin, plate) {
             (Some(pin), Some(plate)) => Some(pin.union(plate)),
             (pin, plate) => pin.or(plate).or_else(range).or(self.bands[i]),
@@ -507,6 +507,9 @@ fn draw_pins(painter: &egui::Painter, row: &mut MarkerRow, n: usize, view: Rect)
     }
 }
 
+/// The width of the tick at each end of a stored selection.
+const TICK_W: f32 = 3.0;
+
 /// Each end of a stored selection gets a two-tone tick, dark outside and light inside, so it
 /// reads on any band, stripe, other selection or name chip: ticks go on last, after every fill,
 /// pin and name, so a name running across a selection's end leaves that end showing.
@@ -514,7 +517,7 @@ fn draw_ticks(painter: &egui::Painter, selections: &[(Rect, &MemoryLocation)]) {
     for (rect, _) in selections {
         for x in [rect.min.x, rect.max.x] {
             let ends = [pos2(x, rect.min.y), pos2(x, rect.max.y)];
-            painter.line_segment(ends, Stroke::new(3.0, Color32::BLACK));
+            painter.line_segment(ends, Stroke::new(TICK_W, Color32::BLACK));
             painter.line_segment(ends, Stroke::new(1.0, Color32::WHITE));
         }
     }
@@ -734,6 +737,14 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     marker_controls(app, ui, s, crate::localization::text(ruler_label(id)), &shown, row, &resp);
 }
 
+/// [`go_to`] from the keyboard, which leaves the focus where it was: say where the insertion point went.
+fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation) {
+    if go_to(app, m) {
+        app.ui.status = super::track_markers::position_line(s, m);
+        app.ui.announce_status();
+    }
+}
+
 /// The markers `row` shows as controls for the keyboard and screen readers, in time order, in a
 /// group named like the ruler's visible label whose description lists them. Each takes the focus
 /// at its flag and name: Enter or Space goes to it, and Shift+F10 opens the menu that a right-click
@@ -793,10 +804,8 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
         let keyed = focused == Some(control.id)
             && !crate::widgets::context_menu_by_key(&control)
             && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
-        if (keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click))) && go_to(app, m) {
-            // The insertion point moved while the focus stayed here: say where it is now.
-            app.ui.status = super::track_markers::position_line(s, m);
-            app.ui.announce_status();
+        if keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click)) {
+            go_to_and_say(app, s, m);
         }
         if control.has_focus() {
             // Inside the marker's edges, as the rows above and below leave no room outside them.
@@ -805,19 +814,24 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
         // A right-click reaches the ruler, so the marker under it takes that press for its menu.
         let opener = if pressed == Some(m.id) { control.union(ruler.clone()) } else { control.clone() };
         let beside = shown.get(n + 1).or_else(|| n.checked_sub(1).and_then(|p| shown.get(p))).map(|(m, _)| control_id(m));
-        crate::widgets::context_menu(&opener, app.dialogs.open.is_none(), |ui| marker_menu(app, ui, m, control.id, beside));
+        crate::widgets::context_menu(&opener, app.dialogs.open.is_none(), |ui| marker_menu(app, ui, s, m, control.id, beside));
     }
 }
 
 /// A marker's right-click menu. `control` is the marker's own, and `beside` a neighbour's, which
 /// takes the keyboard focus when the marker is deleted by keyboard.
-fn marker_menu(app: &mut SoundApp, ui: &mut Ui, m: &MemoryLocation, control: egui::Id, beside: Option<egui::Id>) {
+fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation, control: egui::Id, beside: Option<egui::Id>) {
     // The focus follows only the keyboard: after a mouse click, Space must still play.
     let by_key = |resp: &egui::Response| !resp.clicked_by(egui::PointerButton::Primary);
     ui.set_max_width(160.0);
     ui.add(egui::Label::new(egui::RichText::new(&m.name).strong()).truncate());
-    if ui.button(crate::localization::text("Go To")).clicked() {
-        go_to(app, m);
+    let go = ui.button(crate::localization::text("Go To"));
+    if go.clicked() {
+        if by_key(&go) {
+            go_to_and_say(app, s, m);
+        } else {
+            go_to(app, m);
+        }
         ui.close();
     }
     let edit = ui.button(crate::localization::text("Edit…"));
