@@ -465,9 +465,14 @@ pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing 
 
 /// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
 /// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
-const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+/// Search leaves them out too.
+pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[
+    ("View > Mix Window Views > Object", "object routing isn't implemented"),
+    // Run from the window, its command only reads the record folders, so nothing would happen (#3039).
+    ("Setup > Disk Allocation...", "there is no window to choose the record folders"),
+];
 
-/// Whether a disabled menu leaf says "Not available yet." on hover.
+/// Whether a menu leaf is disabled and says "Not available yet." on hover.
 fn says_not_available_yet(path: &str) -> bool {
     catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
 }
@@ -491,7 +496,7 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
-    let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) {
+    let enabled = if app.ui.show_preferences || says_not_available_yet(path) {
         false
     } else {
         match id {
@@ -1589,6 +1594,18 @@ mod tests {
         assert_eq!(app.ui.mix_views, before);
         assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
         assert!(!says_not_available_yet(comments));
+    }
+
+    /// There is no Disk Allocation window, and the bare command only reads the folders: the menu
+    /// item is disabled and `ui.menu.invoke` says why instead of doing nothing.
+    #[test]
+    fn disk_allocation_is_not_available() {
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = "Setup > Disk Allocation...";
+        let id = command_for_path(path, &ui_aliases()).expect("Disk Allocation has a command");
+        assert!(!item_state(&app, path, Some(&id)).0);
+        assert!(says_not_available_yet(path), "the disabled item says why on hover");
+        assert!(unavailable(&id, path).is_some_and(|why| why.contains("no window")));
     }
 
     /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and
