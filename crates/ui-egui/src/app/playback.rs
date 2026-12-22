@@ -786,12 +786,13 @@ mod tests {
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
             app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+            let before = app.ui.announcements;
             match how {
                 "in the browser" => crate::dialogs::open_session_bytes(&mut app, "Song".into(), bytes.clone()),
                 "session.open" => drop(app.run(how, json!({"path": path})).unwrap()),
                 _ => drop(app.run(how, json!({})).unwrap()),
             }
-            said.push((how, app.ui.status.clone(), app.ui.announcement == app.ui.status));
+            said.push((how, app.ui.status.clone(), app.ui.announcements > before && app.ui.announcement == app.ui.status));
         }
         let _ = std::fs::remove_dir_all(&dir);
         for (how, status, heard) in said {
