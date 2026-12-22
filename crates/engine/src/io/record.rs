@@ -156,8 +156,8 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 pub struct Finished {
     pub clips: Vec<soundcraft_model::ClipId>,
     /// A take outside a punch or loop held audio, but the placement offset moved all of it before
-    /// the record start, where a take is cropped: nothing was placed from it, and its files were
-    /// removed like a pass stopped in the pre-roll.
+    /// the record start, where a take is cropped: nothing was placed from it. Its files stay on
+    /// disk: the offset may have been mistyped, and Undo can't bring back a deleted take.
     pub before_start: bool,
 }
 
@@ -188,9 +188,10 @@ pub(crate) fn place_recording_reporting(
 /// placed from: a pass stopped in the pre-roll, before the punch range, leaves no file behind. A
 /// take with a placed clip keeps all its files, even those that hold only pre-roll: until the
 /// finished session is saved, recovering an interrupted session finds the take from its first
-/// file on. A take with a file that couldn't be read (that is reported) is kept, and so is a file
-/// a source names, in the session, in a document Undo or Redo can bring back, or in the session
-/// as last saved.
+/// file on. A take the placement offset moved wholly before the record start keeps its files
+/// ([`Finished::before_start`]). A take with a file that couldn't be read (that is reported) is
+/// kept, and so is a file a source names, in the session, in a document Undo or Redo can bring
+/// back, or in the session as last saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Finished {
     finish_recording_keeping(e, plan, takes).0
 }
@@ -246,7 +247,8 @@ pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBu
 /// What [`add_recording_in`] placed and left.
 struct Placed {
     clips: Vec<soundcraft_model::ClipId>,
-    /// The files of the takes nothing was placed from, whose files could all be read.
+    /// The files of the takes nothing was placed from because the pre-roll, a punch or a loop kept
+    /// none of them, whose files could all be read.
     unused: Vec<PathBuf>,
     /// Such a take held audio the shift moved wholly before `start` (see
     /// [`Finished::before_start`]).
@@ -357,9 +359,12 @@ fn add_recording_in(
             e.message(problem.clone());
             unread.push(Unread { managed, error: problem });
         }
-        before_start |= cropped && clips.is_empty();
+        // A take the offset alone threw away keeps its files: only a pre-roll, punch or loop
+        // that keeps none of a take makes them unused.
+        let thrown_away = cropped && clips.is_empty();
+        before_start |= thrown_away;
         out.extend(clips);
-        if all_read {
+        if all_read && !thrown_away {
             unused.extend(skipped);
         }
     }
@@ -898,9 +903,9 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A take outside a punch that the placement offset moves wholly before the record start is
-    /// cropped away like a pre-roll pass, and says so; one that keeps a sample, or held nothing,
-    /// does not.
+    /// A take outside a punch that the placement offset moves wholly before the record start places
+    /// nothing and says so, but its file stays on disk; one that keeps a sample, or held nothing,
+    /// is not reported.
     #[test]
     fn a_take_the_offset_moves_before_the_record_start_is_told_apart() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-before-start-{}", std::process::id()));
@@ -919,7 +924,7 @@ mod record_tests {
         write_take(&early, 1_000);
         let done = finish_recording(&mut e, &plan(1_000, &early), vec![(vox, early.clone())]);
         assert!(done.clips.is_empty() && done.before_start, "the whole take precedes the record start");
-        assert!(!early.exists(), "its file goes, like a pass stopped in the pre-roll");
+        assert!(early.exists(), "its file stays: a mistyped offset must not cost the recording, which Undo can't bring back");
 
         let kept = dir.join("Vox_02.wav");
         write_take(&kept, 1_000);

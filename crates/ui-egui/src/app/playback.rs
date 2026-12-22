@@ -1928,7 +1928,7 @@ mod tests {
     }
 
     /// A take the record offset moves wholly before the record start places nothing, and the
-    /// status says why rather than blaming the input.
+    /// status says why rather than blaming the input; the take file is kept.
     #[test]
     fn a_take_the_offset_moves_before_the_record_start_is_reported() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -1959,7 +1959,7 @@ mod tests {
         let exists = take.exists();
         let _ = std::fs::remove_file(&take);
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
-        assert!(!exists, "the take file goes, as the record-start crop leaves nothing of it");
+        assert!(exists, "the take file stays: the offset may be mistyped, and Undo can't bring a deleted file back");
         assert!(app.ui.status.contains("before the record start"), "the status names the record start: {}", app.ui.status);
     }
 }
