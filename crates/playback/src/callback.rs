@@ -249,11 +249,12 @@ pub(crate) struct AudioState {
 /// lost input for the ports concerned (see `take_midi`).
 pub(crate) const MIDI_EVENTS: usize = 256;
 
-fn new_engine(sr: f32) -> MixEngine {
+fn new_engine(sr: f32, measure_loudness: bool) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.set_external_instances(true);
     m.metronome = true;
+    m.measure_loudness(measure_loudness);
     m
 }
 
@@ -273,8 +274,8 @@ impl AudioState {
             fold: fold_gains(&session),
             rx,
             shared,
-            mix: new_engine(sr),
-            other_mix: Box::new(new_engine(sr)),
+            mix: new_engine(sr, true),
+            other_mix: Box::new(new_engine(sr, false)),
             mix_rate: sr,
             other_rate: sr,
             project: None,
@@ -409,6 +410,7 @@ impl AudioState {
                     }
                     self.forget_meters();
                 }
+                Cmd::ResetLoudness => self.reset_project_loudness(),
                 Cmd::Recording(r, pass) => {
                     if !r && pass != 0 && self.deferred_take && !self.audition && self.recording {
                         self.deferred_end = Some(Pass {
@@ -486,7 +488,7 @@ impl AudioState {
                     changed = true;
                     if (s.sample_rate.as_f64() - f64::from(self.mix_rate)).abs() > 0.5 {
                         self.mix_rate = s.sample_rate.as_f64() as f32;
-                        let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32, !self.audition));
                         let retired = old.drain_plugins();
                         if !retired.is_empty() {
                             let _ = self.garbage.send(retired);
@@ -949,6 +951,31 @@ impl AudioState {
         }
     }
 
+    fn reset_project_loudness(&mut self) {
+        let project = if self.audition { &mut *self.other_mix } else { &mut self.mix };
+        project.reset_loudness();
+        // A stopped transport may have no further block to publish the reset.
+        self.unsent.loudness = project.main_loudness;
+        self.unsent.loudness_resets_done += 1;
+        self.unsent.fresh = true;
+        if let Ok(mut m) = self.shared.meters.try_lock() {
+            m.loudness = self.unsent.loudness;
+            m.loudness_resets_done = self.unsent.loudness_resets_done;
+            m.fresh = true;
+        }
+    }
+
+    /// Audition peaks follow the preview, but programme loudness belongs to the parked project.
+    fn project_loudness(&self) -> soundcraft_mix::Loudness {
+        if self.audition {
+            self.other_mix.main_loudness.while_stopped()
+        } else if self.playing {
+            self.mix.main_loudness
+        } else {
+            self.mix.main_loudness.while_stopped()
+        }
+    }
+
     /// Hand this block's meters to the UI without blocking: they are folded (max) into what the
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
@@ -958,9 +985,12 @@ impl AudioState {
         } else {
             self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
         }
+        self.unsent.loudness = self.project_loudness();
         self.forget_meters();
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            m.loudness = self.unsent.loudness;
+            m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
         }
     }
@@ -1129,8 +1159,14 @@ impl AudioState {
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
+            // Nothing is measured while stopped, but the mix may have started its measurement again (another
+            // main format, a session at another rate): what it holds now is what is shown, less the readings
+            // of the moment.
+            self.unsent.loudness = self.project_loudness();
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
+                m.loudness = self.unsent.loudness;
+                m.loudness_resets_done = self.unsent.loudness_resets_done;
             }
             return;
         }
@@ -1464,6 +1500,9 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The impulse response each of those was made with, for built-ins that play one: the decoded
+    /// audio itself, since another session can have other audio under the same source id.
+    impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// The state generation each slot's instance was made for (see [`StateGenerations`]).
     made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
@@ -1488,6 +1527,7 @@ impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            impulses: HashMap::new(),
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
@@ -1530,6 +1570,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.impulses.remove(&key);
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
@@ -1557,6 +1598,7 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
+    out.loudness = source.shown_loudness();
 }
 
 impl Side {
@@ -1619,10 +1661,11 @@ impl Side {
         self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
     }
 
-    /// Creates the third-party instances `s` needs that the audio thread does not have yet: for a
-    /// slot whose plugin, channel count or state generation (`gens`) changed. A stored state
-    /// alone never replaces an instance (it may be the instance's own state read back), and a
-    /// new generation always does, whatever its bytes.
+    /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
+    /// built-ins with an impulse response to work out) and that the audio thread does not have yet:
+    /// for a slot whose plugin, channel count, state generation (`gens`) or impulse response
+    /// changed. A stored state alone never replaces an instance (it may be the instance's own state
+    /// read back), and a new generation always does, whatever its bytes.
     pub(crate) fn prepare(&mut self, s: &Session, gens: &StateGenerations) -> Vec<PreparedInstance> {
         self.collect_garbage();
         let sr = s.sample_rate.as_f64() as f32;
@@ -1643,8 +1686,15 @@ impl Side {
         for spec in specs {
             let key = (spec.track, spec.slot);
             let generation = gens.get(&key).copied().unwrap_or(0);
+            let impulse = spec.impulse.and_then(|id| s.pool.get(id));
+            let same_impulse = match (self.impulses.get(&key), impulse) {
+                (Some(had), Some(now)) => std::ptr::eq(had.as_ptr(), Arc::as_ptr(now)),
+                (None, None) => true,
+                _ => false,
+            };
             if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch)
                 && self.made_for.get(&key).copied().unwrap_or(0) == generation
+                && same_impulse
             {
                 continue;
             }
@@ -1652,7 +1702,10 @@ impl Side {
             let was_live = self.shadow.get(&key).is_some_and(|(id, ch, made)| *made && *id == spec.id && *ch == spec.ch);
             self.forget(key);
             self.made_for.insert(key, generation);
-            let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
+            let made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
+            if let Some(impulse) = impulse {
+                self.impulses.insert(key, Arc::downgrade(impulse));
+            }
             if made.is_none() && was_live {
                 self.failed.push(key);
             }
