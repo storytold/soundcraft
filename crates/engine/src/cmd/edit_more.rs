@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let s = e.session();
             let r = if s.edit.timeline_selection.is_empty() { s.edit.selection } else { s.edit.timeline_selection };
             e.transport_requests.push(TransportRequest::Locate(r.start));
-            e.transport_requests.push(TransportRequest::Play);
+            e.transport_requests.push(TransportRequest::PlayRange(r));
             Ok(json!({"start": r.start, "end": r.end}))
         }),
         cmd!(

@@ -261,6 +261,18 @@ fn play_selection_plays_on_from_an_insertion_point() {
     assert_eq!(app.sim, Some((12_000, Some(24_000), None)), "a range plays once to its end");
 }
 
+/// Play Timeline plays the timeline selection, not the edit selection, while the two are not linked (#1925).
+#[test]
+fn play_timeline_plays_the_timeline_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+    app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+    app.run("edit.select", json!({"start": 12_000, "end": 24_000})).unwrap();
+    app.run("edit.play_timeline", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((48_000, Some(96_000), None)));
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -278,6 +290,20 @@ fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     assert_eq!(app.position(), selection.start);
     assert_eq!(app.engine.session().edit.zoom.scroll, 0);
     assert!(!app.engine.is_dirty());
+}
+
+/// Stop puts the insertion point where playback was, and the linked timeline selection with it (#1925).
+#[test]
+fn insertion_follows_playback_moves_the_linked_timeline_selection_too() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"start": 0, "end": 12_000})).unwrap();
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.25);
+    app.stop_play();
+    let edit = &app.engine.session().edit;
+    assert!(edit.selection.is_empty() && edit.selection.start > 48_000, "{:?}", edit.selection);
+    assert_eq!(edit.timeline_selection, edit.selection);
 }
 
 #[test]
