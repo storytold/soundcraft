@@ -262,18 +262,50 @@ fn copy_to_send_rejects_an_invalid_send_slot() {
     let history = e.undo_history().len();
     let lanes = |e: &Engine| e.session().tracks.iter().filter(|t| t.lane(&AutoParam::SendLevel(0)).is_some_and(|l| !l.points.is_empty())).count();
     let before = lanes(&e);
-    for bad_params in [json!({"track": "Kick", "send": 99}), json!({"track": "Kick", "send": "zz"})] {
+    for bad_params in [json!({"track": "Snare", "send": 99}), json!({"track": "Snare", "send": "zz"})] {
         let r = e.execute("automation.copy_to_send", &bad_params);
         assert!(r.is_err(), "{bad_params} accepted: {r:?}");
         assert_eq!(e.undo_history().len(), history, "{bad_params} pushed an undo step");
         assert_eq!(lanes(&e), before, "{bad_params} edited Send A");
     }
     // No `send` (the menu item's call) still means Send A.
-    e.execute("automation.copy_to_send", &json!({"track": "Kick"})).unwrap();
+    e.execute("automation.copy_to_send", &json!({"track": "Snare"})).unwrap();
     assert_eq!(lanes(&e), before + 1);
     // A valid slot still copies.
-    e.execute("automation.copy_to_send", &json!({"track": "Kick", "send": "a"})).unwrap();
+    e.execute("automation.copy_to_send", &json!({"track": "Snare", "send": "a"})).unwrap();
     assert_eq!(lanes(&e), before + 1);
+}
+
+/// The send follows the volume from then on: nothing of the curve it had stays in between.
+#[test]
+fn copy_to_send_replaces_the_curve_of_the_send() {
+    let mut e = crate::demo::demo_engine();
+    let t = e.session().track_by_name("Snare").unwrap().id;
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "send_a_level", "at": 200, "value": -40.0})).unwrap();
+    let send = |e: &Engine| e.session().track(t).unwrap().lane(&AutoParam::SendLevel(0)).unwrap().points.clone();
+    e.execute("automation.copy_to_send", &json!({"track": t.0})).unwrap();
+    let fader = e.session().track(t).unwrap().mixer.volume_db;
+    assert_eq!(send(&e).iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(), [(0, fader)], "without volume automation");
+
+    for (at, value) in [(100, -10.0), (300, -2.0)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": at, "value": value})).unwrap();
+    }
+    e.execute("automation.copy_to_send", &json!({"track": t.0})).unwrap();
+    assert_eq!(send(&e), e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().points);
+}
+
+/// A curve for an empty slot would show nowhere, and take over a send put there later.
+#[test]
+fn copy_to_send_leaves_a_track_without_that_send_alone() {
+    let mut e = crate::demo::demo_engine();
+    let r = e.execute("automation.copy_to_send", &json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    assert_eq!(r["tracks"], json!([e.session().track_by_name("Snare").unwrap().id]));
+    assert!(e.session().track_by_name("Kick").unwrap().lane(&AutoParam::SendLevel(0)).is_none());
+
+    let (before, steps) = (e.session_arc(), e.undo_history().len());
+    let err = e.execute("automation.copy_to_send", &json!({"track": "Snare", "send": "c"})).unwrap_err().to_string();
+    assert!(err.contains("slot C"), "{err}");
+    assert_eq!((e.session_arc(), e.undo_history().len()), (before, steps));
 }
 
 #[test]
