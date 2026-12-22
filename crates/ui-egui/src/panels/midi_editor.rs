@@ -2,9 +2,11 @@
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_model::{ClipContent, ClipId, Tool};
+use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
+use soundcraft_midi::Note;
+use soundcraft_model::{ClipContent, ClipId, Session, Tool};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 const KEY_W: f32 = 48.0;
@@ -19,6 +21,65 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// The velocity-lane drag in progress.
+    pub vel_drag: Option<VelocityDrag>,
+    /// Where the button last went down on the velocity lane, and whether Shift was held then,
+    /// both read from the button-down event itself. A drag only starts once the pointer has moved,
+    /// and egui forgets the press point on the frame the button comes up, so the gesture reads
+    /// these rather than the pointer and keys by then. A press and release in one frame has them
+    /// too: the release position and the frame's modifiers never stand in for them.
+    pub vel_press: Option<(egui::Pos2, bool)>,
+    /// What the editor last said through its live region (see [`live_region`]), and how many
+    /// times it has spoken, which gives each announcement a node of its own.
+    pub announcement: Option<(u64, String)>,
+    /// An Erase drag in progress: the notes it has crossed, deleted together when it ends.
+    pub erasing: Option<EraseDrag>,
+    /// The header toolbar's width last frame, so it can be laid out left to right yet end at the
+    /// header's right edge.
+    pub toolbar_width: f32,
+}
+
+/// A velocity-lane drag: the selected notes it changes and their velocities when it began. The
+/// change is how far the pointer moved from the press, and every frame sets each note to its
+/// starting velocity plus that change, so a note held at 1 or 127 on the way gets its own velocity
+/// back, and returning to the press point leaves every note as it was.
+#[derive(Debug, Clone, Default)]
+pub struct VelocityDrag {
+    /// Note indices; the grabbed note first. Empty once the drag has ended: it stays inert until
+    /// the button is released.
+    pub targets: Vec<usize>,
+    pub start: Vec<u8>,
+    /// The pointer's height at the press.
+    pub press_y: f32,
+    /// How many notes the clip had when the drag began. Notes added or deleted since (Delete,
+    /// undo) shift indices, so the drag ends rather than edit whatever note moved into place.
+    pub notes: usize,
+    /// Each target note as the drag last left it. A target that no longer matches was changed by
+    /// something else (an undo that re-sorts the notes or restores a velocity), so the drag ends.
+    pub expect: Vec<soundcraft_midi::Note>,
+}
+
+/// What the pointer did to the velocity lane this frame.
+#[derive(Debug, Clone, Copy)]
+struct LanePointer {
+    /// The lane is being dragged.
+    held: bool,
+    /// A drag ended on the lane this frame.
+    released: bool,
+    /// The button came up on the lane without a drag: a click, which only selects.
+    click: bool,
+    /// Where the button went down.
+    press: egui::Pos2,
+    /// Where the pointer is now.
+    at: egui::Pos2,
+    /// Shift was held: a pressed stem joins the selection.
+    add: bool,
+}
+
+impl VelocityDrag {
+    fn end(&mut self) {
+        *self = VelocityDrag::default();
+    }
 }
 
 impl MidiEditorState {
@@ -26,18 +87,45 @@ impl MidiEditorState {
     /// any gesture in progress are dropped when the clip changes.
     fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
-            self.selected.clear();
-            self.drag = None;
-            self.band = None;
+            self.clear_note_interaction();
         }
         self.clip = Some(id);
     }
+
+    fn clear_note_interaction(&mut self) {
+        self.selected.clear();
+        self.drag = None;
+        self.band = None;
+        self.vel_drag = None;
+        self.erasing = None;
+    }
+
+    pub(crate) fn has_note_interaction(&self) -> bool {
+        self.clip.is_some() && (!self.selected.is_empty() || self.drag.is_some() || self.band.is_some() || self.erasing.is_some())
+    }
+}
+
+/// An Erase drag: the notes crossed so far, each with its index and the note itself so a change to
+/// the clip during the drag is noticed, and where the pointer was last frame, so a fast drag takes
+/// the notes between two frames too.
+#[derive(Debug, Clone)]
+pub struct EraseDrag {
+    pub notes: Vec<(usize, Note)>,
+    pub last: egui::Pos2,
+}
+
+/// The end of a note a drag trims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteEnd {
+    Start,
+    End,
 }
 
 #[derive(Debug, Clone)]
 pub struct NoteDrag {
     pub index: usize,
-    pub resize: bool,
+    /// The end being trimmed, or `None` when the drag moves the notes.
+    pub trim: Option<NoteEnd>,
     pub start: egui::Pos2,
     pub dx_ticks: i64,
     pub dy_semi: i64,
@@ -64,8 +152,117 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
         .map(|c| c.id)
 }
 
+/// The history snapshots own note values but do not carry the editor's selection.
+pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
+    let Some(id) = app.midi.clip else { return };
+    let Some((old, new)) = clip_notes(before, id).zip(clip_notes(app.engine.session(), id)).filter(|_| target_clip(app) == Some(id)) else {
+        app.midi.clear_note_interaction();
+        return;
+    };
+    if old == new {
+        return;
+    }
+    // A gesture started on the old note layout. A selected note can keep its identity only
+    // if its exact value identifies a single note in both snapshots.
+    app.midi.drag = None;
+    app.midi.band = None;
+    // The velocity drag ends but stays until the button comes up, so the held press cannot
+    // start a new one on notes the selection no longer holds.
+    if let Some(drag) = app.midi.vel_drag.as_mut() {
+        drag.end();
+    }
+    app.midi.erasing = None;
+    if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
+        app.midi.selected.clear();
+        return;
+    }
+    app.midi.selected.retain_mut(|index| {
+        let Some(note) = old.get(*index) else { return false };
+        if unique_note_index(old, note) != Some(*index) {
+            return false;
+        }
+        let Some(current) = unique_note_index(new, note) else { return false };
+        *index = current;
+        true
+    });
+    app.midi.selected.sort_unstable();
+}
+
+fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
+    let (_, clip) = session.find_clip(id)?;
+    let ClipContent::Midi { sequence } = &clip.content else { return None };
+    Some(&sequence.notes)
+}
+
+fn unique_note_index(notes: &[Note], note: &Note) -> Option<usize> {
+    // Sequences are sorted by start and pitch. Compare the complete notes within that range.
+    let key = note_position(note);
+    let first = notes.partition_point(|n| note_position(n) < key);
+    let mut matches = notes.iter().enumerate().skip(first).take_while(|(_, n)| note_position(n) == key).filter(|(_, n)| *n == note);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+fn note_position(note: &Note) -> (i64, u8) {
+    (note.start, note.pitch)
+}
+
 fn is_black(p: i32) -> bool {
     matches!(p.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
+}
+
+/// How far into a note `width` points wide each end's trim zone reaches: a third of the note, at
+/// most 8 points. Wide notes get a zone easy to hit, and the middle third of every note still moves it.
+fn trim_zone(width: f32) -> f32 {
+    (width / 3.0).min(8.0)
+}
+
+/// A note's start and length after trimming `end` by `dx` ticks. The other end stays put, and the
+/// note keeps at least a grid step (or its own length, when shorter). `room` is the span the note
+/// may grow into: from the end of the previous note of its pitch (or 0) to the start of the next.
+fn trimmed(start: i64, length: i64, end: NoteEnd, dx: i64, grid_ticks: i64, room: (i64, i64)) -> (i64, i64) {
+    let min = grid_ticks.min(length).max(1);
+    let stop = start.saturating_add(length);
+    match end {
+        NoteEnd::End => (start, length.saturating_add(dx).max(min).min(room.1.max(stop).saturating_sub(start))),
+        NoteEnd::Start => {
+            let s = start.saturating_add(dx).min(stop.saturating_sub(min)).max(room.0.min(start).max(0));
+            (s, stop.saturating_sub(s))
+        }
+    }
+}
+
+/// The span note `i` may grow into by trimming: up to its neighbours of the same pitch and
+/// channel, so a trim never makes two notes overlap. Notes that already overlap keep doing so.
+fn trim_room(notes: &[soundcraft_midi::Note], i: usize) -> (i64, i64) {
+    let Some(n) = notes.get(i) else { return (0, i64::MAX) };
+    let same = notes.iter().enumerate().filter(|(j, m)| *j != i && m.pitch == n.pitch && m.channel == n.channel).map(|(_, m)| m);
+    let (mut lo, mut hi) = (0, i64::MAX);
+    for m in same {
+        if m.start < n.start {
+            lo = lo.max(m.start.saturating_add(m.length));
+            // `m` covers all of `n`: growing the end would only add overlap.
+            if m.start.saturating_add(m.length) > n.start.saturating_add(n.length) {
+                hi = hi.min(n.start.saturating_add(n.length));
+            }
+        } else {
+            hi = hi.min(m.start);
+        }
+    }
+    (lo, hi)
+}
+
+/// The selection after the engine re-sorted the notes: the edited one at `edited`, and each of
+/// `others` wherever it is now.
+fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note], edited: usize) -> Vec<usize> {
+    let mut selected = vec![edited];
+    for other in others {
+        if let Some(i) = notes.iter().enumerate().position(|(i, n)| n == other && !selected.contains(&i)) {
+            selected.push(i);
+        }
+    }
+    selected.sort_unstable();
+    selected
 }
 
 /// Draw the MIDI editor for the target clip, with an empty-state prompt that adds a clip on the selected MIDI track.
@@ -96,14 +293,25 @@ impl Roll<'_> {
         127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
     }
 
-    /// The note under `pos` and whether `pos` is on its resize edge.
-    fn hit(&self, pos: egui::Pos2) -> Option<(usize, bool)> {
+    /// The rectangle a note of `pitch` from `start` for `length` ticks takes, at least 3 points wide.
+    fn note_rect(&self, start: i64, length: i64, pitch: i32) -> Rect {
+        let y = self.y_of(pitch);
+        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + ROW_H))
+    }
+
+    /// The note under `pos`, and the end it trims when `pos` is in that end's zone ([`trim_zone`]).
+    fn hit(&self, pos: egui::Pos2) -> Option<(usize, Option<NoteEnd>)> {
         self.sequence.notes.iter().enumerate().rev().find_map(|(i, n)| {
-            let r = Rect::from_min_max(
-                pos2(self.x_of(n.start), self.y_of(i32::from(n.pitch))),
-                pos2(self.x_of(n.start + n.length).max(self.x_of(n.start) + 3.0), self.y_of(i32::from(n.pitch)) + ROW_H),
-            );
-            r.contains(pos).then_some((i, pos.x > r.max.x - 5.0))
+            let r = self.note_rect(n.start, n.length, i32::from(n.pitch));
+            let zone = trim_zone(r.width());
+            let end = if pos.x >= r.max.x - zone {
+                Some(NoteEnd::End)
+            } else if pos.x <= r.min.x + zone {
+                Some(NoteEnd::Start)
+            } else {
+                None
+            };
+            r.contains(pos).then_some((i, end))
         })
     }
 
@@ -120,15 +328,31 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.panel_bg);
-    let header = Rect::from_min_size(full.min, vec2(full.width(), 22.0));
+    let header = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
     ui.painter().rect_filled(header, 0.0, t.panel_bg2);
-    ui.painter().text(
+    let title = ui.painter().text(
         pos2(header.min.x + 8.0, header.center().y),
         Align2::LEFT_CENTER,
         crate::localization::text("MIDI EDITOR"),
         bold(11.5),
         t.header_text,
     );
+    let palette_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    // Taken before the empty state too, so a request made without a clip cannot grab the focus later.
+    let focus_grid = std::mem::take(&mut app.ui.focus_step_grid);
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::StepGrid {
+        // The Step Sequencer edits steps, not notes: the note tools and toolbar don't apply to it.
+        live_region(app, ui, header);
+        if target_clip(app).is_none() {
+            empty_state(app, ui, full, header);
+            return;
+        }
+        let body = Rect::from_min_max(pos2(full.min.x + 6.0, header.max.y + 4.0), pos2(full.max.x - 4.0, full.max.y - 2.0));
+        super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)), focus_grid);
+        return;
+    }
+    let info_x = tool_palette(app, ui, header, palette_x);
+    live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
         empty_state(app, ui, full, header);
         return;
@@ -136,34 +360,75 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
-    ui.painter().text(
-        pos2(header.min.x + 110.0, header.center().y),
-        Align2::LEFT_CENTER,
-        format!(
-            "{} · {} notes · {} selected · Pencil: add · drag: move/select · arrows: move · Delete: remove",
-            clip.name,
-            sequence.notes.len(),
-            app.midi.selected.len()
-        ),
-        regular(11.0),
-        t.text_dim,
-    );
+    // Take over the new clip before anything reads the selection: the header count and the
+    // toolbar's velocity steps would otherwise pair this clip with the old clip's note indices.
+    let switched = app.midi.clip != Some(cid);
+    if switched {
+        app.midi.switch_clip(cid);
+    }
     let grid_ticks = grid_ticks_of(app);
-    midi_toolbar(app, ui, header, cid, grid_ticks);
+    // The toolbar sits at the right end of the header. When it would not fit between the tool
+    // palette and the right edge (a narrow editor), it moves to a row of its own below the header,
+    // so every control stays whole and clickable. Its width is the one measured last frame.
+    let needed = toolbar_width(app);
+    let own_row = toolbar_needs_own_row(header, info_x, needed);
+    let (bar_row, bar_left) = if own_row {
+        // As tall as it needs: in the narrowest editor the toolbar wraps onto a second line.
+        (Rect::from_min_max(pos2(full.min.x, header.max.y), pos2(full.max.x, full.max.y - VEL_H)), full.min.x + 6.0)
+    } else {
+        (header, info_x)
+    };
+    // The row's background goes under the toolbar, but its height is known only once it is drawn.
+    let row_bg = ui.painter().add(egui::Shape::Noop);
+    let (toolbar_left, toolbar_bottom) = midi_toolbar(app, ui, bar_row, bar_left, own_row, cid, grid_ticks);
+    let body_top = if own_row {
+        let row = Rect::from_min_max(bar_row.min, pos2(bar_row.max.x, (toolbar_bottom + 2.0).max(header.max.y + header.height())));
+        ui.painter().set(row_bg, egui::Shape::rect_filled(row, 0.0, t.panel_bg2));
+        row.max.y
+    } else {
+        header.max.y
+    };
+    if toolbar_needs_own_row(header, info_x, toolbar_width(app)) != own_row {
+        ui.ctx().request_discard("the MIDI Editor's toolbar changed rows");
+    }
+    let hint_end = if own_row { header.max.x } else { toolbar_left };
+    let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
+    let hint = match MidiEditorTool::current(app.engine.session()) {
+        MidiEditorTool::Erase => crate::localized_format!(
+            "{name} · {notes} notes · {selected} selected · click or drag across notes: erase · Esc: cancel",
+            name = name,
+            notes = notes,
+            selected = selected
+        ),
+        MidiEditorTool::Select if app.engine.session().edit.tool != Tool::Pencil => crate::localized_format!(
+            "{name} · {notes} notes · {selected} selected · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
+            name = name,
+            notes = notes,
+            selected = selected
+        ),
+        _ => crate::localized_format!(
+            "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
+            name = name,
+            notes = notes,
+            selected = selected
+        ),
+    };
+    // The hint stops short of the toolbar rather than running under it in a narrow editor.
+    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(hint_end - 8.0, header.max.y));
+    ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
     // Vertical range: centre on the notes the first time.
     let rows = (roll.height() / ROW_H).floor() as i32;
-    if app.midi.clip != Some(cid) {
+    if switched {
         let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
         let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
-        app.midi.switch_clip(cid);
     }
     if ui.rect_contains_pointer(roll) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
@@ -177,9 +442,140 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     draw_notes(app, &painter, &g, base);
-    note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
+    let tool = MidiEditorTool::current(&s);
+    note_pointer(app, ui, &g, cid, tool, s.edit.tool == Tool::Pencil);
     note_keys(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+}
+
+/// The height of the editor's header, and of each line of the toolbar when it has a row of its own.
+const HEADER_H: f32 = 22.0;
+/// The space between the editor's title, the view switch and the text after it.
+const SWITCH_GAP: f32 = 12.0;
+/// One view button of the switch.
+const SWITCH_BUTTON: egui::Vec2 = vec2(22.0, 18.0);
+
+/// Each view's icon and its translated name, which says so while the view is not available yet.
+fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
+    match view {
+        MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
+        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer")),
+        MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard (not available yet)")),
+    }
+}
+
+/// Say `words` through the editor's live region: the result or refusal of something the editor
+/// ran, which the focused control does not show itself.
+fn announce(app: &mut SoundApp, words: String) {
+    let count = app.midi.announcement.as_ref().map_or(0, |(n, _)| n + 1);
+    app.midi.announcement = Some((count, words));
+}
+
+/// The editor's live region: a node carrying the last announcement, so a screen reader speaks it.
+/// The words also reach the status line, which is what sighted users read. Each announcement gets a
+/// node id the tree has not had, so a screen reader speaks the same words again when they repeat
+/// (a live node whose text doesn't change raises no event).
+fn live_region(app: &SoundApp, ui: &mut Ui, header: Rect) {
+    let Some((count, words)) = app.midi.announcement.as_ref() else { return };
+    let id = ui.scope_id().with(("midi_editor_announcement", count));
+    ui.interact(Rect::from_min_size(header.min, vec2(1.0, 1.0)), id, Sense::hover());
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_label(words.as_str());
+        // Some platforms speak a label node's value, not its name.
+        node.set_value(words.as_str());
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+}
+
+/// One icon radio button of the header, in `r`: the view switch's and the tool palette's. It is
+/// reported disabled when not `available`, yet keeps the focus and the click, so the command it
+/// runs can say why it was refused; that is why it is drawn here rather than with the shared icon
+/// button.
+fn header_radio(ui: &mut Ui, r: Rect, key: (&str, &str), icon: &str, name: &str, on: bool, available: bool) -> egui::Response {
+    let t = Tokens::current();
+    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, available, on, name));
+    let fill = if on {
+        t.mode_on
+    } else if available && resp.hovered() {
+        t.button_hi
+    } else {
+        t.button
+    };
+    let tint = if on {
+        t.mode_on_text
+    } else if available {
+        t.text
+    } else {
+        t.text_dim
+    };
+    ui.painter().rect(r, 3.0, fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+    let icon_rect = Rect::from_center_size(r.center(), vec2(r.height() - 4.0, r.height() - 4.0));
+    crate::icons::draw(ui.painter(), icon_rect, icon, tint);
+    if !available {
+        // A slash over the icon, so "not available" is not told by colour alone.
+        ui.painter().line_segment([icon_rect.left_top(), icon_rect.right_bottom()], Stroke::new(1.2, t.text_dim));
+    }
+    if resp.has_focus() {
+        crate::widgets::focus_ring(ui.painter(), r);
+    }
+    resp.on_hover_text(name)
+}
+
+/// Each tool's icon and its translated name.
+fn tool_icon_and_name(tool: MidiEditorTool) -> (&'static str, &'static str) {
+    match tool {
+        MidiEditorTool::Select => ("arrow", crate::localization::text("Select")),
+        MidiEditorTool::Draw => ("pencil", crate::localization::text("Draw")),
+        MidiEditorTool::Erase => ("eraser", crate::localization::text("Erase")),
+    }
+}
+
+/// The tool palette after the view switch: one radio button per tool, each running
+/// `midi.editor_tool`. Returns where the header's text goes next.
+fn tool_palette(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
+    let current = MidiEditorTool::current(app.engine.session());
+    let mut x = left;
+    let mut chosen = None;
+    for tool in MidiEditorTool::ALL {
+        let (icon, name) = tool_icon_and_name(tool);
+        let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
+        x = r.max.x + 2.0;
+        if header_radio(ui, r, ("midi_tool", tool.id()), icon, name, tool == current, true).clicked() {
+            chosen = Some(tool);
+        }
+    }
+    if let Some(tool) = chosen {
+        let _ = app.run("midi.editor_tool", json!({"tool": tool.id()}));
+    }
+    x + SWITCH_GAP
+}
+
+/// The view switch in the header: one radio button per view, drawn as an icon. Views that are not
+/// built yet show as unavailable but stay in the Tab order, so a keyboard or screen-reader user
+/// finds them and hears why; choosing one runs `midi.editor_view`, whose refusal is announced. egui's
+/// arrow-key focus moves along the switch. Returns where the header's text goes next.
+fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
+    let current = MidiEditorView::current(app.engine.session());
+    let mut x = left;
+    let mut chosen = None;
+    for view in MidiEditorView::ALL {
+        let (icon, name) = view_icon_and_name(view);
+        let available = view.available();
+        let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
+        x = r.max.x + 2.0;
+        let resp = header_radio(ui, r, ("midi_view", view.id()), icon, name, view == current, available);
+        if resp.clicked() {
+            chosen = Some(view);
+        }
+    }
+    if let Some(view) = chosen
+        && let Err(e) = app.run("midi.editor_view", json!({"view": view.id()}))
+    {
+        announce(app, e);
+    }
+    x + SWITCH_GAP
 }
 
 /// The empty state: a prompt that adds a clip on the selected MIDI track when clicked.
@@ -222,29 +618,195 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
-    // Header toolbar: whole-clip MIDI operations.
-    let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
-    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
+/// Whether a toolbar `width` wide leaves the header for a row of its own: it does when it would
+/// reach left of `info_x`, where the tool palette ends.
+fn toolbar_needs_own_row(header: Rect, info_x: f32, width: f32) -> bool {
+    header.max.x - 6.0 - width < info_x
+}
+
+/// The toolbar's width as last measured or, before the first frame has measured it, a width that
+/// fits the English labels.
+fn toolbar_width(app: &SoundApp) -> f32 {
+    if app.midi.toolbar_width > 0.0 { app.midi.toolbar_width } else { 420.0 }
+}
+
+/// The toolbar, left to right: the Actions menu, the Grid menu, the velocity buttons, and Quantize
+/// with its options. Every item runs a registered command on the edited clip, Legato and Quantize
+/// on the whole clip and the velocity steps on the selected notes only; settings the engine
+/// doesn't keep yet (note colour, snap, note length, the time ruler, audition, follow) have no
+/// item. It is laid out left to right, so Tab follows what the eye reads, and right-aligned in
+/// `row` with last frame's width, but never left of `min_left`: the tool palette's end when it
+/// shares the header. There it is cut off rather than drawn over the tools, for the one frame
+/// before it moves to a row of its own. On its own row (`own_row`) it starts at the left and, if
+/// even that row is too narrow, wraps onto more lines. Returns its left edge and its bottom.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_row: bool, cid: ClipId, grid_ticks: i64) -> (f32, f32) {
+    let right = row.max.x - 6.0;
+    let width = toolbar_width(app);
+    let left = if own_row { min_left } else { (right - width).max(min_left) };
+    // One line high: on its own row, further lines wrap below it, inside `row`.
+    let bar = Rect::from_min_max(pos2(left, row.min.y + 1.0), pos2(right, row.min.y + HEADER_H - 1.0));
+    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(own_row);
+    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(layout));
+    // Labels don't wrap, so a toolbar sharing the header and wider than its room runs past it: cut
+    // it off there.
+    tb.set_clip_rect(Rect::from_min_max(bar.min, pos2(bar.max.x, row.max.y)).intersect(ui.clip_rect()));
+    tb.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     tb.spacing_mut().item_spacing.x = 4.0;
-    let mut op: Option<(&str, serde_json::Value)> = None;
-    if tb.small_button(crate::localization::text("Legato")).clicked() {
-        op = Some(("event.change_duration", json!({"legato": 0})));
+    // The label is announced with the result, so it is kept translated.
+    let mut op: Option<(&str, &str, serde_json::Value)> = None;
+    let quantize = |strength: u8, swing: u8| json!({"grid": grid_ticks, "strength": strength, "swing": swing});
+    // The width each control takes, to sum the toolbar's width on one line even when it wraps.
+    let mut widths: Vec<f32> = Vec::new();
+    let actions = tb.menu_button(crate::localization::text("Actions"), |ui| {
+        let items = [
+            (crate::localization::text("Legato"), "event.change_duration", json!({"legato": 0})),
+            (crate::localization::text("Transpose up a semitone"), "event.transpose", json!({"semitones": 1})),
+            (crate::localization::text("Transpose down a semitone"), "event.transpose", json!({"semitones": -1})),
+            (crate::localization::text("Transpose up an octave"), "event.transpose", json!({"semitones": 12})),
+            (crate::localization::text("Transpose down an octave"), "event.transpose", json!({"semitones": -12})),
+            (crate::localization::text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
+        ];
+        for (label, id, params) in items {
+            if ui.button(label).clicked() {
+                op = Some((label, id, params));
+            }
+        }
+    });
+    widths.push(actions.response.rect.width());
+    widths.push(grid_menu(app, &mut tb));
+    // The velocity steps change the selected notes only, so they wait for a selection.
+    let has_selection = !app.midi.selected.is_empty();
+    let vel_down = crate::localization::text("Vel −10");
+    let resp = tb.add_enabled(has_selection, egui::Button::new(vel_down).small());
+    widths.push(resp.rect.width());
+    if resp.clicked() {
+        op = Some((vel_down, "event.change_velocity", json!({"add": -10})));
     }
-    if tb.small_button(crate::localization::text("Vel −10")).clicked() {
-        op = Some(("event.change_velocity", json!({"add": -10})));
+    let vel_up = crate::localization::text("Vel +10");
+    let resp = tb.add_enabled(has_selection, egui::Button::new(vel_up).small());
+    widths.push(resp.rect.width());
+    if resp.clicked() {
+        op = Some((vel_up, "event.change_velocity", json!({"add": 10})));
     }
-    if tb.small_button(crate::localization::text("Vel +10")).clicked() {
-        op = Some(("event.change_velocity", json!({"add": 10})));
+    let plain = crate::localization::text("Quantize");
+    let resp = tb.small_button(plain).on_hover_text(crate::localization::text("Quantize to the grid"));
+    widths.push(resp.rect.width());
+    if resp.clicked() {
+        op = Some((plain, "event.quantize", quantize(100, 0)));
     }
-    if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
-        op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
+    let mut picked: Option<(String, serde_json::Value)> = None;
+    let options = tb.menu_button(crate::localization::text("Quantize options"), |ui| {
+        for strength in [100u8, 75, 50, 25] {
+            let label = crate::localized_format!("Quantize at {strength}% strength", strength = strength);
+            if ui.button(&label).clicked() {
+                picked = Some((label, quantize(strength, 0)));
+            }
+        }
+        ui.separator();
+        for swing in [25u8, 50, 75] {
+            let label = crate::localized_format!("Quantize with {swing}% swing", swing = swing);
+            if ui.button(&label).clicked() {
+                picked = Some((label, quantize(100, swing)));
+            }
+        }
+    });
+    widths.push(options.response.rect.width());
+    let used = widths.iter().sum::<f32>() + tb.spacing().item_spacing.x * (widths.len().saturating_sub(1)) as f32;
+    let bottom = tb.min_rect().max.y;
+    if (used - width).abs() > 0.5 {
+        app.midi.toolbar_width = used;
+        ui.ctx().request_repaint();
     }
-    if let Some((id, mut p)) = op {
+    let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
+    if let Some((label, id, mut p)) = run {
+        if id == "event.change_velocity" {
+            match app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
+                Ok(reply) => {
+                    app.midi.follow_moves(&reply);
+                    announce(app, crate::localized_format!("Done: {action}", action = label));
+                }
+                Err(e) => announce(app, e),
+            }
+            return (bar.min.x, bottom);
+        }
         p["clips"] = json!([cid.0]);
-        let _ = app.run(id, p);
+        let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
+        match app.run(id, p) {
+            Ok(_) => {
+                // A velocity change leaves every note where it was, so the selection still names
+                // the same notes. Anything that moved, re-sorted or removed a note would leave the
+                // selected indices naming other notes.
+                let only_velocity = before
+                    .zip(clip_notes(app.engine.session(), cid))
+                    .is_some_and(|(old, new)| old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b));
+                if !only_velocity {
+                    app.midi.selected.clear();
+                }
+                announce(app, crate::localized_format!("Done: {action}", action = label));
+            }
+            Err(e) => announce(app, e),
+        }
     }
+    (bar.min.x, bottom)
+}
+
+/// The Grid menu: the session's grid, which the editor snaps to, as note values with triplet and
+/// dotted. It runs `view.grid`, so the Edit window's grid changes with it. Its name carries the
+/// grid in use, so a screen reader hears the value without opening it. When the session's grid is
+/// not a note value (timecode, say) the editor snaps to sixteenths, and the menu says so.
+fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
+    use crate::toolbar::{note_value_id, note_value_name};
+    use soundcraft_time::{GridValue, NoteValue};
+    let current = match app.engine.session().edit.grid {
+        GridValue::Note { value, dotted, triplet } => Some((value, dotted, triplet)),
+        _ => None,
+    };
+    let (value, dotted, triplet) = current.unwrap_or((NoteValue::Sixteenth, false, false));
+    let name = note_value_name(value);
+    let shown = if triplet {
+        crate::localized_format!("{value}, triplet", value = name)
+    } else if dotted {
+        crate::localized_format!("{value}, dotted", value = name)
+    } else {
+        name.to_string()
+    };
+    let id = |v: NoteValue, dotted: bool, triplet: bool| {
+        format!(
+            "{}{}",
+            note_value_id(v),
+            if triplet {
+                "t"
+            } else if dotted {
+                "."
+            } else {
+                ""
+            }
+        )
+    };
+    let mut pick: Option<String> = None;
+    let resp = ui.menu_button(crate::localized_format!("Grid: {value}", value = shown), |ui| {
+        for v in NoteValue::ALL {
+            let on = current.is_some_and(|(c, _, _)| c == v);
+            if ui.radio(on, note_value_name(v)).clicked() {
+                pick = Some(id(v, dotted, triplet));
+            }
+        }
+        ui.separator();
+        if ui.checkbox(&mut triplet.clone(), crate::localization::text("Triplet")).clicked() {
+            pick = Some(id(value, false, !triplet));
+        }
+        if ui.checkbox(&mut dotted.clone(), crate::localization::text("Dotted")).clicked() {
+            pick = Some(id(value, !dotted, false));
+        }
+    });
+    let width = resp.response.rect.width();
+    if current.is_none() {
+        resp.response.on_hover_text(crate::localization::text("The session's grid is not a note value; the editor snaps to 1/16 notes"));
+    }
+    if let Some(value) = pick {
+        let _ = app.run("view.grid", json!({"value": value}));
+    }
+    width
 }
 
 /// Background rows, piano keys and the grid.
@@ -315,18 +877,17 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         if let Some(d) = &drag
-            && (d.index == i || (!d.resize && app.midi.selected.contains(&i) && app.midi.selected.contains(&d.index)))
+            && (d.index == i || (d.trim.is_none() && app.midi.selected.contains(&i) && app.midi.selected.contains(&d.index)))
         {
-            if d.resize {
-                if d.index == i {
-                    ln = (ln + d.dx_ticks).max(grid_ticks.min(ln).max(1));
+            match d.trim {
+                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, i)),
+                None => {
+                    st = (st + d.dx_ticks).max(0);
+                    p = (p + d.dy_semi as i32).clamp(0, 127);
                 }
-            } else {
-                st = (st + d.dx_ticks).max(0);
-                p = (p + d.dy_semi as i32).clamp(0, 127);
             }
         }
-        let r = Rect::from_min_max(pos2(g.x_of(st), g.y_of(p) + 1.0), pos2(g.x_of(st + ln).max(g.x_of(st) + 3.0), g.y_of(p) + ROW_H - 1.0));
+        let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
@@ -339,18 +900,30 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
 }
 
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
-fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, pencil: bool) {
+fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool: MidiEditorTool, edit_pencil: bool) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
+    if tool == MidiEditorTool::Erase {
+        // The tool changed during a Select move, trim or box: drop it, so it can't be committed later.
+        app.midi.drag = None;
+        app.midi.band = None;
+        erase_pointer(app, ui, g, cid, &resp);
+        return;
+    }
+    // The tool changed (by a command, say) during an Erase drag: drop it.
+    app.midi.erasing = None;
+    let pencil = edit_pencil || tool == MidiEditorTool::Draw;
+    // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
+    // left a narrow note or its trim zone: hit-test where the button went down, not where it is now.
     if resp.drag_started()
-        && let Some(p) = resp.interact_pointer_pos()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
     {
-        if let Some((i, edge)) = g.hit(p) {
+        if let Some((i, trim)) = g.hit(p) {
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
-            app.midi.drag = Some(NoteDrag { index: i, resize: edge, start: p, dx_ticks: 0, dy_semi: 0 });
+            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0 });
         } else {
             app.midi.band = Some(p);
         }
@@ -391,15 +964,31 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     if resp.drag_stopped()
         && let Some(d) = app.midi.drag.take()
     {
-        if d.resize {
-            if let Some(n) = sequence.notes.get(d.index) {
-                let _ = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "length_ticks": (n.length + d.dx_ticks).max(1)}));
+        if let Some(end) = d.trim {
+            if let Some(n) = sequence.notes.get(d.index)
+                && d.dx_ticks != 0
+            {
+                let (start, length) = trimmed(n.start, n.length, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, d.index));
+                // A trim held back by a neighbour changes nothing: no command, so no empty undo step.
+                if (start, length) != (n.start, n.length) {
+                    let others: Vec<_> =
+                        app.midi.selected.iter().filter(|&&i| i != d.index).filter_map(|&i| sequence.notes.get(i).copied()).collect();
+                    // One command, so a start trim (which moves both fields) is one undo step. The
+                    // engine re-sorts the notes: find the selected ones again.
+                    let edited = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
+                    let at = edited.ok().and_then(|v| v["index"].as_u64()).and_then(|i| usize::try_from(i).ok());
+                    app.midi.selected = match (at, app.engine.session().find_clip(cid).map(|(_, c)| &c.content)) {
+                        (Some(at), Some(ClipContent::Midi { sequence })) => reselected(&sequence.notes, &others, at),
+                        _ => Vec::new(),
+                    };
+                }
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
             let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
             app.midi.selected.clear();
         }
     }
+    trim_feedback(app, ui, g, &resp);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -428,11 +1017,122 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     }
 }
 
+/// The Erase tool: a click deletes the note under the pointer; a drag marks every note it crosses
+/// and deletes them all when it ends, as one undo step. Escape drops the drag without deleting. If
+/// the clip changes during the drag (an undo, a command from elsewhere), the notes it marked may
+/// have moved, so it is dropped and nothing is deleted.
+fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &egui::Response) {
+    if resp.drag_started() {
+        // A drag is reported only past egui's threshold: start from where the button went down.
+        let origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+        app.midi.erasing = origin.map(|last| EraseDrag { notes: Vec::new(), last });
+    }
+    // A drag that ended while the editor wasn't drawn (hidden mid-drag, say) was never released here:
+    // drop it rather than keep its marks.
+    if app.midi.erasing.is_some() && !resp.dragged() && !resp.drag_stopped() {
+        app.midi.erasing = None;
+    }
+    if let Some(drag) = &app.midi.erasing
+        && drag.notes.iter().any(|(i, n)| g.sequence.notes.get(*i) != Some(n))
+    {
+        app.midi.erasing = None;
+        let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
+        app.ui.status.clone_from(&words);
+        announce(app, words);
+    }
+    // The last stretch is taken on the frame the button comes up too.
+    if (resp.dragged() || resp.drag_stopped())
+        && let Some(drag) = app.midi.erasing.as_mut()
+        && let Some(to) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+    {
+        // Every note whose rectangle the path from the last frame crosses, inside the roll.
+        if let Some((from, to)) = clip_segment(drag.last, to, g.roll) {
+            for (i, n) in g.sequence.notes.iter().enumerate() {
+                let r = g.note_rect(n.start, n.length, i32::from(n.pitch));
+                if clip_segment(from, to, r).is_some() && !drag.notes.iter().any(|(j, _)| *j == i) {
+                    drag.notes.push((i, *n));
+                }
+            }
+        }
+        drag.last = to;
+    }
+    if app.midi.erasing.is_some() && crate::framework::escape_pressed(ui.ctx()) {
+        app.midi.erasing = None;
+    }
+    let t = Tokens::current();
+    for (_, n) in app.midi.erasing.iter().flat_map(|d| &d.notes) {
+        ui.painter().rect_stroke(g.note_rect(n.start, n.length, i32::from(n.pitch)), 0.0, Stroke::new(2.0, t.rec), StrokeKind::Outside);
+    }
+    let gone: Vec<usize> = if resp.drag_stopped() {
+        app.midi.erasing.take().map(|d| d.notes.into_iter().map(|(i, _)| i).collect()).unwrap_or_default()
+    } else if resp.clicked() {
+        resp.interact_pointer_pos().and_then(|p| g.hit(p)).map(|(i, _)| vec![i]).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !gone.is_empty() && app.run("midi.note_delete", json!({"clip": cid.0, "indices": gone})).is_ok() {
+        app.midi.selected.clear();
+    }
+}
+
+/// The part of the segment `a`–`b` inside `r`, if any (Liang–Barsky clipping).
+fn clip_segment(a: egui::Pos2, b: egui::Pos2, r: Rect) -> Option<(egui::Pos2, egui::Pos2)> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (p, q) in [(-d.x, a.x - r.min.x), (d.x, r.max.x - a.x), (-d.y, a.y - r.min.y), (d.y, r.max.y - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+/// Over a note's trim zone, and through a trim drag, the pointer becomes a horizontal resize
+/// cursor and a bracket marks the end being trimmed. The bracket's shape, not only its colour, says
+/// which end it is.
+fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
+    let target = match &app.midi.drag {
+        Some(d) => d.trim.map(|end| (d.index, end, d.dx_ticks)),
+        None if app.midi.band.is_none() => resp.hover_pos().and_then(|p| g.hit(p)).and_then(|(i, end)| Some((i, end?, 0))),
+        None => None,
+    };
+    let Some((i, end, dx)) = target else { return };
+    let Some(n) = g.sequence.notes.get(i) else { return };
+    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    let (start, length) = trimmed(n.start, n.length, end, dx, g.grid_ticks, trim_room(&g.sequence.notes, i));
+    let r = g.note_rect(start, length, i32::from(n.pitch));
+    // A square bracket on the end, its arms pointing into the note: `[` on the start, `]` on the end.
+    let (x, inward) = match end {
+        NoteEnd::Start => (r.min.x, 1.0),
+        NoteEnd::End => (r.max.x, -1.0),
+    };
+    let arm = (4.0f32).min(r.width() / 2.0) * inward;
+    let (top, bottom) = (r.min.y - 1.0, r.max.y + 1.0);
+    let points = vec![pos2(x + arm, top), pos2(x, top), pos2(x, bottom), pos2(x + arm, bottom)];
+    let t = Tokens::current();
+    let painter = ui.painter().with_clip_rect(g.roll);
+    // A halo in the window background keeps the bracket visible on light and dark notes alike.
+    painter.add(Shape::line(points.clone(), Stroke::new(4.0, t.window_bg)));
+    painter.add(Shape::line(points, Stroke::new(2.0, t.text)));
+}
+
 /// Keyboard: select all, move and delete notes.
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !ui.ctx().egui_wants_keyboard_input() {
+    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
             (
@@ -469,8 +1169,13 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         }
     }
     if !app.midi.selected.is_empty()
-        && !ui.ctx().egui_wants_keyboard_input()
-        && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+        && !crate::framework::widget_has_keyboard(ui.ctx())
+        && ui.input(|i| {
+            // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
+            })
+        })
     {
         let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();
@@ -492,19 +1197,223 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
-    if (vresp.clicked() || vresp.dragged())
-        && let Some(p) = vresp.interact_pointer_pos()
-        && let Some((i, n)) = sequence.notes.iter().enumerate().min_by_key(|(_, n)| ((g.x_of(n.start) - p.x).abs() * 10.0) as i64)
-        && (g.x_of(n.start) - p.x).abs() < 8.0
-    {
-        let v = (((vel.max.y - 2.0 - p.y) / (vel.height() - 4.0)) * 127.0).round().clamp(1.0, 127.0) as i64;
-        let _ = app.engine.execute_merged("midi.note_edit", &json!({"clip": cid.0, "index": i, "velocity": v}), &format!("vel:{}", cid.0));
+    if let Some(down) = ui.input(|i| primary_press(&i.events)) {
+        app.midi.vel_press = Some(down).filter(|(p, _)| vel.contains(*p));
     }
+    // Only the primary button edits, and only once the gesture can no longer be a click: egui marks
+    // the lane dragged as soon as the pointer leaves it, even a few points past its top edge, so a
+    // click that drifts out of it is still a click and only selects. A keyboard activation of the
+    // focused lane is not a click on a stem.
+    let primary = egui::PointerButton::Primary;
+    // Once a drag has been decided it stays a drag to its release: egui forgets how long the
+    // button was held on the frame it comes up, so a slow drag that ends near where it began would
+    // otherwise read as a click there and lose its last update.
+    let could_click = ui.input(|i| i.pointer.could_any_button_be_click());
+    let dragging = app.midi.vel_drag.is_some();
+    let stopped = vresp.drag_stopped_by(primary);
+    let click = !dragging && (vresp.clicked_by(primary) || (stopped && could_click));
+    let held = vresp.dragged_by(primary) && (dragging || !could_click);
+    let released = stopped && !click;
+    if !(held || released || click) {
+        app.midi.vel_drag = None;
+        return;
+    }
+    let Some(at) = vresp.interact_pointer_pos() else { return };
+    // A click or the end of a drag uses up the press, so nothing later reuses it.
+    let down = if click || released { app.midi.vel_press.take() } else { app.midi.vel_press };
+    let (press, add) = match down {
+        Some(down) => down,
+        // A click only acts where the button went down; without that there is nothing to pick.
+        None if click => return,
+        None => (at, false),
+    };
+    let ptr = LanePointer { held, released, click, press, at, add };
+    velocity_lane_input(app, cid, |t| g.x_of(t), vel, ptr);
+}
+
+/// The last primary button-down in `events`: where it went down and whether its own modifiers
+/// held Shift. A press and release delivered in one frame leave no press origin behind, and the
+/// frame's modifiers may be the release's, so the press event is the one record of both.
+fn primary_press(events: &[egui::Event]) -> Option<(egui::Pos2, bool)> {
+    events.iter().rev().find_map(|e| match e {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => Some((*pos, modifiers.shift)),
+        _ => None,
+    })
+}
+
+/// Runs one frame of the velocity lane's gesture and sends the edit. It checks the drag against
+/// the clip's notes as they are now, not the copy the panel drew from: a key handled earlier in
+/// the same frame (Delete, an arrow) may already have removed or moved notes.
+fn velocity_lane_input(app: &mut SoundApp, cid: ClipId, x_of: impl Fn(i64) -> f32, vel: Rect, ptr: LanePointer) {
+    let session = app.engine.session_arc();
+    let Some(ClipContent::Midi { sequence }) = session.find_clip(cid).map(|(_, c)| &c.content) else {
+        app.midi.vel_drag = None;
+        return;
+    };
+    let Some((targets, values)) = app.midi.velocity_gesture(&sequence.notes, x_of, vel, ptr) else { return };
+    let params = json!({"clip": cid.0, "indices": targets, "values": values});
+    if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, &format!("vel:{}", cid.0)) {
+        app.midi.follow_moves(&reply);
+    }
+}
+
+impl MidiEditorState {
+    /// One frame of the velocity lane's gesture: the notes to change and their new velocities.
+    /// The frame a drag ends still applies where the button came up, then ends the drag. A click
+    /// only selects the stem it went down on: the pointer's drift within a click never sets a
+    /// velocity.
+    fn velocity_gesture(
+        &mut self,
+        notes: &[soundcraft_midi::Note],
+        x_of: impl Fn(i64) -> f32,
+        vel: Rect,
+        ptr: LanePointer,
+    ) -> Option<(Vec<usize>, Vec<i64>)> {
+        if ptr.click {
+            self.vel_drag = None;
+            select_velocity_stem(&mut self.selected, notes, x_of, ptr.press, ptr.add);
+            return None;
+        }
+        if !(ptr.held || ptr.released) {
+            self.vel_drag = None;
+            return None;
+        }
+        let selected = &mut self.selected;
+        let drag = self.vel_drag.get_or_insert_with(|| begin_velocity_drag(selected, notes, x_of, ptr.press, ptr.add));
+        let values = velocity_drag_step(drag, notes, vel, ptr.at.y);
+        let targets = drag.targets.clone();
+        if ptr.released {
+            self.vel_drag = None;
+        }
+        values.map(|v| (targets, v))
+    }
+}
+
+/// Starts a velocity drag pressed at `press`. The stem there is selected first when it wasn't (a
+/// plain press makes it the only selected note, with `add` it joins the selection, as a click on a
+/// note does), and the drag then changes the whole selection. A press away from every stem starts
+/// an ended drag.
+fn begin_velocity_drag(
+    selected: &mut Vec<usize>,
+    notes: &[soundcraft_midi::Note],
+    x_of: impl Fn(i64) -> f32,
+    press: egui::Pos2,
+    add: bool,
+) -> VelocityDrag {
+    let Some(grab) = select_velocity_stem(selected, notes, x_of, press, add) else { return VelocityDrag::default() };
+    let mut targets = velocity_targets(grab, selected);
+    targets.retain(|&i| i < notes.len());
+    let expect: Vec<soundcraft_midi::Note> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
+    let start = expect.iter().map(|n| n.velocity).collect();
+    VelocityDrag { targets, start, press_y: press.y, notes: notes.len(), expect }
+}
+
+/// Selects the note whose stem is at `press`, when it isn't already: a plain press makes it the
+/// only selected note, with `add` it joins the selection. Returns that note, or `None` when the
+/// press is away from every stem.
+fn select_velocity_stem(
+    selected: &mut Vec<usize>,
+    notes: &[soundcraft_midi::Note],
+    x_of: impl Fn(i64) -> f32,
+    press: egui::Pos2,
+    add: bool,
+) -> Option<usize> {
+    let grab = velocity_stem_at(notes, selected, x_of, press.x)?;
+    if !selected.contains(&grab) {
+        if !add {
+            selected.clear();
+        }
+        selected.push(grab);
+        selected.sort_unstable();
+    }
+    Some(grab)
+}
+
+/// One frame of a velocity drag with the pointer at height `y` over the lane `vel`: the
+/// velocities to set, when they differ from the notes' own. Ends the drag for good when the clip
+/// gained or lost notes since the press, or a target note is no longer as the drag left it.
+fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], vel: Rect, y: f32) -> Option<Vec<i64>> {
+    if drag.targets.is_empty() {
+        return None;
+    }
+    let untouched = notes.len() == drag.notes
+        && drag.targets.len() == drag.expect.len()
+        && drag.targets.iter().zip(&drag.expect).all(|(&i, want)| notes.get(i) == Some(want));
+    if !untouched {
+        drag.end();
+        return None;
+    }
+    let per_point = 127.0 / (vel.height() - 4.0).max(1.0);
+    let delta = ((drag.press_y - y) * per_point).round() as i64;
+    let values = drag_values(&drag.start, delta);
+    if values.iter().zip(&drag.expect).all(|(&v, n)| v == i64::from(n.velocity)) {
+        return None;
+    }
+    for (n, &v) in drag.expect.iter_mut().zip(&values) {
+        n.velocity = u8::try_from(v).unwrap_or(n.velocity);
+    }
+    Some(values)
+}
+
+impl MidiEditorState {
+    /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
+    /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
+    fn follow_moves(&mut self, reply: &serde_json::Value) {
+        let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
+        if moved.is_empty() {
+            return;
+        }
+        moved.sort_unstable();
+        let to = |i: &mut usize| {
+            if let Ok(k) = moved.binary_search_by_key(i, |m| m[0])
+                && let Some(m) = moved.get(k)
+            {
+                *i = m[1];
+            }
+        };
+        self.selected.iter_mut().for_each(to);
+        self.selected.sort_unstable();
+        if let Some(d) = &mut self.vel_drag {
+            d.targets.iter_mut().for_each(to);
+        }
+    }
+}
+
+/// Each note's velocity after a drag by `delta` from where it started, kept in 1–127.
+fn drag_values(start: &[u8], delta: i64) -> Vec<i64> {
+    start.iter().map(|&v| (i64::from(v) + delta).clamp(1, 127)).collect()
+}
+
+/// The note whose velocity stem is at `x`: within 8 points, the nearest, and a selected note over
+/// an unselected one at the same distance (a chord's stems sit on top of each other).
+fn velocity_stem_at(notes: &[soundcraft_midi::Note], selected: &[usize], x_of: impl Fn(i64) -> f32, x: f32) -> Option<usize> {
+    notes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, (x_of(n.start) - x).abs()))
+        .filter(|&(_, d)| d < 8.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| selected.contains(&b.0).cmp(&selected.contains(&a.0))))
+        .map(|(i, _)| i)
+}
+
+/// The notes a velocity drag on `grab`'s stem changes: the whole selection when `grab` is in it,
+/// else `grab` alone. `grab` comes first.
+fn velocity_targets(grab: usize, selected: &[usize]) -> Vec<usize> {
+    if selected.contains(&grab) { std::iter::once(grab).chain(selected.iter().copied().filter(|&i| i != grab)).collect() } else { vec![grab] }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_erase_path_that_clips_a_note_corner_crosses_it() {
+        // A short diagonal across a narrow note's corner, where points two apart along it all miss.
+        let note = Rect::from_min_max(pos2(100.0, 100.0), pos2(103.0, 109.0));
+        assert!(clip_segment(pos2(62.0, 139.0), pos2(104.0, 97.0), note).is_some());
+        assert!(clip_segment(pos2(62.0, 139.0), pos2(98.0, 97.0), note).is_none(), "a path that passes by misses");
+        assert!(clip_segment(pos2(90.0, 104.0), pos2(110.0, 104.0), note).is_some(), "straight through the middle");
+    }
 
     #[test]
     fn grid_lines_are_bounded_by_the_roll_width_not_the_clip_length() {
@@ -522,6 +1431,227 @@ mod tests {
         assert_eq!((step % dotted, step % (TICKS_PER_QUARTER * 4)), (0, 0), "lines are snap positions on bars: {step}");
         assert!((len / step) <= 251, "{} lines", len / step);
         assert!(grid_stride(0, 0.0) >= TICKS_PER_QUARTER * 4, "a zero grid or width still advances");
+    }
+
+    #[test]
+    fn a_trim_moves_only_the_dragged_end() {
+        let (start, length, grid) = (960, 480, 120);
+        for dx in [-2000, -240, 0, 240, 2000] {
+            let (s, l) = trimmed(start, length, NoteEnd::Start, dx, grid, (0, i64::MAX));
+            assert_eq!(s + l, start + length, "a start trim by {dx} keeps the end");
+            assert!(s >= 0 && l >= grid, "a start trim by {dx} keeps the note on the timeline and at least a grid step long");
+            let (s, l) = trimmed(start, length, NoteEnd::End, dx, grid, (0, i64::MAX));
+            assert_eq!(s, start, "an end trim by {dx} keeps the start");
+            assert!(l >= grid, "an end trim by {dx} keeps the note at least a grid step long");
+        }
+        // A note shorter than the grid can still be trimmed without growing past what was asked.
+        let (s, l) = trimmed(100, 30, NoteEnd::Start, -50, 120, (0, i64::MAX));
+        assert!(s < 100 && s + l == 130);
+    }
+
+    #[test]
+    fn a_trim_stops_at_the_next_note_of_the_same_pitch() {
+        let note = |pitch, start, length| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length };
+        // C at 0–480, C at 960–1440, and a D across both that must not limit them.
+        let notes = [note(60, 0, 480), note(60, 960, 480), note(62, 0, 2000)];
+        let (s, l) = trimmed(0, 480, NoteEnd::End, 5000, 120, trim_room(&notes, 0));
+        assert!(s + l <= 960, "the first C stops before the second: ends at {}", s + l);
+        assert!(s + l > 480, "but still grows");
+        let (s, _) = trimmed(960, 480, NoteEnd::Start, -5000, 120, trim_room(&notes, 1));
+        assert!((480..960).contains(&s), "the second C stops after the first: starts at {s}");
+        let (_, l) = trimmed(0, 2000, NoteEnd::End, 500, 120, trim_room(&notes, 2));
+        assert!(l > 2000, "other pitches don't limit a trim");
+        // A C inside a longer C can't grow at either end.
+        let nested = [note(60, 0, 2000), note(60, 480, 480)];
+        let (_, l) = trimmed(480, 480, NoteEnd::End, 500, 120, trim_room(&nested, 1));
+        assert!(l <= 480, "a nested note's end adds no overlap: length {l}");
+        let (s, _) = trimmed(480, 480, NoteEnd::Start, -500, 120, trim_room(&nested, 1));
+        assert!(s >= 480, "nor does its start: starts at {s}");
+    }
+
+    #[test]
+    fn the_other_selected_notes_stay_selected_after_a_re_sort() {
+        let note = |start| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
+        // The note trimmed from 300 now sorts first; the selected note at 100 moved up a place.
+        let notes = [note(50), note(100), note(200)];
+        assert_eq!(reselected(&notes, &[note(200)], 0), [0, 2]);
+    }
+
+    #[test]
+    fn a_velocity_drag_changes_the_selected_notes() {
+        let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
+        // A C-major chord at 0 and single notes after it; one point per tick.
+        let notes = [note(60, 0), note(64, 0), note(67, 0), note(60, 100), note(62, 200)];
+        let x_of = |t: i64| t as f32;
+        // Selecting the chord's middle note and grabbing the shared stem holds that note, not the first or last.
+        assert_eq!(velocity_stem_at(&notes, &[1], x_of, 2.0), Some(1));
+        assert_eq!(velocity_stem_at(&notes, &[], x_of, 98.0), Some(3), "with nothing selected the nearest stem wins");
+        assert_eq!(velocity_stem_at(&notes, &[], x_of, 150.0), None, "no stem within reach");
+        // Grabbing a selected note's stem changes every selected note, and only those.
+        let mut t = velocity_targets(3, &[0, 3]);
+        assert_eq!(t[0], 3, "the grabbed note leads");
+        t.sort_unstable();
+        assert_eq!(t, [0, 3]);
+        assert_eq!(velocity_targets(4, &[0, 3]), [4], "an unselected stem changes only itself");
+    }
+
+    /// Notes at ticks 0, 100, 200, … with the given velocities, one point per tick.
+    fn vel_notes(vels: &[u8]) -> Vec<soundcraft_midi::Note> {
+        vels.iter()
+            .enumerate()
+            .map(|(i, &velocity)| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 100 * i as i64, length: 10 })
+            .collect()
+    }
+
+    /// Runs one drag frame at height `y` and applies what it sends, as the engine would.
+    fn drag_to(drag: &mut VelocityDrag, notes: &mut [soundcraft_midi::Note], vel: Rect, y: f32) {
+        if let Some(values) = velocity_drag_step(drag, notes, vel, y) {
+            for (&i, v) in drag.targets.iter().zip(values) {
+                notes[i].velocity = v as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn pressing_an_unselected_stem_selects_it_first() {
+        let notes = vel_notes(&[100, 100, 100]);
+        let x_of = |t: i64| t as f32;
+        let mut selected = vec![0];
+        let drag = begin_velocity_drag(&mut selected, &notes, x_of, pos2(200.0, 0.0), false);
+        assert_eq!(selected, [2], "a plain press selects only the pressed note");
+        assert_eq!(drag.targets, [2], "and the drag changes only the selection");
+        let mut selected = vec![0];
+        let drag = begin_velocity_drag(&mut selected, &notes, x_of, pos2(200.0, 0.0), true);
+        assert_eq!(selected, [0, 2], "Shift adds it to the selection");
+        assert!(drag.targets[0] == 2 && drag.targets.contains(&0));
+        let mut selected = vec![0];
+        let drag = begin_velocity_drag(&mut selected, &notes, x_of, pos2(150.0, 0.0), false);
+        assert!(drag.targets.is_empty() && selected == [0], "a press between stems changes nothing");
+    }
+
+    #[test]
+    fn a_velocity_drag_back_to_its_press_point_changes_nothing() {
+        // A lane where one point is one velocity step.
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let mut notes = vel_notes(&[80, 120]);
+        let mut selected = vec![0, 1];
+        // Pressed partway down the first stem, well below its top (velocity 80 sits at y = 49).
+        let press = pos2(0.0, 90.0);
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, press, false);
+        drag_to(&mut drag, &mut notes, vel, press.y);
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 120), "the press alone changes nothing");
+        drag_to(&mut drag, &mut notes, vel, press.y - 20.0);
+        assert!(notes[0].velocity > 80 && notes[1].velocity == 127, "dragging up raises both, the louder held at the top");
+        drag_to(&mut drag, &mut notes, vel, press.y);
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 120), "back at the press point, each note has its own velocity again");
+    }
+
+    #[test]
+    fn deleting_notes_ends_the_velocity_drag() {
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let mut notes = vel_notes(&[100, 50]);
+        let mut selected = vec![0];
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, pos2(0.0, 60.0), false);
+        drag_to(&mut drag, &mut notes, vel, 50.0);
+        assert!(notes[0].velocity > 100, "the drag edits the selected note");
+        // Delete it mid-drag: the other note moves into its index.
+        notes.remove(0);
+        for y in [40.0, 20.0, 60.0] {
+            drag_to(&mut drag, &mut notes, vel, y);
+        }
+        assert_eq!(notes[0].velocity, 50, "the note that moved into place keeps its velocity");
+        assert!(drag.targets.is_empty(), "the drag has ended");
+    }
+
+    #[test]
+    fn releasing_the_button_applies_where_it_came_up() {
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let notes = vel_notes(&[80]);
+        let mut st = MidiEditorState { selected: vec![0], ..Default::default() };
+        let press = pos2(0.0, 90.0);
+        let frame = |held, released, y| LanePointer { held, released, click: false, press, at: pos2(0.0, y), add: false };
+        assert!(st.velocity_gesture(&notes, |t| t as f32, vel, frame(true, false, 90.0)).is_none(), "the press alone changes nothing");
+        // The pointer moves up and the button comes up in the same frame.
+        let sent = st.velocity_gesture(&notes, |t| t as f32, vel, frame(false, true, 70.0));
+        assert!(matches!(&sent, Some((t, v)) if t == &[0] && v[0] > 80), "the release frame raises the note: {sent:?}");
+        assert!(st.vel_drag.is_none(), "and then the drag ends");
+    }
+
+    #[test]
+    fn an_undo_that_re_sorts_the_notes_ends_the_velocity_drag() {
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let note = |pitch, velocity| soundcraft_midi::Note { pitch, velocity, release_velocity: 64, channel: 0, start: 0, length: 10 };
+        let mut notes = vec![note(60, 100), note(62, 50)];
+        let mut selected = vec![0];
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, pos2(0.0, 60.0), false);
+        drag_to(&mut drag, &mut notes, vel, 50.0);
+        assert!(notes[0].velocity > 100, "the drag edits the selected note");
+        // An undo while the button is held moves the dragged note up to 64: it now sorts after the
+        // other note, which takes its index. The count is unchanged.
+        notes = vec![note(62, 50), note(64, 100)];
+        for y in [40.0, 20.0, 60.0] {
+            drag_to(&mut drag, &mut notes, vel, y);
+        }
+        assert_eq!(notes[0].velocity, 50, "the note that moved into place keeps its velocity");
+        assert!(drag.targets.is_empty(), "the drag has ended");
+    }
+
+    #[test]
+    fn a_release_in_the_frame_notes_are_deleted_leaves_the_other_notes_alone() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut e = soundcraft_engine::Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        for (start, v) in [(0, 100), (480, 50)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "velocity": v})).unwrap();
+        }
+        let cid = ClipId(clip.as_u64().unwrap() as _);
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let x_of = |t: i64| t as f32 / 10.0;
+        let press = pos2(0.0, 60.0);
+        let frame = |held, released, y| LanePointer { held, released, click: false, press, at: pos2(0.0, y), add: false };
+        let velocities = |app: &SoundApp| match app.engine.session().find_clip(cid).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| n.velocity).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        velocity_lane_input(&mut app, cid, x_of, vel, frame(true, false, 60.0));
+        velocity_lane_input(&mut app, cid, x_of, vel, frame(true, false, 50.0));
+        assert!(velocities(&app)[0] > 100, "the drag raises the pressed note");
+        // Delete is handled first in the frame the button comes up, as `note_keys` does it.
+        app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected})).unwrap();
+        app.midi.selected.clear();
+        velocity_lane_input(&mut app, cid, x_of, vel, frame(false, true, 40.0));
+        assert_eq!(velocities(&app), [50], "the note left at that index keeps its velocity");
+        assert!(app.midi.vel_drag.is_none(), "and the drag is over");
+    }
+
+    #[test]
+    fn the_selection_follows_a_note_a_velocity_edit_re_sorts() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut e = soundcraft_engine::Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        // Two notes identical except for velocity; the quieter is selected and raised past the other.
+        for v in [80, 100] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
+        }
+        let mut st = MidiEditorState { selected: vec![0], ..Default::default() };
+        st.vel_drag = Some(VelocityDrag { targets: vec![0], start: vec![80], press_y: 0.0, notes: 2, ..Default::default() });
+        let reply = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "values": [110]})).unwrap();
+        st.follow_moves(&reply);
+        let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        let vel = |i: usize| notes["notes"][i]["velocity"].as_i64();
+        assert_eq!(st.selected.iter().map(|&i| vel(i)).collect::<Vec<_>>(), [Some(110)], "the selection is still the edited note");
+        assert_eq!(st.vel_drag.as_ref().map(|d| vel(d.targets[0])), Some(Some(110)), "and so is the drag");
+    }
+
+    #[test]
+    fn every_note_keeps_a_middle_that_moves_it() {
+        for width in [3.0f32, 10.0, 40.0, 400.0] {
+            assert!(2.0 * trim_zone(width) < width, "a {width} pt note has a middle outside its trim zones");
+        }
+        assert!(trim_zone(400.0) > trim_zone(3.0), "wide notes get a larger zone than narrow ones");
     }
 
     #[test]

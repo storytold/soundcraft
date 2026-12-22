@@ -4,6 +4,7 @@ use super::{
     tracks_param, tracks_required,
 };
 
+use crate::io::ImportTo;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{Session, TrackId, TrackKind};
@@ -11,13 +12,19 @@ use soundcraft_time::SampleRate;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo}", always, new_session),
+        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given)}", always, new_session),
         cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             let missing = crate::io::open_session(e, &path)?;
             Ok(json!({"name": e.session().name, "tracks": e.session().tracks.len(), "missing": missing}))
         }),
-        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{}", always, |e, _| { e.replace_session(Session::default()); e.path = None; Ok(json!({})) }),
+        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{}", always, |e, _| {
+            let mut s = Session::default();
+            crate::new_session_view(&mut s);
+            e.replace_session(s);
+            e.path = None;
+            Ok(json!({}))
+        }),
         cmd!(noundo "session.save", "Save Session", ["File"], Some("Cmd+S"), "{path?, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").map(str::to_string).or_else(|| e.path.clone()).ok_or_else(|| bad("session.save", "no path yet: pass `path` (Save As)"))?;
             refuse_replacing(e, "session.save", &crate::io::session_file(&path), p)?;
@@ -41,9 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let file = crate::io::session_file(&path);
             refuse_replacing(e, "session.save_template", &file, p)?;
             let mut s = e.session().clone();
-            for t in &mut s.tracks { for pl in &mut t.playlists { pl.clips.clear() } }
-            s.sources.clear();
-            s.videos.clear();
+            strip_to_template(&mut s);
             let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
             // A template too large to open is not saved (#892).
             crate::io::session_size(file.display(), text.len() as u64, true)?;
@@ -64,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Audio...",
             ["File", "Import"],
             Some("Cmd+Shift+I"),
-            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track)}",
+            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track), link?: false (true plays the file from where it is instead of copying it into the session), media_folder?: one of the Media Folders (copies the audio there as a new recording, and plays it from there)}",
             always,
             import_audio
         ),
@@ -73,7 +78,21 @@ pub fn specs() -> Vec<CommandSpec> {
             let at = position_param(e, "file.import_midi", p, "at")?.unwrap_or(0);
             let bytes = crate::io::read_file(&path)?;
             let tracks = crate::io::import_midi_bytes(e, &bytes, at, bool_or(p, "tempo_map", true))?;
-            Ok(json!({"tracks": tracks}))
+            let sysex_packets: usize = tracks
+                .iter()
+                .filter_map(|id| e.session().track(*id))
+                .flat_map(|t| t.clips())
+                .map(|c| match &c.content {
+                    soundcraft_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
+                    _ => 0,
+                })
+                .sum();
+            let mut result = json!({"tracks": tracks});
+            if sysex_packets > 0 {
+                result["sysex_packets"] = json!(sysex_packets);
+                result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+            }
+            Ok(result)
         }),
         cmd!(
             "file.import_video",
@@ -201,6 +220,19 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
         }),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
+        #[cfg(any(unix, windows))]
+        cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders} (this computer's Media Folders)", always, configure_media),
+        #[cfg(any(unix, windows))]
+        cmd!(noundo "media.refresh", "Scan Media Folders", [], None, "{} — list the recordings in the Media Folders and bring online those the session is missing", always, |e, _| {
+            let found = match e.take_refresh() {
+                Some(found) => found,
+                None => crate::managed::Refresh::new(e)?.run(|| false)?,
+            };
+            let online = found.apply(e);
+            Ok(found.report(&online))
+        }),
+        #[cfg(any(unix, windows))]
+        cmd!(query "media.sources", "Source Locations", [], None, "{} — where each audio file of the session is, or why it is offline", always, source_locations),
         cmd!(noundo "app.quit", "Quit", [], Some("Cmd+Q"), "{}", always, |_, _| Ok(json!({"quit": true}))),
     ]
 }
@@ -219,18 +251,148 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").unwrap_or("Untitled").to_string();
     let sr =
         SampleRate::new(i64_or(p, "sample_rate", 48_000).clamp(0, i64::from(u32::MAX)) as u32).map_err(|err| bad("session.new", err.to_string()))?;
-    let mut s = if str_param(p, "template") == Some("demo") { crate::demo::demo_session() } else { Session::new(name.clone(), sr) };
+    let bit_depth = match p.get("bit_depth").map(Value::to_string).as_deref().map(|depth| depth.trim_matches('"')) {
+        None => None,
+        Some("16") => Some(soundcraft_model::BitDepthSetting::Int16),
+        Some("24") => Some(soundcraft_model::BitDepthSetting::Int24),
+        Some("32" | "32f") => Some(soundcraft_model::BitDepthSetting::Float32),
+        Some(_) => return Err(bad("session.new", "bit_depth must be 16, 24, 32, or \"32f\"")),
+    };
+    let mut s = match str_param(p, "template").map(str::trim) {
+        None | Some("" | "blank") => {
+            let mut s = Session::new(name.clone(), sr);
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some("demo") => {
+            let mut s = crate::demo::demo_session();
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some(path) => template_session(path, requested_rate(p)?)?,
+    };
     s.name = name;
-    if let Some(b) = p.get("bit_depth") {
-        s.bit_depth = match b.to_string().trim_matches('"') {
-            "16" => soundcraft_model::BitDepthSetting::Int16,
-            "32" | "32f" => soundcraft_model::BitDepthSetting::Float32,
-            _ => soundcraft_model::BitDepthSetting::Int24,
-        };
+    if let Some(bit_depth) = bit_depth {
+        s.bit_depth = bit_depth;
     }
     e.replace_session(s);
     e.path = None;
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
+}
+
+/// The sample rate `p` asks for, or `None` when it names none. Only a whole number of Hz is a
+/// rate: any other value is refused rather than rounded or defaulted, so a template is never
+/// measured against a rate the caller didn't give.
+fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
+    let refused = |v: &Value| bad("session.new", format!("`sample_rate` must be a whole number of Hz, not {v}"));
+    let hz = match p.get("sample_rate") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v @ Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= f64::from(u32::MAX)).map(|f| f as u64))
+            .and_then(|hz| u32::try_from(hz).ok())
+            .ok_or_else(|| refused(v))?,
+        Some(v) => return Err(refused(v)),
+    };
+    SampleRate::new(hz).map(Some).map_err(|err| bad("session.new", err.to_string()))
+}
+
+/// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
+/// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them,
+/// the sample a Sampler plays).
+fn strip_to_template(s: &mut Session) {
+    for t in &mut s.tracks {
+        for pl in &mut t.playlists {
+            pl.clips.clear()
+        }
+        // The sample names a source, and the sources go.
+        if let Some(ins) = t.instrument.as_mut() {
+            ins.sample = None;
+        }
+    }
+    s.sources.clear();
+    s.videos.clear();
+    s.room_tone = None;
+    s.midi_originals.clear();
+    s.auto_names.clear();
+    s.edit.selected_clips.clear();
+    s.edit.selected_sources.clear();
+}
+
+/// The session the template file at `path` starts, read with the checks and size limit any
+/// session has. It has no clips, media or folder, whatever the file holds. Markers, automation
+/// and the tempo map are kept in samples, so the template's own rate is kept: a different
+/// `rate` is refused rather than moving them.
+fn template_session(path: &str, rate: Option<SampleRate>) -> Result<Session> {
+    let refused = |why: String| bad("session.new", format!("cannot use the template: {why}"));
+    let text = crate::io::read_session_text(path).map_err(|err| refused(err.to_string()))?;
+    let mut s = Session::from_json(&text).map_err(|err| refused(format!("{path}: {err}")))?;
+    if let Some(rate) = rate
+        && rate != s.sample_rate
+    {
+        return Err(refused(format!(
+            "{path} is at {} Hz, not {} Hz: leave out `sample_rate` to use the template's rate",
+            s.sample_rate.hz(),
+            rate.hz()
+        )));
+    }
+    strip_to_template(&mut s);
+    s.folder = None;
+    Ok(s)
+}
+
+#[cfg(any(unix, windows))]
+fn configure_media(e: &mut Engine, params: &Value) -> Result<Value> {
+    let settings: crate::managed::Settings = serde_json::from_value(params.clone()).map_err(|err| bad("media.configure", err.to_string()))?;
+    settings.validate()?;
+    e.media_catalog = settings;
+    Ok(json!(&e.media_catalog))
+}
+
+#[cfg(any(unix, windows))]
+fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
+    let s = e.session();
+    let row = |src: &soundcraft_model::Source| {
+        let location = src.reference.location.as_ref();
+        json!({
+            "source": src.id,
+            "name": src.name,
+            "identity": src.media_identity,
+            "linked": crate::io::linked(src),
+            "saved_path": src.path,
+            "active_path": location.and_then(|r| r.as_ref().ok()),
+            "offline_reason": location.and_then(|r| r.as_ref().err()),
+            "loaded": s.pool.contains(src.id),
+        })
+    };
+    Ok(Value::Array(s.sources.iter().map(row).collect()))
+}
+
+/// The audio of `path`, read for `to`.
+fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
+    let rate = e.session().sample_rate.hz();
+    match to {
+        // A file too long to hold in memory is converted into the saved session's folder; a
+        // session never saved has none here, so such a file is refused as before.
+        ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
+        #[cfg(any(unix, windows))]
+        ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
+        #[cfg(any(unix, windows))]
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, &e.media_catalog, folder),
+        #[cfg(not(any(unix, windows)))]
+        _ => Err(bad("file.import_audio", "the browser has no files to link")),
+    }
+}
+
+/// What `file.import_audio` is to do with its files.
+fn import_to(p: &Value) -> Result<ImportTo<'_>> {
+    match (bool_or(p, "link", false), p.get("media_folder").filter(|f| !f.is_null())) {
+        (false, None) => Ok(ImportTo::Session),
+        (true, None) => Ok(ImportTo::Link),
+        (false, Some(Value::String(folder))) => Ok(ImportTo::MediaFolder(std::path::Path::new(folder))),
+        (false, Some(_)) => Err(bad("file.import_audio", "`media_folder` is the path of a Media Folder")),
+        (true, Some(_)) => Err(bad("file.import_audio", "`link` plays the file from where it is: it can't also go to a `media_folder`")),
+    }
 }
 
 fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -244,21 +406,45 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let at = position_param(e, "file.import_audio", p, "at")?.unwrap_or(0).max(0);
     let target = import_audio_target(e, p)?;
+    let to = import_to(p)?;
+    #[cfg(any(unix, windows))]
+    if let ImportTo::MediaFolder(folder) = to {
+        e.media_catalog.check_destination(folder)?;
+    }
+    #[cfg(any(unix, windows))]
+    let mut copies = Vec::new();
     let mut out = Vec::new();
+    // Files converted on the way are kept only once every file is placed.
+    let mut converted: Vec<crate::io::Placed> = Vec::new();
     for path in &paths {
-        let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
+        let file = std::path::Path::new(path);
+        let name = file.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
         // Audio the app decoded on a worker thread (`Engine::offer_import`) is only placed here;
         // the path is checked the same way either way.
-        crate::file_access::check_read(std::path::Path::new(path)).map_err(crate::EngineError::Io)?;
-        let r = match e.take_import(std::path::Path::new(path)) {
-            Some(d) => crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?,
-            None => {
-                let bytes = crate::io::read_file(path)?;
-                crate::io::import_audio_bytes(e, &name, &bytes, Some(path.as_str()), target, at)?
-            }
+        crate::file_access::check_read(file).map_err(crate::EngineError::Io)?;
+        let d = match e.take_import(file, to) {
+            Some(d) => d,
+            None => decode_for(e, path, to)?,
         };
+        if to == ImportTo::Link
+            && let Some(why) = d.link.as_ref().and_then(|l| l.refusal(e.path.as_deref()))
+        {
+            return Err(bad("file.import_audio", format!("a session couldn't open {path} again ({why}): import it instead of linking it")));
+        }
+        #[cfg(any(unix, windows))]
+        let d = {
+            let mut d = d;
+            copies.extend(d.take_copy()?);
+            d
+        };
+        let (r, placed) = crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?;
         out.push(r);
+        converted.push(placed);
     }
+    // All of them or none, and only once every clip has its place: an error undoes the clips.
+    #[cfg(any(unix, windows))]
+    craft_media_catalog::PendingWave::publish_batch(copies).map_err(|err| crate::EngineError::Io(err.to_string()))?;
+    converted.into_iter().for_each(crate::io::Placed::keep);
     Ok(json!({"imported": out}))
 }
 

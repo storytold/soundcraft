@@ -75,11 +75,32 @@ When the pass stops, each track that was record-enabled and active when it start
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
 program changes. What a pass records is settled when it starts: a track put in record while it
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop.
+that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
+pressed before a punch range (during the pre-roll) and still held when it starts is recorded
+from the start of the range.
 One **Undo** removes the take.
 
+Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
+what comes out of the speakers by the output latency the audio driver reports with each buffer (the
+buffer plus the device's own output delay), and that is taken off, so a take played in time with
+the click lands on the beat at any buffer size. A key played before the first sound of a pass from
+stop goes to the start of the pass; in loop recording, a key heard just before the loop went round
+belongs to that round. Without a reported output latency, the position the engine was rendering is
+used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
+twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
+WASAPI stays where it was rendered, as before. What the instrument plays live is not delayed by
+this. An audio callback that runs late takes what arrived meanwhile as that much older, so it can
+place it up to its lateness early, but never before what was played ahead of it: the take keeps the
+order things were played in.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
+kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
+with the session. System Exclusive and real-time messages are not currently recorded, so their
+filter settings do not change a take. A filter change during recording applies to the next pass,
+so it cannot remove notes already played in this one.
+Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
+play incoming messages independently of this recording filter.
 
 ## If something is lost
 
@@ -98,3 +119,6 @@ shows how many messages were dropped.
 
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
 and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+
+`setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
+checkboxes do; the reply lists each device's `name`, `enabled` and `open`.

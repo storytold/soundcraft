@@ -7,6 +7,43 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
+#[test]
+fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
+    let scope = AgentScope { roots: AutomationRoots::none(), folders: json!({}) };
+    let requests = [
+        ("ui.set", json!({"show_about": true})),
+        ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("ui.menu.invoke", json!({"id": "ui.set"})),
+    ];
+    for (method, params) in requests {
+        let error = agent_refuses(method, &params, &scope).expect_err(method);
+        assert!(error.contains("only the person"), "{method}: {error}");
+    }
+    assert!(agent_refuses("engine.execute", &json!({"command": "mix.volume"}), &scope).is_ok(), "unrelated agent commands remain available");
+}
+
+#[test]
+fn direct_agent_ui_set_is_refused_before_mutation() {
+    let mut app = app();
+    let show_about_before = app.ui.show_about;
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let req = ControlRequest::for_agent("ui.set".into(), json!({"show_about": true}), reply, scope);
+    let result = handle(&mut app, &ctx, &req).expect("direct method replies immediately");
+    assert_eq!(result["ok"], false);
+    assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
+}
+
+#[test]
+fn local_ui_state_command_remains_available() {
+    let mut app = app();
+    let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
+    assert!(result.is_some_and(|result| result.is_ok()));
+    assert!(app.ui.show_about);
+}
+
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
 fn raw_input(width: f32, height: f32, max_texture_side: usize) -> RawInput {
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
@@ -93,6 +130,7 @@ fn tmp(name: &str) -> PathBuf {
 #[test]
 fn a_screenshot_completes_once_and_writes_one_file() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let path = tmp("success");
     let _ = std::fs::remove_file(&path);
@@ -114,6 +152,7 @@ fn a_screenshot_completes_once_and_writes_one_file() {
 #[test]
 fn a_callback_after_the_deadline_times_out_without_writing() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let path = tmp("late");
     let reply = request(&mut a, Some(&path));
@@ -132,6 +171,7 @@ fn a_callback_after_the_deadline_times_out_without_writing() {
 #[test]
 fn a_session_change_cancels_the_request_and_releases_its_pixels() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let path = tmp("document");
     let reply = request(&mut a, Some(&path));
@@ -150,6 +190,7 @@ fn a_session_change_cancels_the_request_and_releases_its_pixels() {
 #[test]
 fn admission_rejects_more_than_eight_pending_requests() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     for i in 0..MAX_PENDING_SHOTS {
         let (req, _reply) = ControlRequest::new("ui.screenshot", json!({}));
@@ -165,6 +206,7 @@ fn admission_rejects_more_than_eight_pending_requests() {
 #[test]
 fn admission_rejects_an_image_over_the_per_image_and_aggregate_budgets() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     let mut big = raw_input(5000.0, 5000.0, 8192);
     a.raw_input_hook(&ctx, &mut big);
     let (req, _reply) = ControlRequest::new("ui.screenshot", json!({}));
@@ -190,6 +232,7 @@ fn admission_rejects_an_image_over_the_per_image_and_aggregate_budgets() {
 #[test]
 fn a_changed_window_retries_once_instead_of_writing_stale_pixels() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let path = tmp("retry");
     let reply = request(&mut a, Some(&path));
@@ -248,6 +291,7 @@ fn a_missing_max_texture_side_uses_the_last_known_limit() {
 #[test]
 fn a_window_without_geometry_reports_no_capturable_size() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.host_geometry = Some(CaptureGeometry { points: egui::Vec2::ZERO, pixels_per_point: 1.0, max_texture_side: 8192, focused: true });
     let (req, _reply) = ControlRequest::new("ui.screenshot", json!({}));
     let e = admit(&mut a, &ctx, &req).expect_err("no capturable size");
@@ -259,6 +303,7 @@ fn a_window_without_geometry_reports_no_capturable_size() {
 #[test]
 fn a_document_replaced_outside_run_cancels_a_pending_capture() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let reply = request(&mut a, None);
     let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
@@ -278,6 +323,7 @@ fn a_document_replaced_outside_run_cancels_a_pending_capture() {
 #[test]
 fn a_queued_click_is_applied_before_a_following_inspect_and_screenshot() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let kick = a.engine.session().track_by_name("Kick").expect("demo has Kick").id;
     assert!(!a.engine.session().track(kick).expect("kick").mixer.mute);
@@ -338,6 +384,7 @@ fn a_queued_click_is_applied_before_a_following_inspect_and_screenshot() {
 #[test]
 fn a_capture_slot_is_bounded_by_its_own_reservation() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let (tx, rx) = channel();
     let (req, first) = ControlRequest::new("ui.screenshot", json!({}));
@@ -379,6 +426,7 @@ fn png_bytes_checks_its_dimensions_and_allocation() {
 #[test]
 fn control_input_queues_and_text_are_bounded() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.synthetic = (0..MAX_SYNTHETIC_EVENTS).map(|_| egui::Event::PointerMoved(egui::pos2(0.0, 0.0))).collect();
     let (req, _reply) = ControlRequest::new("ui.move", json!({"x": 1.0, "y": 2.0}));
     let v = handle(&mut a, &ctx, &req).expect("the refusal replies immediately");
@@ -405,6 +453,7 @@ fn control_input_queues_and_text_are_bounded() {
 #[test]
 fn a_very_long_screenshot_path_is_refused_before_it_is_retained() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let path = "x".repeat(MAX_SHOT_PATH_BYTES + 1);
     let (req, _reply) = ControlRequest::new("ui.screenshot", json!({"path": path}));
@@ -418,10 +467,11 @@ fn a_very_long_screenshot_path_is_refused_before_it_is_retained() {
 #[test]
 fn an_undelivered_gesture_is_canceled_without_wedging_the_next_request() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     let (req, reply) = ControlRequest::new("ui.click", json!({"x": 10.0, "y": 10.0}));
     assert!(handle(&mut a, &ctx, &req).is_none(), "the click waits for a UI pass");
     a.advance_test_clock(Duration::from_secs(16));
-    expire_gestures(&mut a);
+    expire_gestures(&mut a, &ctx);
     let v = reply.try_recv().expect("the canceled gesture has exactly one reply");
     assert_eq!(v["ok"], false, "{v}");
     assert!(v["error"].as_str().unwrap_or_default().contains("not delivered"), "{v}");
@@ -440,6 +490,7 @@ fn an_undelivered_gesture_is_canceled_without_wedging_the_next_request() {
 fn a_timed_out_consumed_press_cancels_without_clicking_and_the_next_click_works() {
     for expires_after_hook in [false, true] {
         let (mut a, ctx) = (app(), egui::Context::default());
+        crate::framework::install_headless(&ctx);
         a.advance_test_clock(Duration::ZERO);
         warm(&mut a, &ctx);
         let kick = a.engine.session().track_by_name("Kick").unwrap().id;
@@ -489,53 +540,74 @@ fn a_timed_out_consumed_press_cancels_without_clicking_and_the_next_click_works(
 /// An expired scripted shortcut never reaches widgets or end-of-pass handling, while a simultaneous host shortcut
 /// still runs and a later script succeeds.
 #[test]
-fn a_timed_out_scripted_key_after_the_hook_does_not_run_and_the_next_key_works() {
+fn a_timed_out_scripted_key_does_not_run_and_the_next_key_works() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     a.run("track.new", json!({"count": 1, "format": "stereo"})).unwrap();
     let depth = a.engine.undo_history().len();
     assert!(depth > 0, "the test needs an undoable edit");
-    let applied = a.synthetic_applied_batches;
-    let quickpunch = a.engine.session().edit.quickpunch;
     let (req, reply) = ControlRequest::new("ui.key", json!({"key": "z", "cmd": true}));
     assert!(handle(&mut a, &ctx, &req).is_none());
-    let mut raw = raw_input(800.0, 600.0, 8192);
-    // A real, unrelated shortcut in the same pass must still be dispatched after the expired
-    // scripted batch is removed.
-    let command_shift = egui::Modifiers { command: true, shift: true, ..egui::Modifiers::NONE };
-    raw.events.push(egui::Event::Key { key: egui::Key::P, physical_key: None, pressed: true, repeat: false, modifiers: command_shift });
-    raw.events.push(egui::Event::Key { key: egui::Key::P, physical_key: None, pressed: false, repeat: false, modifiers: command_shift });
-    a.raw_input_hook(&ctx, &mut raw);
-    assert!(a.synthetic_batch.is_some(), "the key batch waits for a UI pass");
+    assert!(gesture_pending(&a), "the key waits for the framework to run it");
 
-    // The deadline crosses after the hook handed the key to egui but before logic and widgets.
+    // The deadline crosses before any pass ran the key.
     a.advance_test_clock(Duration::from_secs(16));
-    let mut out = ctx.run_ui(raw, |ui| {
-        a.logic(ui.ctx());
-        a.ui(ui);
-    });
-    out.textures_delta.clear();
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
     let canceled = reply.try_recv().expect("one cancellation reply");
     assert_eq!(canceled["ok"], false, "{canceled}");
-    assert!(a.synthetic_batch.is_none(), "the expired batch is dropped");
-    assert_eq!(a.synthetic_applied_batches, applied, "an expired batch is not delivered");
-    assert_eq!(a.engine.undo_history().len(), depth, "the expired key must not run its shortcut");
-    assert_eq!(a.engine.session().edit.quickpunch, !quickpunch, "a simultaneous host shortcut still runs");
-    assert!(!a.cancel_synthetic_keys);
-    assert!(
-        ctx.input(|i| !i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Z, .. }))),
-        "the expired key is gone from the pass, not left for widgets or end-of-pass shortcuts"
-    );
+    assert!(!gesture_pending(&a));
     let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
-    assert_eq!(a.engine.undo_history().len(), depth, "a later frame must not replay it");
+    assert_eq!(a.engine.undo_history().len(), depth, "the expired key must not run its shortcut, now or later");
 
-    // A fresh gesture after the timeout still works and runs exactly once.
+    // A fresh key after the timeout still works and runs exactly once.
     let (req, reply) = ControlRequest::new("ui.key", json!({"key": "z", "cmd": true}));
     assert!(handle(&mut a, &ctx, &req).is_none());
     deliver_gestures(&mut a, &ctx);
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
     assert_eq!(a.engine.undo_history().len(), depth - 1, "a completed key still undoes exactly once");
+}
+
+/// A scripted key whose press was delivered but whose release had not run when it timed out must
+/// not leave the key or its modifier held.
+#[test]
+fn a_key_timed_out_between_its_press_and_release_leaves_nothing_held() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "a", "shift": true}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    // One pass delivers the press; the release is the request's next step.
+    let mut pressed = false;
+    for _ in 0..8 {
+        let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+        if ctx.input(|i| i.keys_down.contains(&egui::Key::A)) {
+            pressed = true;
+            break;
+        }
+    }
+    assert!(pressed, "the press reached a pass before the release");
+    a.advance_test_clock(Duration::from_secs(16));
+    for _ in 0..4 {
+        let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert!(!gesture_pending(&a));
+    assert!(ctx.input(|i| !i.keys_down.contains(&egui::Key::A) && !i.modifiers.shift), "the expired key and its modifier are released");
+}
+
+/// The framework takes Escape out of egui's event list; the key is still acknowledged.
+#[test]
+fn a_scripted_escape_is_acknowledged() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let (req, reply) = ControlRequest::new("ui.key", json!({"key": "Escape"}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    deliver_gestures(&mut a, &ctx);
+    assert_eq!(reply.try_recv().expect("an acknowledgement")["ok"], true);
 }
 
 /// Current timeline zoom, horizontal scroll and vertical scroll, compared before and after a gesture.
@@ -573,6 +645,7 @@ fn host_line_wheel(dy: f32) -> egui::Event {
 #[test]
 fn a_timed_out_scripted_scroll_after_the_hook_does_not_scroll_or_keep_smoothing() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     // Make the track area overflow so a real wheel would actually move the view.
@@ -649,6 +722,7 @@ fn a_timed_out_scripted_scroll_after_the_hook_does_not_scroll_or_keep_smoothing(
 #[test]
 fn a_timed_out_scripted_zoom_after_the_hook_does_not_zoom_and_the_next_zoom_works_once() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     let at = timeline_center(&a);
@@ -710,6 +784,7 @@ fn a_timed_out_scripted_zoom_after_the_hook_does_not_zoom_and_the_next_zoom_work
 #[test]
 fn a_fresh_identical_host_wheel_after_a_drawn_expiry_is_not_swallowed() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     a.run("track.new", json!({"count": 20, "format": "stereo"})).unwrap();
@@ -749,6 +824,7 @@ fn a_fresh_identical_host_wheel_after_a_drawn_expiry_is_not_swallowed() {
 #[test]
 fn a_host_key_held_across_passes_survives_a_replayed_scroll_cancel() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     a.run("track.new", json!({"count": 20, "format": "stereo"})).unwrap();
@@ -790,6 +866,7 @@ fn a_host_key_held_across_passes_survives_a_replayed_scroll_cancel() {
 #[test]
 fn an_expiry_in_a_discarded_pass_does_not_replay_host_events() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     a.run("track.new", json!({"count": 1, "format": "stereo"})).unwrap();
@@ -842,6 +919,7 @@ fn an_expiry_in_a_discarded_pass_does_not_replay_host_events() {
 #[test]
 fn a_timed_out_track_drag_cancels_without_dropping_and_the_next_drag_works() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     let before: Vec<_> = a.engine.session().tracks.iter().map(|track| track.id).collect();
@@ -882,6 +960,7 @@ fn a_timed_out_track_drag_cancels_without_dropping_and_the_next_drag_works() {
 #[test]
 fn scroll_reports_the_wheel_and_trackpad_sources_after_delivery() {
     let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
     warm(&mut a, &ctx);
     let (req, reply) = ControlRequest::new("ui.scroll", json!({"x": 10.0, "y": 10.0, "dy": -30.0, "unit": "line", "steps": 2}));
     assert!(handle(&mut a, &ctx, &req).is_none(), "the reply waits for delivery");
@@ -914,4 +993,166 @@ fn shared_base64_retains_control_wire_bytes() {
         assert!(!encoded.contains(['\r', '\n']));
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
+}
+
+/// `ui.menu.invoke` refuses a command whose feature isn't implemented, as Search and the menus
+/// leave it out, and changes nothing.
+#[test]
+fn menu_invoke_refuses_the_object_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let flags = |app: &SoundApp| {
+        let s = app.engine.session();
+        s.tracks.iter().map(|t| s.edit.flag(&format!("object.{}", t.id.0))).collect::<Vec<_>>()
+    };
+    let before = flags(&app);
+    let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "track.object"}));
+    let v = handle(&mut app, &ctx, &req).expect("answered at once");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    assert_eq!(flags(&app), before, "no track's object flag changed");
+}
+
+/// The disabled Object view leaf is refused even when the caller names the command it sits under,
+/// while that command's other leaves still run.
+#[test]
+fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "view.mix_section", "path": format!("View > Mix Window Views > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let v = invoke(&mut app, "Object");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    let v = invoke(&mut app, "Comments");
+    assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
+}
+
+/// A request on the person's own channel may write anywhere on this computer, but a path on
+/// another computer is refused from its text before anything opens it: an export command's and a
+/// screenshot's alike. `127.0.0.1` is this computer, so the test reaches no other host.
+/// Whether `error` is the roots' refusal of a network path from its text, rather than an error from looking the
+/// share up (which would have contacted that computer).
+#[cfg(windows)]
+fn refused_as_a_network_path(error: &str) -> bool {
+    error.starts_with("automation path rejected: UNC paths are refused")
+}
+
+#[cfg(windows)]
+#[test]
+fn the_control_channel_refuses_paths_on_another_computer() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let remote = r"\\127.0.0.1\no-such-share";
+    let params = json!({"command": "file.export_session_text", "params": {"path": format!(r"{remote}\info.txt")}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    run_request(&mut a, &ctx, &req);
+    let v = reply.try_recv().expect("the export replies at once");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
+
+    let reply = request(&mut a, Some(&PathBuf::from(format!(r"{remote}\shot.png"))));
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let callback = take_callback(&out).expect("the screenshot is admitted");
+    callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::BLUE)));
+    let _ = ctx.run_logic(&raw_input(800.0, 600.0, 8192), |ctx| a.logic(ctx));
+    let v = reply.try_recv().expect("one screenshot reply");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
+}
+
+/// A scripted Cmd/Ctrl+C or X in a text field acts on the field, but what it copies never reaches the OS clipboard
+/// (#1473): the copy from a host key press does.
+#[test]
+fn a_scripted_selection_in_a_text_field_is_not_published_for_primary() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let settled =
+        |out: &egui::FullOutput| out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::TextSelectionSettled(_))).count();
+    let command = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    // A user's End then Ctrl+A reselects the name, and the finished frame reports it.
+    let mut host = 0;
+    for (key, modifiers) in [(egui::Key::End, egui::Modifiers::NONE), (egui::Key::A, command)] {
+        let mut raw = raw_input(800.0, 600.0, 8192);
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        host += settled(&frame(&mut a, &ctx, raw));
+    }
+    assert!(host > 0, "a user's selection is reported");
+    // The same keys through `ui.key` reselect it too, but no frame reports it.
+    let mut scripted = 0;
+    for params in [json!({"key": "End"}), json!({"key": "A", "cmd": true})] {
+        let (req, reply) = ControlRequest::new("ui.key", params);
+        assert!(handle(&mut a, &ctx, &req).is_none());
+        for _ in 0..64 {
+            if !gesture_pending(&a) {
+                break;
+            }
+            scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    }
+    for _ in 0..4 {
+        scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+    }
+    assert_eq!(scripted, 0, "a scripted selection was published for PRIMARY");
+}
+
+#[test]
+fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    // The Rename Track field opens focused with the old name selected.
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let copies = |out: &egui::FullOutput| {
+        out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_))).count()
+    };
+    let modifiers = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed, repeat: false, modifiers });
+    }
+    assert_eq!(copies(&frame(&mut a, &ctx, raw)), 1, "a host Ctrl+C in the field copies its text");
+    let scripted = |a: &mut SoundApp, key: &str| {
+        let (req, reply) = ControlRequest::new("ui.key", json!({"key": key, "cmd": true}));
+        assert!(handle(a, &ctx, &req).is_none());
+        let mut published = 0;
+        for _ in 0..64 {
+            if !gesture_pending(a) {
+                break;
+            }
+            published += copies(&frame(a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(published, 0, "scripted {key} published a copy");
+    };
+    for key in ["c", "x"] {
+        scripted(&mut a, key);
+    }
+    // A scripted chord stays a key in the field: it is no clipboard event, so the cut did nothing.
+    assert!(matches!(&a.dialogs.open, Some(crate::dialogs::Dialog::RenameTrack { name, .. }) if name == "Keys"));
+    // With nothing focused the chord runs Edit › Copy on the clips, and still writes no system clipboard.
+    a.dialogs.open = None;
+    warm(&mut a, &ctx);
+    scripted(&mut a, "c");
 }

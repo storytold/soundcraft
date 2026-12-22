@@ -7,6 +7,12 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
         Route::Main => app.engine.session().outputs.first().map_or_else(|| crate::localization::text("Out 1-2").to_string(), |o| o.name.clone()),
         Route::Bus(b) => app.engine.session().bus(*b).map_or_else(|| "bus?".into(), |b| b.name.clone()),
         Route::Hardware(h) => h.clone(),
+        // Input-side only: a multi-out instrument's auxiliary bus picked as a track input
+        // (craft-libs scraft-format). Named by its track and output number.
+        Route::Instrument { track, bus } => {
+            let name = app.engine.session().track(*track).map_or_else(|| "?".into(), |t| t.name.clone());
+            format!("{name} — Out {}", u16::from(*bus) + 1)
+        }
     }
 }
 
@@ -71,9 +77,8 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
     if track.kind.is_midi() {
         midi_input_name(track)
-    } else if track.kind.has_playlist() && track.mixer.input == Route::None {
-        let channels = track.format.channels();
-        if channels == 1 { crate::localized_format!("In {}", 1) } else { crate::localized_format!("In 1-{}", channels) }
+    } else if track.mixer.input == Route::None {
+        crate::localization::text("no input").to_string()
     } else {
         route_name(app, &track.mixer.input)
     }
@@ -101,7 +106,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     // (label, the route the command is given)
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
     if input {
-        fixed.extend((1..=8).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
+        fixed.extend((1..=soundcraft_engine::no_input::NUMBERED_INPUT_COUNT).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
     } else {
         fixed.push((main_name, "main".to_string()));
     }
@@ -115,20 +120,44 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         }
         return;
     }
+    let mut picked = None;
     for (label, value) in &fixed {
-        if ui.button(label).clicked() {
-            let _ = app.run(cmd, json!({"track": id.0, key: value}));
-            ui.close();
+        if !input && value == "main" {
+            let output = ui.menu_button(crate::localization::text("Output"), |ui| {
+                if ui.button(label).clicked() {
+                    picked = Some(value);
+                }
+            });
+            ui.ctx().accesskit_node_builder(output.response.id, |node| {
+                node.set_expanded(output.inner.is_some());
+            });
+        } else if ui.button(label).clicked() {
+            picked = Some(value);
         }
     }
     ui.separator();
-    ui.strong(crate::localization::text("Bus"));
-    if let Some(bus) = search
-        .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
-        .and_then(|i| busses.get(i))
-    {
-        let _ = app.run(cmd, json!({"track": id.0, key: bus}));
+    let bus_label = crate::localization::text("Bus");
+    let mut bus_rows = |ui: &mut Ui| {
+        if let Some(bus) = search
+            .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
+            .and_then(|i| busses.get(i))
+        {
+            picked = Some(bus);
+        }
+    };
+    if input {
+        ui.strong(bus_label);
+        bus_rows(ui);
+    } else if !busses.is_empty() {
+        let bus = ui.menu_button(bus_label, bus_rows);
+        ui.ctx().accesskit_node_builder(bus.response.id, |node| {
+            node.set_expanded(bus.inner.is_some());
+        });
+    }
+    if let Some(value) = picked {
+        let _ = app.run(cmd, json!({"track": id.0, key: value}));
         ui.close();
+        return;
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;
@@ -178,5 +207,24 @@ mod midi_input_tests {
             assert_eq!(shown(&app, midi), text, "{input}");
         }
         assert_eq!(shown(&app, audio), "In 1", "an audio track still shows its audio input");
+    }
+}
+
+#[cfg(test)]
+mod no_input_tests {
+    use super::input_name;
+    use crate::{Services, SoundApp};
+    use serde_json::json;
+
+    /// An audio or aux track set to no input says so (it showed "In 1", or "no output" on an aux).
+    #[test]
+    fn no_input_reads_no_input_on_the_selector() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"format": "mono"})).unwrap();
+        app.run("track.new", json!({"kind": "aux"})).unwrap();
+        app.run("track.input", json!({"tracks": [app.engine.session().tracks[0].id.0], "input": "none"})).unwrap();
+        for track in &app.engine.session().tracks {
+            assert_eq!(input_name(&app, track), "no input", "{}", track.name);
+        }
     }
 }
