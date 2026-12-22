@@ -1375,10 +1375,10 @@ mod tests {
         assert!(left.is_empty(), "nothing kept for recovery: {}", left.len());
     }
 
-    /// Return to Zero while recording is a jump, as Locate is: the punch-out after it keeps the
-    /// punch range instead of cutting where the restarted pass is heard.
+    /// Return to Zero while recording is a jump, as Locate is: it marks the pass moved, so the
+    /// punch-out after it keeps the punch range instead of cutting where the pass is heard.
     #[test]
-    fn a_punch_out_after_return_to_zero_keeps_the_punch_range() {
+    fn return_to_zero_while_recording_marks_the_pass_moved() {
         let (mut app, _track, take) = app_punched_to_60_000("punch-out-after-rtz");
         app.engine.transport_requests.push(TransportRequest::ReturnToZero);
         app.handle_transport(1.0 / 60.0);
@@ -1743,6 +1743,14 @@ mod tests {
     /// its end with 100 packets of 480 frames in (48 000), and stopped: the take is in its tail,
     /// on a test clock.
     fn app_in_a_packet_tail(name: &str) -> (SoundApp, TrackId, std::path::PathBuf) {
+        let (app, track, dir) = app_stopped_after_packets(name, -142, 100);
+        assert!(app.take_tail.is_some(), "the tail waits the 142 samples the take is placed earlier by");
+        (app, track, dir)
+    }
+
+    /// A punch 48 000-96 000 at `record_offset`, the input having delivered `packets` packets of
+    /// 480 frames from the record start, stopped at the punch end.
+    fn app_stopped_after_packets(name: &str, record_offset: Samples, packets: usize) -> (SoundApp, TrackId, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1760,7 +1768,7 @@ mod tests {
         };
         recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
         app.recorder = Some(recorder);
-        app.ui.record_offset = -142;
+        app.ui.record_offset = record_offset;
         app.record_start = 48_000;
         app.punch = Some(Range::new(48_000, 96_000));
         let take = soundcraft_engine::io::Take { track, path, channels: 1 };
@@ -1768,20 +1776,34 @@ mod tests {
             start: 48_000,
             pass: None,
             punch: app.punch,
-            placement_offset: 142,
+            placement_offset: -record_offset,
             rate: 48_000,
             takes: vec![take],
         });
         app.engine.transport.playing = true;
         app.engine.transport.recording = true;
         app.engine.transport.position = 96_000;
-        for _ in 0..100 {
+        for _ in 0..packets {
             feed_packet(&app);
         }
         app.advance_test_clock(std::time::Duration::ZERO);
         app.stop_play();
-        assert!(app.take_tail.is_some(), "the tail waits the 142 samples the take is placed earlier by");
         (app, track, dir)
+    }
+
+    /// With no round trip to wait for (no latency reported, record offset 0, no compensation), a
+    /// punch-out still waits for the packet that holds the punch end when it hasn't come yet: the
+    /// take covers the whole punch, not one packet less.
+    #[test]
+    fn a_punch_with_no_round_trip_waits_for_the_packet_with_its_end() {
+        let (mut app, track, dir) = app_stopped_after_packets("tail-frames-short", 0, 99);
+        assert!(app.take_tail.is_some(), "47 520 of 48 000 frames delivered: the punch-out waits");
+        feed_packet(&app);
+        finish_tail(&mut app);
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clips.len(), 1, "the take is placed");
+        assert_eq!((clips[0].start, clips[0].end()), (48_000, 96_000), "the take covers the punch");
     }
 
     fn feed_packet(app: &SoundApp) {
