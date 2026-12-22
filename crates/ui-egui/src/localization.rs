@@ -15,6 +15,14 @@ use std::cell::Cell;
 
 thread_local! {
     static CURRENT_LANGUAGE: Cell<Language> = const { Cell::new(Language::English) };
+    /// Whether the fonts installed on this thread draw Georgian. True until [`crate::fonts::install`]
+    /// has looked: nothing is drawn before that.
+    static GEORGIAN_FACE: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Records whether the installed fonts draw Georgian; see [`Language::can_show`].
+pub(crate) fn set_georgian_face(present: bool) {
+    GEORGIAN_FACE.with(|face| face.set(present));
 }
 
 /// A language supported by the UI.
@@ -63,10 +71,10 @@ impl Language {
         }
     }
 
-    /// Whether this build can draw the language: the web build has no Georgian face yet (the native
-    /// build falls back to a system one), so it keeps Georgian off until a follow-up bundles one.
-    pub const fn can_show(self) -> bool {
-        self.can_show_on(cfg!(target_arch = "wasm32"))
+    /// Whether the interface can draw the language now. Georgian needs a face that has it: a native
+    /// build offers it only when the installed fonts do, and the web build, which bundles none, never.
+    pub fn can_show(self) -> bool {
+        self.can_show_on(cfg!(target_arch = "wasm32")) && (self != Self::Georgian || GEORGIAN_FACE.with(Cell::get))
     }
 
     /// [`can_show`](Self::can_show) for an explicit platform, so the web rule is testable natively.
@@ -413,7 +421,8 @@ mod tests {
             assert!(language.can_show_on(false), "{language:?} is offered natively");
             assert_eq!(language.can_show_on(true), language != Language::Georgian, "{language:?} on the web");
         }
-        // This test binary is native, so Georgian parses and is entered as itself.
+        // This test binary is native, so with a face Georgian parses and is entered as itself.
+        super::set_georgian_face(true);
         assert!(Language::Georgian.can_show());
         assert_eq!(Language::parse("ka"), Some(Language::Georgian));
         let _scope = enter(Language::Georgian);

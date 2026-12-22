@@ -216,6 +216,18 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
     fonts
 }
 
+/// Offers Georgian only if every family the interface writes text in has its letters. egui's own Hack
+/// has them for the monospace family only, so proportional and bold text need a system face.
+fn offer_georgian_if_drawn(fonts: &FontDefinitions) {
+    const LETTERS: &str = "აბგდევზთიკლმნოპჟრსტუფქღყშჩცძწჭხჯჰ";
+    let mut probe = egui::epaint::text::Fonts::new(Default::default(), fonts.clone());
+    let mut probe = probe.with_pixels_per_point(1.0);
+    let drawn = [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("bold".into())]
+        .into_iter()
+        .all(|family| probe.has_glyphs(&egui::FontId::new(13.0, family), LETTERS));
+    crate::localization::set_georgian_face(drawn);
+}
+
 /// Gives the context [`definitions`] through the framework runtime, which keeps its font providers and layout memory in
 /// step with them. The framework's chrome draws in three families besides the monospace one: the signature family
 /// (follows the proportional one) and the semibold family, which titles and strong text use because the stack the
@@ -227,6 +239,7 @@ pub fn install(ctx: &egui::Context, system_fonts: bool) {
     let bold = fonts.families.get(&FontFamily::Name("bold".into())).cloned().unwrap_or_else(|| proportional.clone());
     fonts.families.entry(craft_ui::fonts::FontRef::signature().family()).or_insert(proportional);
     fonts.families.entry(FontFamily::Name(craft_ui::fonts::SEMIBOLD.into())).or_insert(bold);
+    offer_georgian_if_drawn(&fonts);
     craft_ui::fonts::load(ctx, fonts);
 }
 
@@ -287,6 +300,53 @@ mod tests {
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "Check for Updates")), "{family:?} has no Latin face (system fonts {system_fonts})");
             }
         }
+    }
+
+    /// egui's bundled faces plus, for the named families, its Hack as a last fallback: the one bundled
+    /// face with Georgian, so both outcomes run on any machine.
+    fn bundled_with_hack_in(families: &[FontFamily]) -> FontDefinitions {
+        let mut defs = FontDefinitions::default();
+        let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        defs.families.insert(FontFamily::Name("bold".into()), base);
+        for family in families {
+            defs.families.entry(family.clone()).or_default().push("Hack".into());
+        }
+        defs
+    }
+
+    #[test]
+    fn georgian_is_offered_when_the_interface_fonts_draw_it() {
+        use crate::localization::{Language, current_language, enter, set_georgian_face};
+        set_georgian_face(false);
+        offer_georgian_if_drawn(&bundled_with_hack_in(&[FontFamily::Proportional, FontFamily::Name("bold".into())]));
+        assert!(Language::Georgian.can_show());
+        assert_eq!(Language::parse("ka"), Some(Language::Georgian));
+        let _scope = enter(Language::Georgian);
+        assert_eq!(current_language(), Language::Georgian);
+    }
+
+    #[test]
+    fn georgian_is_not_offered_without_a_face_and_returns_with_one() {
+        use crate::localization::{Language, current_language, enter};
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        // No system fonts: egui's bundled faces have Georgian in the monospace family only.
+        install(&ctx, false);
+        assert!(!Language::Georgian.can_show());
+        assert_eq!(Language::parse("ka"), None);
+        {
+            // A saved `ka` draws English.
+            let _scope = enter(Language::Georgian);
+            assert_eq!(current_language(), Language::English);
+        }
+        for language in Language::ALL.into_iter().filter(|language| *language != Language::Georgian) {
+            assert!(language.can_show(), "{language:?}");
+        }
+        // Proportional text alone is not enough: bold titles would still be boxes.
+        offer_georgian_if_drawn(&bundled_with_hack_in(&[FontFamily::Proportional]));
+        assert!(!Language::Georgian.can_show());
+        offer_georgian_if_drawn(&bundled_with_hack_in(&[FontFamily::Proportional, FontFamily::Name("bold".into())]));
+        assert_eq!(Language::parse("ka"), Some(Language::Georgian));
     }
 
     /// Korean names draw in every family, not as boxes; skipped when the system has no Korean font.
