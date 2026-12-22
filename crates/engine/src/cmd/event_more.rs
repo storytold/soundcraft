@@ -628,9 +628,10 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut marks: Vec<(Samples, String)> = Vec::new();
     let mut last = String::new();
     while chords.len() < 2000 && bars < MAX_CHORD_BARS && heard < MAX_CHORD_NOTES {
-        let a = s.tempo.bar_start_tick(bar).max(t0);
-        let b = s.tempo.bar_start_tick(bar + 1).min(t1);
-        if a >= t1 {
+        let (start, end) = (s.tempo.bar_start_tick(bar), s.tempo.bar_start_tick(bar.saturating_add(1)));
+        let (a, b) = (start.max(t0), end.min(t1));
+        // Bars numbered at the end of the range all get the same number: there is no next bar.
+        if a >= t1 || end <= start {
             break;
         }
         while let Some(&n) = notes.get(next).filter(|n| n.0 < b) {
@@ -640,7 +641,7 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
         sounding.retain(|n| n.1 > a);
         if sounding.is_empty() {
             match notes.get(next) {
-                Some(n) => bar = (bar + 1).max(s.tempo.bar_beat_at_tick(n.0).bar),
+                Some(n) => bar = bar.saturating_add(1).max(s.tempo.bar_beat_at_tick(n.0).bar),
                 None => break,
             }
             continue;
@@ -656,7 +657,7 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
                 last = name;
             }
         }
-        bar += 1;
+        bar = bar.saturating_add(1);
     }
     let s = e.session_mut();
     for (at, name) in &marks {

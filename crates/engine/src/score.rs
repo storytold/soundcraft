@@ -108,16 +108,17 @@ fn quantize(tick: i64) -> i64 {
 /// (start unit, length in units, numerator, denominator) per measure, covering `end_unit`.
 fn measure_grid(s: &Session, end_unit: i64) -> Vec<(i64, i64, u32, u32)> {
     let mut v = Vec::new();
-    let mut bar = 1;
+    // The session's first bar, whatever number it shows: a lead-in can start at bar 0 or -1.
+    let mut bar = s.tempo.first_bar();
     loop {
         let a = s.tempo.bar_start_tick(bar);
-        let b = s.tempo.bar_start_tick(bar + 1);
+        let b = s.tempo.bar_start_tick(bar.saturating_add(1));
         let m = s.tempo.meter_at_tick(a);
         if b <= a {
             break;
         }
         let (ua, ub) = (a / UNIT, b / UNIT);
-        bar += 1;
+        bar = bar.saturating_add(1);
         if ub <= ua {
             // A bar shorter than a sixteenth that does not reach the next unit: the following
             // bar carries this span, so the grid stays contiguous.
@@ -421,6 +422,17 @@ mod tests {
     /// Note onsets (pitch count of every chord that is not a tie continuation).
     fn note_starts(parts: &[Part]) -> usize {
         parts.iter().flat_map(|p| &p.measures).flat_map(|m| &m.items).filter(|i| i.tie_stop.is_empty()).map(|i| i.pitches.len()).sum()
+    }
+
+    #[test]
+    fn renumbering_the_bars_does_not_change_the_score() {
+        let mut session = crate::demo::demo_engine().session().clone();
+        let score = |s: &Session| layout(s, &[]).iter().map(|p| format!("{:?}", p.measures)).collect::<Vec<_>>();
+        let numbered_from_one = score(&session);
+        for first in [-3, 0, 5] {
+            session.tempo.set_first_bar(first);
+            assert!(score(&session) == numbered_from_one, "the score changed with first bar {first}");
+        }
     }
 
     #[test]
