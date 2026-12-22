@@ -254,9 +254,17 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "delay_compensation": s.edit.delay_compensation,
         "record_offset": Value::Null,
     });
-    // A record offset that was asked for and is in range: say in so many words that it was not kept.
-    if p.get("record_offset").is_some() {
-        r["note"] = json!("record_offset is not stored headless: only the desktop app records, so it is the only one that places takes with it");
+    // Offsets that were asked for: say in so many words that they were not kept.
+    let given: Vec<&str> = ["record_offset", "input_offsets"].into_iter().filter(|k| p.get(*k).is_some()).collect();
+    if !given.is_empty() {
+        let (verb, them) = if given.len() == 1 { ("is", "it") } else { ("are", "them") };
+        r["note"] = json!(format!(
+            "{} {verb} not stored headless: only the desktop app records, so it is the only one that places takes with {them}",
+            given.join(" and ")
+        ));
+    }
+    if p.get("input_offsets").is_some() {
+        r["input_offsets"] = Value::Null;
     }
     Ok(r)
 }
@@ -978,6 +986,11 @@ mod tests {
             assert!(r["note"].as_str().is_some_and(|n| n.contains("record_offset is not stored")), "{id}: the result says it wasn't kept: {r}");
             let r = Engine::default().execute(id, &json!({"buffer_size": 256})).unwrap();
             assert!(r.get("note").is_none(), "{id}: no note without a record offset: {r}");
+            let r = e.execute(id, &json!({"input_offsets": [{"first": 1, "samples": 42}]})).unwrap();
+            assert!(r["input_offsets"].is_null(), "{id}: {r}");
+            assert!(r["note"].as_str().is_some_and(|n| n.starts_with("input_offsets is not stored")), "{id}: {r}");
+            let r = e.execute(id, &json!({"record_offset": 10, "input_offsets": []})).unwrap();
+            assert!(r["note"].as_str().is_some_and(|n| n.starts_with("record_offset and input_offsets are not stored")), "{id}: {r}");
         }
     }
 
