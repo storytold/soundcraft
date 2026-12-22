@@ -270,9 +270,11 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<
                 1 => vec![0.0],
                 _ => vec![-1.0, 1.0],
             };
-            t.automation.retain(|l| matches!(l.param, AutoParam::Plugin { .. }));
+            // (the trim lane has a slot of its own and belongs to the fader)
+            t.automation.retain(|l| matches!(l.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
             t.mixer.sends.iter_mut().for_each(|x| *x = None);
             t.mixer.surround = None;
+            t.mixer.vca = None;
         } else {
             t.inactive = true;
         }

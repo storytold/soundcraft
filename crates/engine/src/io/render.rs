@@ -2,6 +2,7 @@ use super::import::add_source;
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, Mixer};
 
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
@@ -127,7 +128,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
-    let mixer = tr.mixer.clone();
+    let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let s = e.session_mut();
     let src = add_source(s, &name, buf, None, FileFormat::Wav);
@@ -138,9 +139,12 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     }
     let cid = s.new_clip_id();
     if let Some(ntr) = s.track_mut(nt) {
-        ntr.mixer.volume_db = mixer.volume_db;
-        ntr.mixer.output = mixer.output.clone();
-        ntr.mixer.sends = mixer.sends.clone();
+        // The new clip is the track's sound behind its inserts, so what comes before is used up. Everything from the
+        // fader on goes to the new track, with its automation (the trim lane has a slot of its own).
+        let Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, .. } = ntr.mixer.clone();
+        ntr.mixer = Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, ..mixer };
+        automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
+        ntr.automation = automation;
         if let Some(pl) = ntr.playlist_mut() {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
         }

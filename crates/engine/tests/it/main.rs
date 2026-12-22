@@ -3,6 +3,7 @@
 mod armed_input_monitoring;
 mod bounce;
 mod clap_e2e;
+mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;
 mod current_feet_frames_position;
