@@ -391,6 +391,8 @@ fn an_empty_list_offers_the_scan() {
     assert!(h.query_by_label("Scan for new").is_none(), "not while plugins are listed");
     search(&mut h, "zzzzqq");
     assert!(h.query_by_label_contains("Not seeing your plugin?").is_some());
+    let none = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == "No plugins match.");
+    assert_eq!(h.output().shapes.iter().filter(|s| none(s)).count(), 1, "said by the list, not drawn again above it");
     press(&mut h, Key::ArrowDown);
     assert!(h.get_by_label("Scan for new").is_focused(), "Down goes to the offer");
     press(&mut h, Key::Escape);

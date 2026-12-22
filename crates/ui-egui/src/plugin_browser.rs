@@ -193,6 +193,8 @@ pub struct PluginBrowser {
     scan_warnings: Vec<String>,
     /// The live region says a scan's result: once the list is read, how many lines match the search goes beside it.
     scan_said: bool,
+    /// The progress the live region said last. The count that moves is drawn in its place.
+    scan_progress_said: String,
     /// The empty list's scan button, while it has the keyboard: what the scan finds takes the button away.
     offer_focused: Option<egui::Id>,
 }
@@ -205,6 +207,11 @@ pub enum Target {
 }
 
 impl PluginBrowser {
+    /// Whether what was said last is a running scan's progress.
+    fn says_progress(&self) -> bool {
+        self.scan.running && self.note == self.scan_progress_said
+    }
+
     /// The browser was opened from a slot: what is picked goes into it, and the list follows the slot.
     pub fn open_for(&mut self, target: Target) {
         self.target = Some(target);
@@ -719,8 +726,9 @@ pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.status.clone_from(&b.note);
         ctx.request_repaint();
     } else if now.running && !before.running {
-        // Said once: the count that moves is beside the button, not in the live region.
+        // Said once: the count that moves is drawn in its place, outside the live region.
         b.note = crate::mix_window::scanning_text(0, 0);
+        b.scan_progress_said.clone_from(&b.note);
     }
 }
 
@@ -875,7 +883,7 @@ fn scan_button(ui: &mut Ui, label: &str, name: &str, enabled: bool, asks: &mut V
 fn toolbar(b: &PluginBrowser, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) -> bool {
     let focused = ui
         .horizontal_wrapped(|ui| {
-            let (label, name) = (crate::localization::text("Scan"), crate::localization::text("Scan for new plugins"));
+            let (label, name) = (crate::localization::text("Scan for new"), crate::localization::text("Scan for new plugins"));
             let scan = scan_button(ui, label, name, b.scan_blocked.is_none(), asks);
             let manager = ui
                 .add(egui::Button::new(crate::localization::text("Plugin Manager…")).min_size(vec2(0.0, 24.0)))
@@ -883,7 +891,8 @@ fn toolbar(b: &PluginBrowser, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) -> b
             if manager.clicked() {
                 asks.push(Ask::Manager);
             }
-            if b.scan.running {
+            // Beside the button only while something else is said in the row below, where it usually goes.
+            if b.scan.running && !b.says_progress() {
                 let progress = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
                 ui.add(egui::Label::new(egui::RichText::new(progress).color(t.text).font(regular(11.5))).extend());
             }
@@ -947,8 +956,29 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let selected_at = lines.iter().position(|l| Some(&plugins[l.plugin].id) == b.selected.as_ref() && l.preset == b.selected_preset);
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(b.note.as_str()).color(t.text_dim).font(regular(11.0)));
-    ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    // It draws only what isn't on screen elsewhere (the scan's progress, the list's own "No plugins match."), and keeps
+    // its height when that leaves nothing, so the list stays where it is.
+    let said_by_list = crate::localization::text("No plugins match.");
+    let progress = b.says_progress();
+    let drawn = if progress {
+        String::new()
+    } else if lines.is_empty() && b.side != Side::Recent {
+        b.note.replace(said_by_list, "").trim().to_string()
+    } else {
+        b.note.clone()
+    };
+    let note = ui.label(egui::RichText::new(drawn).color(t.text_dim).font(regular(11.0)));
+    ui.ctx().accesskit_node_builder(note.id, |node| {
+        node.set_value(b.note.as_str());
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    if progress {
+        let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+            let count = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
+            ui.add(egui::Label::new(egui::RichText::new(count).color(t.text).font(regular(11.0))).truncate());
+        });
+    }
     if !b.saved {
         ui.label(
             egui::RichText::new(crate::localization::text("Favorites and hidden plugins are kept for this run only."))
@@ -1318,6 +1348,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
         Ask::Scan if app.plugin_browser.scan.running => {
             let b = &mut app.plugin_browser;
             b.note = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
+            b.scan_progress_said.clone_from(&b.note);
         }
         Ask::Scan => {
             app.plugin_browser.note.clear();
@@ -1853,15 +1884,24 @@ mod tests {
                 crate::framework::install_headless(ctx);
                 crate::fonts::install(ctx, false);
             })
-            .with_size(egui::vec2(1000.0, 600.0))
+            .with_size(egui::vec2(560.0, 600.0))
             .build_ui_state(|ui, app: &mut crate::SoundApp| super::show(app, ui), app);
         h.state_mut().plugin_browser.scan = super::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
         h.run_steps(2);
         let progress = crate::mix_window::scanning_text(3, 10);
-        assert!(h.query_by_label(&progress).is_some(), "beside the button");
+        assert!(h.query_by_label(&progress).is_some(), "shown, though the live region says nothing yet");
         h.get_by_label("Scan for new plugins").click();
         h.run_steps(2);
         assert_eq!(h.state().plugin_browser.note, progress, "said on asking");
+        assert_eq!(h.query_all_by_label(&progress).count(), 2, "in the live region too");
+        let drawn = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == progress);
+        assert_eq!(h.output().shapes.iter().filter(|s| drawn(s)).count(), 1, "but drawn once");
+        let head = |h: &egui_kittest::Harness<'_, crate::SoundApp>| h.get_by_label_contains("Drum Synth").rect().top();
+        let during = head(&h);
+        h.state_mut().plugin_browser.scan.running = false;
+        h.state_mut().plugin_browser.note.clear();
+        h.run_steps(2);
+        assert_eq!(head(&h), during, "the list doesn't move when the progress goes");
         assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
     }
 }
