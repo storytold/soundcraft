@@ -48,12 +48,13 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     }
 }
 
-/// Its id stands for its name, as in an insert's slot. An empty slot would say that the session has lost it.
+/// Its id stands for its name, as in an insert's slot. An empty slot would say that the session has lost it. The slot
+/// may cut the id off, so the hover text has the whole of it.
 #[test]
 fn an_instrument_that_is_not_installed_shows_in_its_slot() {
     let _hosts = crate::plugin_manager::scanning_hosts();
     let id = "clap:org.soundcraft.test.not-installed";
-    for window in [MainWindow::Mix, MainWindow::Edit] {
+    for (window, hover) in [(MainWindow::Mix, format!("{id}\nClick: open instrument")), (MainWindow::Edit, format!("Instrument: {id}"))] {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
         let keys = &mut engine.session_mut().tracks[0];
@@ -73,7 +74,12 @@ fn an_instrument_that_is_not_installed_shows_in_its_slot() {
                 app,
             );
         h.run_steps(4);
-        assert!(h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == id)), "{window:?}");
+        let text = |s: &Shape| if let Shape::Text(t) = s { t.galley.text().to_string() } else { String::new() };
+        let slot = h.output().shapes.iter().find(|s| text(&s.shape) == id).unwrap_or_else(|| panic!("{window:?} shows no id"));
+        let at = slot.shape.visual_bounding_rect().left_center() + vec2(4.0, 0.0);
+        h.hover_at(at);
+        h.run_steps(60);
+        assert!(h.output().shapes.iter().any(|s| text(&s.shape).starts_with(&hover)), "{window:?} has no hover text with the id");
     }
 }
 

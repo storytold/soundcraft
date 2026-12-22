@@ -13,7 +13,8 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let ins = track.instrument.as_ref();
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
-    match ins.map(shown_name) {
+    let shown = ins.map(shown_name);
+    match shown {
         Some((name, color)) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, color, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
@@ -26,12 +27,14 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
     super::instrument_drag::drag_and_drop(app, ui, &resp, r, crate::InstrumentDrag { track: id }, used);
-    let menu_resp = if used {
+    let menu_resp = if let Some((name, _)) = shown {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
-        resp.clone().on_hover_text(crate::localized_format!(
+        let help = crate::localized_format!(
             "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
             alt = alt
-        ))
+        );
+        // The slot cuts a long name off.
+        resp.clone().on_hover_text(format!("{name}\n{help}"))
     } else {
         resp.clone()
     };
