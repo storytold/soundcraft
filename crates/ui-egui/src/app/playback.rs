@@ -333,9 +333,12 @@ impl SoundApp {
         // once the folder is back: the autosaves after this Stop still hold it.
         let (ids, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
         self.take_plan = kept;
-        // The tracks something was placed on, each once however many files its take has.
-        let tracks: std::collections::HashSet<TrackId> = ids.iter().filter_map(|id| Some(self.engine.session().find_clip(*id)?.0)).collect();
-        let tracks = tracks.len().max(1);
+        // How many passes of a loop were placed on each track: a playlist holds one, whole or in
+        // the clips of several files.
+        let placed: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let passes =
+            self.engine.session().tracks.iter().map(|t| t.playlists.iter().filter(|p| p.clips.iter().any(|c| placed.contains(&c.id))).count());
+        let passes = passes.max().unwrap_or(0);
         let waiting = self.take_plan.is_some();
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
@@ -360,7 +363,7 @@ impl SoundApp {
         self.ui.status = if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
             crate::localization::text("Nothing could be placed in the session").to_string()
         } else if plan.pass.is_some() && midi_clips == 0 {
-            crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+            crate::localized_format!("Loop-recorded {} take(s)", passes)
         } else if ids.is_empty() && midi_clips == 0 && before_punch {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
