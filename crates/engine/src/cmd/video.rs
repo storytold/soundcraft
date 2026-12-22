@@ -268,11 +268,11 @@ mod tests {
         std::fs::write(&movie, soundcraft_video::synth::h264_mp4(60, 10).unwrap()).unwrap();
         let videos = e.session().videos.len();
         e.offer_movie(prepared);
-        assert!(e.offered_movie_is_stale(&path));
+        assert!(!e.offered_movie_is_ready(&path));
         let err = e.execute("file.import_video", &json!({"path": path})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert_eq!(e.session().videos.len(), videos, "the file was read in the command");
-        assert!(e.movies.is_empty() && !e.offered_movie_is_stale(&path));
+        assert!(e.movies.is_empty(), "the stale offer is used up");
         // With nothing offered, the command reads the file itself, as a script's call does.
         e.execute("file.import_video", &json!({"path": path})).unwrap();
         assert_eq!(e.session().videos.len(), videos + 1);

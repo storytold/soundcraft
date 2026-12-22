@@ -335,7 +335,8 @@ fn finish(app: &mut SoundApp) {
         Ok(Ready::Audio(decoded)) => app.engine.offer_import(*decoded),
         Ok(Ready::Movie(movie)) => {
             app.engine.offer_movie(*movie);
-            if app.engine.offered_movie_is_stale(job.params.get("path").and_then(Value::as_str).unwrap_or_default()) {
+            // Without an offer that fits, the command would read the file itself, on this thread.
+            if !app.engine.offered_movie_is_ready(job.params.get("path").and_then(Value::as_str).unwrap_or_default()) {
                 return read_again(app, job, &name);
             }
         }
@@ -686,6 +687,39 @@ mod tests {
         assert!(!app.imports.busy());
         assert!(app.ui.status.contains("kept changing"), "{}", app.ui.status);
         assert_eq!(app.engine.session().videos.len(), 1);
+    }
+
+    /// A link that is pointed at another movie while the first one is read names a file nothing was prepared
+    /// for. The movie it names now is not read on the UI thread either: it goes back to the worker.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_pointed_at_another_movie_while_it_was_read_is_read_again_on_the_worker() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let first = movie("link-first.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap());
+        let second = movie("link-second.mp4", soundcraft_video::synth::h264_mp4(60, 10).unwrap());
+        let link = std::path::Path::new(&first).with_file_name(format!("link-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let path = link.to_string_lossy().into_owned();
+        let rate = app.engine.session().sample_rate.hz();
+        let read = soundcraft_engine::io::prepare_movie(&path, rate).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = Queued::new(&app, Kind::Movie, json!({"path": path}));
+        let session = app.engine.session_serial();
+        app.imports.running = Some(Running { job, name: "link.mp4".into(), rate, session, rx, cancel: Default::default(), cancelled: false });
+        tx.send(Ok(Ready::Movie(Box::new(read)))).unwrap();
+        // The handoff alone: no worker is started here, so anything placed was read on this thread.
+        finish(&mut app);
+        assert!(app.engine.session().videos.is_empty() && app.engine.session().tracks.is_empty(), "placed on the UI thread");
+        assert_eq!(app.imports.queue.front().map(|q| q.tries), Some(1), "it waits to be read again");
+        settle(&mut app, &ctx);
+        let s = app.engine.session();
+        let video = s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Video).expect("a Video track");
+        assert_eq!(video.clips()[0].length, 120_000, "the 60 frames of the movie the link names now");
+        let _ = std::fs::remove_file(&link);
     }
 
     /// A movie is chosen for the session that was open: opened meanwhile, another session does not get it, whether

@@ -2023,11 +2023,13 @@ pub(crate) fn file_key(p: &Path) -> PathBuf {
 /// When a file was last written and how long it is: what tells one version of it from the next.
 pub(crate) type MovieStamp = (std::time::SystemTime, u64);
 
-/// The [`MovieStamp`] of the file at `path`. `None` when the file may not be read, can't be opened or can't be
-/// asked. A file written again at the same length within the clock's step has the same stamp.
+/// The [`MovieStamp`] of the file at `path`. `None` when the file may not be read, can't be opened, is not a
+/// regular file or can't be asked. A file written again at the same length within the clock's step has the same
+/// stamp. The app asks on its UI thread, so the file is opened as [`open_regular`] opens one: a pipe put in the
+/// movie's place is not waited on for a writer.
 pub(crate) fn movie_stamp(p: &Path) -> Option<MovieStamp> {
     crate::file_access::check_read(p).ok()?;
-    let m = std::fs::File::open(p).ok()?.metadata().ok()?;
+    let m = open_regular(p).ok()?.metadata().ok()?;
     Some((m.modified().ok()?, m.len()))
 }
 
@@ -3335,6 +3337,31 @@ mod exclusive_tests {
         }
         std::fs::write(dir.join("ok.json"), b"{}").unwrap();
         assert_eq!(read_file_capped(dir.join("ok.json"), 64).unwrap(), b"{}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app asks for a movie's stamp on its UI thread before it places the movie. A pipe with no writer put in
+    /// the movie's place is not waited on: it has no stamp, so what was read from the movie is not placed.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_a_movies_place_has_no_stamp_and_is_not_waited_on() {
+        let dir = scratch("movie-pipe");
+        let movie = dir.join("movie.mp4");
+        std::fs::write(&movie, b"a movie").unwrap();
+        assert!(movie_stamp(&movie).is_some());
+        std::fs::remove_file(&movie).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&movie).status().is_ok_and(|s| s.success());
+        assert!(made || !cfg!(target_os = "linux"), "mkfifo failed");
+        if made {
+            // On a worker, so an open that waits for a writer fails the test instead of hanging the suite.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let at = movie.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(movie_stamp(&at));
+            });
+            let stamp = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the stamp waited on the pipe");
+            assert!(stamp.is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -564,13 +564,15 @@ impl Engine {
         movie.rate == self.session().sample_rate.hz() && movie.read_from_the_file_as_it_is(path)
     }
 
-    /// Whether a movie was offered for the file at `path` that `file.import_video` would refuse: it was prepared
-    /// for another rate, or the file was written or closed to reading since. The app asks before it places a
-    /// movie from its import queue, and reads the file again on its worker.
-    pub fn offered_movie_is_stale(&self, path: &str) -> bool {
+    /// Whether `file.import_video` would place a movie offered for the file at `path`, reading nothing. It would
+    /// not when the offer was prepared for another rate, when the file was written or closed to reading since, or
+    /// when `path` now names another file than the one that was read (a link pointed elsewhere), so that nothing
+    /// is offered for it. The app asks before it places a movie from its import queue, and reads the file again
+    /// on its worker when the answer is no.
+    pub fn offered_movie_is_ready(&self, path: &str) -> bool {
         let path = std::path::Path::new(path);
         let key = io::file_key(path);
-        self.movies.iter().any(|m| m.key == key && !self.fits(m, path))
+        self.movies.iter().any(|m| m.key == key && self.fits(m, path))
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate
