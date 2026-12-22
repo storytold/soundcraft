@@ -4,7 +4,7 @@
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::Route;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
@@ -12,19 +12,26 @@ use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 fn harness(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
-    let mut h = Harness::builder().with_size(vec2(1400.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(4);
     h
 }
 
 fn open(h: &mut Harness<SoundApp>, label: &str) {
     h.get_by_label(label).click();
+    h.run_steps(3);
+}
+
+/// An insert slot's quick menu: a right-click (a click on an empty slot opens the slot panel).
+fn open_quick(h: &mut Harness<SoundApp>, label: &str) {
+    h.get_by_label(label).click_secondary();
     h.run_steps(3);
 }
 
@@ -59,7 +66,7 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
     let reverbs = built_in(false, "reverb");
     assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
     let mut h = harness(vox());
-    open(&mut h, "Insert A for Vox");
+    open_quick(&mut h, "Insert A for Vox");
     type_text(&mut h, "reverb");
     assert!(h.query_by_label(reverbs[0].name).is_some(), "typing went to the search");
     assert!(h.query_by_label_contains("Dynamics").is_none(), "the matches replace the categories");
@@ -80,12 +87,12 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
 #[test]
 fn a_menu_opens_with_an_empty_search() {
     let mut h = harness(vox());
-    open(&mut h, "Insert B for Vox");
+    open_quick(&mut h, "Insert B for Vox");
     type_text(&mut h, "reverb");
     press(&mut h, Key::Escape);
     assert!(h.query_by_label(built_in(false, "reverb")[0].name).is_none(), "Escape closes the menu");
 
-    open(&mut h, "Insert B for Vox");
+    open_quick(&mut h, "Insert B for Vox");
     let category = format!("{:?}", soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().category);
     assert!(h.query_by_label_contains(&category).is_some(), "the old search is gone, so the categories show");
     type_text(&mut h, "zzzz");
@@ -94,15 +101,15 @@ fn a_menu_opens_with_an_empty_search() {
     assert!(h.state().engine.session().tracks[0].mixer.inserts.iter().all(Option::is_none), "Enter without a match picks nothing");
 }
 
-/// Choosing a plugin from a category closes the menu, whether it was opened by a primary click on an empty slot or
-/// a secondary click on the now-filled slot.
+/// Choosing a plugin from a category closes the menu, whether it was opened on the empty slot or on the now-filled
+/// slot (a secondary click both times: a primary click on an empty slot opens the slot panel).
 #[test]
 fn picks_without_the_search_still_close_the_menu() {
     let first = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let other = soundcraft_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
     let category = format!("{:?}", first.category);
     let mut h = harness(vox());
-    for (plugin, click) in [(first, egui::PointerButton::Primary), (other, egui::PointerButton::Secondary)] {
+    for (plugin, click) in [(first, egui::PointerButton::Secondary), (other, egui::PointerButton::Secondary)] {
         h.get_by_label("Insert C for Vox").click_button(click);
         h.run_steps(3);
         h.get_by_label(&category).hover();
@@ -136,7 +143,10 @@ fn an_instrument_menu_searches_as_soon_as_it_opens() {
     let mut h = harness(engine);
     h.state_mut().ui.mix_views.push("instruments".into());
     h.run_steps(2);
-    open(&mut h, "Instrument for Keys");
+    // A new instrument track has a built-in instrument: a click opens its window (#2242), and
+    // right-click opens the picker, as on a used insert.
+    h.get_by_label("Instrument for Keys").click_secondary();
+    h.run_steps(3);
     type_text(&mut h, "drum");
     press(&mut h, Key::Enter);
     let instrument = h.state().engine.session().tracks[0].instrument.clone().unwrap();
@@ -156,7 +166,7 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     let mut h = harness(engine);
     let bus = |h: &Harness<SoundApp>, name: &str| h.state().engine.session().busses.iter().find(|b| b.name == name).unwrap().id;
 
-    open(&mut h, "Send C for Vox");
+    open(&mut h, "c, Send C for Vox");
     type_text(&mut h, "del");
     assert!(h.query_by_label("Verb").is_none());
     press(&mut h, Key::Enter);
@@ -169,13 +179,75 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus(&h, "Verb")));
 }
 
+/// Browsing categories keeps the route unchanged until an actual destination is chosen.
+#[test]
+fn output_menu_groups_destinations_without_changing_their_routes() {
+    let mut engine = vox();
+    engine.execute("mix.new_bus", &json!({"name": "Vocal Room"})).unwrap();
+    let bus = engine.session().bus_by_name("Vocal Room").unwrap().id;
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Output for Vox");
+    let bus_button = h.get_by_label("Bus");
+    assert_eq!(bus_button.accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label("Vocal Room").is_none());
+    assert!(h.query_by_label(&main).is_none());
+    h.get_by_label("Bus").hover();
+    h.run_steps(3);
+    assert_eq!(h.get_by_label("Bus").accesskit_node().data().is_expanded(), Some(true));
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    h.get_by_label("Vocal Room").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus));
+
+    open(&mut h, "Output for Vox");
+    h.get_by_label("Output").focus();
+    h.run_steps(1);
+    assert!(h.get_by_label("Output").is_focused(), "the submenu trigger receives focus before Enter");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(true));
+    assert!(h.query_by_label(&main).is_some(), "the expanded Output submenu exposes Main");
+    press(&mut h, Key::ArrowLeft);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label(&main).is_none(), "the collapsed Output submenu hides Main");
+    h.get_by_label("Output").hover();
+    h.run_steps(3);
+    h.get_by_label(&main).click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    assert_eq!(h.state().engine.session().busses.len(), 1);
+}
+
+/// The I/O menus' search finds the hardware inputs, the main output and "no input/output", not just buses.
+#[test]
+fn io_menus_search_every_route_not_just_buses() {
+    let mut h = harness(vox());
+    open(&mut h, "Input for Vox");
+    type_text(&mut h, "in 3");
+    assert!(h.query_by_label("In 4").is_none(), "only the matches are listed");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.input, Route::Hardware("In 3".into()));
+
+    open(&mut h, "Output for Vox");
+    type_text(&mut h, "no out");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::None);
+
+    let main = h.state().engine.session().outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
+    open(&mut h, "Output for Vox");
+    type_text(&mut h, &main.to_lowercase());
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+}
+
 /// Scripted typing and Enter reach a menu search even when the host window is unfocused.
 #[test]
 fn scripted_keys_reach_the_search_with_the_window_in_the_background() {
     let plates = built_in(false, "plate");
     let mut h = harness(vox());
     h.input_mut().focused = false;
-    open(&mut h, "Insert A for Vox");
+    open_quick(&mut h, "Insert A for Vox");
     type_text(&mut h, "plate");
     press(&mut h, Key::Enter);
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().expect("Enter works without window focus, as typing does");

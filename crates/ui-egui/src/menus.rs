@@ -1,9 +1,19 @@
 //! The menu bar, built from the incumbent's menu catalog so every item has its place. Items
 //! that map to a command are live; the rest are shown disabled (and listed in the parity report).
+//! A few features we do not have yet keep their catalog place as placeholders
+//! ([`catalog::PLACEHOLDERS`]): they are never interactive and say so on hover, as the Preferences
+//! placeholders do.
 
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
+use soundcraft_model::{Session, TrackId};
+
+pub mod dynamic;
+
+pub(crate) const CLIP_GAIN_DIALOG_COMMAND: &str = "ui.clip_gain_dialog";
+const CLIP_GAIN_DIALOG_PATH: &str = "Clip > Clip Gain > Adjust Clip Gain...";
+pub(crate) const CLIP_GAIN_DIALOG_LABEL: &str = "Adjust Clip Gain...";
 
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
@@ -18,27 +28,36 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
     ("window.undo_history", "Undo History", "Window > Undo History", None),
+    ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
+    ("window.plugin_browser", "Plugin Browser", "Window > Plugin Browser", None),
+    ("ui.plugin_slot", "Insert Plugin", "", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
+    ("file.import_audio.cancel", "Cancel Import", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
+    ("window.plugin", "Show Plugin Window", "", None),
+    ("window.plugin_close", "Close Plugin Window", "", None),
+    ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
     ("window.automation", "Automation", "Window > Automation", Some("Cmd+4")),
     ("window.color_palette", "Color Palette", "Window > Color Palette", None),
+    ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
     ("window.event_list", "MIDI Event List", "Window > MIDI Event List", Some("Alt+=")),
     ("window.midi_keyboard", "MIDI Keyboard", "Window > MIDI Keyboard", Some("Shift+K")),
+    ("window.step_grid", "Step Sequencer", "", None),
     ("window.workspace", "Workspace", "Window > New Workspace > Default", Some("Alt+I")),
     ("window.workspace_presets", "Workspace", "Window > New Workspace > Track Presets", None),
     ("window.workspace_sounds", "Workspace", "Window > New Workspace > Soundbase", None),
@@ -49,6 +68,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.config_update", "Update Active Configuration", "Window > Configurations > Update Active Configuration", None),
     ("window.config_auto_update", "Auto-Update Active Configuration", "Window > Configurations > Auto-Update Active Configuration", None),
     ("window.renderer", "Renderer", "Window > Renderer", None),
+    ("window.loudness", "Loudness", "", None),
+    ("meters.loudness", "Read Loudness", "", None),
+    ("meters.loudness_reset", "Reset Loudness", "", None),
     ("window.ui_customization", "UI Customization", "Window > UI Customization", None),
     ("window.arrange_tile", "Tile", "Window > Arrange > Tile", None),
     ("window.arrange_tile_h", "Tile Horizontal", "Window > Arrange > Tile Horizontal", None),
@@ -60,23 +82,28 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.clip_effects_dock", "Clip Effects", "View > Other Displays > Lower Dock > Clip Effects", Some("Alt+6")),
     ("window.search", "Search", "Window > Pro Tools Search", Some("Cmd+Ctrl+S")),
     ("window.score", "Score Editor", "Window > Score Editor", Some("Cmd+Ctrl+=")),
-    ("window.beat_detective", "Beat Detective", "", None),
+    ("window.beat_detective", "Beat Analysis", "", None),
     ("window.tempo_ops", "Tempo Operations", "", None),
     ("window.time_ops", "Time Operations", "", None),
     ("window.midi_ops", "MIDI Operations", "", None),
     ("window.rtp", "MIDI Real-Time Properties", "", None),
+    ("window.import_aaf", "Import Session Data (AAF)", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
     ("ui.set", "Set UI State", "", None),
+    ("ui.language", "Language", "", None),
     ("ui.theme", "Appearance", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
+    ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -88,32 +115,35 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v
 }
 
+/// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
+/// Compensation are left out: their menu items stay disabled until the behaviour exists.
+const MIX_VIEW_LABELS: &[&str] = &[
+    "Inserts A-E",
+    "Inserts F-J",
+    "Sends A-E",
+    "Sends F-J",
+    "I/O",
+    "Track Color",
+    "Comments",
+    "EQ Curve",
+    "Meters and Faders",
+    "All",
+    "Minimal",
+    "Mic Preamps",
+    "Instruments",
+];
+
 /// Mix-view menu paths, allocated once. Rebuilding them on every menu draw leaked a copy per frame.
 fn mix_view_aliases() -> &'static [(&'static str, &'static str)] {
     static ALIASES: std::sync::OnceLock<Vec<(&str, &str)>> = std::sync::OnceLock::new();
     ALIASES.get_or_init(|| {
-        [
-            "Inserts A-E",
-            "Inserts F-J",
-            "Sends A-E",
-            "Sends F-J",
-            "I/O",
-            "Track Color",
-            "Comments",
-            "EQ Curve",
-            "Meters and Faders",
-            "All",
-            "Minimal",
-            "Mic Preamps",
-            "Instruments",
-            "Object",
-        ]
-        .into_iter()
-        .map(|sec| {
-            let path: &'static str = Box::leak(format!("View > Mix Window Views > {sec}").into_boxed_str());
-            (path, "view.mix_section")
-        })
-        .collect()
+        MIX_VIEW_LABELS
+            .iter()
+            .map(|sec| {
+                let path: &'static str = Box::leak(format!("View > Mix Window Views > {sec}").into_boxed_str());
+                (path, "view.mix_section")
+            })
+            .collect()
     })
 }
 
@@ -152,6 +182,9 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 /// Commands that open a dialog when invoked from a menu (programmatic calls never do).
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
+    "clip.unloop",
+    "track.delete",
+    "markers.add",
     "track.new",
     "file.bounce_mix",
     "session.new",
@@ -166,6 +199,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.shift",
     "edit.fades_create",
     "setup.session",
+    "setup.midi_input_filter",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -190,10 +224,10 @@ fn insert_path(roots: &mut Vec<MenuNode>, line: &str) {
             path.push_str(" > ");
         }
         path.push_str(p);
-        let idx = match level.iter().position(|n| n.label == *p) {
+        let idx = match level.iter().position(|n| n.path == path) {
             Some(i) => i,
             None => {
-                level.push(MenuNode { label: p.to_string(), path: path.clone(), children: Vec::new() });
+                level.push(MenuNode { label: display_menu_label(&path, p), path: path.clone(), children: Vec::new() });
                 level.len() - 1
             }
         };
@@ -202,22 +236,81 @@ fn insert_path(roots: &mut Vec<MenuNode>, line: &str) {
     }
 }
 
+/// Offline leaves whose name waits on RFC-0029. They keep the catalog's own text and are listed
+/// beside the processor that implements them, so no menu item disappears.
+const DEFERRED_LABELS: &[&str] = &["AudioSuite > Pitch Shift > Pitch Shift Legacy", "AudioSuite > Other > Time Compression Expansion"];
+
+/// Display names come from our processor registry; paths remain legacy automation keys.
+fn display_menu_label(path: &str, fallback: &str) -> String {
+    if DEFERRED_LABELS.contains(&path) {
+        return fallback.to_string();
+    }
+    if let Some((_, process)) = AUDIOSUITE.iter().find(|(key, _)| *key == path) {
+        if let Some(info) = soundcraft_dsp::plugin_info(process) {
+            return info.name.to_string();
+        }
+        let label = match *process {
+            "pitch_shift" => "Pitch Shift",
+            "time_stretch" => "Time Stretch",
+            "speed_ramp" => "Speed Ramp",
+            _ => fallback,
+        };
+        return label.to_string();
+    }
+    soundcraft_engine::feature_names::display_label(fallback).to_string()
+}
+
 pub fn tree() -> Vec<MenuNode> {
     let mut roots: Vec<MenuNode> = Vec::new();
+    let mut processors = std::collections::HashSet::new();
     for line in catalog::catalog() {
+        // Several legacy entries map to one processor. List it once per category,
+        // while keeping every historical path accepted by command_for_path. A deferred leaf keeps
+        // its own catalog name, so it is not folded into the processor it shares.
+        if !DEFERRED_LABELS.contains(&line)
+            && let Some((_, process)) = AUDIOSUITE.iter().find(|(path, _)| *path == line)
+        {
+            let category = line.rsplit_once(" > ").map_or(line, |(category, _)| category);
+            if !processors.insert((category, *process)) {
+                continue;
+            }
+        }
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
+    insert_path(&mut roots, "Window > Plugin Manager");
+    insert_path(&mut roots, "Window > Plugin Browser");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
-    if let Some(clip) = roots.iter_mut().find(|n| n.label == "Clip") {
-        let at = clip.children.iter().position(|n| n.label == "Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
+    if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
+        let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
         clip.children.insert(at, MenuNode { label: "Remove Sync Point".into(), path: "Clip > Remove Sync Point".into(), children: Vec::new() });
+    }
+    if let Some(edit) = roots.iter_mut().find(|n| n.path == "Edit") {
+        let path = "Edit > Invert Clip Mute";
+        let at = edit.children.iter().position(|n| n.path == "Edit > Mute").map_or(edit.children.len(), |i| i + 1);
+        edit.children.insert(at, MenuNode { label: display_menu_label(path, "Invert Clip Mute"), path: path.into(), children: Vec::new() });
+
+        // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
+        // recorded silence, so it sits right under Strip Silence.
+        let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Edit > Room Tone > {label}"), children: Vec::new() };
+        let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
+        edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
     }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
-    if let Some(clip) = roots.iter_mut().find(|n| n.label == "Clip") {
+    insert_path(&mut roots, CLIP_GAIN_DIALOG_PATH);
+    if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         clip.children.rotate_right(1);
+    }
+    // Not in the incumbent catalog: whether arming a track also monitors its input (#42), right
+    // under Low Latency Monitoring.
+    if let Some(options) = roots.iter_mut().find(|n| n.path == "Options") {
+        let label = "Monitor Input on Record-Enabled Tracks";
+        let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
+        options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -233,58 +326,63 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui,
         |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("SoundCraft", |ui| {
+                ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
                     ui.add_enabled_ui(menu_entries_enabled, |ui| {
-                        if ui.button("About SoundCraft").clicked() {
+                        if ui.button(crate::localization::text("About SoundCraft")).clicked() {
                             app.ui.show_about = true;
                         }
-                        if ui.add_enabled(preferences_enabled, egui::Button::new("Preferences...")).clicked() {
+                        if ui.add_enabled(preferences_enabled, egui::Button::new(crate::localization::text("Preferences..."))).clicked() {
                             let _ = app.run("setup.preferences", json!({"value": true}));
                         }
-                        if ui.button("Check for Updates…").clicked() {
+                        // Nightly has no in-app updater: ArtCraft Launcher installs and updates it.
+                        if app.update_services_allowed() && ui.button(crate::localization::text("Check for Updates…")).clicked() {
                             let _ = app.run("app.checkForUpdates", json!({}));
                         }
-                        if ui.button("Session Info").clicked() {
+                        if ui.button(crate::localization::text("Session Info")).clicked() {
                             app.ui.show_session_info = true;
                         }
-                        if ui.button("Session Audio Health").clicked() {
+                        if ui.button(crate::localization::text("Session Audio Health")).clicked() {
                             let _ = app.run("window.audio_health", json!({"value": true}));
                         }
                         ui.separator();
-                        if ui.button("Quit").clicked() {
+                        if ui.button(crate::localization::text("Quit")).clicked() {
                             let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
                         }
                     });
                 });
                 let extra = ui_aliases();
                 for root in tree() {
-                    ui.menu_button(&root.label, |ui| {
-                        ui.add_enabled_ui(menu_entries_enabled, |ui| {
-                            for c in &root.children {
-                                menu_node(app, ui, c, &extra);
-                                if c.path == "File > Open" {
-                                    crate::recent::menu(app, ui);
+                    ui.menu_button(crate::localization::text(&root.label), |ui| {
+                        scrolling(ui, |ui| {
+                            ui.add_enabled_ui(menu_entries_enabled, |ui| {
+                                for c in &root.children {
+                                    menu_node(app, ui, c, &extra);
+                                    if c.path == "File > Open" {
+                                        crate::recent::menu(app, ui);
+                                    }
+                                    if c.path == "Track > New..." {
+                                        instrument_menu(app, ui);
+                                    }
                                 }
-                                if c.path == "Track > New..." {
-                                    instrument_menu(app, ui);
+                                if root.path == "AudioSuite" {
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(crate::localization::text("Processes selected clips offline")).small().color(t.text_dim),
+                                    );
                                 }
-                            }
-                            if root.label == "AudioSuite" {
-                                ui.separator();
-                                ui.label(egui::RichText::new("Processes selected clips offline").small().color(t.text_dim));
-                            }
-                            if root.label == "Window" {
-                                ui.separator();
-                                let mut separate = app.ui.mix_separate;
-                                if ui
-                                    .checkbox(&mut separate, "Mix in Separate Window")
-                                    .on_hover_text("Show Edit and Mix at once, e.g. one per monitor")
-                                    .changed()
-                                {
-                                    let _ = run_ui_command(app, "window.mix_separate", &json!({"value": separate}));
-                                    ui.close();
+                                if root.path == "Window" {
+                                    ui.separator();
+                                    let mut separate = app.ui.mix_separate;
+                                    if ui
+                                        .checkbox(&mut separate, crate::localization::text("Mix in Separate Window"))
+                                        .on_hover_text(crate::localization::text("Show Edit and Mix at once, e.g. one per monitor"))
+                                        .changed()
+                                    {
+                                        let _ = run_ui_command(app, "window.mix_separate", &json!({"value": separate}));
+                                        ui.close();
+                                    }
                                 }
-                            }
+                            })
                         });
                     });
                 }
@@ -292,7 +390,11 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                     "{}{}  —  {}",
                     app.engine.session().name,
                     if app.engine.is_dirty() { " *" } else { "" },
-                    if app.ui.window == MainWindow::Edit || app.ui.mix_separate { "Edit" } else { "Mix" }
+                    if app.ui.window == MainWindow::Edit || app.ui.mix_separate {
+                        crate::localization::text("Edit")
+                    } else {
+                        crate::localization::text("Mix")
+                    }
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(title).color(t.text_dim));
@@ -302,14 +404,21 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
     );
 }
 
+/// A menu taller than the window scrolls instead of running off its bottom edge (#1482).
+fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let max_h = (ui.ctx().content_rect().height() - 40.0).max(120.0);
+    egui::ScrollArea::vertical().max_height(max_h).show(ui, add).inner
+}
+
 /// Track › Instrument: the instrument picker for the selected instrument track (#374).
 fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     match instrument_track(app.engine.session()) {
         Some(id) => {
-            ui.menu_button("Instrument", |ui| crate::mix_window::instrument_menu(app, ui, id));
+            ui.menu_button(crate::localization::text("Instrument"), |ui| crate::mix_window::instrument_menu(app, ui, id));
         }
         None => {
-            ui.add_enabled(false, egui::Button::new("Instrument")).on_disabled_hover_text("Select an instrument track");
+            ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
+                .on_disabled_hover_text(crate::localization::text("Select an instrument track"));
         }
     }
 }
@@ -321,25 +430,57 @@ fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::T
 
 fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str, &str)]) {
     if !n.children.is_empty() {
-        ui.menu_button(&n.label, |ui| {
-            for c in &n.children {
-                menu_node(app, ui, c, extra);
-            }
+        ui.menu_button(crate::localization::text(&n.label).to_string(), |ui| {
+            scrolling(ui, |ui| {
+                for c in &n.children {
+                    menu_node(app, ui, c, extra);
+                }
+            });
         });
         return;
     }
     let id = command_for_path(&n.path, extra);
     let (enabled, checked) = item_state(app, &n.path, id.as_deref());
-    let label = live_label(app, id.as_deref()).unwrap_or_else(|| n.label.clone());
+    let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
     let label = if checked { format!("✔ {label}") } else { label };
     let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::shortcut_label(shortcut, ui.ctx().os().is_mac()));
-    if ui.add_enabled(enabled, btn).clicked()
+    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
+    let response = ui.add_enabled(enabled, btn);
+    let response =
+        if says_not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+    if response.clicked()
         && let Some(id) = id
     {
         invoke_menu(app, &id, &n.path);
         ui.close();
     }
+}
+
+/// Engine commands that only store state for a feature that isn't implemented yet, with what is
+/// missing. The GUI offers none of them (no menu, control or Search row) and `ui.menu.invoke`
+/// refuses them, so nothing claims an effect it doesn't have (AGENTS.md rule 15); engine callers
+/// still reach them and are told so in the result. Remove one when its feature lands.
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing isn't implemented")];
+
+/// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
+/// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+
+/// Whether a disabled menu leaf says "Not available yet." on hover.
+fn says_not_available_yet(path: &str) -> bool {
+    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
+
+/// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
+/// feature that isn't implemented yet.
+pub fn unavailable(id: &str, path: &str) -> Option<String> {
+    unavailable_parts(id, path).map(|(item, why)| format!("`{item}` isn't available yet: {why}"))
+}
+
+/// The command or menu leaf [`unavailable`] refuses, and what is missing, in English.
+fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
+    let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
+    command.or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -349,11 +490,12 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
-    let enabled = if app.ui.show_preferences {
+    let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) {
         false
     } else {
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
+            Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
@@ -377,6 +519,8 @@ fn preferences_menu_enabled(app: &SoundApp) -> bool {
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     let e = &app.engine.session().edit;
     match id {
+        Some("window.plugins") => app.ui.show_plugins,
+        Some("window.plugin_browser") => app.ui.show_plugin_browser,
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
@@ -390,6 +534,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
@@ -436,7 +581,6 @@ fn mix_section_id(label: &str) -> &'static str {
         "Minimal" => "minimal",
         "Mic Preamps" => "mic_preamps",
         "Instruments" => "instruments",
-        "Object" => "object",
         _ => "",
     }
 }
@@ -461,11 +605,43 @@ fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
+/// `ui.agent_settings`: the agent settings of Preferences › AI Agents (`{connectAgents?,
+/// allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`);
+/// without params, the settings and where the agents link stands.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
+    // The agent settings choose those folders, so only the person changes them.
+    if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+        return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
+    }
+    // Who lets agents in is the person's own choice: never a control request (any program that can
+    // read the `--control` token could send it) nor the input one queued (a click on the page).
+    let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
+    if consent && (app.remote_request || crate::control::gesture_pending(app)) {
+        return Err(
+            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
+                .into(),
+        );
+    }
+    match app.agents_mut() {
+        Some(agents) => agents.command(p),
+        None => Err("this window doesn't take agents: only a Stable SoundCraft window with preferences does".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
+    Err("agents work in the desktop app, not in the browser".into())
+}
+
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
 const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
+    ("File > Import > Session Data...", "file.import_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
     ("Setup > Playback Engine...", "window.playback_engine"),
+    ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > I/O...", "window.io_setup"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
     ("Setup > Session", "setup.session"),
@@ -474,6 +650,7 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
+    ("Event > Step Sequencer", "window.step_grid"),
 ];
 
 /// The shortcut of an engine or window command.
@@ -481,18 +658,52 @@ pub fn shortcut_for(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
 }
 
-/// Undo and Redo name the step they would undo or redo; other items keep their catalog label.
+pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterator<Item = TrackId>) -> &'static str {
+    let mut states = targets.into_iter().filter_map(|id| session.track(id)).map(|track| track.inactive);
+    if states.next() == Some(true) && states.all(|inactive| inactive) {
+        crate::localization::text("Make Active")
+    } else {
+        crate::localization::text("Make Inactive")
+    }
+}
+
+/// Labels for commands whose action depends on the current state.
 pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     let e = &app.engine;
     match id? {
-        "edit.undo" => Some(e.undo_label().map_or_else(|| "Can't Undo".into(), |l| format!("Undo {l}"))),
-        "edit.redo" => Some(e.redo_label().map_or_else(|| "Can't Redo".into(), |l| format!("Redo {l}"))),
+        "edit.undo" => Some(e.undo_label().map_or_else(
+            || crate::localization::text("Can't Undo").into(),
+            |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)),
+        )),
+        "edit.redo" => Some(e.redo_label().map_or_else(
+            || crate::localization::text("Can't Redo").into(),
+            |l| crate::localized_format!("Redo {l}", l = crate::localization::text(l)),
+        )),
+        "track.make_inactive" => Some(track_activation_label(e.session(), e.target_tracks()).into()),
         _ => None,
     }
 }
 
+pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static str> {
+    let Some(clip) = crate::dialogs::selected_audio_clip(&app.engine) else {
+        let message = app.ui.language.text("Select an audio clip.");
+        app.ui.status = message.to_owned();
+        return Err(message);
+    };
+    app.dialogs.open_clip_gain(app.engine.session(), clip);
+    Ok(())
+}
+
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if let Some((item, why)) = unavailable_parts(id, path) {
+        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
+        return;
+    }
+    if id == "file.import_aaf" || path == "File > Import > Session Data..." {
+        let _ = crate::aaf_import::command(app, &json!({}));
+        return;
+    }
     if id == "setup.preferences" {
         let _ = app.run(id, json!({"value": true}));
         return;
@@ -508,6 +719,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == CLIP_GAIN_DIALOG_COMMAND {
+        let _ = invoke_clip_gain_dialog(app);
+        return;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
@@ -520,6 +735,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         return;
     }
+    if id == "view.zoom_toggle" {
+        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
+        crate::edit_window::zoom_toggle_to_track_area(app);
+        return;
+    }
     let params = params_for(path, id);
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
@@ -527,6 +747,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
 /// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
 /// dialog. Returns true when handled.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
+    if id == "file.import_aaf" {
+        let _ = crate::aaf_import::command(app, &json!({}));
+        return true;
+    }
     (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
@@ -536,12 +760,55 @@ fn wants_dialog(id: &str) -> bool {
 }
 
 /// Handle UI-layer commands. Returns None when `id` is not a UI command.
+/// `ui.plugin_slot {track?, slot}` (track defaults to the selected one) brings the docked slot panel forward to fill that empty insert slot;
+/// `{}` brings it forward aimed at no slot (an insert goes on the selected track's first free slot); `{value: false}` closes it.
+fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if p.get("value").and_then(Value::as_bool) == Some(false) {
+        app.plugin_slot.slot = None;
+        app.ui.show_plugin_slot = false;
+        return Ok(json!({"value": false}));
+    }
+    if p.get("slot").is_none_or(Value::is_null) && p.get("track").is_none() {
+        // No slot: the docked panel comes forward aimed at none, inserting on the selected track's first free slot.
+        crate::plugin_slot::SlotPanel::open(app, None);
+        return Ok(json!({"value": true, "slot": null}));
+    }
+    // A track named or numbered is that track or an error, never the selection instead.
+    let named = soundcraft_engine::cmd::track_param(&app.engine, "ui.plugin_slot", p, "track").map_err(|e| e.to_string())?;
+    let track = match named {
+        Some(t) => t,
+        None => *app.engine.target_tracks().first().ok_or("ui.plugin_slot: `track` required (no track is selected)")?,
+    };
+    let slot = p.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok()).ok_or("ui.plugin_slot: `slot` required")?;
+    let t = app.engine.session().track(track).ok_or_else(|| format!("ui.plugin_slot: no track {}", track.0))?;
+    if slot >= soundcraft_model::INSERT_SLOTS {
+        return Err(format!("ui.plugin_slot: slot {slot} is out of range (0–{})", soundcraft_model::INSERT_SLOTS - 1));
+    }
+    if t.mixer.inserts.get(slot).is_some_and(Option::is_some) {
+        return Err(format!("ui.plugin_slot: slot {slot} on {} is not empty", t.name));
+    }
+    crate::plugin_slot::SlotPanel::open_for(app, track, slot);
+    Ok(json!({"value": true, "track": track.0, "slot": slot}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.agent_settings" {
+        return Some(agent_settings(app, p));
+    }
+    if id == "window.import_aaf" {
+        return Some(crate::aaf_import::command(app, p));
+    }
+    if let Some(r) = crate::plugin_windows::command(app, id, p) {
+        return Some(r);
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id, p));
     }
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
+    }
+    if id == "ui.plugin_slot" {
+        return Some(plugin_slot_command(app, p));
     }
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
@@ -551,12 +818,33 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if matches!(id, "setup.playback_engine" | "setup.hardware") {
         return Some(crate::windows::setup_audio_command(app, id, p));
     }
+    // The devices themselves, not only the session's list (#1753).
+    if id == "setup.midi_input_devices" {
+        return Some(app.midi_input_devices_command(p));
+    }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
         json!({"value": *v})
     };
     let r = match id {
+        "ui.language" => {
+            let Some(tag) = p.get("language").and_then(Value::as_str) else {
+                return Some(Ok(json!({"language": app.ui.language.id()})));
+            };
+            let Some(language) = crate::localization::Language::parse(tag) else {
+                return Some(Err(format!("unknown language `{tag}` (en or pt-BR)")));
+            };
+            app.ui.language = language;
+            json!({"language": language.id()})
+        }
         "app.checkForUpdates" | "help.checkForUpdates" => {
+            // A Nightly launch has no in-app updater, so say where its updates come from instead of
+            // reporting a check that will never run.
+            if !app.update_services_allowed() {
+                let message = "SoundCraft Nightly is updated by ArtCraft Launcher; this build has no update check".to_owned();
+                app.ui.status = message.clone();
+                return Some(Err(message));
+            }
             crate::updates_ui::check(app);
             json!({})
         }
@@ -587,9 +875,30 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.big_counter" => toggle(&mut app.ui.show_big_counter),
         "window.memory_locations" => toggle(&mut app.ui.show_memory_locations),
         "window.undo_history" => toggle(&mut app.ui.show_undo_history),
+        "window.plugins" => {
+            let shown = toggle(&mut app.ui.show_plugins);
+            if app.ui.show_plugins {
+                app.plugin_manager.opened();
+            }
+            shown
+        }
+        "window.plugin_browser" => {
+            let shown = toggle(&mut app.ui.show_plugin_browser);
+            if app.ui.show_plugin_browser {
+                // Opened from the menu, not a slot: a pick goes to the selected track, not a slot it was opened for.
+                app.plugin_browser.target = None;
+                app.plugin_browser.opened();
+            }
+            shown
+        }
         "window.clip_list" | "window.clip_list_view" => toggle(&mut app.ui.show_clip_list),
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
+        "file.import_audio.cancel" => {
+            let busy = app.imports.busy();
+            crate::import::cancel_imports(app);
+            json!({"cancelled": busy})
+        }
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;
@@ -599,6 +908,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
+            app.ui.reveal_midi_editor = true;
+            // The editor lives in the Edit layout, as for `window.step_grid`.
+            if !app.ui.mix_separate {
+                app.ui.window = MainWindow::Edit;
+            }
             json!({"value": true})
         }
         "window.midi_back" => {
@@ -620,19 +934,45 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "setup.preferences" => {
             let result = toggle(&mut app.ui.show_preferences);
             if !app.ui.show_preferences {
-                app.preferences.discard_draft();
+                crate::preferences::discard_drafts(app);
             }
             result
         }
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
         "window.shortcuts" => toggle(&mut app.ui.show_shortcuts),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
+        "window.color_palette_hold" => {
+            let was = app.ui.color_palette_hold;
+            let r = toggle(&mut app.ui.color_palette_hold);
+            // `value` sets rather than flips; setting the state it is already in keeps the held colour.
+            if app.ui.color_palette_hold != was {
+                app.ui.color_palette_held = if app.ui.color_palette_hold { crate::panels::palette_target_color(app) } else { None };
+            }
+            r
+        }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
         "window.metadata" => toggle(&mut app.ui.show_metadata),
         "window.event_list" => toggle(&mut app.ui.show_event_list),
         "window.midi_keyboard" => toggle(&mut app.ui.show_midi_keyboard),
+        // The Step Sequencer is a view of the MIDI Editor: open the editor on it (or, with `value: false`, go back to the piano roll).
+        "window.step_grid" => {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(true);
+            if let Err(error) = app.run("midi.editor_view", json!({"view": if on { "step_grid" } else { "piano_roll" }})) {
+                return Some(Err(error));
+            }
+            if on {
+                app.ui.show_midi_editor = true;
+                app.ui.reveal_midi_editor = true;
+                app.ui.focus_step_grid = true;
+                // The editor lives in the Edit layout; a separate Mix window leaves the Edit window as it is.
+                if !app.ui.mix_separate {
+                    app.ui.window = MainWindow::Edit;
+                }
+            }
+            json!({"value": on})
+        }
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
             json!({"value": true})
@@ -662,7 +1002,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.arrange_tile" | "window.arrange_tile_h" | "window.arrange_tile_v" | "window.arrange_cascade" => {
             if let Err(error) = crate::docking::arrange(app) {
-                app.ui.status = format!("Panel windows could not be arranged: {error}");
+                app.ui.status = crate::localized_format!("Panel windows could not be arranged: {error}", error = error);
             }
             app.arrange_request = true;
             json!({})
@@ -675,24 +1015,36 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_big_counter = false;
             app.ui.show_memory_locations = false;
             app.ui.show_undo_history = false;
+            app.ui.show_plugins = false;
+            app.ui.show_plugin_browser = false;
+            app.ui.show_plugin_slot = false;
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_preferences = false;
-            app.preferences.discard_draft();
+            crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
-            app.ui.plugin_windows.clear();
+            app.extra.show_loudness = false;
+            app.close_all_plugin_windows();
+            app.ui.output_window = None;
             app.ui.audiosuite = None;
             json!({})
         }
         "view.mix_section" => {
             let sec = p.get("section").and_then(Value::as_str).unwrap_or("");
             match sec {
+                // Every view in the menu that is available; All and Minimal are actions, not views.
                 "all" => {
-                    app.ui.mix_views =
-                        ["inserts_ae", "inserts_fj", "sends_ae", "sends_fj", "io", "comments", "color"].iter().map(ToString::to_string).collect()
+                    app.ui.mix_views = MIX_VIEW_LABELS
+                        .iter()
+                        .map(|label| mix_section_id(label))
+                        .filter(|id| !matches!(*id, "all" | "minimal" | ""))
+                        .map(ToString::to_string)
+                        .collect()
                 }
                 "minimal" => app.ui.mix_views.clear(),
                 "" => return Some(Err("`section` required".into())),
+                // Object routing isn't implemented: the view would show a switch that changes nothing heard.
+                "object" => return Some(Err("the Object view isn't available yet: object routing isn't implemented".into())),
                 s => {
                     if app.ui.mix_views.iter().any(|v| v == s) {
                         app.ui.mix_views.retain(|v| v != s);
@@ -713,6 +1065,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 },
                 Err(e) => return Some(Err(e.to_string())),
             };
+            // `reveal`: a hidden track, or one in a closed folder, is shown first, so there is a row to scroll to.
+            if p.get("reveal").and_then(Value::as_bool) == Some(true)
+                && let Err(e) = app.run("track.reveal", json!({"track": track.0}))
+            {
+                return Some(Err(e.to_string()));
+            }
             app.edit_scroll_into_view = Some(track);
             app.mix_scroll_into_view = Some(track);
             json!({"track": track.0})
@@ -750,6 +1108,20 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             json!({"levels": app.ui.undo_levels})
         }
+        "ui.sends_default" => {
+            // No `level` reads the value back; a `level` that is not a string is an error, so
+            // `{"level": 0}` cannot look like it set 0 dB while changing nothing.
+            let level = match p.get("level") {
+                None => return Some(Ok(json!({"level": app.ui.sends_default.id()}))),
+                Some(Value::String(level)) => level.as_str(),
+                Some(other) => return Some(Err(format!("send default must be the string \"-inf\" or \"0\", not {other}"))),
+            };
+            let Some(level) = crate::preferences::SendsDefault::parse(level) else {
+                return Some(Err(format!("unknown send default `{level}` (-inf or 0)")));
+            };
+            app.ui.sends_default = level;
+            json!({"level": level.id()})
+        }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
                 if let (Some(obj), Some(patch)) = (cur.as_object_mut(), p.as_object()) {
@@ -762,13 +1134,27 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
+                        #[cfg(any(unix, windows))]
+                        if ns.media_catalog != app.engine.media_catalog {
+                            if let Err(error) = ns.media_catalog.validate() {
+                                return Some(Err(error.to_string()));
+                            }
+                            app.engine.media_catalog = ns.media_catalog.clone();
+                            app.media.forget();
+                        }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
+                        // The palette's Hold and what it colours aren't saved with the settings, so the round trip
+                        // drops them; keep them across the patch.
+                        let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         app.ui = ns;
+                        (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
+                        // The list is newest first, so this keeps the newest, as `recent::note` does.
+                        app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {
-                            app.preferences.discard_draft();
+                            crate::preferences::discard_drafts(app);
                         }
                         json!({"ui": app.ui})
                     }
@@ -812,6 +1198,22 @@ mod tests {
         assert!(!item_state(&app, "File > Save Session", Some("session.save")).0);
     }
 
+    /// A Nightly launch has no in-app updater: the command says where its updates come from instead
+    /// of reporting a check that can never run, whichever surface (menu, palette, automation) sent it.
+    #[test]
+    fn a_nightly_launch_refuses_the_update_check_command() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        // Stable, the tests' launch identity, still queues the check.
+        assert!(app.run("app.checkForUpdates", json!({})).is_ok());
+
+        app.set_update_services_for_test(false);
+        let refused = app.run("app.checkForUpdates", json!({}));
+        let message = refused.unwrap_err();
+        assert!(message.contains("ArtCraft Launcher"), "unexpected refusal: {message}");
+        assert_eq!(app.ui.status, message);
+        assert!(app.run("help.checkForUpdates", json!({})).is_err());
+    }
+
     /// Re-selecting Preferences through either menu keeps its modal window open.
     #[test]
     fn preferences_menu_always_opens_instead_of_toggling() {
@@ -836,6 +1238,103 @@ mod tests {
         assert_eq!((app.ui.undo_levels, app.engine.history_limit), (64, 64));
     }
 
+    /// The Sends Default to preference reads back, takes -inf or 0, and rejects anything else.
+    #[test]
+    fn sends_default_sets_reads_and_rejects_unknown_levels() {
+        use crate::preferences::SendsDefault;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert_eq!(app.run("ui.sends_default", json!({})).unwrap(), json!({"level": "-inf"}));
+        assert_eq!(app.run("ui.sends_default", json!({"level": "0"})).unwrap(), json!({"level": "0"}));
+        assert_eq!(app.ui.sends_default, SendsDefault::Unity);
+        assert!(app.run("ui.sends_default", json!({"level": "-6"})).is_err());
+        assert_eq!(app.ui.sends_default, SendsDefault::Unity, "a rejected level changes nothing");
+        assert_eq!(app.run("ui.sends_default", json!({"level": "-inf"})).unwrap(), json!({"level": "-inf"}));
+        assert_eq!(app.ui.sends_default, SendsDefault::NegativeInfinity, "switching back to −∞ dB works");
+        assert!(!app.engine.is_dirty(), "a preference is not a document edit");
+    }
+
+    /// A `level` that is present but not a string is an error, not a read-back: `{"level": 0}` must
+    /// not look like it set 0 dB while changing nothing.
+    #[test]
+    fn sends_default_rejects_a_non_string_level() {
+        use crate::preferences::SendsDefault;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for bad in [json!(0), json!(null), json!(false), json!(["0"])] {
+            assert!(app.run("ui.sends_default", json!({"level": bad})).is_err(), "{bad} accepted");
+            assert_eq!(app.ui.sends_default, SendsDefault::NegativeInfinity, "{bad} changed the setting");
+        }
+    }
+
+    /// `ui.set` takes the same `-inf` and `0` as `ui.sends_default`, and a bad value changes nothing.
+    #[test]
+    fn ui_set_takes_the_same_sends_default_levels() {
+        use crate::preferences::SendsDefault;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let result = app.run("ui.set", json!({"sends_default": "0"})).unwrap();
+        assert_eq!((result["ui"]["sends_default"].clone(), app.ui.sends_default), (json!("0"), SendsDefault::Unity));
+        let result = app.run("ui.set", json!({"sends_default": "-inf"})).unwrap();
+        assert_eq!((result["ui"]["sends_default"].clone(), app.ui.sends_default), (json!("-inf"), SendsDefault::NegativeInfinity));
+        app.run("ui.set", json!({"sends_default": "0"})).unwrap();
+        for bad in [json!("unity"), json!("-6"), json!(0)] {
+            assert!(app.run("ui.set", json!({"sends_default": bad})).is_err(), "{bad} accepted");
+            assert_eq!(app.ui.sends_default, SendsDefault::Unity, "{bad} changed the setting");
+        }
+    }
+
+    fn recent_paths(count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("{i}.scraft")).collect()
+    }
+
+    /// `ui.set` keeps the newest `MAX_RECENT` recent sessions, in order, and answers with that list.
+    #[test]
+    fn ui_set_keeps_at_most_ten_recent_sessions() {
+        use crate::dialogs::recent::MAX_RECENT;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for count in [MAX_RECENT + 1, 1000] {
+            let result = app.run("ui.set", json!({"recent_sessions": recent_paths(count)})).unwrap();
+            assert_eq!(app.ui.recent_sessions, recent_paths(MAX_RECENT), "{count} entries: the first ten, in order");
+            assert_eq!(result["ui"]["recent_sessions"], json!(recent_paths(MAX_RECENT)), "{count} entries: the answer shows the kept list");
+        }
+    }
+
+    /// A list within the limit, an empty one included, is stored as given.
+    #[test]
+    fn ui_set_leaves_a_recent_list_within_the_limit_alone() {
+        use crate::dialogs::recent::MAX_RECENT;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for count in [MAX_RECENT, MAX_RECENT - 1, 1, 0] {
+            let result = app.run("ui.set", json!({"recent_sessions": recent_paths(count)})).unwrap();
+            assert_eq!(app.ui.recent_sessions, recent_paths(count), "{count} entries");
+            assert_eq!(result["ui"]["recent_sessions"], json!(recent_paths(count)), "{count} entries");
+        }
+    }
+
+    /// Capping the list does not drop the other fields of the same call.
+    #[test]
+    fn ui_set_applies_other_fields_beside_a_capped_recent_list() {
+        use crate::dialogs::recent::MAX_RECENT;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let result = app.run("ui.set", json!({"recent_sessions": recent_paths(25), "undo_levels": 7})).unwrap();
+        assert_eq!((app.ui.recent_sessions.len(), app.ui.undo_levels, app.engine.history_limit), (MAX_RECENT, 7, 7));
+        assert_eq!(result["ui"]["undo_levels"], 7);
+        // A call that does not name the list leaves it as it was.
+        app.run("ui.set", json!({"undo_levels": 9})).unwrap();
+        assert_eq!(app.ui.recent_sessions, recent_paths(MAX_RECENT));
+    }
+
+    /// A list that is not an array of strings is refused, however long, and nothing changes.
+    #[test]
+    fn ui_set_refuses_a_recent_list_of_the_wrong_type() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("ui.set", json!({"recent_sessions": recent_paths(3), "undo_levels": 7})).unwrap();
+        let numbers: Vec<u32> = (0..25).collect();
+        for bad in [json!("a.scraft"), json!(5), json!(null), json!({"0": "a.scraft"}), json!(["a.scraft", 5]), json!(numbers)] {
+            let error = app.run("ui.set", json!({"recent_sessions": bad, "undo_levels": 20})).unwrap_err();
+            assert!(error.starts_with("bad ui state"), "{bad}: {error}");
+            assert_eq!((app.ui.recent_sessions.clone(), app.ui.undo_levels), (recent_paths(3), 7), "{bad} changed the state");
+        }
+    }
+
     #[test]
     fn mix_view_aliases_are_allocated_once() {
         let first = ui_aliases();
@@ -843,7 +1342,11 @@ mod tests {
         let a = first.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         let b = second.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         assert!(std::ptr::eq(a, b));
-        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 14);
+        assert_eq!(
+            first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(),
+            13,
+            "every Mix Window View but the unavailable Object view"
+        );
     }
 
     #[test]
@@ -901,5 +1404,243 @@ mod tests {
         assert_eq!(app.ui.audiosuite.as_deref(), Some("ring_mod"));
         let info = soundcraft_dsp::plugin_info("ring_mod").unwrap();
         assert!(info.audiosuite && info.category == soundcraft_dsp::Category::Modulation);
+    }
+
+    #[test]
+    fn offline_menu_uses_own_names_and_keeps_legacy_dispatch() {
+        for (path, process) in AUDIOSUITE {
+            assert_eq!(command_for_path(path, &ui_aliases()).as_deref(), Some("audiosuite.process"));
+            assert_eq!(params_for(path, "audiosuite.process")["process"], *process);
+            if DEFERRED_LABELS.contains(path) {
+                continue;
+            }
+            if let Some(info) = soundcraft_dsp::plugin_info(process) {
+                assert_eq!(display_menu_label(path, "ignored"), info.name);
+            }
+        }
+        let tree = tree();
+        let offline = tree.iter().find(|node| node.path == "AudioSuite").unwrap();
+        assert_eq!(offline.label, "AudioSuite");
+        let dynamics = offline.children.iter().find(|node| node.path == "AudioSuite > Dynamics").unwrap();
+        assert_eq!(dynamics.children.iter().filter(|node| node.label == "Compressor/Limiter").count(), 1);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let command = command_for_path("Event > Beat Detective", &ui_aliases()).unwrap();
+        invoke_menu(&mut app, &command, "Event > Beat Detective");
+        assert!(app.ui.show_beat_detective);
+        for (path, expected) in [
+            ("AudioSuite > Pitch Shift > Vari-Fi", "Speed Ramp"),
+            ("AudioSuite > Harmonic > Lo-Fi", "Bit Crusher"),
+            ("Track > ARA Plugins > Melodyne", "No ARA plug-ins"),
+            ("Options > Activate HEAT", "Activate Analog Saturation"),
+        ] {
+            assert_eq!(display_menu_label(path, path.rsplit(" > ").next().unwrap()), expected);
+        }
+    }
+
+    /// Leaves deferred to RFC-0029 keep the catalog's own name in the menu, next to the processor
+    /// that implements them: the rename waits, and no catalog item is dropped in the meantime.
+    #[test]
+    fn deferred_leaves_keep_their_catalog_names() {
+        fn labels<'a>(nodes: &'a [MenuNode], path: &str) -> Vec<&'a str> {
+            for node in nodes {
+                if node.path == path {
+                    return node.children.iter().map(|child| child.label.as_str()).collect();
+                }
+                let found = labels(&node.children, path);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            Vec::new()
+        }
+        let tree = tree();
+        let pitch_shift = labels(&tree, "AudioSuite > Pitch Shift");
+        assert!(pitch_shift.contains(&"Pitch Shift"), "{pitch_shift:?}");
+        assert!(pitch_shift.contains(&"Pitch Shift Legacy"), "{pitch_shift:?}");
+        assert!(pitch_shift.contains(&"Time Stretch"), "the Time Shift item keeps our processor name: {pitch_shift:?}");
+        let other = labels(&tree, "AudioSuite > Other");
+        assert!(other.contains(&"Time Compression Expansion"), "{other:?}");
+        for path in DEFERRED_LABELS {
+            assert!(AUDIOSUITE.iter().any(|(key, _)| key == path), "{path}");
+            assert_eq!(display_menu_label(path, "kept"), "kept", "{path}");
+        }
+    }
+
+    fn retired_feature_label(label: &str) -> Option<&'static str> {
+        let lower = label.to_lowercase();
+        [
+            "beat detective",
+            "x-form",
+            "quickpunch",
+            "ableton link",
+            "pro tools search",
+            "pro tools projects",
+            "melodyne",
+            "heat",
+            "eq3",
+            "bf-76",
+            "dyn3",
+            "maxim",
+            "pitch ii",
+            "vari-fi",
+            "d-verb",
+            "mod delay iii",
+            "sci-fi",
+            "eleven lite",
+            "lo-fi",
+            "recti-fi",
+            "sansamp psa-1",
+        ]
+        .into_iter()
+        // Whole labels or words: Maximizer is our processor, not the retired Maxim name.
+        .find(|retired| {
+            lower.match_indices(retired).any(|(start, token)| {
+                let before = lower[..start].chars().next_back();
+                let after = lower[start + token.len()..].chars().next();
+                before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+            })
+        })
+    }
+
+    #[test]
+    fn retired_labels_stay_out_of_rendered_menus_and_public_registries() {
+        fn check(nodes: &[MenuNode]) {
+            for node in nodes {
+                assert_eq!(retired_feature_label(&node.label), None, "{}: {}", node.path, node.label);
+                check(&node.children);
+            }
+        }
+        check(&tree());
+        for (_, label, _, _) in UI_COMMANDS {
+            assert_eq!(retired_feature_label(label), None, "UI command: {label}");
+        }
+        for command in soundcraft_engine::cmd::command_specs() {
+            assert_eq!(retired_feature_label(command.label), None, "{}: {}", command.id, command.label);
+        }
+        for plugin in soundcraft_dsp::plugins() {
+            assert_eq!(retired_feature_label(plugin.name), None, "{}: {}", plugin.id, plugin.name);
+            assert_eq!(retired_feature_label(plugin.short_name), None, "{}: {}", plugin.id, plugin.short_name);
+        }
+        // The guard only checks built-in display values. Paths, processor ids and user text stay unchanged.
+        assert!(AUDIOSUITE.iter().any(|(path, _)| *path == "AudioSuite > Harmonic > Lo-Fi"));
+        assert!(soundcraft_dsp::plugin_info("lofi").is_some());
+        assert_eq!(soundcraft_engine::feature_names::display_label("A future descriptive feature"), "A future descriptive feature");
+    }
+
+    /// A placeholder keeps the incumbent's catalog place with an honest label, and is never
+    /// interactive: `item_state` refuses it however enabled its command would be.
+    #[test]
+    fn feature_placeholders_stay_disabled_with_honest_labels() {
+        fn leaf<'a>(nodes: &'a [MenuNode], path: &str) -> Option<&'a MenuNode> {
+            for node in nodes {
+                if node.path == path && node.children.is_empty() {
+                    return Some(node);
+                }
+                if let Some(found) = leaf(&node.children, path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let tree = tree();
+        for (path, label) in [
+            ("View > Transport > Ableton Link", "Tempo Sync"),
+            ("Track > ARA Plugins > Melodyne", "No ARA plug-ins"),
+            ("Clip > ARA Plugins > Melodyne", "No ARA plug-ins"),
+            ("View > Mix Window Views > HEAT", "Analog Saturation"),
+            ("Options > Activate HEAT", "Activate Analog Saturation"),
+        ] {
+            assert!(catalog::is_placeholder(path), "{path} is not listed as a placeholder");
+            let node = leaf(&tree, path).unwrap_or_else(|| panic!("placeholder missing from the menu: {path}"));
+            assert_eq!(node.label, label, "{path}");
+            let id = command_for_path(path, &ui_aliases());
+            assert!(!item_state(&app, path, id.as_deref()).0, "{path} must stay disabled");
+        }
+        // The flag command behind Tempo Sync is still registered (ids stay), only its menu item is a
+        // placeholder: nothing claims a synchronization protocol we do not implement.
+        assert!(soundcraft_engine::find_command("view.transport_ableton_link").is_some());
+    }
+
+    /// Our own Window leaves resolve to their commands, so they draw enabled and open their windows.
+    #[test]
+    fn the_plugin_manager_leaf_opens_the_manager() {
+        let tree = tree();
+        let window = tree.iter().find(|n| n.path == "Window").expect("Window menu");
+        let leaf = window.children.iter().find(|n| n.label == "Plugin Manager").expect("Plugin Manager in the Window menu");
+        assert_eq!(command_for_path(&leaf.path, &ui_aliases()).as_deref(), Some("window.plugins"));
+    }
+
+    /// Object routing isn't implemented, so the Object view is not available: its menu item is
+    /// disabled and the command refuses it instead of showing a switch that changes nothing heard.
+    #[test]
+    fn object_view_is_not_available() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = "View > Mix Window Views > Object";
+        assert!(!item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref()).0);
+        let comments = "View > Mix Window Views > Comments";
+        assert!(item_state(&app, comments, command_for_path(comments, &ui_aliases()).as_deref()).0, "other views stay available");
+        let before = app.ui.mix_views.clone();
+        assert!(run_ui_command(&mut app, "view.mix_section", &json!({"section": "object"})).is_some_and(|r| r.is_err()));
+        assert_eq!(app.ui.mix_views, before);
+        assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
+        assert!(!says_not_available_yet(comments));
+    }
+
+    /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and
+    /// reports what it turned on.
+    #[test]
+    fn all_mix_views_turns_on_every_available_view() {
+        fn children<'a>(nodes: &'a [MenuNode], path: &str) -> Option<&'a [MenuNode]> {
+            nodes.iter().find_map(|n| if n.path == path { Some(n.children.as_slice()) } else { children(&n.children, path) })
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let tree = tree();
+        let views = children(&tree, "View > Mix Window Views").expect("the Mix Window Views menu");
+        let all = "View > Mix Window Views > All";
+        invoke_menu(&mut app, &command_for_path(all, &ui_aliases()).expect("All has a command"), all);
+        let shown = app.ui.mix_views.clone();
+        let (mut on, mut off) = (0, 0);
+        for leaf in views.iter().filter(|n| !n.path.ends_with("> All") && !n.path.ends_with("> Minimal")) {
+            let id = command_for_path(&leaf.path, &ui_aliases());
+            let (enabled, checked) = item_state(&app, &leaf.path, id.as_deref());
+            assert_eq!(checked, enabled, "{}: All should show exactly the available views", leaf.path);
+            if enabled {
+                on += 1;
+            } else {
+                off += 1;
+            }
+        }
+        assert!(on > 7, "more views than the old fixed list: {on}");
+        assert!(off > 0, "the unavailable views stay off");
+        // A script's All, from Minimal, turns on the same views and reports them.
+        app.ui.mix_views.clear();
+        let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
+        assert_eq!(reported["mix_views"], json!(shown), "the result lists what the menu's All shows");
+        assert!(!shown.iter().any(|v| v == "object"), "All leaves the unavailable Object view off: {shown:?}");
+    }
+
+    #[test]
+    fn display_guard_rejects_retired_labels_without_rejecting_own_processors() {
+        for label in ["Beat Detective", "QuickPunch", "Activate HEAT", "BF-76", "Dyn3 De-Esser", "Lo-Fi"] {
+            assert!(retired_feature_label(label).is_some(), "{label}");
+        }
+        // Deferred to RFC-0029: these keep the incumbent's label, so the guard must allow them.
+        for label in [
+            "Offline Processing",
+            "AudioSuite",
+            "Beat Analysis",
+            "Elastic Audio",
+            "Elastic Properties",
+            "TrackPunch",
+            "Pitch Shift Legacy",
+            "Time Compression Expansion",
+            "Rendered (High Quality)",
+            "Maximizer",
+            "Bit Crusher",
+            "Room Reverb",
+        ] {
+            assert_eq!(retired_feature_label(label), None, "{label}");
+        }
     }
 }

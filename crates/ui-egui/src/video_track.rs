@@ -9,11 +9,11 @@ use crate::SoundApp;
 use crate::edit_window::{sample_at, x_of};
 use crate::theme::regular;
 use egui::{Color32, Painter, Rect, pos2};
-use soundcraft_model::{ClipContent, Session, SourceId, Track};
+use soundcraft_model::{Clip, ClipContent, Session, SourceId};
 use soundcraft_time::Samples;
 use soundcraft_video::{Frame, Movie, MovieInfo};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// `edit.flags` key set while the Video track is offline (Options › Video Track Online).
 pub const OFFLINE_FLAG: &str = "video.offline";
@@ -90,6 +90,13 @@ impl Worker {
 }
 
 fn open_movie(path: &str) -> Result<Movie, String> {
+    // The last check before the file system: the path came from a session file, so the read
+    // roots apply, and only a regular file is opened (a pipe would hold the video worker
+    // forever).
+    soundcraft_engine::file_access::check_read(path)?;
+    if !std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.is_file() {
+        return Err(format!("{path}: not a regular file"));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -270,6 +277,13 @@ enum Slot {
     Failed,
 }
 
+struct PresentedFrame {
+    movie: MovieKey,
+    /// Identity of the uploaded frame without keeping its decoded pixels alive.
+    frame: Weak<Frame>,
+    texture: egui::TextureHandle,
+}
+
 /// The UI's movie cache: decoded pictures as textures (never serialised; rebuilt from paths).
 #[derive(Default)]
 pub struct VideoPool {
@@ -277,12 +291,11 @@ pub struct VideoPool {
     backend_failed: bool,
     infos: HashMap<MovieKey, Result<MovieInfo, String>>,
     thumbs: HashMap<ThumbKey, Slot>,
-    /// The latest playhead picture: movie, its frame index, texture.
-    current: Option<(MovieKey, usize, egui::TextureHandle)>,
+    current: Option<PresentedFrame>,
     current_err: Option<(MovieKey, String)>,
     /// Last frame request (to avoid re-sending identical requests).
     last_req: Option<(MovieKey, i64)>,
-    /// Pictures shown in the Video window since start (diagnostics).
+    /// Successful playhead frame completions since start (diagnostics).
     pub frames_shown: u64,
 }
 
@@ -305,22 +318,7 @@ impl VideoPool {
                 Done::Info(k, info) => {
                     self.infos.insert(k, info);
                 }
-                Done::Frame(k, _secs, r) => match r {
-                    Ok(f) => {
-                        let img = color_image(&f);
-                        match &mut self.current {
-                            Some((ck, ci, tex)) => {
-                                tex.set(img, egui::TextureOptions::LINEAR);
-                                *ck = k;
-                                *ci = f.index;
-                            }
-                            None => self.current = Some((k, f.index, ctx.load_texture("video-frame", img, egui::TextureOptions::LINEAR))),
-                        }
-                        self.current_err = None;
-                        self.frames_shown += 1;
-                    }
-                    Err(e) => self.current_err = Some((k, e)),
-                },
+                Done::Frame(k, _secs, r) => self.complete_frame(ctx, k, r),
                 Done::Thumb(tk, r) => {
                     let slot = match r {
                         Ok(f) => Slot::Ready(ctx.load_texture(format!("video-thumb-{tk:?}"), color_image(&f), egui::TextureOptions::LINEAR)),
@@ -334,6 +332,34 @@ impl VideoPool {
         // one being decoded right now is not queued either, so give it a moment.
         let now = ctx.input(|i| i.time);
         self.thumbs.retain(|k, s| !matches!(s, Slot::Pending(t) if now - *t > 2.0 && !queued.contains(k)));
+    }
+
+    fn complete_frame(&mut self, ctx: &egui::Context, movie: MovieKey, result: Result<Arc<Frame>, String>) {
+        let frame = match result {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.current_err = Some((movie, error));
+                return;
+            }
+        };
+        self.current_err = None;
+        self.frames_shown += 1;
+
+        match &mut self.current {
+            Some(current) if current.movie == movie && std::ptr::eq(current.frame.as_ptr(), Arc::as_ptr(&frame)) => {}
+            Some(current) => {
+                current.texture.set(color_image(&frame), egui::TextureOptions::LINEAR);
+                current.movie = movie;
+                current.frame = Arc::downgrade(&frame);
+            }
+            None => {
+                self.current = Some(PresentedFrame {
+                    movie,
+                    frame: Arc::downgrade(&frame),
+                    texture: ctx.load_texture("video-frame", color_image(&frame), egui::TextureOptions::LINEAR),
+                });
+            }
+        }
     }
 
     pub fn info(&self, key: MovieKey) -> Option<&Result<MovieInfo, String>> {
@@ -355,7 +381,7 @@ impl VideoPool {
 
     /// The current playhead picture for `key`, if one has been decoded.
     pub fn current(&self, key: MovieKey) -> Option<&egui::TextureHandle> {
-        self.current.as_ref().filter(|c| c.0 == key).map(|c| &c.2)
+        self.current.as_ref().filter(|c| c.movie == key).map(|c| &c.texture)
     }
 
     pub fn current_error(&self, key: MovieKey) -> Option<&str> {
@@ -423,71 +449,197 @@ pub fn picture_at(s: &Session, at: Samples) -> Option<(MovieKey, Result<String, 
     None
 }
 
-/// Draw thumbnails inside the video clips of `track` (called from the Edit window's track row,
+/// Draw thumbnails inside the video clips of a track lane (called from the Edit window's track row,
 /// after the clip blocks are painted).
-pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
-    if !track.clips().iter().any(|c| c.is_video()) {
+/// `clips`: the lane's clips in the order they are drawn, which during a trim drag holds the
+/// previewed clip.
+pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&Clip], tl: Rect, lane: Rect) {
+    if !clips.iter().any(|c| c.is_video()) {
         return;
     }
     let ctx = painter.ctx().clone();
     app.video.poll(&ctx);
     let on = online(s);
-    let name_h = if lane.height() >= 40.0 && s.edit.flag("view.clip.name") { 13.0 } else { 0.0 };
     let ppp = ctx.pixels_per_point();
-    for clip in track.clips() {
+    for &clip in clips {
         let ClipContent::Video { source, offset } = clip.content else { continue };
-        let x0 = x_of(s, tl, clip.start);
-        let x1 = x_of(s, tl, clip.end()).max(x0 + 1.0);
-        let body = Rect::from_min_max(pos2(x0 + 1.0, lane.min.y + 2.0 + name_h), pos2(x1 - 1.0, lane.max.y - 2.0));
-        let vis = body.intersect(lane);
-        if vis.width() < 2.0 || vis.height() < 6.0 {
-            continue;
+        'thumbs: {
+            let x0 = x_of(s, tl, clip.start);
+            let x1 = x_of(s, tl, clip.end()).max(x0 + 1.0);
+            let body = Rect::from_min_max(pos2(x0 + 1.0, lane.min.y + 2.0), pos2(x1 - 1.0, lane.max.y - 2.0));
+            let vis = body.intersect(lane);
+            if vis.width() < 2.0 || vis.height() < 6.0 {
+                break 'thumbs;
+            }
+            let p = painter.with_clip_rect(vis);
+            let Some(v) = s.video(source) else {
+                p.text(
+                    vis.center(),
+                    egui::Align2::CENTER_CENTER,
+                    crate::localization::text("movie missing from session"),
+                    regular(10.0),
+                    Color32::from_rgb(220, 120, 120),
+                );
+                break 'thumbs;
+            };
+            if !on {
+                p.text(
+                    vis.center(),
+                    egui::Align2::CENTER_CENTER,
+                    crate::localization::text("Video Track Offline"),
+                    regular(10.0),
+                    Color32::from_gray(170),
+                );
+                break 'thumbs;
+            }
+            if let Some(why) = &v.offline {
+                p.text(
+                    vis.center(),
+                    egui::Align2::CENTER_CENTER,
+                    crate::localized_format!("media offline: {why}", why = crate::localization::text(why)),
+                    regular(10.0),
+                    Color32::from_rgb(220, 120, 120),
+                );
+                break 'thumbs;
+            }
+            let key = MovieKey::new(source, &v.path);
+            if let Some(Err(e)) = app.video.info(key) {
+                p.text(
+                    vis.center(),
+                    egui::Align2::CENTER_CENTER,
+                    crate::localized_format!("media offline: {e}", e = crate::localization::text(e)),
+                    regular(10.0),
+                    Color32::from_rgb(220, 120, 120),
+                );
+                break 'thumbs;
+            }
+            let aspect = app.video.info(key).and_then(|i| i.as_ref().ok()).map_or(v.aspect(), MovieInfo::display_aspect) as f32;
+            let th = body.height();
+            let tw = (th * aspect).clamp(8.0, 600.0);
+            // Pixel height bucket (multiples of 16) so zooming the track does not re-decode constantly.
+            let hpx = (((th * ppp) / 16.0).ceil() * 16.0).clamp(16.0, 256.0) as u32;
+            let first = ((vis.min.x - body.min.x) / tw).floor().max(0.0) as i64;
+            let mut k = first;
+            loop {
+                let tx = body.min.x + k as f32 * tw;
+                if tx > vis.max.x || k > first + 400 {
+                    break;
+                }
+                let at = sample_at(s, tl, tx);
+                let secs = movie_secs(s, clip.start, offset, at.max(clip.start));
+                let r = Rect::from_min_max(pos2(tx, body.min.y), pos2((tx + tw).min(body.max.x), body.max.y));
+                match app.video.thumb(&ctx, key, &v.path, secs.max(0.0), hpx) {
+                    Some(tex) => {
+                        let full = Rect::from_min_size(r.min, egui::vec2(tw, th));
+                        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2((r.width() / tw).clamp(0.0, 1.0), 1.0));
+                        p.image(tex.id(), Rect::from_min_max(full.min, pos2(r.max.x, full.max.y)), uv, Color32::WHITE);
+                    }
+                    None => {
+                        p.rect_filled(r.shrink(1.0), 0.0, Color32::from_rgb(24, 24, 26));
+                    }
+                }
+                p.line_segment([pos2(tx, body.min.y), pos2(tx, body.max.y)], egui::Stroke::new(1.0, Color32::from_black_alpha(160)));
+                k += 1;
+            }
         }
-        let p = painter.with_clip_rect(vis);
-        let Some(v) = s.video(source) else {
-            p.text(vis.center(), egui::Align2::CENTER_CENTER, "movie missing from session", regular(10.0), Color32::from_rgb(220, 120, 120));
-            continue;
+        // The name pill goes over the thumbnails.
+        crate::edit_window::draw_clip_labels(painter, s, tl, lane, clip);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::{Arc, Color32, Frame, MovieKey, SourceId, VideoPool, open_movie};
+
+    fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
+        Arc::new(Frame { width: 1, height: 1, rgba: pixel.to_array().to_vec(), index, time: index as f64 / 30.0 })
+    }
+
+    fn complete_in_ui_frame(
+        ctx: &egui::Context,
+        video: &mut VideoPool,
+        movie: MovieKey,
+        result: Result<Arc<Frame>, String>,
+    ) -> Result<(egui::TextureId, Vec<egui::epaint::ImageDelta>), &'static str> {
+        let mut result = Some(result);
+        let mut delta = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                if let Some(result) = result.take() {
+                    video.complete_frame(ui.ctx(), movie, result);
+                }
+            })
+            .textures_delta;
+        let Some(texture) = video.current(movie).map(egui::TextureHandle::id) else {
+            delta.clear();
+            return Err("the completed video frame has no texture");
         };
-        if !on {
-            p.text(vis.center(), egui::Align2::CENTER_CENTER, "Video Track Offline", regular(10.0), Color32::from_gray(170));
-            continue;
+        let updates = delta.set.remove(&texture).unwrap_or_default().into_vec();
+        assert!(!delta.free.contains(&texture));
+        delta.clear();
+        Ok((texture, updates))
+    }
+
+    fn assert_full_upload(updates: &[egui::epaint::ImageDelta], pixel: Color32) {
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].is_whole());
+        let egui::ImageData::Color(image) = &updates[0].image;
+        assert_eq!(image.size, [1, 1]);
+        assert_eq!(image.pixels.as_slice(), &[pixel]);
+    }
+
+    #[test]
+    fn playhead_texture_uploads_only_when_the_movie_or_frame_allocation_changes() -> Result<(), &'static str> {
+        let ctx = egui::Context::default();
+        let mut video = VideoPool::default();
+        let movie = MovieKey::new(SourceId(1), "first.mp4");
+        let first = picture(0, Color32::RED);
+        let (texture, updates) = complete_in_ui_frame(&ctx, &mut video, movie, Ok(first.clone()))?;
+        assert_full_upload(&updates, Color32::RED);
+
+        let (current, updates) = complete_in_ui_frame(&ctx, &mut video, movie, Ok(first.clone()))?;
+        assert_eq!(current, texture);
+        assert!(updates.is_empty(), "a separate UI frame should reuse the uploaded pixels");
+
+        let (current, updates) = complete_in_ui_frame(&ctx, &mut video, movie, Err("decode failed".to_owned()))?;
+        assert_eq!(current, texture);
+        assert!(updates.is_empty());
+        assert_eq!(video.current_error(movie), Some("decode failed"));
+
+        let released = Arc::downgrade(&first);
+        let (current, updates) = complete_in_ui_frame(&ctx, &mut video, movie, Ok(first))?;
+        assert_eq!(current, texture);
+        assert!(updates.is_empty());
+        assert_eq!(video.current_error(movie), None);
+        assert_eq!(video.frames_shown, 3);
+        assert!(released.upgrade().is_none(), "the texture should not keep the decoded pixels alive");
+        drop(released);
+
+        let next = picture(1, Color32::GREEN);
+        let other = MovieKey::new(SourceId(1), "other.mp4");
+        for (key, frame, pixel) in
+            [(movie, picture(0, Color32::BLUE), Color32::BLUE), (movie, next.clone(), Color32::GREEN), (other, next, Color32::GREEN)]
+        {
+            let (current, updates) = complete_in_ui_frame(&ctx, &mut video, key, Ok(frame))?;
+            assert_eq!(current, texture);
+            assert_full_upload(&updates, pixel);
         }
-        if let Some(why) = &v.offline {
-            p.text(vis.center(), egui::Align2::CENTER_CENTER, format!("media offline: {why}"), regular(10.0), Color32::from_rgb(220, 120, 120));
-            continue;
-        }
-        let key = MovieKey::new(source, &v.path);
-        if let Some(Err(e)) = app.video.info(key) {
-            p.text(vis.center(), egui::Align2::CENTER_CENTER, format!("media offline: {e}"), regular(10.0), Color32::from_rgb(220, 120, 120));
-            continue;
-        }
-        let aspect = app.video.info(key).and_then(|i| i.as_ref().ok()).map_or(v.aspect(), MovieInfo::display_aspect) as f32;
-        let th = body.height();
-        let tw = (th * aspect).clamp(8.0, 600.0);
-        // Pixel height bucket (multiples of 16) so zooming the track does not re-decode constantly.
-        let hpx = (((th * ppp) / 16.0).ceil() * 16.0).clamp(16.0, 256.0) as u32;
-        let first = ((vis.min.x - body.min.x) / tw).floor().max(0.0) as i64;
-        let mut k = first;
-        loop {
-            let tx = body.min.x + k as f32 * tw;
-            if tx > vis.max.x || k > first + 400 {
-                break;
-            }
-            let at = sample_at(s, tl, tx);
-            let secs = movie_secs(s, clip.start, offset, at.max(clip.start));
-            let r = Rect::from_min_max(pos2(tx, body.min.y), pos2((tx + tw).min(body.max.x), body.max.y));
-            match app.video.thumb(&ctx, key, &v.path, secs.max(0.0), hpx) {
-                Some(tex) => {
-                    let full = Rect::from_min_size(r.min, egui::vec2(tw, th));
-                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2((r.width() / tw).clamp(0.0, 1.0), 1.0));
-                    p.image(tex.id(), Rect::from_min_max(full.min, pos2(r.max.x, full.max.y)), uv, Color32::WHITE);
-                }
-                None => {
-                    p.rect_filled(r.shrink(1.0), 0.0, Color32::from_rgb(24, 24, 26));
-                }
-            }
-            p.line_segment([pos2(tx, body.min.y), pos2(tx, body.max.y)], egui::Stroke::new(1.0, Color32::from_black_alpha(160)));
-            k += 1;
-        }
+        assert!(video.current(movie).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_regular_movie_file_is_opened() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-open-movie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (folder, missing, junk, movie) = (dir.to_string_lossy().to_string(), dir.join("none.mp4"), dir.join("junk.mp4"), dir.join("a.mp4"));
+        assert!(open_movie(&folder).err().unwrap_or_default().contains("not a regular file"));
+        assert!(open_movie(&missing.to_string_lossy()).is_err());
+        std::fs::write(&junk, b"not a movie").unwrap();
+        let err = open_movie(&junk.to_string_lossy()).err().unwrap_or_default();
+        assert!(!err.is_empty() && !err.contains("not a regular file"), "{err}");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        assert!(open_movie(&movie.to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

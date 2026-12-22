@@ -1,9 +1,10 @@
 use super::input::snap;
-use super::layout::{COLUMN_TITLES_H, COLUMNS, Column, HEADER_W, RULER_H, edit_columns, header_width, sample_at, x_of};
+use super::layout::{COLUMN_TITLES_H, COLUMNS, Column, RULER_H, edit_columns, sample_at, track_header_width, x_of};
 use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
+use soundcraft_model::{MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
 
@@ -73,6 +74,58 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     }
 }
 
+/// A marker held on its ruler: which one, where it and the pointer started, where it would land,
+/// and whether the pointer has slid far enough sideways for it to follow.
+#[derive(Clone, Copy)]
+struct MarkerGrab {
+    id: u64,
+    start: Samples,
+    from: Samples,
+    origin_x: f32,
+    slid: bool,
+    at: Samples,
+}
+
+/// How far the pointer moves sideways before a dragged marker follows it in time.
+const MARKER_SLIDE: f32 = 3.0;
+
+/// Dragging a marker on its ruler: a line shows where it lands (snapped to the grid), and the
+/// release moves it there with `markers.edit`. The marker keeps its offset from the pointer, so
+/// grabbing it off-centre does not jump it. The press picks the marker a click there would, the
+/// nearest one in reach. Only the primary button drags a marker.
+fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[MarkerStop<'_>], place: &RulerRow, lane: u8, resp: &egui::Response) {
+    let RulerRow { tl, row, .. } = *place;
+    let key = ui.scope_id().with(("marker_drag", lane));
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && let Some(m) = marker_hit(stops, |at| x_of(s, tl, at), origin, row.min.y + 2.0, row.max.y - 2.0)
+    {
+        let grab = MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: m.start };
+        ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
+    }
+    let Some(mut grab) = ui.ctx().memory(|mem| mem.data.get_temp::<MarkerGrab>(key)) else { return };
+    // The release frame may carry no pointer position: the marker lands where it was last shown.
+    if let Some(p) = resp.interact_pointer_pos() {
+        // Until the pointer slides a few px sideways the marker stays put, even off the grid, so a
+        // drag that wobbles on its way down does not snap it.
+        grab.slid |= (p.x - grab.origin_x).abs() >= MARKER_SLIDE;
+        grab.at = if grab.slid { snap(s, (grab.start + sample_at(s, tl, p.x) - grab.from).max(0)) } else { grab.start };
+    }
+    let MarkerGrab { id, start, at, .. } = grab;
+    if resp.drag_stopped() || !resp.dragged() {
+        ui.ctx().memory_mut(|mem| mem.data.remove::<MarkerGrab>(key));
+        // Escape also stops a drag: only a release drops the marker.
+        let released = ui.input(|i| i.pointer.any_released() && !i.key_pressed(egui::Key::Escape));
+        if resp.drag_stopped() && released && at != start {
+            let _ = app.run("markers.edit", json!({"id": id, "at": at}));
+        }
+        return;
+    }
+    ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
+    let x = x_of(s, tl, at);
+    ui.painter().with_clip_rect(row).line_segment([pos2(x, row.min.y + 1.0), pos2(x, row.max.y - 1.0)], Stroke::new(2.0, Tokens::current().accent));
+}
+
 /// A "nice" step in samples for ruler labels at the current zoom.
 fn nice_step(spp: f64, sr: f64, min_px: f64) -> i64 {
     let min = spp * min_px;
@@ -85,6 +138,215 @@ fn nice_step(spp: f64, sr: f64, min_px: f64) -> i64 {
     (3600.0 * sr) as i64
 }
 
+/// Selection markers are blue, or red while any track is record-armed.
+pub(super) fn selection_marker_colour(t: &Tokens, armed: bool) -> Color32 {
+    if armed { t.rec } else { t.accent }
+}
+
+/// How far a half of the selection arrow reaches out from its cut edge, in px.
+const ARROW_REACH: f32 = 10.0;
+
+/// Corner points of one half of the selection arrow, tip first: the whole arrow points down at
+/// `x`, a shaft on top and a head below with its tip at the foot of the ruler row, and is cut in
+/// two along its vertical axis. `outward` picks the half: -1 for the left one (a start), +1 for the
+/// right one (an end). Each half is a bar 4 px wide next to the cut and a wing 6 px further out from
+/// mid-height, whose slope runs back to the tip. Mirroring `outward` is the only difference between
+/// the halves, so they always fit together.
+pub(super) fn arrow_half(x: f32, row: Rect, outward: f32) -> [egui::Pos2; 5] {
+    let (top, bottom) = (row.min.y + 0.5, row.max.y - 0.5);
+    let (mid, bar, wing) = ((top + bottom) / 2.0, x + outward * 4.0, x + outward * ARROW_REACH);
+    [pos2(x, bottom), pos2(wing, mid), pos2(bar, mid), pos2(bar, top), pos2(x, top)]
+}
+
+/// The markers for a selection from `x0` to `x1`: the left half of the arrow at the start, the right
+/// half at the end, each filled and outlined. An empty selection (`x0 == x1`) joins them into the
+/// whole arrow on the insertion point, filled and outlined as one so no seam shows.
+pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outline: Color32) -> Vec<Shape> {
+    let (left, right) = (arrow_half(x0, row, -1.0), arrow_half(x1, row, 1.0));
+    let stroke = Stroke::new(1.0, outline);
+    // Each half is concave, so it is filled as the bar down to mid-height plus the wing's triangle.
+    if x0 == x1 {
+        vec![
+            Shape::convex_polygon(vec![left[3], right[3], right[2], left[2]], fill, Stroke::NONE),
+            Shape::convex_polygon(vec![left[1], right[1], left[0]], fill, Stroke::NONE),
+            Shape::closed_line(vec![right[0], right[1], right[2], right[3], left[3], left[2], left[1]], stroke),
+        ]
+    } else {
+        let mut shapes = Vec::new();
+        for half in [left, right] {
+            let [tip, wing, mid, top, cut] = half;
+            let seam = pos2(cut.x, mid.y);
+            shapes.push(Shape::convex_polygon(vec![cut, top, mid, seam], fill, Stroke::NONE));
+            shapes.push(Shape::convex_polygon(vec![wing, seam, tip], fill, Stroke::NONE));
+            shapes.push(Shape::closed_line(half.to_vec(), stroke));
+        }
+        shapes
+    }
+}
+
+/// The flag colour of a memory location without its own, as the palette reads it.
+pub(crate) const DEFAULT_MARKER_COLOR: [u8; 3] = [232, 200, 64];
+
+/// The colour a marker draws in when none was chosen for it.
+pub(super) const DEFAULT_MARKER_COLOUR: Color32 = Color32::from_rgb(DEFAULT_MARKER_COLOR[0], DEFAULT_MARKER_COLOR[1], DEFAULT_MARKER_COLOR[2]);
+
+/// A marker's own colour, or the default.
+pub(super) fn marker_colour(m: &MemoryLocation) -> Color32 {
+    m.color.map_or(DEFAULT_MARKER_COLOUR, rgb)
+}
+
+/// The marker ruler lane a ruler id draws, if it draws one (the chord ruler shares lane 2).
+pub(super) fn marker_lane(id: &str) -> Option<u8> {
+    match id {
+        "markers" => Some(1),
+        "markers2" | "chords" => Some(2),
+        "markers3" => Some(3),
+        "markers4" => Some(4),
+        "markers5" => Some(5),
+        _ => None,
+    }
+}
+
+/// Whether a session marker sits on marker ruler `lane` (lane 0 is an old name for lane 1).
+/// Markers that belong to a track never draw on a ruler.
+fn on_lane(m: &MemoryLocation, lane: u8) -> bool {
+    m.track.is_none() && (m.ruler == lane || (lane == 1 && m.ruler == 0))
+}
+
+/// Whether `m` draws as a band on marker ruler `lane`: a point marker of the session on that lane.
+/// The ruler and the notches between tracks both go by this.
+pub(super) fn is_ruler_point_marker(m: &MemoryLocation, lane: u8) -> bool {
+    m.kind == MarkerKind::Marker && on_lane(m, lane)
+}
+
+/// Black or white, whichever reads better on `fill`: one of them always has at least 4.5:1.
+pub(super) fn ink_on(fill: Color32) -> Color32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let lum = 0.2126 * lin(fill.r()) + 0.7152 * lin(fill.g()) + 0.0722 * lin(fill.b());
+    // Contrast with black is (lum + 0.05) / 0.05, with white 1.05 / (lum + 0.05).
+    if (lum + 0.05) * (lum + 0.05) >= 0.05 * 1.05 { Color32::BLACK } else { Color32::WHITE }
+}
+
+/// Everything on a marker ruler that starts at one sample: point markers, stored selections and
+/// view-only locations, by number. They share the stop's stripes, top to bottom, in that order:
+/// on its band, on its pin and for a press.
+pub(super) struct MarkerStop<'a> {
+    pub markers: Vec<&'a MemoryLocation>,
+    /// The band, from here to the next point marker on the lane, when a point marker starts here.
+    pub band: Option<Range>,
+}
+
+/// The stops of marker ruler `lane`, in time order. A stop with a point marker has a band that
+/// runs to the next such stop; the last runs to `session_end`, or is a point when it starts at
+/// or after it (it then draws [`MIN_BAND_W`] wide). Markers on other lanes and track markers
+/// are left out; stored selections and view-only locations join a stop but neither start nor
+/// end a band.
+pub(super) fn marker_stops(markers: &[MemoryLocation], lane: u8, session_end: Samples) -> Vec<MarkerStop<'_>> {
+    let mut found: Vec<&MemoryLocation> = markers.iter().filter(|m| on_lane(m, lane)).collect();
+    found.sort_by_key(|m| (m.start, m.number));
+    let mut stops: Vec<MarkerStop> = Vec::new();
+    for m in found {
+        match stops.last_mut() {
+            Some(stop) if stop.markers[0].start == m.start => stop.markers.push(m),
+            _ => stops.push(MarkerStop { markers: vec![m], band: None }),
+        }
+    }
+    let mut end = session_end;
+    for stop in stops.iter_mut().rev() {
+        let start = stop.markers[0].start;
+        if stop.markers.iter().any(|m| m.kind == MarkerKind::Marker) {
+            stop.band = Some(Range { start, end: end.max(start) });
+            end = start;
+        }
+    }
+    stops
+}
+
+/// The narrowest the last band draws when it starts at or after the session's end.
+pub(super) const MIN_BAND_W: f32 = 6.0;
+
+/// The least room before the next pin that a band's name held at the view's edge keeps; with less,
+/// it moves on past that pin.
+const MIN_NAME_ROOM: f32 = 16.0;
+
+/// How far from a marker's start a press still reaches it.
+const MARKER_REACH: f32 = 8.0;
+
+/// Stripe `k` of `n` between `top` and `bottom`.
+pub(super) fn stripe(top: f32, bottom: f32, k: usize, n: usize) -> (f32, f32) {
+    let h = (bottom - top) / n as f32;
+    (top + h * k as f32, top + h * (k + 1) as f32)
+}
+
+/// Half a pin's width: a pin spans this far either side of its marker's start.
+const PIN_HALF_W: f32 = 5.0;
+
+/// The location a press at `p` reaches on a marker ruler: on the stop whose start is nearest,
+/// within [`MARKER_REACH`] (a tie goes to the earlier one), the stripe under `p.y`. On the pin
+/// every location at that start has a stripe; beside it, within reach, only the band's point
+/// markers do, so a press there picks among those.
+pub(super) fn marker_hit<'a>(
+    stops: &[MarkerStop<'a>],
+    x_at: impl Fn(Samples) -> f32,
+    p: egui::Pos2,
+    top: f32,
+    bottom: f32,
+) -> Option<&'a MemoryLocation> {
+    let (d, stop) = stops
+        .iter()
+        .map(|stop| ((x_at(stop.markers[0].start) - p.x).abs(), stop))
+        .filter(|(d, _)| *d < MARKER_REACH)
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))?;
+    let points = stop.markers.iter().filter(|m| m.kind == MarkerKind::Marker).count();
+    let beside_pin = d > PIN_HALF_W && points > 0;
+    let n = if beside_pin { points } else { stop.markers.len() };
+    let k = (((p.y - top) / (bottom - top).max(1.0)) * n as f32).floor().clamp(0.0, (n - 1) as f32) as usize;
+    if beside_pin { stop.markers.iter().copied().filter(|m| m.kind == MarkerKind::Marker).nth(k) } else { Some(stop.markers[k]) }
+}
+
+/// The pin at a marker's start.
+fn pin(x: f32, row: Rect) -> Vec<egui::Pos2> {
+    vec![
+        pos2(x - PIN_HALF_W, row.min.y + 2.0),
+        pos2(x + PIN_HALF_W, row.min.y + 2.0),
+        pos2(x + PIN_HALF_W, row.max.y - 6.0),
+        pos2(x, row.max.y - 2.0),
+        pos2(x - PIN_HALF_W, row.max.y - 6.0),
+    ]
+}
+
+/// Expose a marker ruler as one read-only graphic, named like its visible label, whose
+/// description lists `shown` (the locations it painted in view) and where each starts.
+fn describe_marker_ruler(ui: &Ui, s: &Session, label: &str, shown: &[&MemoryLocation], row: Rect) {
+    if !ui.is_visible() || !row.is_positive() {
+        return;
+    }
+    let id = ui.scope_id().with(("marker_ruler_description", label));
+    let ctx = ui.ctx();
+    ctx.register_accesskit_parent(id, ui.unique_id());
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        let description = if shown.is_empty() {
+            crate::localization::text("No markers in view.").to_owned()
+        } else {
+            shown
+                .iter()
+                .map(|m| {
+                    let start = s.format_position(m.start, s.edit.main_counter);
+                    crate::localized_format!("{name} starts at {start}.", name = m.name, start = start)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        node.set_role(egui::accesskit::Role::Image);
+        node.set_label(label);
+        node.set_description(description);
+        node.set_bounds(egui::accesskit::Rect::new(row.min.x as f64, row.min.y as f64, row.max.x as f64, row.max.y as f64));
+    });
+}
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -92,14 +354,24 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
     ui.painter().rect_filled(area, 0.0, t.ruler_bg);
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     let sr = s.sample_rate;
+    let head_w = track_header_width(&s);
+    // The selection is marked in the main timebase ruler, or in the top one when that is hidden.
+    let main = rulers.iter().position(|id| TimeFormat::from_id(id) == Some(s.edit.main_counter)).unwrap_or(0);
+    let marker = selection_marker_colour(&t, s.tracks.iter().any(|track| track.mixer.record_arm));
     let mut y0 = area.min.y + 3.0;
     for (i, id) in rulers.iter().enumerate() {
         let h = ruler_height(id);
         let row = Rect::from_min_max(pos2(tl.min.x, y0), pos2(tl.max.x, y0 + h));
-        let lab = Rect::from_min_max(pos2(area.min.x, y0), pos2(area.min.x + HEADER_W, y0 + h));
+        let lab = Rect::from_min_max(pos2(area.min.x, y0), pos2(area.min.x + head_w, y0 + h));
         y0 += h;
         let painter = ui.painter().with_clip_rect(row);
-        ui.painter().text(pos2(lab.max.x - 12.0, lab.center().y), Align2::RIGHT_CENTER, ruler_label(id), bold(11.0), t.ruler_text);
+        ui.painter().text(
+            pos2(lab.max.x - 12.0, lab.center().y),
+            Align2::RIGHT_CENTER,
+            crate::localization::text(ruler_label(id)),
+            bold(11.0),
+            t.ruler_text,
+        );
         let fmt = TimeFormat::from_id(id);
         match id.as_str() {
             "tempo" => {
@@ -110,7 +382,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 {
                     let at = snap(&s, sample_at(&s, tl, p.x).max(0));
                     let bpm = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, sr));
-                    app.dialogs.open = Some(crate::dialogs::Dialog::TempoChange { at, bpm });
+                    app.dialogs.set(crate::dialogs::Dialog::TempoChange { at, bpm });
                 }
                 let mut last_label = f32::MIN;
                 for ev in s.tempo.tempos() {
@@ -151,7 +423,13 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             "key" => {
                 painter.rect_filled(row, 0.0, Color32::from_rgb(64, 52, 88));
                 if s.key_signatures.is_empty() {
-                    painter.text(pos2(tl.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, "C major", bold(11.0), Color32::from_rgb(220, 214, 236));
+                    painter.text(
+                        pos2(tl.min.x + 6.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        crate::localization::text("C major"),
+                        bold(11.0),
+                        Color32::from_rgb(220, 214, 236),
+                    );
                 }
                 for (at, k) in &s.key_signatures {
                     let x = x_of(&s, tl, *at);
@@ -176,56 +454,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
             }
             "markers" | "markers2" | "markers3" | "markers4" | "markers5" | "chords" => {
-                let lane: u8 = match id.as_str() {
-                    "markers2" | "chords" => 2,
-                    "markers3" => 3,
-                    "markers4" => 4,
-                    "markers5" => 5,
-                    _ => 1,
-                };
-                painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
-                for m in s.markers.iter().filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0)) {
-                    let x = x_of(&s, tl, m.start);
-                    let col = m.color.map_or(Color32::from_rgb(232, 200, 64), rgb);
-                    if m.kind == soundcraft_model::MarkerKind::Selection {
-                        let x1 = x_of(&s, tl, m.end);
-                        painter.rect_filled(Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), 2.0, col.gamma_multiply(0.5));
-                    }
-                    painter.add(Shape::convex_polygon(
-                        vec![
-                            pos2(x - 5.0, row.min.y + 2.0),
-                            pos2(x + 5.0, row.min.y + 2.0),
-                            pos2(x + 5.0, row.max.y - 6.0),
-                            pos2(x, row.max.y - 2.0),
-                            pos2(x - 5.0, row.max.y - 6.0),
-                        ],
-                        col,
-                        Stroke::NONE,
-                    ));
-                    painter.text(pos2(x + 8.0, row.center().y), Align2::LEFT_CENTER, &m.name, bold(11.0), t.marker_text);
-                }
-                // Click on the marker ruler: recall a marker; double-click renames it, or adds one.
-                let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click());
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let hit = s
-                        .markers
-                        .iter()
-                        .filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0))
-                        .find(|m| (x_of(&s, tl, m.start) - p.x).abs() < 8.0);
-                    if resp.double_clicked() {
-                        match hit {
-                            Some(m) => app.dialogs.open_rename_marker(m.id, &m.name),
-                            None => {
-                                let _ = app.run("markers.add", json!({"at": sample_at(&s, tl, p.x).max(0), "ruler": lane}));
-                            }
-                        }
-                    } else if resp.clicked()
-                        && let Some(m) = hit
-                    {
-                        let command = if ui.input(|i| i.modifiers.alt) { "markers.delete" } else { "markers.recall" };
-                        let _ = app.run(command, json!({"number": m.number}));
-                    }
-                }
+                marker_ruler(app, ui, &painter, &s, id, &RulerRow { tl, row, view, bottom: false });
             }
             _ => {
                 if let Some(f) = fmt {
@@ -241,6 +470,17 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 }
             }
         }
+        if i == main {
+            let sel = s.edit.selection;
+            let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
+            // The start's left half reaches out to the left of the timeline when the start is at its
+            // edge (a new session: insertion at 0, scroll 0), so the clip widens by that much, over
+            // the empty strip next to the ruler row only (never into the track headers below). A start
+            // scrolled out of view keeps the plain clip, so its half does not show in that strip.
+            let reach = if x0 >= tl.min.x { ARROW_REACH } else { 0.0 };
+            let markers = ui.painter().with_clip_rect(row.with_min_x(row.min.x - reach));
+            markers.extend(selection_markers(x0, x1, row, marker, t.text_dark));
+        }
         if id == "min_secs" || id == "bars_beats" || id == "timecode" || id == "samples" || id == "feet_frames" {
             // Main timebase marker (blue tick like a selected ruler).
             if Some(s.edit.main_counter) == fmt {
@@ -249,6 +489,211 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         }
     }
     ui.painter().line_segment([pos2(area.min.x, area.max.y - 1.0), pos2(area.max.x, area.max.y - 1.0)], Stroke::new(1.0, t.border));
+}
+
+/// The pins of `stops` (starting at `xs`), each cut off halfway to its neighbours' starts, as a
+/// press goes to the nearest start. A drawn pin marks every location of its stop as `seen`.
+fn draw_pins(painter: &egui::Painter, stops: &[MarkerStop], xs: &[f32], row: Rect, seen: &mut [Vec<bool>]) {
+    let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
+    for (i, stop) in stops.iter().enumerate() {
+        let x = xs[i];
+        // A pin stops halfway to its neighbours' starts, as a press goes to the nearest start.
+        let left = i.checked_sub(1).map_or(x - 5.0, |p| (x - 5.0).max((xs[p] + x) / 2.0));
+        let right = xs.get(i + 1).map_or(x + 5.0, |next| (x + 5.0).min((x + next) / 2.0));
+        if right <= row.min.x || left >= row.max.x || right <= left {
+            continue;
+        }
+        seen[i].fill(true);
+        let pinned = painter.with_clip_rect(Rect::from_min_max(pos2(left, row.min.y), pos2(right, row.max.y)).intersect(row));
+        let n = stop.markers.len();
+        if n == 1 {
+            let col = marker_colour(stop.markers[0]);
+            let outline = if stop.band.is_some() { Stroke::new(1.0, ink_on(col)) } else { Stroke::NONE };
+            pinned.add(Shape::convex_polygon(pin(x, row), col, outline));
+        } else {
+            // Locations at one sample split their pin into stripes, so the colour under a press
+            // is the location it reaches.
+            for (k, m) in stop.markers.iter().enumerate() {
+                let (y0, y1) = stripe(top, bottom, k, n);
+                pinned.rect_filled(Rect::from_min_max(pos2(x - 5.0, y0), pos2(x + 5.0, y1)), 0.0, marker_colour(m));
+            }
+        }
+    }
+}
+
+/// Each end of a stored selection gets a two-tone tick, dark outside and light inside, so it
+/// reads on any band, stripe, other selection or name chip: ticks go on last, after every fill,
+/// pin and name, so a name running across a selection's end leaves that end showing.
+fn draw_ticks(painter: &egui::Painter, selections: &[(Rect, Color32)]) {
+    for (rect, _) in selections {
+        for x in [rect.min.x, rect.max.x] {
+            let ends = [pos2(x, rect.min.y), pos2(x, rect.max.y)];
+            painter.line_segment(ends, Stroke::new(3.0, Color32::BLACK));
+            painter.line_segment(ends, Stroke::new(1.0, Color32::WHITE));
+        }
+    }
+}
+
+/// A name on a marker ruler: the stop it names, where its chip starts, how far right it may
+/// reach, the text, and the chip colour its ink is chosen for.
+struct RulerName {
+    stop: usize,
+    x: f32,
+    limit: f32,
+    text: String,
+    chip: Color32,
+}
+
+/// One marker ruler: its bands, stored selections, pins, names and selection ends, painted in that order, and
+/// its clicks: recall a marker, Alt-click deletes it, double-click renames it or adds one.
+fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, id: &str, place: &RulerRow) {
+    let RulerRow { tl, row, .. } = *place;
+    let t = Tokens::current();
+    let lane = marker_lane(id).unwrap_or(1);
+    painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
+    let session_end = super::universe::content_end(app, ui.ctx());
+    let stops = marker_stops(&s.markers, lane, session_end);
+    let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
+    let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
+    let font = bold(11.0);
+    // A band counts as in view only when some of it shows, not when it just touches the view's
+    // edge; a selection that touches it still shows half its end tick there, so it counts.
+    let in_row = |x0: f32, x1: f32| x1 > row.min.x && x0 < row.max.x;
+    let touches_row = |x0: f32, x1: f32| x1 >= row.min.x && x0 <= row.max.x;
+    // Painted in layers whatever order the markers are stored in: bands, then stored selections,
+    // then pins, then names, then the selections' end ticks, so a selection always shows over a
+    // band, every name over both, and a selection's ends over everything.
+    // `seen` marks each location that painted something in view, for the description: a band
+    // its point markers, a selection itself, and a pin or a name every location of its stop.
+    let mut seen: Vec<Vec<bool>> = stops.iter().map(|stop| vec![false; stop.markers.len()]).collect();
+    // A stored selection's range and its fill.
+    let mut selections: Vec<(Rect, Color32)> = Vec::new();
+    // The stop whose band holds the view's left edge, if one does: its name wins there.
+    let mut held: Option<usize> = None;
+    let mut names: Vec<RulerName> = Vec::new();
+    for (i, stop) in stops.iter().enumerate() {
+        let x = xs[i];
+        if x - 5.0 > row.max.x {
+            break;
+        }
+        let mut limit = row.max.x;
+        let mut name_x = x + 8.0;
+        if let Some(band) = stop.band {
+            let x1 = if band.end > band.start { x_of(s, tl, band.end) } else { x + MIN_BAND_W };
+            if in_row(x, x1) {
+                for (k, m) in stop.markers.iter().enumerate() {
+                    seen[i][k] |= m.kind == MarkerKind::Marker;
+                }
+                // Only point markers stripe the band; every member stripes the pin.
+                let points: Vec<&MemoryLocation> = stop.markers.iter().copied().filter(|m| m.kind == MarkerKind::Marker).collect();
+                for (k, m) in points.iter().enumerate() {
+                    let (y0, y1) = stripe(top, bottom, k, points.len());
+                    painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x1, y1)), if points.len() > 1 { 0.0 } else { 2.0 }, marker_colour(m));
+                }
+                // While its band is in view, a band's name stays in view.
+                name_x = name_x.max(row.min.x + 4.0);
+                if x <= row.min.x {
+                    held = Some(i);
+                }
+            }
+            // A name is cut off at its band's end, the last band's at the session end. A marker at
+            // or past the session end has only a stub, so its name may run on past it while the
+            // stub or its pin shows.
+            if band.end > band.start {
+                limit = limit.min(x1);
+            } else if x1 <= row.min.x {
+                // Its stub and pin have both scrolled out to the left, so its name goes with them.
+                limit = row.min.x;
+            }
+        }
+        for (k, m) in stop.markers.iter().enumerate().filter(|(_, m)| m.kind == MarkerKind::Selection) {
+            let x1 = x_of(s, tl, m.end);
+            if touches_row(x, x1) {
+                seen[i][k] = true;
+                selections.push((Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), marker_colour(m).gamma_multiply(0.5)));
+            }
+        }
+        // A name stops at the first pin it would reach, so it never hides one; pins left of
+        // where it starts are behind it already.
+        let mut next = i + 1 + xs[i + 1..].partition_point(|nx| nx + 5.0 <= name_x);
+        // The name of the band held at the view's edge moves on to just after a pin that leaves it
+        // no room there (a stored selection's, inside the band), while the band goes on past it.
+        if held == Some(i) {
+            while let Some(&nx) = xs.get(next)
+                && nx - 5.0 - name_x < MIN_NAME_ROOM
+                && nx + 8.0 < limit
+            {
+                name_x = nx + 8.0;
+                next += 1 + xs[next + 1..].partition_point(|nx| nx + 5.0 <= name_x);
+            }
+        }
+        limit = limit.min(xs.get(next).map_or(row.max.x, |nx| nx - 5.0));
+        // A name that cannot reach the view keeps no text, so stops scrolled past cost no allocation.
+        let text = if limit > row.min.x { stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ") } else { String::new() };
+        names.push(RulerName { stop: i, x: name_x, limit, text, chip: marker_colour(stop.markers[0]) });
+    }
+    for (rect, fill) in &selections {
+        painter.rect_filled(*rect, 2.0, *fill);
+    }
+    // The name of the band at the view's edge wins over the names of stops before it, which would
+    // otherwise run in from the left over it.
+    if let Some(held) = held {
+        for name in names.iter_mut().filter(|name| name.stop < held) {
+            name.limit = name.limit.min(row.min.x);
+        }
+    }
+    draw_pins(painter, &stops[..names.len()], &xs, row, &mut seen);
+    // Every name sits on a chip of the colour its ink was chosen for, so it keeps its contrast
+    // whatever is under it. Names go left to right, and one that would start under a name
+    // already drawn (a stop scrolled off to the left, under a band's name kept in view) is left
+    // out rather than drawn over it.
+    let mut drawn_to = f32::NEG_INFINITY;
+    for name in names {
+        let clip = Rect::from_min_max(pos2(name.x - 1.0, row.min.y), pos2(name.limit, row.max.y)).intersect(row);
+        if !clip.is_positive() {
+            continue;
+        }
+        let ink = ink_on(name.chip);
+        let clipped = painter.with_clip_rect(clip);
+        let galley = clipped.layout_no_wrap(name.text, font.clone(), ink);
+        let at = Align2::LEFT_CENTER.anchor_size(pos2(name.x, row.center().y), galley.size());
+        if !at.intersect(clip).is_positive() || at.min.x - 1.0 < drawn_to {
+            continue;
+        }
+        drawn_to = (at.max.x + 1.0).min(clip.max.x);
+        seen[name.stop].fill(true);
+        clipped.rect_filled(at.expand(1.0), 2.0, name.chip);
+        clipped.galley(at.min, galley, ink);
+    }
+    draw_ticks(painter, &selections);
+    let shown: Vec<&MemoryLocation> =
+        stops.iter().zip(&seen).flat_map(|(stop, seen)| stop.markers.iter().zip(seen).filter(|(_, seen)| **seen).map(|(m, _)| *m)).collect();
+    describe_marker_ruler(ui, s, crate::localization::text(ruler_label(id)), &shown, row);
+    // Click on the marker ruler: recall a marker; double-click renames it, or adds one;
+    // dragging a marker moves it along the ruler.
+    let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click_and_drag());
+    marker_drag(app, ui, s, &stops, place, lane, &resp);
+    if let Some(p) = resp.interact_pointer_pos() {
+        let hit = marker_hit(&stops, |at| x_of(s, tl, at), p, top, bottom);
+        if resp.double_clicked() {
+            match hit {
+                Some(m) => {
+                    let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
+                }
+                None => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(sample_at(s, tl, p.x).max(0)), lane),
+            }
+        } else if resp.clicked()
+            && let Some(m) = hit
+        {
+            if ui.input(|i| i.modifiers.alt) {
+                let _ = app.run("markers.delete", json!({"number": m.number}));
+            } else {
+                // Only a recall picks the marker for the palette; a deleted one is nothing to colour.
+                let _ = app.run("markers.recall", json!({"number": m.number}));
+                crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
+            }
+        }
+    }
 }
 
 /// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler.
@@ -359,14 +804,14 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
 }
 
 /// Captions over the header columns, boxed in their own row under the rulers.
-pub(super) fn column_titles(ui: &Ui, rulers: Rect, cols: &[Column]) {
+pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column]) {
     if cols.is_empty() {
         return;
     }
     let t = Tokens::current();
     let line = Stroke::new(1.0, t.border);
-    let mut x = rulers.min.x + HEADER_W;
-    let end = rulers.min.x + header_width(cols);
+    let mut x = rulers.min.x + track_header_width(s);
+    let end = x + cols.iter().map(|c| c.3).sum::<f32>();
     let row = Rect::from_min_max(pos2(x, rulers.max.y - COLUMN_TITLES_H - 3.0), pos2(end, rulers.max.y));
     ui.painter().rect_filled(row, 0.0, t.panel_bg2);
     ui.painter().hline(rulers.min.x..=end, row.min.y + 0.5, line);
@@ -374,7 +819,7 @@ pub(super) fn column_titles(ui: &Ui, rulers: Rect, cols: &[Column]) {
     ui.painter().vline(end - 0.5, row.y_range(), line);
     for &(_, _, title, w) in cols {
         ui.painter().vline(x + 0.5, row.y_range(), line);
-        ui.painter().text(pos2(x + w / 2.0, row.center().y), Align2::CENTER_CENTER, title, bold(10.0), t.section_label);
+        ui.painter().text(pos2(x + w / 2.0, row.center().y), Align2::CENTER_CENTER, crate::localization::text(title), bold(10.0), t.section_label);
         x += w;
     }
 }
@@ -383,9 +828,9 @@ pub(super) fn column_titles(ui: &Ui, rulers: Rect, cols: &[Column]) {
 pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
     let r = Rect::from_min_size(rulers.min + vec2(6.0, 5.0), vec2(50.0, 18.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-    let resp = crate::widgets::selector_box(&mut child, r.width(), r.height(), "Views", Tokens::current().text);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, child.is_enabled(), "Views"));
-    let resp = resp.on_hover_text("Columns beside the track headers: inserts, sends, I/O…");
+    let resp = crate::widgets::selector_box(&mut child, r.width(), r.height(), crate::localization::text("Views"), Tokens::current().text);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, child.is_enabled(), crate::localization::text("Views")));
+    let resp = resp.on_hover_text(crate::localization::text("Columns beside the track headers: inserts, sends, I/O…"));
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         let shown = edit_columns(app.engine.session());
         for (id, label, _, _) in COLUMNS {
@@ -394,10 +839,10 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
             }
         }
         ui.separator();
-        if ui.button("All").clicked() {
+        if ui.button(crate::localization::text("All")).clicked() {
             let _ = app.run("view.edit_all", json!({}));
         }
-        if ui.button("Minimal").clicked() {
+        if ui.button(crate::localization::text("Minimal")).clicked() {
             let _ = app.run("view.edit_minimal", json!({}));
         }
     });

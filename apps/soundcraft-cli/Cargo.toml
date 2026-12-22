@@ -18,9 +18,11 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+soundcraft-vst3-host.workspace = true
+soundcraft-clap-host.workspace = true
 soundcraft-engine.workspace = true
 soundcraft-automation.workspace = true
-soundcraft-audio-io.workspace = true
+craft-audio.workspace = true
 soundcraft-dsp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

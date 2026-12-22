@@ -26,6 +26,15 @@ pub fn specs() -> Vec<CommandSpec> {
             send_surround_pan
         ),
         cmd!(
+            "mix.lfe_lowpass",
+            "Set LFE Low-Pass",
+            [],
+            None,
+            "{hz?: 0 (off) | 20..500} → {hz} — low-passes (24 dB/octave) what surround panners send to the LFE (`lfe_db`), on tracks and sends; a track's own LFE channel is not filtered. Without `hz`, reads the setting",
+            always,
+            lfe_lowpass
+        ),
+        cmd!(
             "setup.main_format",
             "Main Output Format",
             [],
@@ -130,6 +139,28 @@ pub fn set_main_format(s: &mut Session, fmt: ChannelFormat) {
     }
 }
 
+fn lfe_lowpass(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "mix.lfe_lowpass";
+    if let Some(v) = p.get("hz") {
+        let hz = v.as_f64().filter(|hz| hz.is_finite()).ok_or_else(|| bad(id, "`hz` must be a number"))?;
+        let (low, high) = soundcraft_mix::LFE_LOWPASS_RANGE;
+        if hz != 0.0 && !(f64::from(low)..=f64::from(high)).contains(&hz) {
+            return Err(bad(id, format!("`hz` must be 0 (off) or from {low} to {high}")));
+        }
+        // Set to what it is already, nothing changes: no step to undo, and Redo stays.
+        if e.session().edit.values.get(soundcraft_mix::LFE_LOWPASS_KEY).copied().unwrap_or(0.0) == hz {
+            return Ok(json!({"hz": hz}));
+        }
+        let values = &mut e.session_mut().edit.values;
+        if hz == 0.0 {
+            values.remove(soundcraft_mix::LFE_LOWPASS_KEY);
+        } else {
+            values.insert(soundcraft_mix::LFE_LOWPASS_KEY.to_string(), hz);
+        }
+    }
+    Ok(json!({"hz": soundcraft_mix::lfe_lowpass_hz(e.session())}))
+}
+
 fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.main_format";
     let name = str_param(p, "format").ok_or_else(|| bad(id, "`format` required"))?;
@@ -145,7 +176,7 @@ fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_audio_io::AudioBuffer;
+    use craft_audio::AudioBuffer;
     use soundcraft_model::{Clip, SourceAudio, SourceId};
     use std::sync::Arc;
 
@@ -211,13 +242,13 @@ mod tests {
         let ps = path.to_string_lossy().to_string();
         e.execute("file.bounce_mix", &json!({"path": ps, "start": 0, "end": 4800, "bit_depth": "32f"})).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(soundcraft_audio_io::wav_channel_mask(&bytes), Some(0x63F));
-        let (_, buf) = soundcraft_audio_io::decode(&bytes, Some("wav")).unwrap();
+        assert_eq!(craft_audio::probe(&bytes, None).unwrap().layout.mask(), Some(0x63F));
+        let (_, buf) = craft_audio::decode(&bytes, Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 8);
         assert!((buf.channels[2][1000] - 0.25).abs() < 1e-5, "front centre lands on C");
         // ITU stereo fold-down.
         e.execute("file.bounce_mix", &json!({"path": ps, "start": 0, "end": 4800, "bit_depth": "32f", "fold_down": "stereo"})).unwrap();
-        let (_, buf) = soundcraft_audio_io::decode(&std::fs::read(&path).unwrap(), Some("wav")).unwrap();
+        let (_, buf) = craft_audio::decode(&std::fs::read(&path).unwrap(), Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 2);
         assert!((buf.channels[0][1000] - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
         assert!(e.execute("file.bounce_mix", &json!({"path": ps, "fold_down": "quad"})).is_err());
@@ -225,8 +256,47 @@ mod tests {
         let sdir = dir.join("stems");
         let r = e.execute("file.bounce_stems", &json!({"dir": sdir.to_string_lossy(), "start": 0, "end": 4800})).unwrap();
         let f = r["files"][0].as_str().unwrap().to_string();
-        let (_, buf) = soundcraft_audio_io::decode(&std::fs::read(&f).unwrap(), Some("wav")).unwrap();
+        let (_, buf) = craft_audio::decode(&std::fs::read(&f).unwrap(), Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lfe_lowpass_tests {
+    use crate::Engine;
+    use serde_json::json;
+
+    /// Issue #1311: the LFE low-pass is a session setting, off until it is set, undone like any edit.
+    #[test]
+    fn the_lfe_low_pass_is_set_read_and_undone() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 0.0}));
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
+        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 120.0);
+        for bad in [json!({"hz": 5}), json!({"hz": 2000}), json!({"hz": "low"})] {
+            assert!(e.execute("mix.lfe_lowpass", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 120.0}), "a refused value changes nothing");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 0.0);
+        e.execute("mix.lfe_lowpass", &json!({"hz": 80})).unwrap();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}));
+        assert!(!e.session().edit.values.contains_key(soundcraft_mix::LFE_LOWPASS_KEY), "off leaves nothing in the session file");
+    }
+
+    /// Set to what it is already, the low-pass changes nothing: no step is added, and what was
+    /// undone can still be redone.
+    #[test]
+    fn setting_the_lfe_low_pass_to_what_it_is_keeps_redo() {
+        let mut e = Engine::default();
+        e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}), "off already");
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 120.0, "Redo was kept");
+        let steps = e.undo_history().len();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
+        assert_eq!(e.undo_history().len(), steps, "and no step was added");
     }
 }

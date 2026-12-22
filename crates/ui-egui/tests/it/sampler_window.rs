@@ -1,10 +1,11 @@
 //! The Sampler's instrument window: audio dropped on it loads the sample (by path on the
 //! desktop, by bytes in the browser), and built-in instruments show their parameters.
 
+use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
+use egui::accesskit::Role;
 use egui::{DroppedFile, Event, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use soundcraft_audio_io::{AudioBuffer, BitDepth, EncodeOptions, FileFormat};
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
@@ -29,8 +30,8 @@ fn wav(secs: f32) -> Vec<u8> {
     let n = (48_000.0 * secs) as usize;
     let one: Vec<f32> = (0..n).map(|i| 0.4 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin()).collect();
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![one; 2] };
-    let opts = EncodeOptions { format: FileFormat::Wav, bit_depth: BitDepth::Int16, dither: false, bwf: None };
-    soundcraft_audio_io::encode(&buf, &opts).unwrap()
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    craft_audio::encode(&buf, &opts).unwrap()
 }
 
 /// Feed one harness frame through the raw-input hook before stepping, so dropped files and scripted input are
@@ -49,14 +50,15 @@ fn harness() -> (Harness<'static, SoundApp>, TrackId) {
     let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.plugin_windows.push((keys, soundcraft_mix::INSTRUMENT_SLOT));
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     for _ in 0..6 {
         step(&mut h);
     }
@@ -85,7 +87,8 @@ fn drop_on_window(h: &mut Harness<'_, SoundApp>, keys: TrackId, file: Dropped) {
 fn built_in_instruments_show_their_parameters() {
     let (h, keys) = harness();
     assert_eq!(instrument(&h, keys).plugin, "subtractive_synth");
-    let _ = h.get_by_label("Cutoff");
+    // The slider, not the value field beside it, which has the same name.
+    let _ = h.get_by_role_and_label(Role::Slider, "Cutoff");
 }
 
 #[test]
@@ -105,7 +108,7 @@ fn dropping_audio_with_a_path_loads_the_sampler() {
     assert!(h.state().ui.status.contains("loaded into the sampler"), "{}", h.state().ui.status);
     // The window now shows the sample strip and the sampler's own parameters.
     let _ = h.get_by_label("Load Sample…");
-    let _ = h.get_by_label("Root Note");
+    let _ = h.get_by_role_and_label(Role::Slider, "Root Note");
     let _ = std::fs::remove_dir_all(dir);
 }
 
