@@ -519,6 +519,37 @@ mod save_tests {
         save_session(&mut e, scratch.0.join("Outside.scraft").to_str().unwrap()).unwrap();
     }
 
+    #[test]
+    fn a_write_root_inside_a_checkpoint_does_not_hide_its_active_writer() {
+        use crate::autosave::Autosaver;
+        use crate::file_access::{AutomationRoots, confine};
+        let scratch = Scratch::new("active-checkpoint-scope");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        let working = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let checkpoint = working.join("version-0000000000000001");
+        let project = scratch.0.join("Project");
+        std::fs::create_dir(&project).unwrap();
+        let roots = AutomationRoots::new(&[], &[&checkpoint, &project]).unwrap().unwrap();
+        let nested = checkpoint.join("New/Song.scraft");
+        let normal = project.join("New/Song.scraft");
+        confine(Some(&roots), || {
+            let mut e = with_take(0.25);
+            assert!(crate::file_access::check_write(&nested).is_ok());
+            assert!(crate::file_access::check_write(working.join(crate::autosave::LOCK)).is_err());
+            assert!(save_session(&mut e, nested.to_str().unwrap()).is_err());
+            assert!(save_session_copy(&e, nested.to_str().unwrap()).is_err());
+            save_session(&mut e, normal.to_str().unwrap()).unwrap();
+        });
+        assert!(!checkpoint.join("New").exists() && normal.is_file());
+        let resolved = checkpoint.canonicalize().unwrap();
+        assert!(crate::autosave::inside_active_folder(&resolved));
+        drop(writer);
+        assert!(!crate::autosave::inside_active_folder(&resolved));
+    }
+
     #[cfg(unix)]
     #[test]
     fn recovery_confirms_new_folders_when_retrying_without_the_original_link() {

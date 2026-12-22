@@ -1006,17 +1006,37 @@ fn project_base(file: &Path) -> Result<(PathBuf, PathBuf)> {
 // Never put a user project inside one that is still in use.
 fn check_active_backup(file: &Path) -> Result<()> {
     let (base, _) = project_base(file)?;
+    let active = || EngineError::Io("Choose a project folder outside the active autosave.".into());
+    if crate::autosave::inside_active_folder(&base) {
+        return Err(active());
+    }
+    // A different process has its own registry. Consult its lock only
+    // inside the write scope. At a checkpoint boundary an inaccessible
+    // parent cannot establish that the writer is gone.
+    let mut at_checkpoint = false;
     for folder in base.ancestors() {
         let marker = folder.join(crate::autosave::LOCK);
         if crate::file_access::check_write(&marker).is_err() {
+            if at_checkpoint {
+                return Err(active());
+            }
             break;
         }
+        at_checkpoint = folder
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.strip_prefix("version-"))
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit()))
+            && ["digest", "session.scraft"].iter().all(|name| {
+                let item = folder.join(name);
+                crate::file_access::check_write(&item).is_ok() && item.symlink_metadata().is_ok_and(|m| m.is_file())
+            });
         if !marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
             continue;
         }
         let lock = std::fs::OpenOptions::new().write(true).open(&marker);
         if !lock.is_ok_and(|f| f.try_lock().is_ok()) {
-            return Err(EngineError::Io("Choose a project folder outside the active autosave.".into()));
+            return Err(active());
         }
     }
     Ok(())

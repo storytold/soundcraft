@@ -28,23 +28,82 @@ mod history {
         dir: PathBuf,
         digest: String,
         media: BTreeSet<String>,
+        remaining: Option<VecDeque<PendingFile>>,
+    }
+
+    // Once SESSION is gone the whole-checkpoint digest cannot be checked
+    // again. Keep the identity and contents of only the remaining files.
+    #[derive(PartialEq, Eq)]
+    struct PendingFile {
+        name: &'static str,
+        hash: blake3::Hash,
+        #[cfg(any(unix, windows))]
+        handle: same_file::Handle,
+    }
+
+    impl PendingFile {
+        fn capture(dir: &Path, name: &'static str) -> std::io::Result<Self> {
+            use std::io::Read;
+            let file = fs::File::open(dir.join(name))?;
+            let hash = blake3::Hasher::new().update_reader((&file).take(crate::io::session_limit() + 1))?.finalize();
+            Ok(Self {
+                name,
+                hash,
+                #[cfg(any(unix, windows))]
+                handle: same_file::Handle::from_file(file)?,
+            })
+        }
+
+        fn unchanged(dir: &Path, remaining: &VecDeque<Self>) -> std::io::Result<bool> {
+            let mut count = 0;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(expected) = remaining.iter().find(|file| name == file.name) else { return Ok(false) };
+                if !entry.file_type()?.is_file() || Self::capture(dir, expected.name)? != *expected {
+                    return Ok(false);
+                }
+                count += 1;
+            }
+            Ok(count == remaining.len())
+        }
     }
 
     impl Version {
         // A separate Save As can put a project inside a live checkpoint or
         // replace it entirely. Even a valid digest must be the one we wrote.
-        fn retire(&self) -> Result<bool> {
-            if matches!(self.dir.try_exists(), Ok(false)) {
-                return Ok(true);
+        fn retire(&mut self) -> Result<bool> {
+            let error = |e| io_error(&self.dir, e);
+            match fs::symlink_metadata(&self.dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(error(e)),
+                Ok(m) if !m.is_dir() => return Ok(false),
+                Ok(_) => {}
             }
-            if !fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir()) || Leftover::version_files(&self.dir, false).is_none() {
-                return Ok(false);
-            }
-            let Some(current) = checked(&self.dir).filter(|c| c.digest == self.digest) else { return Ok(false) };
+            let remaining = if let Some(files) = &mut self.remaining {
+                if !PendingFile::unchanged(&self.dir, files).map_err(error)? {
+                    return Ok(false);
+                }
+                files
+            } else {
+                if Leftover::version_files(&self.dir, false).is_none() {
+                    return Ok(false);
+                }
+                let Some(current) = checked(&self.dir).filter(|c| c.digest == self.digest) else { return Ok(false) };
+                let files = [ORIGIN, ORIGIN_LEN, DIGEST]
+                    .into_iter()
+                    .chain(current.recording.then_some(RECORDING))
+                    .map(|name| PendingFile::capture(&self.dir, name))
+                    .collect::<std::io::Result<_>>()
+                    .map_err(error)?;
+                fs::remove_file(self.dir.join(SESSION)).map_err(error)?;
+                self.remaining.insert(files)
+            };
             // Never recurse into an entry added after the check.
-            for name in [SESSION, ORIGIN, ORIGIN_LEN, DIGEST].into_iter().chain(current.recording.then_some(RECORDING)) {
-                let path = self.dir.join(name);
+            while let Some(file) = remaining.front() {
+                let path = self.dir.join(file.name);
                 fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
+                remaining.pop_front();
             }
             fs::remove_dir(&self.dir).map_err(|e| io_error(&self.dir, e))?;
             Ok(true)
@@ -127,7 +186,7 @@ mod history {
                 let _ = fs::remove_dir(&staging);
             }
             result?;
-            self.live.push_back(Version { dir: committed, digest: sum, media });
+            self.live.push_back(Version { dir: committed, digest: sum, media, remaining: None });
             Ok(())
         }
 
@@ -137,7 +196,7 @@ mod history {
             if let Err(err) = crate::io::replace_recovery_file(&path.with_extension("tmp"), &path, text.as_bytes()) {
                 // A failed post-rename flush can leave either session on disk.
                 // Protect both until a replacement is confirmed durable.
-                if path.is_file() && !matches!(crate::io::read_session_text(&path), Ok(found) if found != text) {
+                if !matches!(path.try_exists(), Ok(false)) && !matches!(crate::io::read_session_text(&path), Ok(found) if found != text) {
                     self.mirrored.extend(version.media.iter().cloned());
                 }
                 return Err(err);
@@ -173,7 +232,7 @@ mod history {
         pub(super) fn finish(&mut self, dir: &Path) -> Result<()> {
             sync(dir)?;
             while self.live.len() > KEEP {
-                let Some(old) = self.live.front() else { break };
+                let Some(old) = self.live.front_mut() else { break };
                 let retired = old.retire()?;
                 sync(dir)?;
                 let Some(old) = self.live.pop_front() else { break };
@@ -552,10 +611,36 @@ fn report(failure: &Mutex<Option<String>>, e: String) {
     *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
 }
 
+// A confined save can be allowed to write inside a numbered checkpoint
+// without being allowed to inspect the lock in its parent. Keep the resolved
+// working folders available in memory for exactly the lifetime of each writer.
+static ACTIVE_FOLDERS: Mutex<std::collections::BTreeSet<PathBuf>> = Mutex::new(std::collections::BTreeSet::new());
+
+struct ActiveFolder(PathBuf);
+
+impl ActiveFolder {
+    fn register(dir: &Path) -> Result<Self> {
+        let path = dir.canonicalize().map_err(|err| io_error(dir, err))?;
+        ACTIVE_FOLDERS.lock().unwrap_or_else(PoisonError::into_inner).insert(path.clone());
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ActiveFolder {
+    fn drop(&mut self) {
+        ACTIVE_FOLDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+pub(crate) fn inside_active_folder(resolved: &Path) -> bool {
+    ACTIVE_FOLDERS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|folder| resolved.starts_with(folder))
+}
+
 /// An open session's autosave folder, locked while the session is open so a later launch can tell
 /// it from one a crash left behind.
 struct Autosave {
     dir: PathBuf,
+    _active: ActiveFolder,
     lock: std::fs::File,
     copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>,
     next: u64,
@@ -592,7 +677,15 @@ impl Autosave {
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
         lock.sync_all().map_err(|e| io_error(&dir, e))?;
         history::sync(root)?;
-        Ok(Autosave { dir, lock, copies: BTreeMap::new(), next: 1, recording: false, history: history::History::default() })
+        Ok(Autosave {
+            _active: ActiveFolder::register(&dir)?,
+            dir,
+            lock,
+            copies: BTreeMap::new(),
+            next: 1,
+            recording: false,
+            history: history::History::default(),
+        })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -918,6 +1011,22 @@ pub enum PlanKept {
 /// the original plan, and why. Its mount point can exist even while its drive is away, and the
 /// drive can go between repairing a take and reading it to place it.
 pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, Option<PlanKept>)> {
+    recover_with_reader(e, left, open_session_linked)
+}
+
+fn recover_with_reader(
+    e: &mut Engine,
+    left: &Leftover,
+    read: impl FnOnce(&mut Engine, &Path, &Path) -> Result<Vec<String>>,
+) -> Result<(Vec<String>, Option<PlanKept>)> {
+    // Scanning releases the lock while the user chooses a version. Hold it
+    // again from validation through loading the media and placing any takes,
+    // so saving another version cannot retire this one between those steps.
+    // The flat fallback still belongs to the numbered history's lock.
+    let marker = left.dir.join(LOCK);
+    let marker = if left.number == 0 && matches!(marker.try_exists(), Ok(false)) { left.dir.join("lock") } else { marker };
+    let lock = std::fs::OpenOptions::new().write(true).open(&marker).map_err(|err| io_error(&marker, err))?;
+    lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", marker.display())))?;
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
     {
@@ -928,7 +1037,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     left.validate()?;
     let session = left.location().join(SESSION);
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
-    let mut missing = open_session_linked(&mut r, &session, links)?;
+    let mut missing = read(&mut r, &session, links)?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
     let unfinished = if left.recording { unfinished_takes(e, left, &s, &mut missing, &mut keep_plan) } else { None };
@@ -2252,6 +2361,68 @@ mod tests {
         assert_eq!(saved_name(&first.join(SESSION)).as_deref(), Some("Other"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_rotation_retries_only_the_original_remaining_files() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        for changed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut e = Engine::default();
+            record(&mut e, 0.25);
+            writer.write(e.session(), None, None).unwrap();
+            let first = writer.dir.join("version-0000000000000001");
+            let origin = first.join(ORIGIN);
+            // Share reads and writes but refuse the second unlink.
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&origin).unwrap();
+            assert!(e.undo());
+            for n in 0..9 {
+                e.session_mut().name = format!("New edit {n}");
+                writer.write(e.session(), None, None).unwrap();
+            }
+            e.session_mut().name = "Rotate".into();
+            assert!(writer.write(e.session(), None, None).is_err());
+            assert!(!first.join(SESSION).exists() && origin.exists());
+            drop(held);
+            if changed {
+                std::fs::write(&origin, "other project").unwrap();
+            }
+            writer.write(e.session(), None, None).unwrap();
+            let dir = writer.dir.clone();
+            writer.discard();
+            if changed {
+                assert_eq!(std::fs::read_to_string(origin).unwrap(), "other project");
+            } else {
+                assert!(!dir.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inconclusive_mirror_metadata_keeps_the_take_until_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let flat = writer.dir.join(SESSION);
+        let blocker = flat.with_extension("tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        std::os::unix::fs::symlink(SESSION, &flat).unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.25);
+        assert!(writer.write(e.session(), None, None).is_err());
+        assert!(e.undo());
+        for n in 0..12 {
+            e.session_mut().name = format!("New edit {n}");
+            assert!(writer.write(e.session(), None, None).is_err());
+        }
+        let audio = writer.dir.join("Audio Files");
+        assert_eq!(std::fs::read_dir(&audio).unwrap().count(), 1);
+        std::fs::remove_file(flat).unwrap();
+        std::fs::remove_dir(blocker).unwrap();
+        writer.write(e.session(), None, None).unwrap();
+        assert_eq!(std::fs::read_dir(audio).unwrap().count(), 0);
+    }
+
     #[test]
     fn a_blocked_first_mirror_does_not_pin_every_new_take() {
         let root = tempfile::tempdir().unwrap();
@@ -2603,5 +2774,35 @@ mod tests {
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_the_latest_edit_cannot_remove_audio_while_an_earlier_edit_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let mut writer = Autosave::create(&root, "Song").unwrap();
+        let mut newest = Engine::default();
+        record(&mut newest, 0.5);
+        writer.write(newest.session(), None, None).unwrap();
+        assert!(newest.undo());
+        record(&mut newest, -0.25);
+        writer.write(newest.session(), None, None).unwrap();
+        drop(writer);
+
+        let left = leftovers(&root).remove(0);
+        recover(&mut newest, &left).unwrap();
+        let path = dir.path().join("Newest.scraft");
+        let mut earlier = Engine::default();
+        let (missing, _) = recover_with_reader(&mut earlier, &left.earlier()[0], |e, session, links| {
+            // The other instance saves after validation, before the first read.
+            crate::io::save_session(&mut newest, path.to_str().unwrap())?;
+            open_session_linked(e, session, links)
+        })
+        .unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(levels(&earlier), [0.5]);
+        assert!(left.dir.exists());
+        crate::io::save_session(&mut newest, path.to_str().unwrap()).unwrap();
+        assert!(!left.dir.exists(), "cleanup can retry after the reader releases the lock");
     }
 }
