@@ -21,6 +21,8 @@ pub struct ClipDrag {
     /// Alt (Option) is held: the drop leaves the clips and lands copies. Read every frame, so
     /// pressing or releasing it mid-drag switches, and what it is at the release decides.
     pub(super) copy: bool,
+    /// Shift is held: the clips keep their time. Read as Alt is.
+    vertical: bool,
     /// Alt changed in the release frame after the document did, and copying or not would land
     /// the clips somewhere the ghost wasn't drawn: the drop is cancelled.
     stale_turn: bool,
@@ -34,7 +36,20 @@ impl ClipDrag {
         let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
         let group_companions = !selected;
         let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
-        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, plan_rev: revision, copy: false, stale_turn: false, at: grab_at }
+        Self {
+            clips,
+            group_companions,
+            grab_at,
+            delta: 0,
+            from,
+            to: from,
+            plan,
+            plan_rev: revision,
+            copy: false,
+            vertical: false,
+            stale_turn: false,
+            at: grab_at,
+        }
     }
 }
 
@@ -72,7 +87,17 @@ fn track_under(rows: &[(u64, [f32; 4])], tl: Rect, p: Pos2) -> Option<TrackId> {
     rows.iter().min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1))).map(|(i, _)| TrackId(*i))
 }
 
-/// Points a clip drag at `to_track` and the time `at`, as a copy while Alt is held.
+/// The clips' shift for a drag to `at`. Shift held keeps the drag vertical: no shift in time, and no
+/// Grid snap either (Shuffle still takes the nearest slot, as its clips have no free position).
+fn steered_delta(drag: &ClipDrag, s: &Session, at: Samples, m: egui::Modifiers) -> Samples {
+    if m.shift && s.edit.edit_mode != EditMode::Shuffle {
+        return 0;
+    }
+    move_delta(&drag.plan, s, drag.from, if m.shift { 0 } else { at - drag.grab_at }, m.command, m.alt)
+}
+
+/// Points a clip drag at `to_track` and the time `at`, as a copy while Alt is held and straight up
+/// or down while Shift is.
 fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: u64, to_track: Option<TrackId>, at: Samples) {
     if let Some(t) = to_track {
         drag.to = t;
@@ -80,9 +105,9 @@ fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: 
     drag.plan = drag_plan(ctx, s, revision, &drag.clips, drag.group_companions, (drag.from, drag.to), drag.grab_at);
     drag.plan_rev = revision;
     drag.at = at;
-    let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
-    drag.copy = alt;
-    drag.delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
+    let mods = ctx.input(|i| i.modifiers);
+    (drag.copy, drag.vertical) = (mods.alt, mods.shift);
+    drag.delta = steered_delta(drag, s, at, mods);
 }
 
 /// A clip move's last steer on release: see `drive_drag`.
@@ -91,11 +116,12 @@ fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, r
     if drag.plan_rev == revision {
         steer_clips(drag, ctx, s, revision, to_track, at);
     } else {
-        let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
-        if drag.copy != alt {
-            let delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
+        let mods = ctx.input(|i| i.modifiers);
+        let alt = mods.alt;
+        if (drag.copy, drag.vertical) != (alt, mods.shift) {
+            let delta = steered_delta(drag, s, at, mods);
             drag.stale_turn = move_landings(&drag.plan, delta, alt) != move_landings(&drag.plan, drag.delta, drag.copy);
-            (drag.copy, drag.delta) = (alt, delta);
+            (drag.copy, drag.vertical, drag.delta) = (alt, mods.shift, delta);
         }
     }
 }

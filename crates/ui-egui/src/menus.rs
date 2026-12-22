@@ -291,6 +291,12 @@ pub fn tree() -> Vec<MenuNode> {
         let at = edit.children.iter().position(|n| n.path == "Edit > Mute").map_or(edit.children.len(), |i| i + 1);
         edit.children.insert(at, MenuNode { label: display_menu_label(path, "Invert Clip Mute"), path: path.into(), children: Vec::new() });
 
+        // Not in the observed catalog (#1623): right above Shift, which moves clips in time.
+        let at = edit.children.iter().position(|n| n.path == "Edit > Shift...").unwrap_or(edit.children.len());
+        for (i, label) in ["Move to Track Above", "Move to Track Below"].into_iter().enumerate() {
+            edit.children.insert(at + i, MenuNode { label: label.into(), path: format!("Edit > {label}"), children: Vec::new() });
+        }
+
         // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
         // recorded silence, so it sits right under Strip Silence.
         let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
@@ -1363,6 +1369,22 @@ mod tests {
         app.dialogs.open = None;
         invoke_menu(&mut app, "ui.bounce_dialog", "File > Bounce Mix...");
         assert_eq!(app.dialogs.open_name(), Some("bounce"));
+    }
+
+    /// #1623: both are in the Edit menu and move the selected clip from there.
+    #[test]
+    fn the_edit_menu_moves_a_clip_to_the_next_track_and_back() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.engine.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        let edit = tree().into_iter().find(|n| n.path == "Edit").unwrap();
+        for (label, track) in [("Move to Track Below", "Snare"), ("Move to Track Above", "Kick")] {
+            let item = edit.children.iter().find(|n| n.label == label).expect("the menu lists it");
+            let id = command_for_path(&item.path, &[]).expect("it runs a command");
+            invoke_menu(&mut app, &id, &item.path);
+            let at = app.engine.session().find_clip(clip).unwrap().0;
+            assert_eq!(app.engine.session().track(at).unwrap().name, track, "{label}");
+        }
     }
 
     #[test]

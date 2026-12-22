@@ -474,6 +474,23 @@ fn take_automation(s: &mut Session, track: TrackId, start: Samples, end: Samples
     out
 }
 
+/// [`move_clips`] to other tracks at the same time; with Automation Follows Edit the clips' automation
+/// goes with them and replaces what the destination had there.
+pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> usize {
+    let moving: Vec<(TrackId, Samples, Samples)> =
+        ids.iter().filter_map(|id| s.find_clip(*id)).filter(|(_, c)| !locked(c)).map(|(t, c)| (t, c.start, c.end())).collect();
+    // All of it is taken before any is put down: a track can be left by one clip and reached by another.
+    let points: Vec<_> = moving.iter().map(|(t, start, end)| (lands(dest, *t), *start, *end, take_automation(s, *t, *start, *end, *start))).collect();
+    for (to, start, end, _) in &points {
+        take_automation(s, *to, *start, *end, *start);
+    }
+    let n = move_clips(s, ids, 0, dest);
+    for (to, start, _, points) in &points {
+        put_automation(s, *to, *start, points);
+    }
+    n
+}
+
 fn put_automation(s: &mut Session, track: TrackId, origin: Samples, points: &[(AutoParam, AutomationPoint)]) {
     let Some(t) = s.track_mut(track) else { return };
     for (param, p) in points {
@@ -983,6 +1000,17 @@ pub fn destinations(s: &Session, ids: &[ClipId], from: TrackId, to: TrackId) -> 
             (d.kind.has_playlist() && (d.kind == t.kind || d.kind.is_midi() && t.kind.is_midi())).then_some((t.id, d.id))
         })
         .collect()
+}
+
+/// Where clips `ids` go when moved to the nearest shown track above, or `down`, that can hold them
+/// all (see [`destinations`]); None when there is none.
+pub fn next_destinations(s: &Session, ids: &[ClipId], down: bool) -> Option<Vec<(TrackId, TrackId)>> {
+    let (from, _) = s.find_clip(*ids.first()?)?;
+    let at = s.track_index(from)?;
+    // With a hidden source track, `destinations` counts hidden rows too, so check every target.
+    let all_shown = |dest: &Vec<(TrackId, TrackId)>| dest.iter().all(|(_, d)| s.track(*d).is_some_and(|d| shown(s, d)));
+    let to = |t: &Track| destinations(s, ids, from, t.id).filter(all_shown);
+    if down { s.tracks.iter().skip(at + 1).find_map(to) } else { s.tracks.iter().take(at).rev().find_map(to) }
 }
 
 /// The track that clips on `t` land on under a [`destinations`] map.

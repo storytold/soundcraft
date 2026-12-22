@@ -1619,3 +1619,109 @@ fn individual_clip_mute_inversion_restores_mixed_states_and_undoes_once() {
     run(&mut e, "edit.mute_clips", json!({"clips": [a.0, b.0]}));
     assert_eq!(muted(&e), [true, true, true]); // Uniform menu action remains available.
 }
+
+/// #1623: the clips go one track down and back up without a change in time, in every Edit mode.
+#[test]
+fn moving_to_the_next_track_keeps_the_time_in_every_mode() {
+    for mode in ["shuffle", "slip", "grid", "grid_relative", "spot"] {
+        let (mut e, first, [a, b]) = engine(mode);
+        let second = new_track(&mut e);
+        run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+        let before = e.session().clone();
+        let undo_len = e.undo_history().len();
+        run(&mut e, "edit.move_clips_down", json!({}));
+        for id in [a, b] {
+            let (track, clip) = e.session().find_clip(id).unwrap();
+            assert_eq!((track, clip.start), (second, before.find_clip(id).unwrap().1.start), "{mode}");
+        }
+        assert_eq!(e.session().edit.selected_tracks, [second], "{mode}: the selection follows, so the command repeats");
+        assert_eq!(e.undo_history().len(), undo_len + 1, "{mode}");
+        assert!(e.execute("edit.move_clips_down", &json!({})).is_err(), "{mode}: nothing below the last track");
+        run(&mut e, "edit.move_clips_up", json!({}));
+        assert_eq!(e.session().track(first).unwrap().clips(), before.track(first).unwrap().clips(), "{mode}");
+        assert!(e.undo() && e.undo());
+        assert_eq!(e.session().track(first).unwrap().clips(), before.track(first).unwrap().clips(), "{mode}");
+    }
+}
+
+/// #1623: a range inside a clip takes only that part; the rest stays, and one undo joins it again.
+#[test]
+fn moving_a_range_to_the_next_track_takes_only_the_range() {
+    let (mut e, first, _) = engine("slip");
+    let second = new_track(&mut e);
+    run(&mut e, "edit.select", json!({"tracks": [first.0], "start": 200, "end": 700}));
+    e.session_mut().edit.selected_clips.clear();
+    let before = e.session().track(first).unwrap().clips().to_vec();
+    let undo_len = e.undo_history().len();
+    run(&mut e, "edit.move_clips_down", json!({}));
+    let spans = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+    assert_eq!(spans(&e, second), [(200, 700)]);
+    assert_eq!(spans(&e, first), [(0, 200), (700, 1000), (2000, 3000)]);
+    assert_eq!((e.session().edit.selection.start, e.session().edit.selection.end), (200, 700));
+    assert_eq!(e.undo_history().len(), undo_len + 1);
+    assert!(e.undo());
+    assert_eq!(e.session().track(first).unwrap().clips(), before);
+}
+
+/// #1623: hidden tracks and tracks that can't hold the clips are passed over; locked clips stay.
+#[test]
+fn moving_to_the_next_track_skips_what_cannot_take_the_clips() {
+    let (mut e, _, [a, b]) = engine("slip");
+    let hidden = new_track(&mut e);
+    run(&mut e, "track.new", json!({"count": 1, "kind": "aux"}));
+    let last = new_track(&mut e);
+    run(&mut e, "track.hide", json!({"tracks": [hidden.0], "hidden": true}));
+    e.session_mut().find_clip_mut(b).unwrap().edit_locked = true;
+    run(&mut e, "edit.move_clips_down", json!({"clips": [a.0, b.0]}));
+    assert_eq!(e.session().find_clip(a).unwrap().0, last);
+    assert_ne!(e.session().find_clip(b).unwrap().0, last, "a locked clip stays");
+    let undo_len = e.undo_history().len();
+    assert!(e.execute("edit.move_clips_down", &json!({"clips": [b.0]})).is_err());
+    assert_eq!(e.undo_history().len(), undo_len, "a refusal is no edit");
+}
+
+/// #1623: a range over a locked clip leaves that clip whole, and the track selection names each track once.
+#[test]
+fn moving_a_range_leaves_locked_clips_whole() {
+    let (mut e, first, [a, b]) = engine("slip");
+    let second = new_track(&mut e);
+    e.session_mut().find_clip_mut(b).unwrap().edit_locked = true;
+    let locked = e.session().find_clip(b).unwrap().1.clone();
+    run(&mut e, "edit.select", json!({"tracks": [first.0, second.0], "start": 200, "end": 2500}));
+    e.session_mut().edit.selected_clips.clear();
+    run(&mut e, "edit.move_clips_down", json!({}));
+    assert_eq!(e.session().find_clip(b), Some((first, &locked)), "the locked clip is not cut");
+    assert_eq!(e.session().find_clip(a).unwrap().0, first, "the part before the range stays");
+    assert_eq!(e.session().track(second).unwrap().clips().len(), 1);
+    assert_eq!(e.session().edit.selected_tracks, [second]);
+}
+
+/// #1623: a hidden track among the moved clips' tracks does not let another clip land on a hidden track.
+#[test]
+fn moving_to_the_next_track_never_lands_on_a_hidden_one() {
+    let (mut e, first, [a, _]) = engine("slip");
+    let second = new_track(&mut e);
+    let hidden = new_track(&mut e);
+    new_track(&mut e);
+    let s = e.session_mut();
+    let c = s.new_clip_id();
+    s.track_mut(second).and_then(|t| t.playlist_mut()).unwrap().clips = vec![Clip::audio(c, "c", SourceId(7), 0, 0, 500)];
+    run(&mut e, "track.hide", json!({"tracks": [first.0, hidden.0], "hidden": true}));
+    let _ = e.execute("edit.move_clips_down", &json!({"clips": [a.0, c.0]}));
+    assert_ne!(e.session().find_clip(c).unwrap().0, hidden);
+    assert_ne!(e.session().find_clip(a).unwrap().0, hidden);
+}
+
+#[test]
+fn moving_to_the_next_track_takes_the_automation_only_with_automation_follows_edit() {
+    for follow in [false, true] {
+        let (mut e, first, ids) = long("slip", &[(0, 1000, 0), (1000, 1000, 0)]);
+        let second = new_track(&mut e);
+        e.session_mut().edit.automation_follows_edit = follow;
+        set_points(&mut e, first, &[300, 1500]);
+        set_points(&mut e, second, &[600, 1700]);
+        run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
+        let expected = if follow { (vec![1500], vec![300, 1700]) } else { (vec![300, 1500], vec![600, 1700]) };
+        assert_eq!((points(&e, first), points(&e, second)), expected, "follow: {follow}");
+    }
+}

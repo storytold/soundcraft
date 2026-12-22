@@ -169,7 +169,7 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 match id {
-                    "edit.move_clips" => self.announce_clip_move(&v),
+                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
@@ -181,7 +181,7 @@ impl SoundApp {
             }
             Err(e) => {
                 self.ui.status = crate::localization::error_text(&e.to_string());
-                if id == "edit.move_clips" {
+                if matches!(id, "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down") {
                     // A refused drop is heard, like one that lands.
                     self.ui.announce_status();
                 }

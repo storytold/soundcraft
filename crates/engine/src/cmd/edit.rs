@@ -99,6 +99,24 @@ pub fn specs() -> Vec<CommandSpec> {
             has_range,
             repeat
         ),
+        cmd!(
+            "edit.move_clips_up",
+            "Move to Track Above",
+            ["Edit"],
+            None,
+            "{clips?: [id]} — to the nearest shown track that can hold the clips, at the same time in every Edit mode; without selected clips, the part of each clip inside the edit selection moves",
+            has_selection,
+            |e, p| move_to_track(e, p, "edit.move_clips_up", false)
+        ),
+        cmd!(
+            "edit.move_clips_down",
+            "Move to Track Below",
+            ["Edit"],
+            None,
+            "{clips?: [id]} — to the nearest shown track that can hold the clips, at the same time in every Edit mode; without selected clips, the part of each clip inside the edit selection moves",
+            has_selection,
+            |e, p| move_to_track(e, p, "edit.move_clips_down", true)
+        ),
         cmd!("edit.shift", "Shift...", ["Edit"], Some("Alt+H"), "{by: samples|{seconds}, later?: bool}", has_range, shift),
         cmd!("edit.insert_silence", "Insert Silence", ["Edit"], Some("Cmd+Shift+E"), "{tracks?, start?, end?}", has_range, insert_silence),
         cmd!("edit.separate", "At Selection", ["Edit", "Separate"], Some("Cmd+E"), "{tracks?, at?|start/end}", has_selection, separate),
@@ -993,6 +1011,47 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
         s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
     }
     Ok(json!({"moved": n, "by": step}))
+}
+
+/// Moves clips one track up or down (see [`ops::next_destinations`]) without changing their time.
+fn move_to_track(e: &mut Engine, p: &Value, cmd: &str, down: bool) -> Result<Value> {
+    let s = e.session();
+    let range = s.edit.selection;
+    // A range selection takes only what is inside it, cut at its edges as Separate does.
+    let by_range = p.get("clips").is_none() && p.get("clip").is_none() && s.edit.selected_clips.is_empty() && !range.is_empty();
+    let movable = |s: &Session, ids: Vec<ClipId>| -> Vec<ClipId> {
+        ids.into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| !ops::locked(c))).collect()
+    };
+    let mut ids = movable(s, clip_ids_param(e, p));
+    if ids.is_empty() {
+        return Err(bad(cmd, "no clips that can move"));
+    }
+    let dest = ops::next_destinations(s, &ids, down).ok_or_else(|| bad(cmd, "no track that way can hold the clips"))?;
+    if by_range {
+        let s = e.session_mut();
+        for (from, _) in &dest {
+            // Leaves locked clips whole, as they stay where they are.
+            ops::separate_at(s, *from, range.start);
+            ops::separate_at(s, *from, range.end);
+        }
+        ids = movable(e.session(), clip_ids_param(e, p));
+    }
+    let s = e.session_mut();
+    let n = ops::move_clips_across(s, &ids, &dest);
+    if by_range {
+        let mut tracks: Vec<TrackId> = Vec::new();
+        for t in s.edit.selected_tracks.iter().map(|t| ops::lands(&dest, *t)) {
+            if !tracks.contains(&t) {
+                tracks.push(t);
+            }
+        }
+        s.edit.selected_tracks = tracks;
+    } else {
+        let mut ed = s.edit.clone();
+        select_clip_ids(s, &mut ed, ids);
+        s.edit = ed;
+    }
+    Ok(json!({"moved": n, "tracks": dest.iter().map(|(_, to)| to.0).collect::<Vec<_>>()}))
 }
 
 /// Same-track placement at the existing start is a no-op; quantization is a separate command.
