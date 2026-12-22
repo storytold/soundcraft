@@ -715,17 +715,16 @@ impl SoundApp {
         let after = pos.saturating_add(1);
         self.release_at_stop(points, pos, from);
         self.cut_glides(after);
-        let mut written = Vec::new();
         for (t, param, _, m) in points {
-            if *m == M::Write {
-                if !written.contains(t) {
-                    written.push(*t);
-                }
-            } else if let Some(curve) = self.curve_before(*t, param, after) {
+            if *m != M::Write
+                && let Some(curve) = self.curve_before(*t, param, after)
+            {
                 self.put_point(*t, param, after, curve, i64::MIN);
             }
         }
-        for t in written {
+        // Not only those in `points`: what a track wrote can have been switched off since.
+        let write_tracks: Vec<TrackId> = self.engine.session().tracks.iter().filter(|t| t.mixer.automation_mode == M::Write).map(|t| t.id).collect();
+        for t in write_tracks {
             let _ = self.engine.execute_merged("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}), PASS);
         }
         self.touched.clear();
