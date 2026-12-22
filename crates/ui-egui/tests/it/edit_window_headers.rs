@@ -1,6 +1,7 @@
+use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::{AutoParam, Route, Track, TrackId};
 use soundcraft_ui_egui::edit_window::HEADER_W;
@@ -600,4 +601,29 @@ fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
     press(&mut h, pan_at(row), PointerButton::Primary, ALT);
     assert_eq!(kick(&h).mixer.pan, [0.5]);
     assert_eq!(undo_steps(&h), before);
+}
+
+/// The Instruments column has the MIDI input of an instrument track, the one its Input selector in the I/O column has (#1921).
+#[test]
+fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Pad".into()]));
+    for (name, kind) in [("Keys", "instrument"), ("Vox", "audio")] {
+        app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+    }
+    app.run("view.edit_io", json!({})).unwrap();
+    let (mut h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
+    let shown = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_role_and_label(Role::ComboBox, name).accesskit_node().value();
+    assert_eq!(shown(&h, "MIDI input for Keys").as_deref(), Some("All MIDI"));
+    assert!(h.query_by_label("MIDI input for Vox").is_none(), "an audio track has none");
+
+    let selector = h.get_by_label("MIDI input for Keys").rect().center();
+    click(&mut h, selector);
+    for choice in ["Pad", "10"] {
+        let at = h.get_by_label(choice).rect().center();
+        click(&mut h, at);
+    }
+    for name in ["MIDI input for Keys", "Input for Keys"] {
+        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{name}");
+    }
 }

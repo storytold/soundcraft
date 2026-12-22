@@ -970,6 +970,14 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
         if rows > 0 && track.kind == TrackKind::Instrument {
             crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
         }
+        // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
+        if rows > 1 && track.kind == TrackKind::Instrument {
+            let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
+            let name = crate::localized_format!("MIDI input for {}", track.name);
+            let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
+            compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, t.text);
+            crate::mix_window::route_popup(app, &resp.on_hover_text(input), track.id, true);
+        }
         return;
     }
     let off = if col.ends_with("ae") { 0 } else { 5 };
