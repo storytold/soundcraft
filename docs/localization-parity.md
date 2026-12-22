@@ -1,10 +1,10 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-14 · **Change:** minor (added Czech with the same source keys and error templates as pt-BR, language selection, decimal commas and catalog tests; AI-assisted, skimmed by a native speaker, not reviewed line by line; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-22 · **Change:** minor (added Czech with the same source keys and error templates as pt-BR, language selection, decimal commas and catalog tests; AI-assisted, skimmed by a native speaker, not reviewed line by line; previously minor: the Han fallback now leads with the unambiguously Simplified macOS faces; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
 Simplified Chinese and Czech. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
-the French catalog is partial (missing strings show in English). The pt-BR, cs and zh-Hans catalogs
+the French catalog is partial (missing strings show in English). The Czech catalog has the same source keys as pt-BR. The pt-BR and zh-Hans catalogs
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
 About/Credits, Audio Health, Playback Engine, System Usage, Workspace, plugin parameter and display
 names, dialogs and buttons, tooltips (including those localized inside buttons and toggles),
@@ -67,7 +67,8 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-14 | minor | Added Czech (`locales/cs`, the same source keys and error templates as pt-BR): language selection and `ui.language` tag `cs`, decimal comma, catalog and placeholder tests, Czech in the reports of missing menu labels, source strings and pt-BR keys, Czech diacritics in the bundled-font test; AI-assisted, skimmed by a native speaker, not reviewed line by line |
+| 2026-12-22 | minor | Added Czech (`locales/cs`, the same source keys and error templates as pt-BR): language selection and `ui.language` tag `cs`, decimal comma, catalog and placeholder tests, Czech in the reports of missing menu labels, source strings and pt-BR keys, Czech diacritics in the bundled-font test; AI-assisted, skimmed by a native speaker, not reviewed line by line |
+| 2026-12-03 | minor | The Han fallback leads with the unambiguously Simplified macOS faces: Hiragino Sans GB first, PingFang next, and STHeiti read at its Heiti SC face (index 1, not the Traditional Heiti TC at 0), so macOS draws Simplified Chinese shapes |
 | 2026-11-27 | minor | Completed the Spanish catalog (all fixed UI strings and engine errors) with a native-speaker terminology review; Spanish menu-coverage test; the path prompt's `File path` and `Folder path` fields are translated apart from the Auto Pan `Path` parameter |
 | 2026-11-24 | minor | French and Spanish catalogs (`locales/fr`, `locales/es`, 1,368 strings each) from PR #143, on the `localization` layer; Appearance ▸ Language lists them; estimates unchanged |
 | 2026-11-22 | minor | Added the Simplified Chinese catalog on the shared `localization` module (1,383 strings, all menu labels and every `text`/`localized_format!` source covered), a Han system-font fallback ordered ahead of Hangul except for Korean, and a 1.1 MiB OFL Noto Sans SC subset for the web build; catalog and font tests added; localization estimate ~12 % → ~19 % |

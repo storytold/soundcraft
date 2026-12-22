@@ -18,6 +18,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
         "{name} clip preview" => "{name}, prévia dos clipes",
+        "{} track name" => "{}, nome da faixa",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
@@ -43,7 +44,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "An open-source digital audio workstation from the ArtCraft team." => {
             "Uma estação de trabalho de áudio digital de código aberto da equipe ArtCraft."
         }
+        "Analyses the captured range on the selected tracks." => "Analisa o intervalo capturado nas faixas selecionadas.",
         "Analyses the edit selection on the selected tracks." => "Analisa a seleção de edição nas faixas selecionadas.",
+        "Analyze at most {minutes} minutes at a time." => "Analise no máximo {minutes} minutos por vez.",
         "Analyze" => "Analisar",
         "Appearance" => "Aparência",
         "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end)." => {
@@ -330,6 +333,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Count Off" => "Contagem inicial",
         "Meter" => "Compasso",
         "Tempo" => "Andamento",
+        "Tap" => "Tap",
+        "Tap Tempo" => "Tap Tempo",
+        "Click on the beat to set the tempo" => "Clique em cada batida para definir o andamento",
         "MIDI in: all" => "Entrada MIDI: todas",
         "MIDI EDITOR" => "EDITOR MIDI",
         "Velocity" => "Velocidade",
@@ -447,6 +453,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Calibration Mode" => "Modo de calibração",
         "Can't Redo" => "Não é possível refazer",
         "Can't Undo" => "Não é possível desfazer",
+        "Capture Selection" => "Capturar seleção",
+        "Captured analysis range from {start} to {end} samples." => "Intervalo de análise capturado de {start} a {end} amostras.",
         "Capture..." => "Capturar...",
         "Cascade" => "Em cascata",
         "Center Playhead" => "Centralizar cursor de reprodução",
@@ -1004,10 +1012,16 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "No sample" => "Nenhuma amostra",
         "{}: missing" => "{}: ausente",
         "none" => "nenhum",
+        "no playback engine running" => "nenhum mecanismo de reprodução em execução",
+        "no audio device" => "nenhum dispositivo de áudio",
+        "not measured in the browser" => "não medida no navegador",
+        "waiting for the first device callback" => "aguardando o primeiro callback do dispositivo",
         // Formatted messages. Placeholders mirror the English source so the same arguments fill
         // them; `localized_format!` selects the template at run time.
         "Active audio ends at {seconds:.2} seconds" => "O áudio ativo termina em {seconds:.2} segundos",
         "Active plugin instances: {plugins}" => "Instâncias de plugins ativas: {plugins}",
+        "Audio load: {} of {:.1} ms" => "Carga de áudio: {} de {:.1} ms",
+        "Audio load: not measured ({why})" => "Carga de áudio: não medida ({why})",
         "Audio: {}" => "Áudio: {}",
         "AudioSuite · {title}" => "AudioSuite · {title}",
         "Bouncing {name}" => "Renderizando {name}",
@@ -1025,12 +1039,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Session media: {} files, {:.1} MB in memory (32-bit float)" => {
             "Mídia da sessão: {} arquivos, {:.1} MB na memória (ponto flutuante de 32 bits)"
         }
+        "Late callbacks (dropouts): {} · worst {}" => "Callbacks atrasados (falhas): {} · pior {}",
         "Tracks: {}" => "Faixas: {}",
         "UI frame time: {:.1} ms" => "Tempo do quadro da interface: {:.1} ms",
         "Undo steps: {}" => "Etapas para desfazer: {}",
         "Value in {suffix}" => "Valor em {suffix}",
         "Version {}" => "Versão {}",
         "{bars} bars" => "{bars} compassos",
+        "peak {}" => "pico {}",
         "{} contributors · {} commits" => "{} colaboradores · {} commits",
         "@{}: {} PRs, {} commits, +{} / −{} lines (Δ {}), +{} / −{} binary assets, {} – {}" => {
             "@{}: {} PRs, {} commits, +{} / −{} linhas (Δ {}), +{} / −{} recursos binários, {} – {}"
@@ -1120,6 +1136,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Purple" => "Roxo",
         "Pink" => "Rosa",
         "Another memory location already has this number." => "Outra localização de memória já tem este número.",
+        "Enter a start and an end in samples, with the end after the start." => {
+            "Informe o início e o fim em amostras. O fim deve ser posterior ao início."
+        }
+        "The start cannot be negative." => "O início não pode ser negativo.",
+        "The end cannot be beyond {max} samples." => "O fim não pode passar de {max} amostras.",
         "The start is not a position." => "O início não é uma posição.",
         "The end is not a position." => "O fim não é uma posição.",
         "The end is before the start." => "O fim está antes do início.",
@@ -1628,6 +1649,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Imported {name}" => "Importado: {name}",
         "Opened {name}" => "Aberto: {name}",
         "Opened {name} ({missing} missing media)" => "Aberto: {name} ({missing} mídias ausentes)",
+        "{name} ({n})" => "{name} ({n})",
         "Redo {l}" => "Refazer: {l}",
         "Saved preset {clean}" => "Preset salvo: {clean}",
         "Undo {l}" => "Desfazer: {l}",
@@ -2123,8 +2145,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
         "{n} ch" => "{n} canais",
         "{b}-bit" => "{b} bits",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com {mute_key} para silenciar · clique com o botão direito para opções"
         }
         "1 {what}" => "1 {what}",
         "{n} {what}s" => "{n} {what}s",

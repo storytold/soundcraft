@@ -45,6 +45,86 @@ fn sandbox(tag: &str) -> PathBuf {
     dir
 }
 
+/// Windows lets the test redirect every standard plugin location, including the folder beside
+/// the executable. On Unix the hosts also search system-wide folders regardless of the environment.
+#[cfg(windows)]
+#[test]
+fn run_and_script_reuse_unchanged_plugin_scans_across_processes() {
+    use serde_json::json;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+
+    let dir = sandbox("scan-cache");
+    let exe = dir.join("soundcraft-cli.exe");
+    fs::copy(crate::common::soundcraft_cli_binary(), &exe).unwrap();
+    fs::write(dir.join("scan.txt"), "engine.vst3_plugins\nengine.clap_plugins\n").unwrap();
+    let scan = |args: &[&str], no_prefs: bool| {
+        let result = Command::new(&exe)
+            .current_dir(&dir)
+            .env("SOUNDCRAFT_CONFIG_DIR", &dir)
+            .env("SOUNDCRAFT_NO_PREFS", if no_prefs { "1" } else { "0" })
+            .env("COMMONPROGRAMW6432", &dir)
+            .env("COMMONPROGRAMFILES(X86)", &dir)
+            .env("COMMONPROGRAMFILES", &dir)
+            .env("LOCALAPPDATA", &dir)
+            .env("VST3_PATH", std::env::join_paths([dir.join("test.vst3")]).unwrap())
+            .env("CLAP_PATH", std::env::join_paths([dir.join("test.clap")]).unwrap())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let cache = dir.join("cli-plugin-scan");
+    for format in ["vst3", "clap"] {
+        let path = dir.join(format!("test.{format}"));
+        fs::write(&path, "not a plugin").unwrap();
+    }
+    scan(&["run", "--inspect"], false);
+    assert!(!cache.exists(), "ordinary commands do not start discovery");
+    let run = ["run", "--cmd", "engine.vst3_plugins", "--cmd", "engine.clap_plugins"];
+    scan(&run, false);
+
+    // A clean load refusal isn't cached. Seed the newly written caches with synthetic descriptors.
+    // The files themselves cannot supply those names, so seeing them proves a cache hit.
+    for format in ["vst3", "clap"] {
+        let path = dir.join(format!("test.{format}"));
+        let meta = fs::metadata(&path).unwrap();
+        let modified = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let file = cache.join(format!("{format}.json"));
+        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let id = if format == "vst3" { "0123456789ABCDEF0123456789ABCDEF" } else { "test.plugin" };
+        let mut plugin = json!({
+            "id": format!("{format}:{id}"), "name": format!("remembered-{format}"), "vendor": "Test", "version": "1",
+            "category": soundcraft_dsp::Category::Dynamics, "is_instrument": false, "path": path,
+        });
+        if format == "vst3" {
+            plugin["class_id"] = json!(id);
+            plugin["sub_categories"] = json!([]);
+            plugin["sdk_version"] = json!("");
+        } else {
+            plugin["plugin_id"] = json!(id);
+            plugin["features"] = json!([]);
+            plugin["description"] = json!("");
+        }
+        saved["entries"] = json!([{
+            "path": path.as_os_str().encode_wide().collect::<Vec<_>>(),
+            "stamp": {"size": meta.len(), "modified_ns": modified.as_nanos()},
+            "outcome": {"found": [plugin]}
+        }]);
+        fs::write(&file, saved.to_string()).unwrap();
+    }
+    assert!(!scan(&run, true).contains("remembered-"));
+    for stdout in [scan(&["script", "scan.txt"], false), scan(&run, false)] {
+        assert!(stdout.contains("remembered-vst3") && stdout.contains("remembered-clap"), "{stdout}");
+    }
+    fs::write(dir.join("test.vst3"), "changed").unwrap();
+    let refreshed = scan(&["run", "--cmd", "engine.vst3_plugins", "--cmd", r#"engine.clap_plugins={"rescan":true}"#], false);
+    assert!(!refreshed.contains("remembered-"), "changed and explicitly rescanned files must be read afresh: {refreshed}");
+    assert!(!dir.join("plugin-scan").exists(), "leave the desktop cache alone");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The sample rate of the WAV `name` in `dir`.
 fn rate_of(dir: &Path, name: &str) -> u32 {
     craft_audio::probe(&std::fs::read(dir.join(name)).unwrap(), None).unwrap().sample_rate
@@ -224,6 +304,64 @@ fn run_value_flags_take_a_separate_or_inline_value() {
     assert_eq!(inline.code, 0, "{}", inline.stderr);
     assert!(inline.stdout.contains("\"path\":\"b2.wav\"") && inline.stdout.contains("\"seconds\":0.1"), "{}", inline.stdout);
     assert!(dir.join("b1.wav").exists() && dir.join("b2.wav").exists());
+}
+
+#[test]
+fn a_saved_template_starts_a_new_session_headless() {
+    let dir = sandbox("template");
+    let saved = invoke(&dir, &["run", "--demo", "--cmd", r#"session.save_template={"path":"band.scraft"}"#]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    let inspect = |args: &[&str]| -> serde_json::Value {
+        let got = invoke(&dir, args);
+        assert_eq!(got.code, 0, "{args:?}: {}", got.stderr);
+        // The last line is the session; the lines before it are the commands' results.
+        serde_json::from_str(got.stdout.lines().last().unwrap()).unwrap()
+    };
+    let demo = inspect(&["run", "--demo", "--inspect", "--compact"]);
+    let new = inspect(&["run", "--cmd", r#"session.new={"template":"band.scraft","name":"Song B"}"#, "--inspect", "--compact"]);
+    let names = |s: &serde_json::Value| s["tracks"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect::<Vec<_>>();
+    assert_eq!(names(&new), names(&demo), "the template's tracks");
+    assert!(new["tracks"].as_array().unwrap().iter().all(|t| t["clips"].as_array().unwrap().is_empty()), "no clips");
+    assert_eq!(new["name"], "Song B");
+    assert!(new["path"].is_null(), "not saved anywhere yet");
+    // A missing template fails the run.
+    let missing = invoke(&dir, &["run", "--cmd", r#"session.new={"template":"gone.scraft"}"#]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("cannot use the template"), "{}", missing.stderr);
+}
+
+#[test]
+fn run_imports_a_midi_file_and_bounces_audible_wav() {
+    let dir = sandbox("midi-wav");
+    // Original format-0 Standard MIDI fixture (see ATTRIBUTION.md): one quarter-note middle C.
+    let midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0";
+    std::fs::write(dir.join("song.mid"), midi).unwrap();
+
+    // Run the command-file recipe from docs/cli.md without shell-specific JSON quoting.
+    std::fs::write(dir.join("render-midi.txt"), r#"file.import_midi {"path":"song.mid"}"#).unwrap();
+    let got = invoke(&dir, &["script", "render-midi.txt", "--bounce", "song.wav"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    let wav = std::fs::read(dir.join("song.wav")).unwrap();
+    assert!(wav.starts_with(b"RIFF") && wav.get(8..12) == Some(&b"WAVE"[..]));
+    let (info, audio) = craft_audio::decode(&wav, None).unwrap();
+    let rate = usize::try_from(info.sample_rate).unwrap();
+    let note_end = rate / 2; // A quarter note at the default 120 BPM lasts half a second.
+    assert_eq!(audio.frames(), note_end, "the default bounce ends at the last note");
+    // Stay above a dither-only signal while allowing changes to the default synth patch.
+    let audible = |sample: &f32| sample.is_finite() && sample.abs() > 0.001;
+    assert!(audio.channels.iter().flatten().any(audible), "the imported note rendered silence");
+
+    let import = r#"file.import_midi={"path":"song.mid"}"#;
+    let got = invoke(&dir, &["run", "--cmd", import, "--bounce", "with-tail.wav", "--start", "0", "--end", "1"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    let wav = std::fs::read(dir.join("with-tail.wav")).unwrap();
+    let (tail_info, tail_audio) = craft_audio::decode(&wav, None).unwrap();
+    assert_eq!(tail_info.sample_rate, info.sample_rate);
+    assert_eq!(tail_audio.frames(), rate, "the explicit bounce lasts one second");
+    // Check 15–70 ms after note-off, within the default synth's 300 ms release.
+    let release = note_end + rate * 15 / 1000..note_end + rate * 70 / 1000;
+    assert!(tail_audio.channels.iter().flat_map(|channel| &channel[release.clone()]).any(audible), "the synth release rendered silence");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -598,4 +736,23 @@ fn non_unicode_session_outputs_are_rejected() {
         assert!(out.is_empty());
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_prints_the_engine_s_warnings_to_stderr() {
+    let dir = sandbox("engine-warnings");
+    std::fs::write(dir.join("plugins.json"), "{broken").unwrap();
+    let out = Command::new(crate::common::soundcraft_cli_binary())
+        .env("SOUNDCRAFT_NO_PREFS", "0")
+        .env("SOUNDCRAFT_CONFIG_DIR", &dir)
+        .env_remove("SOUNDCRAFT_CONTROL_PORT")
+        .current_dir(&dir)
+        .args(["run", "--cmd", "plugins.list"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: plugin favorites not read"), "moving the broken file aside isn't silent: {stderr}");
+    assert!(dir.join("plugins.json.unreadable").exists());
 }

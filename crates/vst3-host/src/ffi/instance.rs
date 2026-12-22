@@ -27,6 +27,8 @@ pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIs
 
 pub(crate) const PARAM_BYPASS: i32 = sv::ParameterInfo_::ParameterFlags_::kIsBypass;
 
+pub(crate) const PARAM_AUTOMATABLE: i32 = sv::ParameterInfo_::ParameterFlags_::kCanAutomate;
+
 /// The audio bus layout chosen by [`Instance::configure`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Layout {
@@ -233,10 +235,12 @@ impl Instance {
     }
 
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {
-        let c = self.controller.as_ref()?;
-        let mut s: sv::String128 = [0; 128];
-        // SAFETY: valid controller; `s` is a writable String128.
-        ok(unsafe { c.getParamStringByValue(id, normalized.clamp(0.0, 1.0), &mut s) }).then(|| read_c16(&s)).filter(|t| !t.is_empty())
+        // The edit controller is shared with the editor and is main-thread only.
+        self.editor.value_text(id, normalized)
+    }
+
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f64> {
+        self.editor.value_from_text(id, text)
     }
 
     pub fn latency(&self) -> u32 {
@@ -405,6 +409,21 @@ impl Instance {
             unsafe { self.component.setActive(0) };
             self.active = false;
         }
+    }
+
+    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
+    /// enters it again. The API allows this on the audio thread and means it for what a host
+    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
+    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    pub fn stop_processing(&mut self) {
+        if !self.processing {
+            return;
+        }
+        if let Some(p) = self.processor() {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+        }
+        self.processing = false;
     }
 
     /// Flushes the plugin's internal state (delay lines, filter memory, reverb tails) without
