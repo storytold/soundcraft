@@ -997,6 +997,7 @@ pub fn shortcuts_window(app: &mut SoundApp, ctx: &egui::Context) {
 /// Clip Effects: per-clip EQ, dynamics and gain (stored as `clip_fx.<clip>.*` values).
 pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_clip_effects;
+    let mut editing = false;
     win(ctx, &mut open, "Clip Effects", vec2(560.0, 420.0), |ui| {
         let clip = app.engine.session().edit.selected_clips.first().copied().or_else(|| {
             let s = app.engine.session();
@@ -1075,7 +1076,10 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &gesture);
             }
         });
+        // A child window has its own focused editor, invisible to the main window's undo guard.
+        editing = ui.input(|i| i.focused && i.viewport().visible() != Some(false)) && ui.ctx().text_edit_focused();
     });
+    app.wants_keyboard |= open && editing;
     app.ui.show_clip_effects = open;
 }
 
