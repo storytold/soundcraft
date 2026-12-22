@@ -85,7 +85,7 @@ mod stream;
 mod strip;
 mod threads;
 
-use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
+use automation::{copy_with_gain, pan_pair, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside,
@@ -986,7 +986,7 @@ impl MixEngine {
         let mut start = 0;
         while start < frames {
             let (at, end) = pan_segment(t, pos, start, frames);
-            let spec = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
+            let spec = PanSpec { stereo: pan_pair(t, src.len(), at), surround: t.mixer.surround.as_ref() };
             let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
             match lfe_send {
                 Some(split) => {

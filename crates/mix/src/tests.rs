@@ -22,6 +22,30 @@ fn synth_session(level_db: f32) -> Session {
     s
 }
 
+/// A mono instrument renders in stereo and has one panner: in the middle it sounds as a stereo instrument track does, and
+/// towards a side it moves there with both channels.
+#[test]
+fn the_pan_of_a_mono_instrument_track_places_its_sound() {
+    let mut stereo = synth_session(-6.0);
+    // (the synth's channels are alike, the panned ones are not)
+    stereo.tracks[0].mixer.inserts[0] = Some(Insert::new("auto_pan"));
+    let range = Range::new(0, 24_000);
+    let level = |c: &[f32]| c.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let panned = |pan: f32| {
+        let mut s = stereo.clone();
+        s.tracks[0].format = ChannelFormat::Mono;
+        s.tracks[0].mixer.pan = vec![pan];
+        render_range(&s, range, 480)
+    };
+    let middle = render_range(&stereo, range, 480);
+    assert_ne!(middle[0], middle[1]);
+    assert_eq!(panned(0.0), middle);
+    for (pan, side, other) in [(-1.0, 0, 1), (1.0, 1, 0)] {
+        let out = panned(pan);
+        assert!(level(&out[side]) > level(&middle[side]) && level(&out[other]) == 0.0, "all on one side at {pan}");
+    }
+}
+
 #[test]
 fn delay_line_change_keeps_buffers_and_history() {
     // #889: a latency change must not reallocate or zero the delay line in the callback.
