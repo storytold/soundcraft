@@ -54,7 +54,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   session values.
 - **Done (2026-10-25):** Window › System Usage shows the audio callback's load (render time over
   buffer duration, average and peak) and counts late callbacks (dropouts) and the
-  underruns the device reported (xruns); `ui.audio_load` for agents.
+  dropouts the device reported (xruns), or says that the audio system does not report them (WASAPI
+  playback); `ui.audio_load` for agents.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close

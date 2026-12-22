@@ -170,8 +170,11 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add(bar);
             let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
             ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
-            let xruns = crate::localized_format!("Device dropouts (xruns): {}", load.xruns);
-            ui.label(if load.xruns > 0 { egui::RichText::new(xruns).color(t.meter_red) } else { egui::RichText::new(xruns) });
+            let xruns = match load.xruns {
+                Some(n) => crate::localized_format!("Device dropouts (xruns): {}", n),
+                None => crate::localization::text("Device dropouts (xruns): not reported by this audio system").to_owned(),
+            };
+            ui.label(if load.xruns.is_some_and(|n| n > 0) { egui::RichText::new(xruns).color(t.meter_red) } else { egui::RichText::new(xruns) });
             if ui.small_button(crate::localization::text("Reset")).clicked() {
                 let _ = app.run("ui.audio_load", json!({"reset": true}));
             }
@@ -804,17 +807,17 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// `ui.audio_load`: `{reset?: bool}` → the audio callback's load (`soundcraft_playback::AudioLoad`):
 /// render time over buffer duration, averaged (`average`) and at its heaviest (`peak`) over the
 /// last half second, the heaviest (`worst`) and the callbacks that ran past their buffer (`late`,
-/// dropouts) and the underruns the device reported (`xruns`) since the stream opened. `reset: true`
-/// returns the current values, then clears them; `audio.health` keeps its own counts.
+/// dropouts) and the dropouts the output device reported (`xruns`) since the stream opened.
+/// `xruns` is null when the audio system doesn't report playback dropouts (WASAPI, for one). One
+/// dropout can count in both, so don't add them up. `reset: true` returns the current values, then
+/// clears them; `audio.health` keeps its own counts.
 /// Without an audio device `measured` is false.
 pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let Some(player) = &app.player else {
         return serde_json::to_value(soundcraft_playback::AudioLoad::default()).map_err(|e| e.to_string());
     };
-    let load = player.audio_load();
-    if p.get("reset").and_then(serde_json::Value::as_bool) == Some(true) {
-        player.reset_audio_load();
-    }
+    let reset = p.get("reset").and_then(serde_json::Value::as_bool) == Some(true);
+    let load = if reset { player.take_audio_load() } else { player.audio_load() };
     serde_json::to_value(load).map_err(|e| e.to_string())
 }
 
