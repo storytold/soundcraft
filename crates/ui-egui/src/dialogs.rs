@@ -145,6 +145,12 @@ pub enum Dialog {
         frame_rate: String,
         bit_depth: String,
     },
+    MidiInputFilter {
+        mode: String,
+        kinds: [bool; 8],
+        opened: (&'static str, [bool; 8]),
+        document_epoch: u64,
+    },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop {
@@ -216,6 +222,31 @@ pub enum LoopBy {
     Fill,
 }
 
+pub(crate) const MIDI_FILTER_CHOICES: [(&str, &str); 8] = [
+    ("notes", "Notes"),
+    ("pitch_bend", "Pitch Bend"),
+    ("mono_aftertouch", "Mono Aftertouch"),
+    ("poly_aftertouch", "Poly Aftertouch"),
+    ("program", "Program Change"),
+    ("cc", "Control Change"),
+    ("sysex", "System Exclusive"),
+    ("realtime", "System Realtime"),
+];
+
+/// The mode and checkboxes shown for the current recording policy, including legacy per-kind edits.
+fn midi_filter_selection(s: &Session) -> (&'static str, [bool; 8]) {
+    let filtered = MIDI_FILTER_CHOICES.map(|(key, _)| s.edit.flag(&format!("midi.filter.{key}")));
+    if s.edit.flag("midi.filter.only") {
+        ("only", filtered.map(|blocked| !blocked))
+    } else if s.edit.flag("midi.filter.all") {
+        ("all", filtered)
+    } else if s.edit.flag("midi.filter.mode.all_except") || filtered.contains(&true) {
+        ("all_except", filtered)
+    } else {
+        ("all", filtered)
+    }
+}
+
 #[derive(Default)]
 pub struct Dialogs {
     pub open: Option<Dialog>,
@@ -223,6 +254,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
+    /// The Media Folder Import Audio copies its file to, instead of into the session.
+    import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
@@ -263,6 +296,8 @@ pub struct Dialogs {
     /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
     /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
     ids_epoch: u64,
+    /// The current document's epoch, supplied by the app when it replaces the session.
+    document_epoch: u64,
     /// The user's session templates folder (native apps set it): New Session lists the templates in it, and Save As
     /// Template starts there.
     pub template_dir: Option<std::path::PathBuf>,
@@ -298,6 +333,7 @@ impl Dialogs {
             Dialog::Group { id: None, .. } => "group",
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
+            Dialog::MidiInputFilter { .. } => "midi_input_filter",
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
@@ -318,7 +354,8 @@ impl Dialogs {
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
     /// session can reuse those ids for other objects.
-    pub(crate) fn session_replaced(&mut self) {
+    pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
+        self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
@@ -334,6 +371,7 @@ impl Dialogs {
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
+                    | Dialog::MidiInputFilter { .. }
             )
         ) {
             self.open = None;
@@ -510,7 +548,6 @@ impl Dialogs {
             return false;
         }
         self.after_save = None;
-        self.link_audio = false;
         let mut home = default_dir();
         // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
         if id == "session.save_template"
@@ -547,7 +584,10 @@ impl Dialogs {
                     dither: false,
                 }
             }
-            "file.import_audio" => Dialog::PathPrompt { cmd: id.into(), title: "Import Audio".into(), path: home, key: "path".into() },
+            "file.import_audio" => {
+                (self.link_audio, self.import_folder) = (false, None);
+                Dialog::PathPrompt { cmd: id.into(), title: "Import Audio".into(), path: home, key: "path".into() }
+            }
             "file.import_midi" => Dialog::PathPrompt { cmd: id.into(), title: "Import MIDI".into(), path: home, key: "path".into() },
             "session.open" => Dialog::PathPrompt { cmd: id.into(), title: "Open Session".into(), path: home, key: "path".into() },
             "session.save" if e.path.is_some() => return false,
@@ -582,6 +622,10 @@ impl Dialogs {
                 return true;
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
+            "setup.midi_input_filter" => {
+                let (mode, kinds) = midi_filter_selection(e.session());
+                Dialog::MidiInputFilter { mode: mode.into(), kinds, opened: (mode, kinds), document_epoch: self.document_epoch }
+            }
             "file.score_setup" => {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
@@ -730,6 +774,35 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
     });
 }
 
+/// Import Audio's choice of where its file is copied: the session, or one of the Media Folders.
+#[cfg(any(unix, windows))]
+fn import_folder(app: &mut SoundApp, ui: &mut egui::Ui) -> Option<std::path::PathBuf> {
+    use crate::localization::text;
+    let catalog = &app.engine.media_catalog;
+    // A name that isn't Unicode can't be given to the command.
+    let folders: Vec<&std::path::PathBuf> = catalog.folders.iter().filter(|f| catalog.enabled && f.to_str().is_some()).collect();
+    let chosen = &mut app.dialogs.import_folder;
+    if chosen.as_ref().is_some_and(|f| !folders.contains(&f)) {
+        *chosen = None;
+    }
+    if folders.is_empty() {
+        return None;
+    }
+    let shown = chosen.as_ref().map_or_else(|| text("The session's folder").to_owned(), |f| f.display().to_string());
+    egui::ComboBox::from_label(text("Copy to")).selected_text(shown).width(300.0).truncate().show_ui(ui, |ui| {
+        ui.selectable_value(chosen, None, text("The session's folder"));
+        for folder in folders {
+            ui.selectable_value(chosen, Some(folder.clone()), folder.display().to_string());
+        }
+    });
+    chosen.clone()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
@@ -741,6 +814,8 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         );
         if app.dialogs.link_audio {
             params["link"] = json!(true);
+        } else if let Some(folder) = import_folder(app, ui) {
+            params["media_folder"] = json!(folder);
         }
     }
     let mut picked = None;
@@ -862,6 +937,31 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+/// Puts what a dialog's command did on the status line, where its result says more than "done".
+fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
+    let names = |key: &str| {
+        let names = v[key].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        (!names.is_empty()).then_some(names)
+    };
+    if cmd == "file.export_clips" {
+        app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+    } else if let Some(names) = names("incomplete_samples") {
+        // A preset saved without its sampler's audio says so, rather than look complete.
+        app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
+    } else if v["unverified_sample"] == true {
+        // A preset older than its sample's description can't say which audio it was.
+        app.ui.say(
+            crate::localization::text(
+                "This preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again",
+            )
+            .to_string(),
+        );
+    } else if let Some(names) = names("missing_samples") {
+        // A preset whose sampler sample isn't in this session says which to load again.
+        app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
+    }
+}
+
 pub(crate) fn audio_clip(session: &Session, id: ClipId) -> Option<&Clip> {
     session.find_clip(id).map(|(_, clip)| clip).filter(|clip| matches!(clip.content, ClipContent::Audio { .. }))
 }
@@ -945,21 +1045,34 @@ fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) {
+/// Filter keys before both the default action and egui's focused buttons see them.
+/// Return whether the window can use a fresh Enter for its default action.
+fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) -> bool {
     if !floating {
-        return;
+        return true;
     }
+    let owns_enter = floating_window_owns_enter(app, ctx);
+    let mac = ctx.os().is_mac();
     // The floating window stays open with its button focused, so a held Enter (or Space) would
     // press that button again on every repeat and rerun its scan. Only a fresh press counts.
     ctx.input_mut(|i| {
-        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. } => false,
+            // Enter stays out of the session shortcuts while Strip Silence floats.
+            // Its Go to End chord must not edit audio instead.
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if owns_enter => {
+                !crate::shortcuts::go_to_end_chord(*modifiers, mac)
+            }
+            _ => true,
+        })
     });
     // A fresh Enter or Space it cannot claim (a click this pass landed outside it) must not reach
     // its own focused button either: egui takes the key as a click on that button before the
     // outside press clears its focus. Keys aimed at other windows' controls are left alone.
-    if focus_in_floating_window(app, ctx) && !floating_window_owns_enter(app, ctx) {
+    if !owns_enter && focus_in_floating_window(app, ctx) {
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
     }
+    owns_enter
 }
 
 /// The title bar text of dialog `d`, in English: the window translates it.
@@ -989,6 +1102,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Group { id: None, .. } => "Create Group",
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
+        Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
@@ -1047,6 +1161,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let title = dialog_title(&d).to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
+    let owns_enter = filter_floating_dialog_keys(app, ctx, d.floats());
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
     let mut esc = false;
@@ -1071,7 +1186,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     } else {
         window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
     };
-    filter_floating_dialog_keys(app, ctx, d.floats());
     let floating = d.floats();
     let body = |ui: &mut egui::Ui| {
         let context = ui.ctx().clone();
@@ -1079,214 +1193,212 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         let enter = !first_frame
             && ctx.input(fresh_enter)
             && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
-            && (!d.floats() || floating_window_owns_enter(app, ctx));
+            && owns_enter;
         esc |= crate::framework::escape_pressed(ctx);
         // Escape owns the whole frame: no focused button or other control may act first.
-        if esc {
-            return;
-        }
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        match &mut d {
-            Dialog::NewTracks(tracks) => {
-                if let Some(params) = tracks.show(ui, enter) {
-                    action = Some(("track.new".into(), params));
-                }
+            if esc {
+                return;
             }
-            Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
-                bounce_file_row(app, ui, path, format);
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
-                        for &f in EncodeFormat::ALL {
-                            ui.selectable_value(format, f, f.container().name());
-                        }
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            match &mut d {
+                Dialog::NewTracks(tracks) => {
+                    if let Some(params) = tracks.show(ui, enter) {
+                        action = Some(("track.new".into(), params));
+                    }
+                }
+                Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
+                    bounce_file_row(app, ui, path, format);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
+                            for &f in EncodeFormat::ALL {
+                                ui.selectable_value(format, f, f.container().name());
+                            }
+                        });
+                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
+                            for b in ["16", "24", "32f"] {
+                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+                            }
+                        });
                     });
-                    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                        for b in ["16", "24", "32f"] {
-                            ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                        }
-                    });
-                });
-                crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
-                // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
-                // scope of its own, so a drag from Normalize still reaches it.
-                crate::widgets::checkbox_enabled(ui, bit_depth.as_str() != "32f", dither, crate::localization::text("Dither (TPDF)")).on_hover_text(
-                    crate::localization::text(
-                        "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers.",
-                    ),
-                );
-                ui.label(
-                    egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
-                        .small()
-                        .color(Tokens::current().text_dim),
-                );
-                if buttons(ui, "Bounce", enter) {
-                    let p = bounce_path(path, *format);
-                    bounce_params = Some(
-                        json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
+                    crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
+                    // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
+                    // scope of its own, so a drag from Normalize still reaches it.
+                    crate::widgets::checkbox_enabled(ui, bit_depth.as_str() != "32f", dither, crate::localization::text("Dither (TPDF)"))
+                        .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
+                    ui.label(
+                        egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
+                            .small()
+                            .color(Tokens::current().text_dim),
                     );
-                }
-            }
-            Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
-            Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
-            Dialog::ClearClips { clips, sources, message } => {
-                ui.set_max_width(340.0);
-                ui.label(message.as_str());
-                if buttons(ui, "Remove", enter) {
-                    action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
-                }
-            }
-            Dialog::DeleteTracks { tracks, names, message } => {
-                ui.set_max_width(340.0);
-                ui.label(message.as_str());
-                // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
-                if buttons_focused(ui, "Delete", enter, first_frame) {
-                    if delete_tracks_unchanged(app.engine.session(), tracks, names) {
-                        action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
-                    } else {
-                        // Something replaced the named tracks while the question was open: delete nothing.
-                        keep = false;
-                        app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                    if buttons(ui, "Bounce", enter) {
+                        let p = bounce_path(path, *format);
+                        bounce_params = Some(
+                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
+                        );
                     }
                 }
-            }
-            Dialog::Unloop { clips } => {
-                ui.set_max_width(340.0);
-                ui.label(crate::localization::text(
-                    "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.",
-                ));
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(crate::localization::text("Flatten")).clicked() {
-                        action = Some(unloop_action(clips, false));
+                Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
+                Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
+                Dialog::ClearClips { clips, sources, message } => {
+                    ui.set_max_width(340.0);
+                    ui.label(message.as_str());
+                    if buttons(ui, "Remove", enter) {
+                        action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
                     }
-                    // A Flatten click in the same frame as Enter wins.
-                    if buttons(ui, "Remove", enter && action.is_none()) {
-                        action = Some(unloop_action(clips, true));
-                    }
-                });
-            }
-            Dialog::PathPrompt { cmd, path, key, .. } => {
-                if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
-                    action = Some(c);
                 }
-            }
-            Dialog::Number { .. }
-            | Dialog::TempoChange { .. }
-            | Dialog::Fades { .. }
-            | Dialog::Session { .. }
-            | Dialog::ScoreSetup { .. }
-            | Dialog::NewSession { .. }
-            | Dialog::MemoryLocation(_)
-            | Dialog::RenameTrack { .. }
-            | Dialog::RenameClip { .. }
-            | Dialog::AutoRename { .. } => {}
-            Dialog::Spot(d) => {
-                crate::spot::fields(ui, app.engine.session(), d);
-                if buttons(ui, "OK", enter) {
-                    keep = false;
-                    action = d.command(app.engine.session());
-                }
-            }
-            Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
-                let mut values = [*threshold, *min_ms, *pre_ms, *post_ms];
-                let (a, r) = strip_silence_form(ui, &mut values, &strip_names, enter);
-                [*threshold, *min_ms, *pre_ms, *post_ms] = values;
-                action = a.or(action.take());
-                rename_from = r.or(rename_from);
-            }
-            Dialog::StripSilenceRename { names, .. } => {
-                strip_name_fields(ui, names, STRIP_NAME_LABELS);
-                let cleared = ui.button(crate::localization::text("Clear")).clicked();
-                if cleared {
-                    *names = StripNames::default();
-                }
-                // Enter on a focused Clear clicks it, and leaves the dialog open.
-                if buttons(ui, "OK", enter) && !cleared {
-                    renamed = Some(names.clone());
-                }
-            }
-            Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
-                // The form is taller than a short window: it scrolls, and OK below it stays in
-                // view (room is left for the title bar and the OK row).
-                let body = (ui.ctx().content_rect().height() - 140.0).max(120.0);
-                egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
-                    });
-                    ui.horizontal(|ui| {
-                        crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
-                        crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
-                    });
-                    ui.label(crate::localization::text("Tracks"));
-                    egui::ScrollArea::vertical().id_salt("group_tracks").max_height(180.0).show(ui, |ui| {
-                        for (_, n, on) in members.iter_mut() {
-                            crate::widgets::checkbox(ui, on, n.as_str());
+                Dialog::DeleteTracks { tracks, names, message } => {
+                    ui.set_max_width(340.0);
+                    ui.label(message.as_str());
+                    // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
+                    if buttons_focused(ui, "Delete", enter, first_frame) {
+                        if delete_tracks_unchanged(app.engine.session(), tracks, names) {
+                            action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
+                        } else {
+                            // Something replaced the named tracks while the question was open: delete nothing.
+                            keep = false;
+                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
                         }
-                    });
-                    group_attribute_boxes(ui, attributes);
-                    group_attribute_presets(app, ui, attributes);
-                    // egui doesn't scroll to a control Tab moves the focus to: bring one of the
-                    // form's into view, so Space never toggles a box the user can't see.
-                    let ctx = ui.ctx().clone();
-                    let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
-                    if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
-                        ui.scroll_to_rect(rect, None);
                     }
-                });
-                let any = members.iter().any(|m| m.2);
-                // Both commands reject an empty group, so don't offer an OK that can only fail.
-                if buttons_enabled(ui, "OK", enter && !preset_name_focused(ctx), any) {
-                    let duplicate_of = app.dialogs.duplicate_of;
-                    let mut params = group_params(id.is_none() && duplicate_of.is_none(), name, *edit, *mix, members, attributes, attributes_were);
-                    let cmd = group_dialog_command(*id, duplicate_of, &mut params);
-                    action = Some((cmd.into(), params));
                 }
-            }
-            Dialog::Loop { by, count, length, format, start, filled } => {
-                let s = app.engine.session();
-                ui.horizontal(|ui| {
-                    let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                    ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
-                });
-                ui.horizontal(|ui| {
-                    let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
-                    ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
-                    ui.label(crate::localization::text(format.label()));
-                });
-                ui.radio_value(by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
-                let params = loop_params(s, *by, *count, length, *format, *start, filled);
-                if buttons_enabled(ui, "OK", enter, params.is_some()) {
-                    action = params.map(|p| ("clip.loop".into(), p));
-                }
-            }
-            Dialog::SaveChanges { then } => {
-                let name = &app.engine.session().name;
-                let revert = then.0 == "session.revert";
-                if revert || cfg!(target_arch = "wasm32") {
-                    let (question, ok) = if revert {
-                        (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
-                    } else {
-                        (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
-                    };
-                    ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
-                    if buttons(ui, ok, false) {
-                        action = Some(then.clone());
-                    }
-                } else {
-                    ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                Dialog::Unloop { clips } => {
+                    ui.set_max_width(340.0);
+                    ui.label(crate::localization::text(
+                        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.",
+                    ));
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button(crate::localization::text("Don't Save")).clicked() {
-                            action = Some(then.clone());
+                        if ui.button(crate::localization::text("Flatten")).clicked() {
+                            action = Some(unloop_action(clips, false));
                         }
-                        if buttons(ui, "Save", enter) {
-                            save_first = Some(then.clone());
+                        // A Flatten click in the same frame as Enter wins.
+                        if buttons(ui, "Remove", enter && action.is_none()) {
+                            action = Some(unloop_action(clips, true));
                         }
                     });
                 }
+                Dialog::PathPrompt { cmd, path, key, .. } => {
+                    if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
+                        action = Some(c);
+                    }
+                }
+                Dialog::Number { .. }
+                | Dialog::TempoChange { .. }
+                | Dialog::Fades { .. }
+                | Dialog::Session { .. }
+                | Dialog::MidiInputFilter { .. }
+                | Dialog::ScoreSetup { .. }
+                | Dialog::NewSession { .. }
+                | Dialog::MemoryLocation(_)
+                | Dialog::RenameTrack { .. }
+                | Dialog::RenameClip { .. }
+                | Dialog::AutoRename { .. } => {}
+                Dialog::Spot(d) => {
+                    crate::spot::fields(ui, app.engine.session(), d);
+                    if buttons(ui, "OK", enter) {
+                        keep = false;
+                        action = d.command(app.engine.session());
+                    }
+                }
+                Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
+                    let mut values = [*threshold, *min_ms, *pre_ms, *post_ms];
+                    let (a, r) = strip_silence_form(ui, &mut values, &strip_names, enter);
+                    [*threshold, *min_ms, *pre_ms, *post_ms] = values;
+                    action = a.or(action.take());
+                    rename_from = r.or(rename_from);
+                }
+                Dialog::StripSilenceRename { names, .. } => {
+                    strip_name_fields(ui, names, STRIP_NAME_LABELS);
+                    let cleared = ui.button(crate::localization::text("Clear")).clicked();
+                    if cleared {
+                        *names = StripNames::default();
+                    }
+                    // Enter on a focused Clear clicks it, and leaves the dialog open.
+                    if buttons(ui, "OK", enter) && !cleared {
+                        renamed = Some(names.clone());
+                    }
+                }
+                Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
+                    // The form is taller than a short window: it scrolls, and OK below it stays in
+                    // view (room is left for the title bar and the OK row).
+                    let body = (ui.ctx().content_rect().height() - 140.0).max(120.0);
+                    egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::localization::text("Name"));
+                            crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+                        });
+                        ui.horizontal(|ui| {
+                            crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
+                            crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
+                        });
+                        ui.label(crate::localization::text("Tracks"));
+                        egui::ScrollArea::vertical().id_salt("group_tracks").max_height(180.0).show(ui, |ui| {
+                            for (_, n, on) in members.iter_mut() {
+                                crate::widgets::checkbox(ui, on, n.as_str());
+                            }
+                        });
+                        group_attribute_boxes(ui, attributes);
+                        group_attribute_presets(app, ui, attributes);
+                        // egui doesn't scroll to a control Tab moves the focus to: bring one of the
+                        // form's into view, so Space never toggles a box the user can't see.
+                        let ctx = ui.ctx().clone();
+                        let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
+                        if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
+                            ui.scroll_to_rect(rect, None);
+                        }
+                    });
+                    let any = members.iter().any(|m| m.2);
+                    // Both commands reject an empty group, so don't offer an OK that can only fail.
+                    if buttons_enabled(ui, "OK", enter && !preset_name_focused(ctx), any) {
+                        let duplicate_of = app.dialogs.duplicate_of;
+                        let mut params = group_params(id.is_none() && duplicate_of.is_none(), name, *edit, *mix, members, attributes, attributes_were);
+                        let cmd = group_dialog_command(*id, duplicate_of, &mut params);
+                        action = Some((cmd.into(), params));
+                    }
+                }
+                Dialog::Loop { by, count, length, format, start, filled } => {
+                    let s = app.engine.session();
+                    ui.horizontal(|ui| {
+                        let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
+                        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
+                    });
+                    ui.horizontal(|ui| {
+                        let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
+                        ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
+                        ui.label(crate::localization::text(format.label()));
+                    });
+                    ui.radio_value(by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
+                    let params = loop_params(s, *by, *count, length, *format, *start, filled);
+                    if buttons_enabled(ui, "OK", enter, params.is_some()) {
+                        action = params.map(|p| ("clip.loop".into(), p));
+                    }
+                }
+                Dialog::SaveChanges { then } => {
+                    let name = &app.engine.session().name;
+                    let revert = then.0 == "session.revert";
+                    if revert || cfg!(target_arch = "wasm32") {
+                        let (question, ok) = if revert {
+                            (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
+                        } else {
+                            (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
+                        };
+                        ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
+                        if buttons(ui, ok, false) {
+                            action = Some(then.clone());
+                        }
+                    } else {
+                        ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(crate::localization::text("Don't Save")).clicked() {
+                                action = Some(then.clone());
+                            }
+                            if buttons(ui, "Save", enter) {
+                                save_first = Some(then.clone());
+                            }
+                        });
+                    }
+                }
             }
-        }
     };
     // Hosted forms handle their own keys. Strip Silence keeps its layer for deciding which Enter can remove audio.
     app.dialogs.floating_layer = if shared || floating {
@@ -1379,10 +1491,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         return d.floats();
     }
     match run_then(app, cmd, params) {
-        Ok(v) if cmd == "file.export_clips" => {
-            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
-        }
-        Ok(_) => {}
+        Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = e;
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
@@ -1830,6 +1939,17 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
 mod tests {
     use super::*;
     use crate::dialogs::new_tracks::set_new_track_kind;
+
+    #[test]
+    fn midi_filter_only_mode_reopens_the_selected_kinds() {
+        let mut engine = Engine::default();
+        engine.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes", "cc"]})).unwrap();
+        let mut dialogs = Dialogs::default();
+        assert!(dialogs.open_for_command(&engine, "setup.midi_input_filter"));
+        assert!(
+            matches!(&dialogs.open, Some(Dialog::MidiInputFilter { mode, kinds, .. }) if mode == "only" && kinds[0] && kinds[5] && kinds.iter().enumerate().all(|(i, selected)| *selected == (i == 0 || i == 5)))
+        );
+    }
 
     #[test]
     fn the_repeat_dialog_sends_a_whole_count_in_range() {
