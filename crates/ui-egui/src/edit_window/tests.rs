@@ -5235,6 +5235,43 @@ fn right_clicking_the_empty_marker_ruler_opens_no_menu() {
 }
 
 #[test]
+fn a_right_click_on_the_band_above_a_stored_selection_reaches_the_band() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let (from, to) = (verse + (chorus - verse) / 2, verse + (chorus - verse) * 3 / 4);
+    h.state_mut().engine.session_mut().add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let x = x_of(h.state().engine.session(), timeline(&h), (from + to) / 2);
+    for (y, name) in [(row.min.y + rulers::BAND_INSET + 0.5, "Verse"), (row.center().y, "Take")] {
+        right_click(&mut h, pos2(x, y));
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        assert!(!h.state().engine.session().markers.iter().any(|m| m.name == name), "at {y}: {name}'s colour is under the pointer");
+        assert_eq!(h.state().engine.session().markers.len(), 4, "only {name} went");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+    }
+}
+
+#[test]
+fn view_only_markers_at_one_sample_each_stay_reachable_while_only_their_name_shows() {
+    let mut h = harness(3);
+    scroll_by(&mut h, 2_000.0);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x - 12.0);
+    let s = h.state_mut().engine.session_mut();
+    s.add_marker("First look", soundcraft_model::MarkerKind::None, at, at);
+    s.add_marker("Second look", soundcraft_model::MarkerKind::None, at, at);
+    h.run_steps(2);
+    for name in ["First look", "Second look"] {
+        assert!(description(&h).contains(name));
+        marker_control(&h, name).focus();
+        h.run_steps(2);
+        assert!(marker_control(&h, name).is_focused(), "{name} takes the keyboard focus");
+    }
+}
+
+#[test]
 fn the_keyboard_reaches_each_marker_and_its_menu() {
     let (mut h, [verse, chorus, _]) = marker_harness();
     let selection = |h: &Harness<SoundApp>| h.state().engine.session().edit.selection;
@@ -5274,6 +5311,21 @@ fn the_keyboard_reaches_each_marker_and_its_menu() {
     h.key_press(egui::Key::Escape);
     h.run_steps(4);
     assert!(marker_control(&h, "Verse").is_focused(), "the dialog gives the focus back to the marker");
+
+    // Moved out of view in its dialog, it hands the focus to the nearest marker still there.
+    menu_key(&mut h);
+    h.get_by_role_and_label(Role::Button, "Edit…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    h.state_mut().run("markers.edit", json!({"name": "Verse", "at": verse * 1_000})).unwrap();
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(marker_control(&h, "Chorus").is_focused(), "the focus is not lost with the marker");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
 
     menu_key(&mut h);
     h.get_by_role_and_label(Role::Button, "Delete").focus();

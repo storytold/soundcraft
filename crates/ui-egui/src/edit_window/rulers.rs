@@ -288,19 +288,21 @@ impl<'a> MarkerRow<'a> {
 
     /// The location painted at `p`: its flag or name, else the stored selection or band there.
     fn painted_at(&self, p: egui::Pos2) -> Option<&'a MemoryLocation> {
-        self.label_at(p).or_else(|| self.ranges.iter().rev().find(|(r, _)| r.x_range().contains(p.x)).map(|(_, m)| *m)).or_else(|| {
+        self.label_at(p).or_else(|| self.ranges.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, m)| *m)).or_else(|| {
             let i = self.bands.iter().position(|band| band.is_some_and(|r| r.x_range().contains(p.x)))?;
             self.on_band(i, p.y)
         })
     }
 
     /// Where location `k` of stop `i` shows, for its keyboard focus and screen readers: its stripe
-    /// of the pin and, for the first, the name; else its band or range.
+    /// of the pin and, for the first, the name; else its stripe of the name, or its range or band.
     fn bounds(&self, i: usize, k: usize) -> Option<Rect> {
         let markers = &self.stops[i].markers;
         let (top, bottom) = stripe(self.top, self.bottom, k, markers.len());
         let pin = self.pins[i].map(|r| Rect::from_x_y_ranges(r.x_range(), top..=bottom));
-        let plate = self.plates[i].filter(|_| k == 0).map(|r| if markers.len() == 1 { r } else { Rect::from_x_y_ranges(r.x_range(), top..=bottom) });
+        let plate = self.plates[i]
+            .filter(|_| k == 0 || pin.is_none())
+            .map(|r| if markers.len() == 1 { r } else { Rect::from_x_y_ranges(r.x_range(), top..=bottom) });
         let range = || self.ranges.iter().find(|(_, m)| m.id == markers[k].id).map(|(r, _)| *r);
         match (pin, plate) {
             (Some(pin), Some(plate)) => Some(pin.union(plate)),
@@ -550,10 +552,13 @@ fn stop_name(stop: &MarkerStop) -> String {
     stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ")
 }
 
-/// Recall marker `m`, and pick it for the Color Palette.
-fn go_to(app: &mut SoundApp, m: &MemoryLocation) {
-    let _ = app.run("markers.recall", json!({"id": m.id.0}));
-    crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
+/// Recall marker `m`, and pick it for the Color Palette. False when the recall was refused.
+fn go_to(app: &mut SoundApp, m: &MemoryLocation) -> bool {
+    let went = app.run("markers.recall", json!({"id": m.id.0})).is_ok();
+    if went {
+        crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
+    }
+    went
 }
 
 /// One marker ruler: its bands, stored selections, pins, names and selection ends, painted in that order, and
@@ -768,6 +773,18 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
     // Read before any menu runs: a marker that takes the focus from a deleted one must not also act
     // on the Enter that deleted it.
     let focused = group.memory(|memory| memory.focused());
+    // A focused marker that leaves this ruler (moved in its dialog, or scrolled away) hands the
+    // focus to the marker nearest to where it was, instead of dropping it.
+    let last_focused = group.unique_id().with("last_focused");
+    let drawn = || shown.iter().filter(|(_, bounds)| bounds.is_some()).map(|(m, _)| *m);
+    if let Some(m) = drawn().find(|m| focused == Some(control_id(m))) {
+        group.data_mut(|d| d.insert_temp(last_focused, (control_id(m), m.start)));
+    } else if let Some((id, start)) = group.data(|d| d.get_temp::<(egui::Id, Samples)>(last_focused))
+        && focused == Some(id)
+        && let Some(m) = drawn().min_by_key(|m| m.start.abs_diff(start))
+    {
+        group.memory_mut(|memory| memory.request_focus(control_id(m)));
+    }
     for (n, (m, bounds)) in shown.iter().enumerate() {
         let Some(bounds) = *bounds else { continue };
         let control = group.interact(bounds, control_id(m), Sense::FOCUSABLE);
@@ -776,8 +793,7 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
         let keyed = focused == Some(control.id)
             && !crate::widgets::context_menu_by_key(&control)
             && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
-        if keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click)) {
-            go_to(app, m);
+        if (keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click))) && go_to(app, m) {
             // The insertion point moved while the focus stayed here: say where it is now.
             app.ui.status = super::track_markers::position_line(s, m);
             app.ui.announce_status();
