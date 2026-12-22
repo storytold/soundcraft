@@ -1,9 +1,15 @@
-//! Borrowed document equality for the saved-state indicator.
+//! Borrowed document equality for the saved-state indicator and pending edits.
 
 use soundcraft_model::{EditState, Mixer, Session, Track};
 
 /// Equal apart from navigation and live input flags, without copying document data.
 pub(super) fn same_document(saved: &Session, doc: &Session) -> bool {
+    saved.edit.selected_sources == doc.edit.selected_sources && same_except_navigation(saved, doc)
+}
+
+/// A pending operation with explicit targets can also ignore the source-list
+/// selection. It is persisted, so the saved-state indicator still compares it.
+pub(super) fn same_except_navigation(saved: &Session, doc: &Session) -> bool {
     document_values(saved, &saved.edit) == document_values(doc, &saved.edit)
         && saved.tracks.len() == doc.tracks.len()
         && saved.tracks.iter().zip(&doc.tracks).all(|(saved, doc)| track_values(saved) == track_values(doc))
@@ -107,7 +113,7 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         selection: _,
         selected_tracks: _,
         selected_clips: _,
-        selected_sources,
+        selected_sources: _,
         playhead: _,
         grid,
         nudge,
@@ -158,7 +164,7 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
             &navigation.selection,
             &navigation.selected_tracks,
             &navigation.selected_clips,
-            selected_sources,
+            &navigation.selected_sources,
             &navigation.playhead,
             grid,
             nudge,
