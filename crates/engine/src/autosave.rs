@@ -1,7 +1,7 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{Recording, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{Recording, open_session_linked, sanitize_name, take_file, take_header, take_name, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
@@ -453,8 +453,12 @@ fn unfinished_takes(
         let mut known_run = Vec::new();
         for n in 2.. {
             let (file, in_media) = take_file(&path);
-            // Stop placed it, unless that was undone. Its source may play from another file by now.
-            let stopped = plan.placed.iter().any(|(done, id)| *done == path && s.sources.iter().any(|src| src.id == *id));
+            // Stop placed it, unless that was undone (the id can be another source's by then) or
+            // the session has no audio for it. Its source may play from another file by now.
+            let stopped = plan.placed.iter().any(|(done, id)| {
+                let source = s.sources.iter().find(|src| src.id == *id && src.name == take_name(&path));
+                *done == path && source.is_some() && s.pool.contains(*id)
+            });
             if stopped || std::fs::canonicalize(&file).is_ok_and(|p| known.contains(&p)) {
                 known_run.push(path.clone());
             } else {
@@ -1379,12 +1383,20 @@ mod tests {
     /// A take of several files recorded into a Media Folder, stopped as the drive goes away before
     /// its second file is read. What Stop placed stays as it is, and recovering the plan it keeps
     /// places the rest, once: also when the first file couldn't get its name in the folder (its
-    /// audio is kept with the session, not linked), and when loop recording split it into passes.
+    /// audio is kept with the session, not linked), and when loop recording split it into passes,
+    /// wherever in a pass that file ended.
     #[test]
     fn a_take_stop_placed_part_of_is_recovered_from_where_it_ended() {
         use crate::io::{REFUSE_PUBLICATION, Take};
-        for (refused, pass) in [(true, None), (false, Some(800)), (true, Some(800))] {
-            let dir = folder(&format!("autosave-managed-stop-part-{refused}-{}", pass.is_some()));
+        for (refused, pass, first, starts) in [
+            (true, None, 1_200, vec![120, 1_320]),
+            (false, Some(800), 1_200, vec![120, 120, 520, 120]),
+            (true, Some(800), 1_200, vec![120, 120, 520, 120]),
+            // A pass that has only just begun is kept too, and the first pass can be the one cut.
+            (true, Some(800), 1_650, vec![120, 120, 120, 170]),
+            (true, Some(2_400), 1_200, vec![120, 1_320]),
+        ] {
+            let dir = folder(&format!("autosave-managed-stop-part-{refused}-{pass:?}-{first}").replace(['(', ')'], "-"));
             let _gone = Gone(dir.clone());
             let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
             std::fs::create_dir_all(&media).unwrap();
@@ -1397,7 +1409,7 @@ mod tests {
             let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
             let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
             let audio: Vec<f32> = (0..2_400).map(|i| (i + 1) as f32 / 2_400.0).collect();
-            let take = managed_take(&media, "Vox_01.wav", &audio, &[1_200, 1_200]);
+            let take = managed_take(&media, "Vox_01.wav", &audio, &[first, 2_400 - first]);
             let takes = vec![Take { track, path: take.clone(), channels: 1 }];
             let plan = Recording { start: 120, pass, punch: None, rate: 48_000, takes, placed: Vec::new() };
 
@@ -1435,10 +1447,67 @@ mod tests {
             assert_eq!(after[..before.len()], before[..], "what Stop placed isn't placed again");
             assert_eq!(after.iter().flat_map(|(_, a)| a.clone()).collect::<Vec<_>>(), audio, "the whole take, once");
             // Each file's clips are where the take put them: one after another, or from the start of the loop.
-            let starts: Vec<i64> = after.iter().map(|(at, _)| *at).collect();
-            assert_eq!(starts, if pass.is_some() { vec![120, 120, 520, 120] } else { vec![120, 1_320] });
-            let playlists = &r.session().track(track).unwrap().playlists;
-            assert!(playlists.iter().all(|p| !p.clips.is_empty()), "no empty playlist is made for a pass that is placed already");
+            assert_eq!(after.iter().map(|(at, _)| *at).collect::<Vec<_>>(), starts);
+            let playlists = r.session().track(track).unwrap().playlists.iter().map(|p| p.clips.len()).collect::<Vec<_>>();
+            assert_eq!(playlists, if pass.is_some() { vec![1; starts.len()] } else { vec![2] }, "passes stay apart, with no empty playlist");
+        }
+    }
+
+    /// What Stop placed is only left alone while the session still has it: undone, or with its
+    /// audio lost from the autosave, it is recovered with the rest.
+    #[test]
+    fn a_placed_part_the_session_no_longer_has_is_recovered_too() {
+        use crate::io::{REFUSE_PUBLICATION, Take};
+        for undone in [true, false] {
+            let dir = folder(&format!("autosave-managed-stop-part-gone-{undone}"));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+            let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+            let audio: Vec<f32> = (0..2_400).map(|i| (i + 1) as f32 / 2_400.0).collect();
+            let take = managed_take(&media, "Vox_01.wav", &audio, &[1_200, 1_200]);
+            let takes = vec![Take { track, path: take.clone(), channels: 1 }];
+            let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes, placed: Vec::new() };
+            let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+            std::fs::rename(&part, &aside).unwrap();
+            REFUSE_PUBLICATION.set(true);
+            let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take), (track, part.clone())]);
+            REFUSE_PUBLICATION.set(false);
+            std::fs::rename(&aside, &part).unwrap();
+            if undone {
+                // Another file can get the ids the undone recording had.
+                e.execute("edit.undo", &json!({})).unwrap();
+                let other = dir.join("Other.wav");
+                std::fs::write(&other, take_header(1, 48_000, 500).unwrap()).unwrap();
+                std::fs::OpenOptions::new().append(true).open(&other).unwrap().write_all(&[0; 2_000]).unwrap();
+                e.execute("file.import_audio", &json!({"path": other})).unwrap();
+            }
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, kept);
+            drop(w);
+            let left = leftovers(&root).remove(0);
+            if !undone {
+                std::fs::remove_dir_all(left.dir.join("Audio Files")).unwrap();
+            }
+            let mut r = engine();
+            let (missing, keep) = recover_with_status(&mut r, &left).unwrap();
+            assert_eq!((missing.len(), keep), (usize::from(!undone), None));
+            let s = r.session();
+            let heard: Vec<(i64, f32)> = s
+                .track(track)
+                .unwrap()
+                .clips()
+                .iter()
+                .map(|c| (c.start, s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][c.source_offset() as usize]))
+                .collect();
+            assert_eq!(heard, [(120, audio[0]), (1_320, audio[1_200])], "undone: {undone}");
         }
     }
 

@@ -43,7 +43,7 @@ pub use record::{
     Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, take_file_samples,
     take_header, take_into, take_part,
 };
-pub(crate) use record::{place_recording_reporting, take_file, take_names};
+pub(crate) use record::{place_recording_reporting, take_file, take_name, take_names};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]

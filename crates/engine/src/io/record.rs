@@ -329,6 +329,13 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
+        // Recovery goes on after what is placed now, so all of it is.
+        if managed
+            && !problems.is_empty()
+            && let Some(last) = files.last_mut()
+        {
+            last.goes_on = true;
+        }
         let (clips, skipped, placing, sources) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
         if managed && failed {
@@ -368,10 +375,12 @@ struct TakeFile {
     link: Option<Link>,
     /// It is in the session already: it only holds its place in the take.
     placed: bool,
+    /// The take goes on after it in a file that couldn't be read, which recovery can place later.
+    goes_on: bool,
 }
 
 /// What the source of the take recorded at `path` is called.
-fn take_name(path: &Path) -> String {
+pub(crate) fn take_name(path: &Path) -> String {
     #[cfg(any(unix, windows))]
     if let Some(wave) = capture(path) {
         return wave.stem().to_owned();
@@ -465,6 +474,7 @@ fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, Engine
         name: take_name(path),
         link: None,
         placed: false,
+        goes_on: false,
     })
 }
 
@@ -485,6 +495,7 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
         name: take_name(path),
         link: None,
         placed: false,
+        goes_on: false,
     })
 }
 
@@ -508,6 +519,10 @@ fn place_take(
         return (Vec::new(), files.into_iter().map(|f| f.path).collect(), problems, Vec::new());
     }
     let hz = s.sample_rate.hz();
+    let goes_on = files.last().is_some_and(|f| f.goes_on);
+    // Passes Stop placed before can have been edited since: the rest of a loop take goes on
+    // playlists of its own.
+    let resumed = pass.is_some() && files.iter().any(|f| f.placed);
     // The span of the take each file holds.
     let mut len: i64 = 0;
     let files: Vec<_> = files
@@ -523,7 +538,7 @@ fn place_take(
     let mut kept_passes = Vec::new();
     for offset in (0..len).step_by(usize::try_from(pass).unwrap_or(usize::MAX)).take(1_000) {
         let n = pass.min(len - offset);
-        if offset > 0 && n < pass / 8 {
+        if offset > 0 && n < pass / 8 && !goes_on {
             break;
         }
         let (clip_start, cut, clip_len) = match punch {
@@ -577,7 +592,7 @@ fn place_take(
     for (offset, kept, clip_start) in kept_passes {
         // A pass none of these files holds any of (Stop placed it, or its file couldn't be read)
         // gets no playlist.
-        if offset > 0
+        if (offset > 0 || resumed)
             && sources.iter().any(|(_, _, span)| kept.intersect(span).is_some())
             && let Some(t) = s.track_mut(tid)
         {
