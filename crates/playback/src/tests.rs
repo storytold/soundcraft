@@ -657,8 +657,8 @@ fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
     }
     // 4800 frames of the session last 4410 of the device. What comes after them is the end of the
     // filter, as when a whole file that ends there is converted, and then silence.
-    let level = out[4000];
-    assert!(level > 0.1, "the clip plays");
+    // The clip of 0.5, centred under the -3 dB pan law.
+    let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
     let played = [level; 4800].into_iter().chain([0.0; BLOCK]).collect();
     let converted = soundcraft_dsp::offline::resample(&[played], 48_000, 44_100).remove(0);
     for (n, (x, expected)) in out.iter().zip(&converted).enumerate().skip(4000) {
@@ -682,8 +682,8 @@ fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
     for callback in out.chunks_mut(256) {
         st.fill(callback, 1);
     }
-    let level = out[4000];
-    assert!(level > 0.1, "the clip plays");
+    // The clip of 0.5, centred under the -3 dB pan law.
+    let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
     let converted = soundcraft_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
     for (n, (x, expected)) in out.iter().zip(&converted).enumerate().skip(4000) {
         assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
