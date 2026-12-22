@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot: 0..9 | \"a\"..\"j\" | \"instrument\", state: base64 | null, generation?: n} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and it is not stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. Not undoable and not journaled (states can be large).",
+        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and it is not stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. Not undoable and not journaled (states can be large).",
         enabled: has_tracks,
         run: insert_state,
         journal: false,

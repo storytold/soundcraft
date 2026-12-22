@@ -1,6 +1,6 @@
 //! The process-wide VST3 registry: scan cache, leaked `PluginInfo`s, instantiation.
 
-use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
+use crate::ffi::{Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
@@ -850,6 +850,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
         unit: Unit::None,
         taper: Taper::Linear,
         choices: &[],
+        automatable: p.flags & PARAM_AUTOMATABLE != 0,
     };
     if p.step_count == 1 {
         return ParamInfo { unit: Unit::Toggle, default: p.default_normalized.round() as f32, ..base };
@@ -907,14 +908,19 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
-    let desc = {
+    let (mut desc, known) = {
         let r = ensure_scanned(lock());
         let desc = copy_for(&r, id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
         }
-        desc
+        (desc, r.infos.contains_key(id))
     };
+    // The first successful instance pins the verified copy and its info for this id.
+    if !known && let Err(why) = crate::isolated::confirm_first_load(&mut desc) {
+        lock().failed.insert(id.to_string(), desc.path.clone());
+        return Err(helper_error(&desc.path, why));
+    }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
