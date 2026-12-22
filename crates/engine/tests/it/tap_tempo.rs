@@ -218,3 +218,34 @@ fn a_direct_session_change_between_taps_survives_undoing_the_next_tap() {
     assert_eq!(e.session().comments, "take two");
     assert!((bpm(&e) - 100.0).abs() < 1e-6, "bpm {}", bpm(&e));
 }
+
+/// Playback crossing into the next tempo section starts a new series: that section changes only after a second tap
+/// inside it, in its own undo step, and the earlier section keeps the tempo tapped for it.
+#[test]
+fn tapping_across_a_tempo_change_starts_a_new_series_for_the_next_section() {
+    let mut e = Engine::default();
+    e.execute("event.tempo", &json!({"bpm": 100.0, "at": 0})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 140.0, "at": 480_000})).unwrap();
+    let steps = e.undo_history().len();
+    let tap_at = |e: &mut Engine, ms: f64, at: i64| {
+        e.execute("event.tap_tempo", &json!({"time_ms": ms, "at": at})).unwrap();
+    };
+    let tempo_at = |e: &Engine, at: i64| {
+        let s = e.session();
+        s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, s.sample_rate))
+    };
+    tap_at(&mut e, 0.0, 0);
+    tap_at(&mut e, 500.0, 0);
+    assert!((tempo_at(&e, 0) - 120.0).abs() < 1e-6, "first section: {}", tempo_at(&e, 0));
+    // The next tap lands in the second section, which keeps its tempo until a second tap there.
+    tap_at(&mut e, 1_000.0, 500_000);
+    assert_eq!(tempo_at(&e, 500_000), 140.0);
+    assert!((tempo_at(&e, 0) - 120.0).abs() < 1e-6, "first section: {}", tempo_at(&e, 0));
+    tap_at(&mut e, 1_600.0, 500_000);
+    assert!((tempo_at(&e, 500_000) - 100.0).abs() < 1e-6, "second section: {}", tempo_at(&e, 500_000));
+    assert!((tempo_at(&e, 0) - 120.0).abs() < 1e-6, "first section: {}", tempo_at(&e, 0));
+    assert_eq!(e.undo_history().len(), steps + 2, "history: {:?}", e.undo_history());
+    assert!(e.undo());
+    assert_eq!(tempo_at(&e, 500_000), 140.0);
+    assert!((tempo_at(&e, 0) - 120.0).abs() < 1e-6, "undoing the second section keeps the first");
+}

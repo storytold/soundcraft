@@ -137,7 +137,7 @@ pub const TAP_WINDOW: usize = 8;
 
 /// Records a tap; from the second tap of a series on, sets the tempo change in effect at `at`
 /// (default the playhead) to the average of the recent intervals, clamped to the tempo range.
-/// A series is one undo step.
+/// A series is one undo step; a tap that lands on another tempo change than the series has been setting starts a new series.
 fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.tap_tempo";
     let now = f64_or(p, "time_ms", f64::NAN);
@@ -145,11 +145,17 @@ fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "time_ms (a finite number) is required"));
     }
     let at = position_param(e, id, p, "at")?.unwrap_or(e.transport.position);
-    let fresh = e.tap_times.last().is_none_or(|&last| now <= last || now - last > TAP_RESET_MS);
+    let s = e.session();
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
+    let event = s.tempo.tempos().iter().rev().find(|x| x.tick <= tick).map_or(0, |x| x.tick);
+    // A tap that lands on another tempo change than the series has been setting (playback crossed it) starts a
+    // new series there: it changes that section only after a second tap inside it, in its own undo step.
+    let fresh = e.tap_times.last().is_none_or(|&last| now <= last || now - last > TAP_RESET_MS) || e.tap_event.is_some_and(|prev| prev != event);
     if fresh {
         e.tap_times.clear();
         e.tap_step = None;
     }
+    e.tap_event = Some(event);
     e.tap_times.push(now);
     if e.tap_times.len() > TAP_WINDOW {
         let excess = e.tap_times.len() - TAP_WINDOW;
@@ -162,10 +168,7 @@ fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let interval = (last - first) / (taps - 1) as f64;
     let bpm = (60_000.0 / interval).clamp(5.0, 1000.0);
-    let s = e.session();
-    let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
-    let event = s.tempo.tempos().iter().rev().find(|x| x.tick <= tick).map_or(0, |x| x.tick);
-    if s.tempo.tempo_at_tick(event) == bpm {
+    if e.session().tempo.tempo_at_tick(event) == bpm {
         return Ok(json!({"taps": taps, "tick": event, "bpm": bpm}));
     }
     let before = Arc::clone(&e.doc);

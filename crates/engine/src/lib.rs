@@ -283,6 +283,8 @@ pub struct Engine {
     /// The document the tap series' undo step restores and the one its last change left: later taps join that step
     /// while it is the last one and the document hasn't changed since, apart from navigation.
     tap_step: Option<(Arc<Session>, Arc<Session>)>,
+    /// The tick of the tempo change the current tap series sets; a tap that lands on another one starts a new series.
+    tap_event: Option<i64>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
     undo_name: Option<&'static str>,
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
@@ -438,6 +440,7 @@ impl Engine {
             merge_hold: None,
             tap_times: Vec::new(),
             tap_step: None,
+            tap_event: None,
             undo_name: None,
             merge_start: None,
             merge_capture: None,
@@ -595,6 +598,7 @@ impl Engine {
         self.last_selection = None;
         self.tap_times.clear();
         self.tap_step = None;
+        self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
