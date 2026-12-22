@@ -113,8 +113,10 @@ impl SoundApp {
             }
             return;
         }
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
-        else {
+        let Some(plugin) = self.engine.session().track(track).and_then(|t| {
+            let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+            ins.map(|i| i.plugin.clone())
+        }) else {
             return;
         };
         self.show_plugin_window((track, slot), keep);
@@ -146,6 +148,7 @@ impl SoundApp {
         }
         let Some(p) = &self.player else {
             self.editor_states.clear();
+            self.panel_corrections.clear();
             return;
         };
         let (edits, states) = editor_changes(
@@ -159,6 +162,9 @@ impl SoundApp {
     }
 
     pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
+        let now = self.clock_now();
+        let session = self.engine.session();
+        self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
         for (t, slot, param, value) in edits {
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 continue;
@@ -169,10 +175,162 @@ impl SoundApp {
             if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
                 continue;
             }
+            // A member's editor reporting a value a linked edit just gave it is that link's echo.
+            let echo_key = (t, slot, param);
+            let (_, _, param) = &echo_key;
+            if self.linked_echoes.is_echo(&echo_key, value) {
+                // A report the guard takes for an echo but that the session no longer holds is a
+                // late echo, or an edit back to a value just linked, which no report can tell
+                // apart. Show the editor the held value again, so the plugin never keeps one the
+                // session dropped. An editor that can't be shown a value (CLAP) keeps what it
+                // reported, so take that as the edit: plugin and session must agree.
+                match insert_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
+                    None => continue,
+                    Some(held) if self.correct_editor(t, slot, param, held) => continue,
+                    Some(_) => {}
+                }
+            }
+            // A report of exactly the value the session holds changes nothing; linking it would
+            // only bounce it between members' editors.
+            if insert_value(self.engine.session(), t, slot, param) == Some(value) {
+                continue;
+            }
             let key = format!("param:{}:{slot}:{param}", t.0);
-            let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
+            // A VST3 edit can already be queued when the panel sets the source controller.
+            // Show the accepted edit there too, but only on the poll that drains that queue.
+            if let Some((held, _)) = self.edit_insert_param(t, slot, param, value, &key, false)
+                && self.panel_corrections.contains(&echo_key)
+            {
+                self.correct_editor(t, slot, param, held);
+            }
         }
+        self.panel_corrections.clear();
         let _ = self.store_plugin_states(states);
+    }
+}
+
+impl SoundApp {
+    /// A panel edit also reaches the source editor. An edit from the editor itself only needs
+    /// to reach its siblings. The command decides both the value and which siblings took it.
+    pub(crate) fn edit_insert_param(
+        &mut self,
+        t: TrackId,
+        slot: usize,
+        param: &str,
+        value: f32,
+        key: &str,
+        from_panel: bool,
+    ) -> Option<(f32, Vec<TrackId>)> {
+        let args = json!({"track": t.0, "slot": slot, "param": param, "value": value});
+        let reply = self.engine.execute_merged("mix.insert_param", &args, key).ok()?;
+        let held = reply["value"].as_f64()? as f32;
+        let linked = reply["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
+        // Only a sibling received a link. Guarding the source would discard a fresh edit
+        // in its own editor back to a value the panel just passed through.
+        if from_panel && self.correct_editor(t, slot, param, held) {
+            self.panel_corrections.insert((t, slot, param.to_string()));
+        }
+        let mut shown = Vec::new();
+        for track in siblings {
+            self.show_linked_value(track, slot, param, held);
+            if from_panel {
+                shown.push(track);
+            }
+        }
+        Some((held, shown))
+    }
+
+    /// Cancelling a scrub can restore a different value on each member. Read them back without
+    /// issuing another command, which would link them again and change the undo history.
+    pub(crate) fn restore_linked_editors(&mut self, siblings: Vec<TrackId>, slot: usize, param: &soundcraft_dsp::ParamInfo) {
+        for track in siblings {
+            if let Some(i) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()) {
+                let held = i.params.get(param.id).copied().unwrap_or(param.default);
+                self.show_linked_value(track, slot, param.id, held);
+            }
+        }
+    }
+
+    /// Setting a plugin's value doesn't reach a VST3 editor's controls by itself. Its report of
+    /// the value we show it is an echo, including when Escape restores a scrubbed parameter.
+    fn show_linked_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
+        self.linked_echoes.record((t, slot, param.to_string()), held, self.clock_now());
+        self.correct_editor(t, slot, param, held);
+    }
+
+    /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
+    pub(crate) fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
+        #[cfg(test)]
+        if let Some(log) = self.editor_corrections.as_mut() {
+            log.push((t, slot, param.to_string(), held));
+            return true;
+        }
+        self.player.as_ref().is_some_and(|p| p.editor_set_param(t, slot, param, held))
+    }
+}
+
+/// Whether a plugin's report of `b` is the value `a`, give or take its own rounding.
+fn same_value(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4 * (1.0 + a.abs())
+}
+
+/// The value of `param` in insert `slot` of track `t`, as the session holds it.
+fn insert_value(s: &soundcraft_model::Session, t: TrackId, slot: usize, param: &str) -> Option<f32> {
+    s.track(t)?.mixer.inserts.get(slot)?.as_ref()?.params.get(param).copied()
+}
+
+type EchoKey = (TrackId, usize, String);
+
+/// How long a linked value waits for its echo from a member's plugin editor.
+const ECHO_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Linked values kept per parameter, oldest dropped first.
+const ECHOES_PER_KEY: usize = 8;
+/// Parameters with pending echoes; past this, expired echoes go first, then the parameter whose newest echo is oldest.
+const ECHO_KEYS: usize = 256;
+
+/// Values linked plugin-control edits just gave other group members, oldest first, per (track,
+/// slot, parameter). A member's editor reports such a value back once the plugin takes it, maybe
+/// late, maybe more than once, maybe rounded: that report is the link's echo, not the user's edit,
+/// and must neither link again nor undo a newer link. Echoes are kept only briefly, and only while
+/// the session still holds the last value linked to that parameter: once undo, a command or any
+/// other edit changes it, a report of an old value is the user's again.
+#[derive(Default)]
+pub(crate) struct LinkEchoes(std::collections::HashMap<EchoKey, std::collections::VecDeque<(f32, web_time::Instant)>>);
+
+impl LinkEchoes {
+    pub(crate) fn record(&mut self, key: EchoKey, value: f32, now: web_time::Instant) {
+        if self.0.len() >= ECHO_KEYS && !self.0.contains_key(&key) {
+            // Expired echoes go first; if the map is still full, the parameter whose newest echo is oldest.
+            self.0.retain(|_, q| q.back().is_some_and(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL));
+            if self.0.len() >= ECHO_KEYS {
+                let oldest = self.0.iter().filter_map(|(k, q)| q.back().map(|(_, at)| (*at, k.clone()))).min_by_key(|(at, _)| *at).map(|(_, k)| k);
+                if let Some(oldest) = oldest {
+                    self.0.remove(&oldest);
+                }
+            }
+        }
+        let q = self.0.entry(key).or_default();
+        if q.len() >= ECHOES_PER_KEY {
+            q.pop_front();
+        }
+        q.push_back((value, now));
+    }
+
+    /// Drops expired echoes, and every echo of a parameter whose value `held` is no longer the last
+    /// one linked to it.
+    fn prune(&mut self, now: web_time::Instant, held: impl Fn(&EchoKey) -> Option<f32>) {
+        self.0.retain(|key, q| {
+            q.retain(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL);
+            q.back().is_some_and(|(v, _)| held(key) == Some(*v))
+        });
+    }
+
+    /// Whether `value` is the echo of a pending link to `key`. Matching drops nothing: a plugin
+    /// may report a value again, and may report an older link's value after a newer one's, so
+    /// each pending value stays until it expires or the session moves off the last one linked.
+    pub(crate) fn is_echo(&self, key: &EchoKey, value: f32) -> bool {
+        self.0.get(key).is_some_and(|q| q.iter().any(|(v, _)| same_value(*v, value)))
     }
 }
 

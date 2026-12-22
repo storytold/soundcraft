@@ -169,6 +169,13 @@ pub(crate) struct AudioState {
     record_begun: Option<u64>,
     /// That record stamp, until the UI's lock lets it be published.
     pending_record: Option<(u64, super::latency::Heard)>,
+    /// The stamp of the last fill, while the next one goes on from it (see `stamp_heard`).
+    last_heard: Option<super::latency::Heard>,
+    /// A record stamp was latched by the last fill: this fill notes the one after it.
+    record_after: Option<u64>,
+    /// The stamps of the fills just before and just after the record stamp, until the UI's lock
+    /// lets them be published (see [`super::latency::HeardStamps::record_beside`]).
+    pending_beside: Option<super::latency::Beside>,
     input: Option<Arc<record::InputRing>>,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
     /// holds may be older than the device period, so the first callback that reads it again keeps
@@ -253,6 +260,7 @@ fn new_engine(sr: f32) -> MixEngine {
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.set_external_instances(true);
     m.metronome = true;
+    m.measure_loudness(true);
     m
 }
 
@@ -290,6 +298,9 @@ impl AudioState {
             pending_pass: None,
             record_begun: None,
             pending_record: None,
+            last_heard: None,
+            record_after: None,
+            pending_beside: None,
             input: None,
             input_unread: false,
             recording: false,
@@ -345,6 +356,18 @@ impl AudioState {
                         self.forget_shared.extend_from_slice(&gone);
                     }
                     self.forget_meters();
+                }
+                Cmd::ResetLoudness => {
+                    self.mix.reset_loudness();
+                    // Nothing is rendered while the transport is stopped, so say so here.
+                    self.unsent.loudness = self.mix.main_loudness;
+                    self.unsent.loudness_resets_done += 1;
+                    self.unsent.fresh = true;
+                    if let Ok(mut m) = self.shared.meters.try_lock() {
+                        m.loudness = self.unsent.loudness;
+                        m.loudness_resets_done = self.unsent.loudness_resets_done;
+                        m.fresh = true;
+                    }
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
@@ -402,6 +425,7 @@ impl AudioState {
                     if rolling {
                         self.latch_record_before_jump(speed);
                     }
+                    self.break_heard();
                     self.pos = from;
                     self.heard_from = from;
                     self.end = end;
@@ -417,6 +441,7 @@ impl AudioState {
                 }
                 Cmd::Stop => {
                     rolling = false;
+                    self.break_heard();
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -433,6 +458,7 @@ impl AudioState {
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
+                    self.break_heard();
                     self.pos = at;
                     self.heard_from = at;
                     self.pending_len = 0;
@@ -809,9 +835,13 @@ impl AudioState {
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
         self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        // Monitoring an input with the transport stopped comes through here too.
+        self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
         self.forget_meters();
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            m.loudness = self.unsent.loudness;
+            m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
         }
     }
@@ -822,13 +852,32 @@ impl AudioState {
     /// earlier fill, or the first this fill rendered, as for a pass's first block.
     fn stamp_heard(&mut self, next: Option<super::latency::Heard>, latency: usize) {
         let pass_started = std::mem::take(&mut self.pass_started);
-        let Some(heard) = next.and_then(|h| self.compensated(h, latency)) else { return };
+        let Some(heard) = next.and_then(|h| self.compensated(h, latency)) else {
+            self.break_heard();
+            return;
+        };
         self.shared.heard.note_compensation(latency);
         self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
+        // The fills just before and after the record stamp's are noted with it: the take's first
+        // capture can be from the device cycle of either (see `HeardStamps::take_start_heard`).
+        if let Some(n) = self.record_after.take() {
+            super::latency::Beside::note_after(&mut self.pending_beside, n, heard);
+        }
         if let Some(n) = self.record_begun.take() {
             self.pending_record = Some((n, heard));
+            self.pending_beside = Some(super::latency::Beside { record: n, before: self.last_heard, after: None });
+            self.record_after = Some(n);
         }
         self.shared.heard.record_begun(&mut self.pending_record);
+        self.shared.heard.record_beside(&mut self.pending_beside);
+        self.last_heard = Some(heard);
+    }
+
+    /// The next fill does not go on from the last one (a jump, a stop, an untimed fill): neither
+    /// stands beside a record stamp of the other.
+    fn break_heard(&mut self) {
+        self.last_heard = None;
+        self.record_after = None;
     }
 
     /// When the next output frame of this fill leaves the mix, and which session sample it is:
@@ -873,6 +922,8 @@ impl AudioState {
             && let Some(n) = self.record_begun.take()
         {
             self.pending_record = Some((n, heard));
+            // The frame due before the jump goes on from the last fill; nothing after it does.
+            self.pending_beside = Some(super::latency::Beside { record: n, before: self.last_heard, after: None });
         }
     }
 
@@ -983,8 +1034,14 @@ impl AudioState {
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
+            // Nothing is measured while stopped, but the mix may have started its measurement again (another
+            // main format, a session at another rate): what it holds now is what is shown, less the readings
+            // of the moment.
+            self.unsent.loudness = self.mix.main_loudness.while_stopped();
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
+                m.loudness = self.unsent.loudness;
+                m.loudness_resets_done = self.unsent.loudness_resets_done;
             }
             self.stamp_heard(next, self.pending_latency);
             return;
@@ -1296,6 +1353,9 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The impulse response each of those was made with, for built-ins that play one: the decoded
+    /// audio itself, since another session can have other audio under the same source id.
+    impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// The state generation each slot's instance was made for (see [`StateGenerations`]).
     made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
@@ -1320,6 +1380,7 @@ impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            impulses: HashMap::new(),
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
@@ -1362,6 +1423,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.impulses.remove(&key);
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
@@ -1389,6 +1451,7 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
+    out.loudness = source.shown_loudness();
 }
 
 impl Side {
@@ -1426,6 +1489,14 @@ impl Side {
         self.editors.insert(key, e);
     }
 
+    /// Shows a value set elsewhere in the open editor at `key`. False when there is none, or it
+    /// can't show a value from the host (`PluginEditor::shows_host_values`).
+    pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
+        let Some(e) = self.editors.get_mut(&key) else { return false };
+        e.set_param(id, value);
+        e.shows_host_values()
+    }
+
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
         e.open()?;
@@ -1443,10 +1514,11 @@ impl Side {
         self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
     }
 
-    /// Creates the third-party instances `s` needs that the audio thread does not have yet: for a
-    /// slot whose plugin, channel count or state generation (`gens`) changed. A stored state
-    /// alone never replaces an instance (it may be the instance's own state read back), and a
-    /// new generation always does, whatever its bytes.
+    /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
+    /// built-ins with an impulse response to work out) and that the audio thread does not have yet:
+    /// for a slot whose plugin, channel count, state generation (`gens`) or impulse response
+    /// changed. A stored state alone never replaces an instance (it may be the instance's own state
+    /// read back), and a new generation always does, whatever its bytes.
     pub(crate) fn prepare(&mut self, s: &Session, gens: &StateGenerations) -> Vec<PreparedInstance> {
         self.collect_garbage();
         let sr = s.sample_rate.as_f64() as f32;
@@ -1467,8 +1539,15 @@ impl Side {
         for spec in specs {
             let key = (spec.track, spec.slot);
             let generation = gens.get(&key).copied().unwrap_or(0);
+            let impulse = spec.impulse.and_then(|id| s.pool.get(id));
+            let same_impulse = match (self.impulses.get(&key), impulse) {
+                (Some(had), Some(now)) => std::ptr::eq(had.as_ptr(), Arc::as_ptr(now)),
+                (None, None) => true,
+                _ => false,
+            };
             if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch)
                 && self.made_for.get(&key).copied().unwrap_or(0) == generation
+                && same_impulse
             {
                 continue;
             }
@@ -1476,7 +1555,10 @@ impl Side {
             let was_live = self.shadow.get(&key).is_some_and(|(id, ch, made)| *made && *id == spec.id && *ch == spec.ch);
             self.forget(key);
             self.made_for.insert(key, generation);
-            let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
+            let made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
+            if let Some(impulse) = impulse {
+                self.impulses.insert(key, Arc::downgrade(impulse));
+            }
             if made.is_none() && was_live {
                 self.failed.push(key);
             }

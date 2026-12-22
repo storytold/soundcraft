@@ -649,6 +649,79 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
     }
 }
 
+/// The Options settings make no undo step, so Undo and Redo of an earlier edit leave them as set.
+#[test]
+fn undo_and_redo_leave_the_options_settings_alone() {
+    let (mut e, t, _) = engine("slip");
+    let before = clips(&e, t);
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    let cut = clips(&e, t);
+    let edit = |e: &Engine| serde_json::to_value(&e.session().edit).unwrap();
+    // Each round gives every Options setting a new value, then undoes or redoes the cut.
+    for (round, step, clips_now) in [(0, Engine::undo as fn(&mut Engine) -> bool, &before), (1, Engine::redo, &cut)] {
+        let mut changed = std::collections::BTreeSet::new();
+        for spec in soundcraft_engine::command_specs().iter().filter(|s| s.id.starts_with("options.") && !s.undoable) {
+            let p = match (spec.id, round) {
+                ("options.scrolling", 0) => json!({"mode": "center"}),
+                ("options.scrolling", _) => json!({"mode": "page"}),
+                ("options.solo_mode", 0) => json!({"mode": "afl"}),
+                ("options.solo_mode", _) => json!({"mode": "pfl"}),
+                ("options.keyboard_focus", 0) => json!({"focus": "clips"}),
+                ("options.keyboard_focus", _) => json!({"focus": "groups"}),
+                ("options.pre_roll" | "options.post_roll", r) => json!({"length": 4800 * (r + 1)}),
+                ("options.trackpunch", 1) => json!({"value": false}),
+                _ => json!({}),
+            };
+            let was = edit(&e);
+            run(&mut e, spec.id, p);
+            let now = edit(&e);
+            let keys: Vec<String> = now.as_object().unwrap().iter().filter(|&(k, v)| was[k.as_str()] != *v).map(|(k, _)| k.clone()).collect();
+            assert!(!keys.is_empty(), "{} changes a setting", spec.id);
+            changed.extend(keys);
+        }
+        let set = edit(&e);
+        assert!(step(&mut e));
+        assert_eq!(&clips(&e, t), clips_now, "the cut moves");
+        let now = edit(&e);
+        for k in &changed {
+            assert_eq!(now[k.as_str()], set[k.as_str()], "{k} stays as set (round {round})");
+        }
+    }
+}
+
+/// An undoable step that changes a setting takes it with it, unless the setting was changed since.
+#[test]
+fn undoing_create_click_track_turns_click_back_off() {
+    let (mut e, _, _) = engine("slip");
+    let click = |e: &Engine| e.session().edit.click;
+    let tracks = |e: &Engine| e.session().tracks.len();
+    let (n, was) = (tracks(&e), click(&e));
+    assert!(!was);
+    run(&mut e, "track.create_click", json!({}));
+    assert!(click(&e));
+    assert!(e.undo());
+    assert_eq!((tracks(&e), click(&e)), (n, false), "the Click track and Click go back together");
+    assert!(e.redo());
+    assert!(tracks(&e) > n && click(&e), "Redo brings both back");
+    // Turned off by hand after the step: Undo leaves it off.
+    run(&mut e, "options.click", json!({"value": false}));
+    assert!(e.undo());
+    assert_eq!((tracks(&e), click(&e)), (n, false));
+    assert!(e.redo());
+    assert!(tracks(&e) > n && !click(&e), "Redo restores the track but respects manual Click off");
+    assert!(e.undo());
+    // Start a fresh step so Redo also has a Click change to preserve against.
+    run(&mut e, "track.create_click", json!({}));
+    assert!(e.undo());
+    assert!(!click(&e));
+    // Turned on by hand after Undo: Redo leaves it on.
+    run(&mut e, "options.click", json!({"value": true}));
+    assert!(e.redo());
+    assert!(click(&e), "Click stays as set");
+    assert!(e.undo());
+    assert!(click(&e), "Undo respects manual Click on after Redo");
+}
+
 #[test]
 fn undo_and_redo_leave_the_view_alone() {
     let (mut e, t, _) = engine("slip");
@@ -1505,4 +1578,44 @@ fn a_shuffle_copy_that_snaps_back_to_its_own_slot_makes_nothing() {
     let r = e.execute("edit.move_clips", &json!({"clips": [ids[1].0], "by": 1, "copy": true})).unwrap();
     assert_eq!(r["moved"], 0);
     assert_eq!((clips(&e, t), e.undo_history().len()), (before, steps), "no copy and no undo step");
+}
+
+#[test]
+fn individual_clip_mute_inversion_restores_mixed_states_and_undoes_once() {
+    let (mut e, track, [a, b]) = engine("slip");
+    let other = {
+        let s = e.session_mut();
+        let id = s.new_clip_id();
+        let mut clip = s.find_clip(a).unwrap().1.clone();
+        clip.id = id;
+        clip.start = 5000;
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        s.find_clip_mut(b).unwrap().muted = true;
+        id
+    };
+    run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+    let selected = e.session().edit.selected_clips.clone();
+    let span = e.session().edit.selection;
+    let depth = e.undo_history().len();
+    let muted = |e: &Engine| [a, b, other].map(|id| e.session().find_clip(id).unwrap().1.muted);
+    assert_eq!(muted(&e), [false, true, false]);
+    run(&mut e, "edit.invert_clip_mute", json!({}));
+    assert_eq!(muted(&e), [true, false, false]);
+    assert_eq!(e.session().edit.selected_clips, selected);
+    assert_eq!(e.session().edit.selection, span);
+    assert_eq!(e.undo_history().len(), depth + 1);
+    run(&mut e, "edit.invert_clip_mute", json!({}));
+    assert_eq!(muted(&e), [false, true, false]);
+    assert_eq!(e.undo_history().len(), depth + 2);
+    assert!(e.undo());
+    assert_eq!(muted(&e), [true, false, false]);
+    assert!(e.undo());
+    assert_eq!(muted(&e), [false, true, false]);
+
+    run(&mut e, "edit.invert_clip_mute", json!({"clips": [a.0, a.0, b.0]}));
+    assert_eq!(muted(&e), [true, false, false]);
+    run(&mut e, "edit.invert_clip_mute", json!({"clip": other.0}));
+    assert_eq!(muted(&e), [true, false, true]);
+    run(&mut e, "edit.mute_clips", json!({"clips": [a.0, b.0]}));
+    assert_eq!(muted(&e), [true, true, true]); // Uniform menu action remains available.
 }

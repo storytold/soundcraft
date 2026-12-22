@@ -36,7 +36,7 @@ pub mod record;
 pub use devices::AudioConfig;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -74,8 +74,25 @@ use stream::{Opened, build_output, first_started, open_device, running_buffer, s
 pub struct MeterSnapshot {
     pub tracks: HashMap<TrackId, StripMeter>,
     pub main: StripMeter,
+    /// Loudness of the main mix as of the latest block played: measured after the master fader,
+    /// without the metronome, since the last [`Player::reset_loudness`]. Unlike the peaks it is
+    /// not started again by a take, and it stays when playback stops.
+    pub loudness: Loudness,
+    /// Loudness resets asked for ([`Player::reset_loudness`]) and those the audio callback has
+    /// answered here. While they differ, `loudness` is still the reading from before the reset
+    /// and is not shown ([`MeterSnapshot::shown_loudness`]).
+    loudness_resets_asked: u64,
+    loudness_resets_done: u64,
     /// Something was written since the UI last took the values.
     fresh: bool,
+}
+
+impl MeterSnapshot {
+    /// The loudness to show: `loudness`, or nothing measured while a reset is on its way to the
+    /// audio callback, so a reading taken right after a reset is never the old programme's.
+    fn shown_loudness(&self) -> Loudness {
+        if self.loudness_resets_asked > self.loudness_resets_done { Loudness::default() } else { self.loudness }
+    }
 }
 
 impl MeterSnapshot {
@@ -153,6 +170,8 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Start the loudness measurement of the main mix again from nothing.
+    ResetLoudness,
     /// Slots given a new state whose new instance could not be made: their old one goes.
     Unload(Vec<(TrackId, usize)>),
 }
@@ -549,11 +568,10 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
-    /// Shows a parameter change made elsewhere in the plugin's open editor.
-    pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
-        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
-            e.set_param(id, value);
-        }
+    /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
+    /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
+    pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
+        self.side().editor_set_param((track, slot), id, value)
     }
 
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
@@ -606,6 +624,14 @@ impl Player {
     pub fn stop(&self) {
         self.shared.playing.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
+    }
+
+    /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
+    /// nothing: the integrated loudness, the highest momentary loudness and the true peak
+    /// otherwise build up across stops and locates.
+    pub fn reset_loudness(&self) {
+        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).loudness_resets_asked += 1;
+        let _ = self.tx.send(Cmd::ResetLoudness);
     }
 
     pub fn locate(&self, at: Samples) {
@@ -678,8 +704,21 @@ impl Player {
         rate: f64,
         looped: Option<Range>,
         captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
     ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
-        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
+        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured, input_latency)
+    }
+
+    /// The latest record pass's record stamp, and the stamp the record start of a take first
+    /// `captured` with `input_latency` is projected from at the session `rate` (see
+    /// [`Player::take_start_heard`]).
+    pub fn take_start_stamps(
+        &self,
+        captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
+        rate: f64,
+    ) -> Option<(latency::Heard, latency::Heard)> {
+        self.shared.heard.take_start_stamps(captured, input_latency, rate)
     }
 
     /// The main mix's delay compensation, in session samples, that the stamp of the record start
@@ -700,6 +739,13 @@ impl Player {
     /// place (for inspection; the UI takes them instead).
     pub fn meters(&self) -> MeterSnapshot {
         self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The loudness of the main mix as of the latest block played ([`MeterSnapshot::loudness`]),
+    /// without taking the meters. Right after [`Player::reset_loudness`] it is nothing measured,
+    /// also before the audio callback has run again.
+    pub fn loudness(&self) -> Loudness {
+        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).shown_loudness()
     }
 
     /// Take the meters accumulated since the last call into reusable UI storage and start a new

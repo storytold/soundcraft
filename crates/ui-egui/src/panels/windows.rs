@@ -545,12 +545,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     {
         debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
     }
-    let mut toggle = None;
+    // A drag across the switches can change several in one frame: apply each of them.
+    let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
             if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
-                toggle = Some((p.name.clone(), on));
+                toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
                 (false, _) => ui.weak("off"),
@@ -564,7 +565,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.end_row();
         }
     });
-    if let Some((name, on)) = toggle {
+    for (name, on) in toggles {
         app.set_midi_input_enabled(&name, on);
     }
     for p in &ports {
@@ -727,8 +728,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 let mut offset = app.ui.record_offset;
                 let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
                 let field = ui.add(egui::DragValue::new(&mut offset).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)).on_hover_text(hint);
-                if field.accessible_name(crate::localization::text("Record offset")).changed() {
-                    app.ui.record_offset = offset;
+                // Through the command, as `ui.audio_device` and `setup.playback_engine` set it.
+                if field.accessible_name(crate::localization::text("Record offset")).changed()
+                    && let Err(e) = app.run("ui.audio_device", json!({"record_offset": offset}))
+                {
+                    app.ui.status = e;
                 }
                 ui.label(crate::localization::text("samples"));
             });
@@ -1008,6 +1012,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             format.response.labelled_by(main_label.id);
             ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
         });
+        lfe_lowpass_row(app, ui, main);
         for o in app.engine.session().outputs.clone() {
             ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
         }
@@ -1067,6 +1072,38 @@ fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
     if rows != app.ui.input_offsets && validate(&rows).is_ok() {
         app.ui.input_offsets = rows;
     }
+}
+
+/// A low-pass corner as the list names it: whole corners without decimals, and one a command
+/// set between them with its own, so it does not read as the preset beside it.
+fn lfe_corner_label(hz: f32) -> String {
+    format!("{hz} Hz")
+}
+
+/// The session's LFE low-pass (`mix.lfe_lowpass`): what surround panners send to the LFE passes
+/// it first. Shown when the main output has an LFE channel, or while the setting is on.
+fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model::ChannelFormat) {
+    let now = soundcraft_mix::lfe_lowpass_hz(app.engine.session());
+    if now == 0.0 && !main.speakers().contains(&soundcraft_model::Speaker::Lfe) {
+        return;
+    }
+    let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
+    ui.horizontal(|ui| {
+        let label = ui.label(crate::localization::text("LFE low-pass"));
+        let choice = egui::ComboBox::from_id_salt("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {
+            // The usual corners, and the session's own if a command set another.
+            let mut corners = vec![0.0, 80.0, 120.0];
+            if !corners.contains(&now) {
+                corners.push(now);
+            }
+            for hz in corners {
+                if ui.selectable_label(hz == now, name(hz)).clicked() && hz != now {
+                    let _ = app.run("mix.lfe_lowpass", json!({"hz": hz}));
+                }
+            }
+        });
+        choice.response.labelled_by(label.id).on_hover_text(crate::localization::text("Low-passes what surround panners send to the LFE"));
+    });
 }
 
 /// Setup › Keyboard Shortcuts.
