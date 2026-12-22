@@ -108,7 +108,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "import_audio",
             "Import Audio",
-            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them.",
+            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them; media_folder: the path of a Media Folder to copy them into instead of the session.",
             json!({
                 "path": {"type": ["string", "null"]},
                 "paths": {"type": ["array", "null"], "items": {"type": "string"}},
@@ -116,6 +116,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "at": {},
                 "new_tracks": {"type": ["boolean", "null"], "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
                 "link": {"type": "boolean"},
+                "media_folder": {"type": "string"},
             }),
             &[],
             Effect::Files,

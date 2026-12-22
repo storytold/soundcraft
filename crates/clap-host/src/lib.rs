@@ -345,6 +345,14 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
 }
 
+// Scans release the registry while walking folders and reading files. Keep other tests out of
+// the same registry until the scan and any restoration of its previous contents are complete.
+#[cfg(test)]
+fn registry_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +407,7 @@ mod tests {
             assert!(load_bundle(&d.join(f)).is_err(), "{f}");
         }
         assert!(scan_paths(std::slice::from_ref(&d)).is_empty());
+        let _guard = registry_test_guard();
         assert!(create("clap:does.not.exist").is_none());
         assert!(plugin_info("clap:does.not.exist").is_none());
         assert!(instantiate("clap:does.not.exist").is_err());

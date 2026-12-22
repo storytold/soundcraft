@@ -78,6 +78,7 @@ fn built_in(instrument: bool) -> &'static soundcraft_dsp::PluginInfo {
 
 #[test]
 fn a_plugin_dropped_on_insert_c_goes_into_insert_c() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
     let p = built_in(false);
     browse(&mut h, p.name);
@@ -92,6 +93,7 @@ fn a_plugin_dropped_on_insert_c_goes_into_insert_c() {
 
 #[test]
 fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
     let effects: Vec<_> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
     let (old, new) = (effects[0], effects[1]);
@@ -110,6 +112,7 @@ fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
 
 #[test]
 fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     // Notes comes last, so its header is below the floating Plugin Browser.
     let mut tracks: Vec<(&str, &str)> = ["Voice", "Bass", "Keys", "Pad", "Lead", "Choir"].map(|n| (n, "audio")).to_vec();
     tracks.push(("Notes", "midi"));
@@ -126,6 +129,7 @@ fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
 
 #[test]
 fn an_instrument_dropped_on_an_insert_says_where_it_goes_instead_of_failing_quietly() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
     let p = built_in(true);
     browse(&mut h, p.name);
@@ -315,6 +319,7 @@ fn install_clap_fixture() {
         std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
         dir
     });
+    let _hosts = crate::plugin_manager::scanning_hosts();
     assert!(soundcraft_clap_host::add_search_dir(dir) > 0);
 }
 

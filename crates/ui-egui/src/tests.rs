@@ -1986,6 +1986,129 @@ fn a_linked_edit_is_shown_in_the_siblings_editors() {
     assert_eq!(app.engine.revision, revision);
 }
 
+#[test]
+fn panel_edits_show_only_the_value_the_command_accepted() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    assert!(app.edit_insert_param(kick, 1, "unknown", 1.0, "drag", true).is_none());
+    assert!(app.editor_corrections.as_ref().unwrap().is_empty());
+    let requested = 1000.0;
+    app.edit_insert_param(kick, 1, "gain", requested, "drag", true).unwrap();
+    let held = linked_gain(&app, kick);
+    assert!(held < requested);
+    for t in [kick, snare] {
+        assert!(app.editor_corrections.as_ref().unwrap().contains(&(t, 1, "gain".into(), held)));
+    }
+}
+
+#[test]
+fn a_source_editor_can_revisit_a_recent_panel_value() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    for value in [-3.0, -6.0] {
+        app.edit_insert_param(kick, 1, "gain", value, "drag", true).unwrap();
+    }
+    // The same report is a late link on Snare, but a new edit on Kick.
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-3.0, -3.0));
+    assert_eq!(app.editor_corrections.as_ref().unwrap().last(), Some(&(snare, 1, "gain".into(), -3.0)));
+}
+
+#[test]
+fn a_queued_edit_reaches_the_source_again_after_a_panel_change() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    let queued = (kick, 1, "gain".into(), -3.0);
+    app.edit_insert_param(kick, 1, "gain", -6.0, "drag", true).unwrap();
+    app.editor_corrections.as_mut().unwrap().clear();
+    app.store_editor_changes(vec![queued], Vec::new());
+    for track in [kick, snare] {
+        assert_eq!(linked_gain(&app, track), -3.0);
+        assert!(app.editor_corrections.as_ref().unwrap().contains(&(track, 1, "gain".into(), -3.0)));
+    }
+
+    // Even an empty poll drains the queue. Later edits only need to reach the sibling.
+    app.edit_insert_param(kick, 1, "gain", -6.0, "drag", true).unwrap();
+    app.store_editor_changes(Vec::new(), Vec::new());
+    app.editor_corrections.as_mut().unwrap().clear();
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -3.0)][..]));
+}
+
+#[test]
+fn a_panel_scrub_and_its_cancel_reach_each_linked_editor() {
+    check_panel_scrub_cancel(false);
+}
+
+#[test]
+fn cancelling_after_the_merge_ended_shows_what_the_engine_accepted() {
+    check_panel_scrub_cancel(true);
+}
+
+fn check_panel_scrub_cancel(end_merge: bool) {
+    use egui::{Event, Key, Modifiers, accesskit::Role, vec2};
+    use egui_kittest::kittest::Queryable;
+
+    let (mut app, kick, snare) = linked_gain_pair();
+    // The group links changes, but its members needn't start with the same gain.
+    app.engine.session_mut().track_mut(snare).unwrap().mixer.inserts[1].as_mut().unwrap().params.insert("gain".into(), -6.0);
+    let before = (linked_gain(&app, kick), linked_gain(&app, snare));
+    let steps = app.engine.undo_history().len();
+    app.ui.plugin_windows = vec![(kick, 1)];
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Gain").rect().center();
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    let moved = linked_gain(h.state(), kick);
+    assert_ne!(moved, before.0);
+    assert_eq!(linked_gain(h.state(), snare), moved);
+    let shown = h.state_mut().editor_corrections.as_mut().unwrap();
+    for t in [kick, snare] {
+        assert!(shown.contains(&(t, 1, "gain".into(), moved)));
+    }
+    shown.clear();
+    if end_merge {
+        // With no open step to roll back, the field sends a compensating edit instead.
+        h.state_mut().engine.end_merge();
+    }
+    for pressed in [true, false] {
+        h.event(Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(2);
+    let to = from + vec2(36.0, 0.0);
+    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    let app = h.state_mut();
+    let held = (linked_gain(app, kick), linked_gain(app, snare));
+    if end_merge {
+        assert_eq!(held.0, before.0);
+    } else {
+        assert_eq!(held, before);
+        assert_eq!(app.engine.undo_history().len(), steps);
+    }
+    let shown = app.editor_corrections.as_ref().unwrap();
+    assert!(shown.contains(&(kick, 1, "gain".into(), held.0)));
+    assert!(shown.contains(&(snare, 1, "gain".into(), held.1)));
+    // The scrub's last value arrives late, after Escape. It cannot relink the pair.
+    let revision = app.engine.revision;
+    gain_report(app, snare, moved);
+    assert_eq!(app.engine.revision, revision);
+    assert_eq!(app.editor_corrections.as_ref().unwrap().last(), Some(&(snare, 1, "gain".into(), held.1)));
+}
+
 /// An editor that can't be shown a value (CLAP) keeps what it reports, so a report the guard
 /// would drop as an old echo is taken as the edit instead: the plugin and the session agree.
 #[test]
