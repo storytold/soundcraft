@@ -110,8 +110,6 @@ fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
     assert!(note.contains(new.name) && note.contains(old.name), "the replaced plugin is named: {note}");
 }
 
-/// #2563: dropped on the slot that already holds it, or picked in the browser aimed at that slot, a plugin keeps its
-/// settings, and the note doesn't say it was inserted.
 #[test]
 fn a_plugin_given_to_the_slot_that_holds_it_keeps_its_settings() {
     let _hosts = crate::plugin_manager::stable_hosts();

@@ -507,9 +507,7 @@ impl Player {
         self.side().generation((track, slot))
     }
 
-    /// Whether this slot's live instance refused the state stored for it. Saves keep the stored state
-    /// until [`Player::open_editor`], after which the instance's own replaces it: open the editor of
-    /// such a slot only when the user asks for it.
+    /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
     pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
         self.side().refused.contains(&(track, slot))
     }
@@ -569,7 +567,6 @@ impl Player {
         self.side().states.insert((track, slot), reader);
     }
 
-    /// Marks a slot's instance as having refused its stored state, for tests driving a fake one.
     #[doc(hidden)]
     pub fn set_state_refused(&self, track: TrackId, slot: usize) {
         self.side().refused.insert((track, slot));

@@ -376,21 +376,14 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     ui.close();
 }
 
-/// What a pick of the plugin a slot already holds did, instead of inserting it again.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Kept {
-    /// Nothing: the plugin runs with its settings.
     Running,
-    /// A hosted plugin with no live instance is being made again from its stored state. Whether it
-    /// loads, and takes that state, is only known once the audio engine has tried.
     Reloading,
-    /// It has no live instance, and its stored state couldn't be handed over.
     Failed(String),
 }
 
-/// Keeps insert `slot` on track `id`, and its settings, when it already holds `plugin`; `None` when
-/// it doesn't. A hosted plugin with no live instance (missing when the session opened, installed
-/// since) is made again, as picking it again always did.
+/// Keeps the insert when the slot already holds `plugin`; a hosted one with no live instance is made again.
 pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> Option<Kept> {
     let held = app.engine.session().track(id)?.mixer.inserts.get(slot)?.as_ref().filter(|i| i.plugin == plugin)?;
     let dead = soundcraft_mix::is_third_party(plugin) && app.player.as_ref().is_some_and(|p| p.state_generation(id, slot).is_none());
@@ -398,21 +391,17 @@ pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
         return Some(Kept::Running);
     }
     let state = held.state.clone();
-    // The slot's own state, given on purpose: the player loads it into a new instance.
     Some(match app.run("mix.insert_state", json!({"track": id.0, "slot": slot, "state": state})) {
         Ok(_) => Kept::Reloading,
         Err(e) => Kept::Failed(e),
     })
 }
 
-/// [`keep_held`] for a pick from the slot's own menu, which opens the plugin. False when the slot
-/// doesn't hold it.
 pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
     match keep_held(app, id, slot, plugin) {
         None => return false,
         Some(Kept::Running) => app.defer_open((id, slot), true, false),
-        // Not its own editor: opening that lets a save replace a stored state the plugin refused
-        // (`Player::open_editor`), so it waits until the user opens it.
+        // Opening its own editor would let a save replace a stored state the plugin refused.
         Some(Kept::Reloading) => {
             app.show_plugin_window((id, slot), false);
         }
@@ -787,8 +776,6 @@ mod tests {
         assert!(!insert_summary(&json!({"plugin": "no.such", "inserted": [{}], "skipped": []})).contains("skipped"));
     }
 
-    /// #2563: picking the plugin a slot holds keeps the insert. A hosted one that never loaded is made again, and its
-    /// own editor isn't opened for it: that would let a save replace a stored state the plugin refused.
     #[test]
     fn a_held_plugin_picked_again_is_reloaded_only_when_it_has_no_instance() {
         let mut engine = soundcraft_engine::Engine::default();
