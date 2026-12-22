@@ -889,9 +889,10 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
-    let after = l.value_at(r.end, cur);
     let from = l.value_at(r.start, cur);
     if glide {
+        // The curve goes on as it was right after the ramp, which ends on the sample at `end`: a ramp from before does too.
+        let after = l.value_at(r.end.saturating_add(1), cur);
         l.clear_range(r.start, r.end.saturating_add(2));
         if r.start > 0 {
             l.set_point(r.start - 1, before);
@@ -901,6 +902,7 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
         l.set_point(r.end.saturating_add(1), after);
     } else {
         let delta = cur - from;
+        let after = l.value_at(r.end, cur);
         let last = l.value_at(r.end - 1, cur);
         if r.start > 0 {
             l.set_point(r.start - 1, before);
@@ -1157,6 +1159,30 @@ mod tests {
             _ => 0,
         };
         assert_eq!(after, before + copied);
+    }
+
+    /// The automation after the selection stays as it was, also when a glide ended there before, or when a breakpoint
+    /// comes right after the selection.
+    #[test]
+    fn a_glide_leaves_the_automation_after_the_selection_alone() {
+        for next in [None, Some((301, -20.0))] {
+            let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+            for (at, value) in [(0, -10.0), (900, -4.0)].into_iter().chain(next) {
+                e.execute("automation.set_point", &json!({"track": t.0, "at": at, "value": value})).unwrap();
+            }
+            let values = |e: &Engine, from, to| {
+                let lane = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+                (from..to).map(|at| lane.value_at(at, 0.0)).collect::<Vec<f32>>()
+            };
+            let before = values(&e, 301, 1000);
+            for db in [0.0, -40.0] {
+                e.execute("mix.volume", &json!({"track": t.0, "db": db})).unwrap();
+                e.execute("edit.automation_glide_to_all", &json!({"start": 100, "end": 300})).unwrap();
+                assert_eq!(values(&e, 300, 301), [db], "the glide ends at the current value");
+                let after = values(&e, 301, 1000);
+                assert!(after.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-3), "a glide to {db} dB, with {next:?}: {:?}", &after[..3]);
+            }
+        }
     }
 
     #[test]
