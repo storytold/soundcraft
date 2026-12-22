@@ -1140,7 +1140,13 @@ pub fn replace_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
 /// Renames `tmp` over `file` once it is `written`, or removes it when writing or renaming failed.
 /// The caller has checked both paths ([`crate::file_access::check_write`]).
 fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result<()> {
-    if let Err(err) = written.and_then(|()| std::fs::rename(tmp, file)) {
+    // rename ignores the target's read-only bit on Unix; Windows refuses, and so does `write_file`.
+    // The entry itself is looked at, not a link's target, as rename replaces the link.
+    let protected = || match std::fs::symlink_metadata(file) {
+        Ok(m) if m.permissions().readonly() => Err(std::io::ErrorKind::PermissionDenied.into()),
+        _ => Ok(()),
+    };
+    if let Err(err) = written.and_then(|()| protected()).and_then(|()| std::fs::rename(tmp, file)) {
         let _ = std::fs::remove_file(tmp);
         return Err(EngineError::Io(format!("{}: {err}", file.display())));
     }
@@ -3255,6 +3261,25 @@ mod export_replacement_tests {
         std::fs::set_permissions(&path, original).unwrap();
         assert!(result.is_err());
         assert_eq!(bytes, b"old contents");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn replace_file_refuses_a_readonly_target_and_keeps_its_bytes() {
+        let dir = scratch("replace-readonly");
+        let path = dir.join("readonly.scraft");
+        std::fs::write(&path, b"old contents").unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        let tmp = dir.join("readonly.scraft.tmp");
+        let result = replace_file(&tmp, &path, b"new");
+        let bytes = std::fs::read(&path).unwrap();
+        let left_over = tmp.exists();
+        std::fs::set_permissions(&path, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(bytes, b"old contents");
+        assert!(!left_over, "the temporary file is removed");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(any(unix, windows))]
