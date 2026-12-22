@@ -1236,6 +1236,64 @@ fn reset_clears_clip_effect_history() {
     }
 }
 
+/// A clip-effect parameter that leaves the session (Undo of its first change) goes back to its
+/// default in the running plugin, though another parameter of the same module is still set.
+#[test]
+fn a_clip_effect_parameter_that_leaves_the_session_returns_to_its_default() {
+    for (kept, removed) in [(("eq.input_gain", -3.0), ("eq.output_gain", 12.0)), (("comp.ratio", 8.0), ("comp.makeup", 12.0))] {
+        let (mut s, t) = session_with_dc(0.1, 9600);
+        s.edit.click = false;
+        let cid = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{cid}.{}", kept.0), kept.1);
+        s.edit.values.insert(format!("clip_fx.{cid}.{}", removed.0), removed.1);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for b in 0..4 {
+            eng.render(&s, b * 512, 512, &mut out);
+        }
+        s.edit.values.remove(&format!("clip_fx.{cid}.{}", removed.0));
+        let mut fresh = MixEngine::new(48_000.0, 512);
+        let mut expect = vec![vec![0.0f32; 512]; 2];
+        fresh.render(&s, 2048, 512, &mut expect);
+        assert!(expect[0][511] > 0.01 && out[0][511] > 1.5 * expect[0][511], "{}: the parameter should be heard", removed.0);
+        eng.render(&s, 2048, 512, &mut out);
+        // Only the values may differ from here on, not the filter history or the smoothing.
+        eng.reset();
+        fresh.reset();
+        eng.render(&s, 4096, 512, &mut out);
+        fresh.render(&s, 4096, 512, &mut expect);
+        assert_eq!(out, expect, "{} kept its old value", removed.0);
+    }
+}
+
+/// Clip effects that were all removed during playback start again like new ones when a parameter
+/// comes back: neither the old values nor the audio they held is heard.
+#[test]
+fn clip_effects_that_were_all_removed_start_again_like_new_ones() {
+    let (mut s, t) = session_with_dc(0.1, 9600);
+    s.edit.click = false;
+    let cid = s.track(t).unwrap().clips()[0].id.0;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.render(&s, 0, 512, &mut out);
+    let plain = out[0][511];
+    s.edit.values.insert(format!("clip_fx.{cid}.comp.lookahead"), 5.0);
+    s.edit.values.insert(format!("clip_fx.{cid}.comp.makeup"), 12.0);
+    for b in 1..5 {
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    assert!(out[0][511] > 1.5 * plain, "the effects should be heard");
+    s.edit.values.retain(|k, _| !k.starts_with("clip_fx."));
+    eng.render(&s, 2560, 512, &mut out);
+    s.edit.values.insert(format!("clip_fx.{cid}.comp.lookahead"), 5.0);
+    eng.render(&s, 3072, 512, &mut out);
+    let mut fresh = MixEngine::new(48_000.0, 512);
+    let mut expect = vec![vec![0.0f32; 512]; 2];
+    fresh.render(&s, 3072, 512, &mut expect);
+    assert!(expect[0][511] > 0.01, "the clip should sound");
+    assert_eq!(out, expect, "the removed effects came back");
+}
+
 fn impulse_at(ch: &[f32]) -> Vec<usize> {
     ch.iter().enumerate().filter(|(_, v)| v.abs() > 1e-4).map(|(i, _)| i).collect()
 }

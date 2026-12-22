@@ -1,5 +1,5 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
-use super::clips::{ClipFx, clip_fx_params, render_clip};
+use super::clips::{ClipFx, clip_fx_params, render_clip, stored_clip_fx_params};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
@@ -362,7 +362,14 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             continue;
         }
         match clip_fx_params(s, clip.id.0) {
-            None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
+            None => {
+                // Effects that were all removed must not come back with their old state when one is
+                // set again. Bypassed ones stay, so switching them on again makes no plugins.
+                if strip.clip_fx.contains_key(&clip.id.0) && stored_clip_fx_params(s, clip.id.0).is_none() {
+                    strip.clip_fx.remove(&clip.id.0);
+                }
+                render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch);
+            }
             Some(params) => {
                 let nch = strip.buf.len();
                 if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < frames {
