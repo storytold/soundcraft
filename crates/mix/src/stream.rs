@@ -1117,6 +1117,13 @@ mod tests {
         st.publish(&cache);
     }
 
+    /// Held by every test that cues streams: [`cue_streams`] starts a new round for every stream
+    /// in the process, so a test cueing at the same time would clear this test's cues.
+    fn cue_round() -> MutexGuard<'static, ()> {
+        static CUE_ROUND: Mutex<()> = Mutex::new(());
+        lock(&CUE_ROUND)
+    }
+
     fn bound(st: &StreamedAudio) -> usize {
         STREAM_CACHE_BLOCKS * STREAM_BLOCK * st.channels() * size_of::<f32>()
     }
@@ -1282,13 +1289,15 @@ mod tests {
         let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
         let st = streamed(&stub).unwrap();
-        let ptr = Arc::as_ptr(&st) as usize;
+        // A weak reference keeps the stream's memory from being reused by a stream another test
+        // opens meanwhile, so its address names this stream only.
+        let weak = Arc::downgrade(&st);
         drop(st);
-        let held = |ptr: usize| STREAMS.read().unwrap().iter().any(|(_, s)| Arc::as_ptr(s) as usize == ptr);
-        assert!(held(ptr));
+        let held = || STREAMS.read().unwrap().iter().any(|(_, s)| std::ptr::eq(Arc::as_ptr(s), weak.as_ptr()));
+        assert!(held());
         drop(stub);
         worker_step();
-        assert!(!held(ptr), "released with no further open");
+        assert!(!held(), "released with no further open");
     }
 
     #[test]
@@ -1344,6 +1353,7 @@ mod tests {
     /// replaces the old one.
     #[test]
     fn each_clip_cueing_a_shared_source_keeps_its_cue_until_the_next_round() {
+        let _cues = cue_round();
         let dir = Scratch::new("cues");
         let (path, _) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
@@ -1368,6 +1378,7 @@ mod tests {
 
     #[test]
     fn the_audio_thread_plays_only_cached_blocks_and_never_reads_the_file() {
+        let _cues = cue_round();
         let dir = Scratch::new("live");
         let (path, decoded) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
@@ -1439,6 +1450,7 @@ mod tests {
     /// starts again.
     #[test]
     fn the_loop_start_keeps_a_cue_when_two_clips_of_a_source_play_at_the_start() {
+        let _cues = cue_round();
         let dir = Scratch::new("loop-cue");
         let (mut s, st) = shared_source(&dir, 40);
         one_clip_tracks(&mut s, &[(0, block_offset(10)), (0, block_offset(20))]);
@@ -1455,6 +1467,7 @@ mod tests {
     /// thread still plays the blocks already read: a busy cache is not a buffer of silence.
     #[test]
     fn a_busy_cache_still_plays_the_blocks_already_read() {
+        let _cues = cue_round();
         let dir = Scratch::new("busy-cache");
         let (path, decoded) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
@@ -1631,6 +1644,7 @@ mod tests {
         const STREAMS_PLAYED: usize = 64;
         const CALLBACK: usize = 128;
         const BLOCKS: usize = 8;
+        let _cues = cue_round();
         let dir = Scratch::new("sixty-four");
         let mut s = Session::default();
         let mut streams = Vec::new();

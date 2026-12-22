@@ -117,7 +117,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"enabled": s.edit.flag("midi.beat_clock"), "offset": s.edit.value("midi.beat_clock.offset", 0.0), "destination": text(&s.edit, "midi.beat_clock.destination")}))
         }),
-        cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{filter?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
+        cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{mode?: all|only|all_except, kinds?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], filter?: [...], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
         cmd!(noundo "setup.midi_input_devices", "MIDI Input Devices...", ["Setup", "MIDI"], None, "{enable?: [names], disable?: [names]}", always, midi_inputs),
         cmd!(noundo "setup.transcription_settings", "Transcription Settings...", ["Setup"], None, "{enabled?: bool, language?: 'en'}", always, |e, p| {
             let s = e.session_mut();
@@ -508,11 +508,51 @@ fn kinds(p: &Value, key: &str) -> Vec<&'static str> {
 }
 
 fn midi_filter(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mode = p.get("mode").and_then(Value::as_str);
+    if p.get("mode").is_some() && !mode.is_some_and(|m| ["all", "only", "all_except"].contains(&m)) {
+        return Err(super::bad("setup.midi_input_filter", "mode must be all, only, or all_except"));
+    }
+    let selected = match mode.and_then(|_| p.get("kinds")) {
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| super::bad("setup.midi_input_filter", "kinds must be an array of MIDI message kinds"))?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|kind| MIDI_FILTER_KINDS.contains(kind))
+                    .ok_or_else(|| super::bad("setup.midi_input_filter", "kinds contains an unknown MIDI message kind"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
     let s = e.session_mut();
-    for k in kinds(p, "filter") {
+    if let Some(mode) = mode {
+        s.edit.set_flag("midi.filter.only", mode == "only");
+        s.edit.set_flag("midi.filter.all", mode == "all");
+        s.edit.set_flag("midi.filter.mode.all_except", mode == "all_except");
+        for k in MIDI_FILTER_KINDS {
+            s.edit.set_flag(
+                &format!("midi.filter.{k}"),
+                match mode {
+                    "all" => false,
+                    "only" => !selected.contains(&k),
+                    _ => selected.contains(&k),
+                },
+            );
+        }
+    }
+    let filter = kinds(p, "filter");
+    let allow = kinds(p, "allow");
+    if !filter.is_empty() || !allow.is_empty() {
+        s.edit.set_flag("midi.filter.only", false);
+        s.edit.set_flag("midi.filter.all", false);
+        s.edit.set_flag("midi.filter.mode.all_except", false);
+    }
+    for k in filter {
         s.edit.set_flag(&format!("midi.filter.{k}"), true);
     }
-    for k in kinds(p, "allow") {
+    for k in allow {
         s.edit.set_flag(&format!("midi.filter.{k}"), false);
     }
     let filtered: Vec<&str> = MIDI_FILTER_KINDS.iter().copied().filter(|k| s.edit.flag(&format!("midi.filter.{k}"))).collect();
@@ -561,9 +601,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
-    // A Sampler's sample is session audio too.
-    needed.extend(picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)));
-    let samples: Vec<SourceId> = picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
+    // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
+    let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
+    needed.extend(samples.iter().copied());
     needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
@@ -620,9 +660,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                 });
             }
         }
-        // The donor's source ids mean nothing here: remap the sample, or drop it when it didn't come along.
-        if let Some(ins) = tr.instrument.as_mut() {
-            ins.sample = ins.sample.and_then(|sid| map.get(&sid.0).copied());
+        // The donor's source ids mean nothing here: remap what each plugin plays, or drop it when it didn't come along.
+        for plugin in crate::track_plugins_mut(&mut tr) {
+            plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
         }
         // Busses are matched by name (created when missing).
         let remap = |s: &mut Session, r: &Route| -> Route {
@@ -801,6 +841,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_legacy_midi_updates_preserve_the_explicit_filter_mode() {
+        let mut e = Engine::default();
+        let command = "setup.midi_input_filter";
+        let only = e.execute(command, &json!({"mode": "only", "kinds": ["notes"]})).unwrap();
+        let before = e.session().edit.flags.clone();
+        for params in [json!({"filter": []}), json!({"allow": ["unknown"]}), json!({"filter": [null], "allow": []})] {
+            assert_eq!(e.execute(command, &params).unwrap(), only);
+            assert_eq!(e.session().edit.flags, before);
+        }
+
+        e.execute(command, &json!({"allow": ["cc"]})).unwrap();
+        assert!(!e.session().edit.flag("midi.filter.only"));
+        assert!(!e.session().edit.flag("midi.filter.cc"));
+
+        // Recognized legacy edits still switch to the inferred mode, with allow applied last.
+        e.execute(command, &json!({"mode": "all", "filter": ["notes", "unknown"]})).unwrap();
+        assert!(!e.session().edit.flag("midi.filter.all"));
+        assert!(e.session().edit.flag("midi.filter.notes"));
+        e.execute(command, &json!({"filter": ["notes", "sysex"], "allow": ["notes"]})).unwrap();
+        assert!(!e.session().edit.flag("midi.filter.notes"));
+        assert!(e.session().edit.flag("midi.filter.sysex"));
+    }
+
+    #[test]
     fn engine_and_midi_settings() {
         let mut e = Engine::default();
         let r = e.execute("setup.playback_engine", &json!({"buffer_size": 300, "device": "Interface"})).unwrap();
@@ -809,6 +873,30 @@ mod tests {
         assert_eq!(r["device"], "Interface");
         let r = e.execute("setup.midi_input_filter", &json!({"filter": ["sysex", "bogus"]})).unwrap();
         assert_eq!(r["filtered"], json!(["sysex"]));
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes", "cc"]})).unwrap();
+        assert_eq!(r["filtered"], json!(["pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "sysex", "realtime"]));
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "all", "kinds": ["notes"]})).unwrap();
+        assert_eq!(r["filtered"], json!([]));
+        assert!(e.session().edit.flag("midi.filter.all"));
+        assert!(!e.session().edit.flag("midi.filter.mode.all_except"));
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": ["program"]})).unwrap();
+        assert_eq!(r["filtered"], json!(["program"]), "All Except retains the selected Program Change filter");
+        assert!(e.session().edit.flag("midi.filter.mode.all_except"), "All Except with a selection remains explicit");
+        e.execute("setup.midi_input_filter", &json!({"mode": "all"})).unwrap();
+        let before = e.session().edit.flags.clone();
+        assert!(e.execute("setup.midi_input_filter", &json!({"mode": "invalid"})).is_err());
+        assert_eq!(e.session().edit.flags, before, "invalid mode is rejected before mutation");
+        for invalid in [json!("notes"), json!(["note"]), json!([1])] {
+            assert!(e.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": invalid})).is_err());
+            assert_eq!(e.session().edit.flags, before, "invalid kinds are rejected before mutation");
+        }
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
+        assert_eq!(r["filtered"], json!([]));
+        // Legacy scripts remain incremental and retain allow-over-filter precedence.
+        let r = e.execute("setup.midi_input_filter", &json!({"filter": ["sysex"], "allow": ["notes"]})).unwrap();
+        assert_eq!(r["filtered"], json!(["sysex"]));
+        assert!(!e.session().edit.flag("midi.filter.all"), "legacy edits replace saved All mode");
+        assert!(!e.session().edit.flag("midi.filter.mode.all_except"), "legacy edits use inferred mode");
         let r = e.execute("setup.midi_input_devices", &json!({"enable": ["Keys"]})).unwrap();
         assert_eq!(r["enabled"], json!(["Keys"]));
         assert_eq!(r["applied"], false, "headless switches no device");

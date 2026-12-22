@@ -1,6 +1,6 @@
 # UI parity
 
-> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-14 · **Change:** minor (drag an insert to move it, Option/Alt-drag to copy it, #2000) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-21 · **Change:** minor (I/O Setup: LFE low-pass for surround panner sends; previously minor: Loudness window: live LUFS and true peak of the main mix; previously minor: drag an insert, a send or an instrument to move it, Option/Alt-drag to copy it, #2000) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 How SoundCraft feels in the hands of a Pro Tools user: tools, modes, modifiers, shortcuts,
 windows, meters. Measured from `crates/model/src/session.rs` (tools, modes), the command
@@ -44,11 +44,12 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Window | Status | Notes |
 |---|---|---|
 | Edit window: rulers, track headers, view columns, Clip List, Groups, Tracks list | ✅ | Track Pin (new in 2026.4) ✅ (`track.pin`); Tracks and Groups and the Clip List sit in full-height dock columns at the window's sides |
-| Mix window: strips, views (inserts, sends, I/O, comments, EQ curve, preamps, instruments) | ✅ | Narrow Mix ✅; Mix and Edit on screen at once (Window › Mix in Separate Window, its own native window) ✅; drag an insert to another slot or track to move it, Option/Alt-drag to copy it, or the insert menu's Move to / Copy to (#2000) ✅, sends not yet; Delay Compensation view, HEAT and the Object view (no object routing yet) missing |
+| Mix window: strips, views (inserts, sends, I/O, comments, EQ curve, preamps, instruments) | ✅ | Narrow Mix ✅; Mix and Edit on screen at once (Window › Mix in Separate Window, its own native window) ✅; drag an insert to another slot or track to move it, Option/Alt-drag to copy it, or the insert menu's Move to / Copy to (#2000) ✅; the same for sends, dragged by their letter, refusing a drop that would loop (#2000) ✅; and for an instrument track's instrument, onto another instrument track (#2000) ✅; Delay Compensation view, HEAT and the Object view (no object routing yet) missing |
 | MIDI Editor, Score Editor, Event List | 🟡 | Dock height bug fixed (#113); notation editing shallow |
 | Transport, Big Counter, Memory Locations, Automation, Video, Universe, Renderer, UI Customization | ✅ present | |
+| Loudness (opened from Search) | 🟡 | Momentary, short-term and integrated LUFS, highest momentary loudness and true peak of the main mix during playback, as numbers and bars, measured after the master fader and without the click, as a bounce reports them; Reset starts them again (#1633). Commands `window.loudness`, `meters.loudness`, `meters.loudness_reset`. Not in the Window menu (it follows the Pro Tools catalog); no loudness range (LRA), targets or history graph |
 | Workspace / sound browser with previews | ❌ | G-16 |
-| I/O Setup | 🟡 | Busses and paths; no hardware channel matrix (G-01) |
+| I/O Setup | 🟡 | Busses and paths; no hardware channel matrix (G-01); LFE low-pass (Off, 80 Hz, 120 Hz) for what surround panners send to the LFE (#1311) |
 | Preferences | 🟡 | Many settings stored, fewer honoured |
 | Window configurations, Tile/Cascade | 🟡 | Configurations ✅; Tile/Cascade in PR #151 |
 | Plugin windows | 🟡 | Generic parameter sliders; Pro Tools plugins have bespoke GUIs (#138 asks for skeuomorphic design); multi-page plugin views (#6); Alt/Option-click returns a parameter to its default |
@@ -71,6 +72,10 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-21 | minor | I/O Setup: LFE low-pass, a session setting that low-passes (24 dB/octave) what surround panners send to the LFE (`mix.lfe_lowpass`, #1311). Readiness estimate unchanged |
+| 2026-12-21 | minor | Loudness window (opened from Search): momentary, short-term and integrated LUFS, highest momentary loudness and true peak of the main mix during playback, with Reset (#1633). Readiness estimate unchanged |
+| 2026-12-14 | minor | Drag an instrument track's instrument onto another instrument track to move it, Option/Alt-drag to copy it, with its settings and plugin state; an instrument dropped on an insert slot, or an insert on the instrument slot, is refused with the reason under the slot (#2000). Readiness estimate unchanged |
+| 2026-12-14 | minor | Drag a send by its letter to move it, Option/Alt-drag to copy it, across slots and tracks, with its bus, level, pan, pre/post, mute and automation; a drop that would feed a track back into itself is refused, with the reason in a notice under the slot (#2000). Readiness estimate unchanged |
 | 2026-12-14 | minor | Drag an insert to move it, Option/Alt-drag to copy it, across slots and tracks, with its settings, plugin state and automation (#2000, carrying #659). Readiness estimate unchanged |
 | 2026-10-27 | minor | Clip Effects gain supports Alt/Option-click reset to 0 dB and Ctrl/Cmd fine adjustment. Readiness estimate unchanged |
 | 2026-10-25 | minor | Zoom Toggle row: Alt+Shift+E and Alt-click cancel Zoom Toggle and keep the view. Readiness estimate unchanged |
