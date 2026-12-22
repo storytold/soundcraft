@@ -340,6 +340,44 @@ fn a_cut_that_ends_past_a_locked_clip_keeps_the_line_into_its_tail() {
     }
 }
 
+#[test]
+fn a_shuffle_paste_over_a_range_with_a_locked_clip_keeps_the_curve_under_it() {
+    // A Shuffle paste over a selection replaces it by cutting it first; a locked clip in the
+    // selection stays, and so does the curve it hears.
+    for time in [true, false] {
+        let what = format!("{} lock", if time { "time" } else { "edit" });
+        let (mut e, t, id) = setup(true);
+        let s = e.session_mut();
+        let c = s.find_clip_mut(id).unwrap();
+        c.start = 300_000;
+        c.length = 100_000;
+        let lane = s.track_mut(t).unwrap().automation.iter_mut().find(|l| l.param == AutoParam::Volume).unwrap();
+        lane.points.clear();
+        for (at, v) in [(0, 0.0), (200_000, -20.0), (350_000, -10.0), (600_000, 0.0)] {
+            lane.set_point(at, v);
+        }
+        lock(&mut e, id, time);
+        run(&mut e, "edit.mode", json!({"mode": "shuffle"}));
+        run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": 700_000, "end": 750_000}));
+        let before = points(&e, t);
+        let under: Vec<(i64, f32)> = (300_000..400_000).step_by(5_000).chain([399_999]).map(|at| (at, value(&e, t, at))).collect();
+        run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 100_000, "end": 500_000}));
+        run(&mut e, "edit.paste", json!({"tracks": [t.0]}));
+        assert!(e.session().find_clip(id).is_some_and(|(_, c)| (c.start, c.end()) == (300_000, 400_000)), "{what}: the locked clip stays");
+        for (at, v) in &under {
+            assert!(close(value(&e, t, *at), *v), "{what}: under the locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
+        }
+        // The cut pins the span at 100,000; the paste opens 50,000 there, moving that pin to 150,000.
+        assert!(
+            !points(&e, t).iter().any(|p| p.0 > 100_000 && p.0 < 300_000 && p.0 != 150_000),
+            "{what}: the replaced span keeps no inner points: {:?}",
+            points(&e, t)
+        );
+        run(&mut e, "edit.undo", json!({}));
+        assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+    }
+}
+
 /// What each of `ids` hears at a few offsets from its start.
 fn heard_by(e: &Engine, t: TrackId, ids: &[ClipId]) -> Vec<Vec<f32>> {
     ids.iter()
