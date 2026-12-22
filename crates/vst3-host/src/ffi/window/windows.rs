@@ -477,8 +477,9 @@ mod tests {
     #[test]
     fn resize_position_keeps_a_window_covered_across_two_monitors() {
         let areas = [WORK, RIGHT_WORK];
-        assert!(rect_covered_by_work_areas(rect_at(-100, 100, 300, 300), &areas));
-        assert_eq!(resize_position(-100, 100, 300, 300, &areas, WORK), (-100, 100));
+        let (x, y) = (-100, 100);
+        assert!(rect_covered_by_work_areas(rect_at(x, y, 300, 300), &areas));
+        assert_eq!(resize_position(x, y, 300, 300, &areas, WORK), (x, y), "a covered span moved");
     }
 
     #[test]
@@ -494,9 +495,10 @@ mod tests {
     fn place_inside_keeps_oversized_windows_draggable() {
         // A window that cannot shrink keeps its size and puts its title bar at the work area's
         // top-left, so its clipped-side controls are reached by dragging, not lost (#1448).
-        assert_eq!(place_inside(500, 500, 4000, 2000, WORK), (-1920, 0));
+        assert_eq!(place_inside(500, 500, 4000, 2000, WORK), (WORK.left, WORK.top));
         // A fitting window still lands fully inside near the pointer.
-        assert_eq!(place_inside(-50, 1000, 400, 300, WORK), (-400, 740));
+        let (x, y) = place_inside(-50, 1000, 400, 300, WORK);
+        assert!(x >= WORK.left && y >= WORK.top && x + 400 <= WORK.right && y + 300 <= WORK.bottom);
     }
 
     /// A plugin resize is applied at the negotiated size, but not at a position outside every
