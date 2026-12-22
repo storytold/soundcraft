@@ -69,6 +69,8 @@ impl Level<'_> {
 pub(crate) struct FaderEnd {
     /// The level of each in dB. `None` while automation drives it.
     set: [Option<f32>; 2],
+    /// Where the block was, and the level of both together there. A stopped transport stays at that place.
+    here: (Samples, f32),
     /// The level of both together on the frame after it, had nobody moved them.
     next: f32,
 }
@@ -83,9 +85,10 @@ pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], 
     let to = pos.saturating_add(i64::try_from(last).unwrap_or(i64::MAX));
     let db = |at: Samples| faders.iter().map(|l| l.at(at)).sum::<f32>();
     let set = faders.map(|l| if let Level::Fixed(db) = l { Some(db) } else { None });
-    let Some(end) = before.replace(FaderEnd { set, next: db(to.saturating_add(1)) }) else { return Level::Fixed(0.0) };
+    let Some(end) = before.replace(FaderEnd { set, here: (pos, db(pos)), next: db(to.saturating_add(1)) }) else { return Level::Fixed(0.0) };
     let moved = end.set.iter().zip(&set).any(|(was, is)| was.is_some() && is.is_some() && was != is);
-    let start = end.next - db(pos);
+    let was = if end.here.0 == pos { end.here.1 } else { end.next };
+    let start = was - db(pos);
     // A one-frame block has no room for a ramp, so the new level applies at once.
     if moved && last > 0 && start.is_finite() { Level::Ramp { from: pos, to, start, end: 0.0 } } else { Level::Fixed(0.0) }
 }

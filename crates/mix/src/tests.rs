@@ -2743,11 +2743,34 @@ fn a_vca_moved_where_the_automation_of_its_member_jumps_leaves_the_jump_at_its_s
     let mut mixer = MixEngine::new(48_000.0, 512);
     let mut out = vec![vec![0.0; 512]; 2];
     mixer.render(&s, 0, 512, &mut out);
+    assert!(out[0][511] > 0.1, "{}", out[0][511]);
     let at = [-20.0, -32.0].map(|db| out[0][511] * db_to_gain(db));
     s.track_mut(vca).unwrap().mixer.volume_db = -12.0;
     mixer.render(&s, 512, 512, &mut out);
     assert!((out[0][0] - at[0]).abs() < 1e-5, "{} for {}", out[0][0], at[0]);
     assert!((out[0][511] - at[1]).abs() < 1e-5, "{} for {}", out[0][511], at[1]);
+}
+
+/// While stopped, every block is at the playhead again. What automation does behind it isn't reached.
+#[test]
+fn a_fader_moved_with_an_input_monitored_while_stopped_ramps_from_the_level_at_the_playhead() {
+    let (mut s, member, vca) = session_under(TrackKind::Vca);
+    let track = s.track_mut(member).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.input_monitor = true;
+    s.track_mut(vca).unwrap().lane_mut(&AutoParam::Volume).points =
+        [(511, 0.0), (512, -20.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).to_vec();
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    mixer.monitor_only = true;
+    mixer.input = vec![vec![0.25; 512]];
+    let mut out = vec![vec![0.0; 512]; 2];
+    mixer.render(&s, 0, 512, &mut out);
+    let unity = out[0][511];
+    assert!(unity > 0.1, "{unity}");
+    s.track_mut(member).unwrap().mixer.volume_db = -12.0;
+    mixer.render(&s, 0, 512, &mut out);
+    assert!((out[0][0] - unity).abs() < 1e-5, "{} for {unity}", out[0][0]);
+    assert!((out[0][511] - unity * db_to_gain(-12.0)).abs() < 1e-5, "{}", out[0][511]);
 }
 
 #[test]
