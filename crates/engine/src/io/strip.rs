@@ -247,6 +247,15 @@ fn non_silent(
     if spans.iter().map(Range::len).fold(0, i64::saturating_add) > s.sample_rate.samples(86_400.0) {
         return Err(EngineError::BadParams("edit.strip_silence".into(), format!("`{}` has more than a day of clips to scan", tr.name)));
     }
+    // A clip dropped over a locked one lies on top of it, and the sound from below isn't its own.
+    let mut alone = None;
+    if !spans.is_empty() && !tr.clips().iter().all(strippable) {
+        let s = alone.insert(s.clone());
+        if let Some(pl) = s.track_mut(t).and_then(|x| x.playlist_mut()) {
+            pl.clips.retain(strippable);
+        }
+    }
+    let s = alone.as_ref().unwrap_or(s);
     let window = i64::try_from(STRIP_WINDOW_SAMPLES / tr.channels().max(1)).unwrap_or(i64::MAX);
     let len = |n: Samples| u64::try_from(n).unwrap_or(0);
     let mut scan = soundcraft_dsp::offline::SilenceScan::new(thr, len(min_len));
@@ -457,6 +466,23 @@ mod strip_tests {
             assert_eq!(names, std::iter::once("silence".to_string()).chain(numbered).collect::<Vec<_>>(), "{mode}: only its pieces take the name");
             assert_eq!(named, names.len() - 1, "{mode}");
         }
+    }
+
+    /// A clip dropped over a locked one lies on top of it. The silence in the upper clip goes, also where the lower one
+    /// sounds.
+    #[test]
+    fn the_sound_of_a_locked_clip_is_not_taken_for_that_of_a_clip_over_it() {
+        let (mut e, t) = tone_gap_tone();
+        let s = e.session_mut();
+        let id = s.new_clip_id();
+        let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+        let below = Clip::audio(id, "below", clips[0].source().unwrap(), 0, 48_000, 48_000);
+        clips.push(Clip { time_locked: true, ..below });
+        let p = json!({"track": t.0, "start": 0, "end": 144_000, "pad_before_ms": 0, "pad_after_ms": 0});
+        e.execute("edit.strip_silence", &p).unwrap();
+        let mut after: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.time_locked)).collect();
+        after.sort_unstable();
+        assert_eq!(after, [(0, 48_000, false), (48_000, 96_000, true), (96_000, 144_000, false)]);
     }
 
     /// A MIDI clip has no audio, so all of it reads as silence.
