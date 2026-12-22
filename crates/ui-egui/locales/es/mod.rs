@@ -2273,7 +2273,7 @@ error_templates! {
     "score too large: over {n} bytes" => "partitura demasiado grande: más de {n} bytes",
     "select MIDI clips" => "selecciona clips MIDI",
     "select a MIDI or instrument track" => "selecciona una pista MIDI o de instrumento",
-    "select a VCA master" => "selecciona un VCA master",
+    "select an active VCA master" => "selecciona un VCA master activo",
     "select a clip" => "selecciona un clip",
     "select a clip in the Clip List, or pass `clips`" => "selecciona un clip en la Lista de clips o pasa `clips`",
     "select a range on the timeline" => "selecciona un rango en la línea de tiempo",

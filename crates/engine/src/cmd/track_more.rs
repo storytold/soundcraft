@@ -749,13 +749,15 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.coalesce_vca";
     let picked = tracks_param(e, id, p)?;
     let s = e.session_mut();
+    // An inactive one leaves its members' level alone, so there is nothing to fold into it.
+    let acts = |t: &Track| t.kind == TrackKind::Vca && !t.inactive;
     let vcas: Vec<TrackId> = if picked.is_empty() {
-        s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| t.id).collect()
+        s.tracks.iter().filter(|t| acts(t)).map(|t| t.id).collect()
     } else {
-        picked.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Vca)).collect()
+        picked.into_iter().filter(|t| s.track(*t).is_some_and(acts)).collect()
     };
     if vcas.is_empty() {
-        return Err(bad(id, "select a VCA master"));
+        return Err(bad(id, "select an active VCA master"));
     }
     let mut out = Vec::new();
     for v in vcas {
@@ -1180,6 +1182,22 @@ mod tests {
         let tr = e.session().track(a).unwrap();
         assert!((tr.lane(&AutoParam::Volume).unwrap().value_at(2500, 0.0) + 10.0).abs() < 1e-4);
         assert!(tr.lane(&trim_param()).is_none());
+    }
+
+    #[test]
+    fn coalescing_an_inactive_vca_is_refused() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("track.new", &json!({"kind": "vca"})).unwrap();
+        let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+        e.execute("track.vca", &json!({"tracks": [ids[0].0], "vca": ids[1].0})).unwrap();
+        e.execute("mix.volume", &json!({"tracks": [ids[1].0], "db": -6.0})).unwrap();
+        e.execute("track.make_inactive", &json!({"tracks": [ids[1].0], "inactive": true})).unwrap();
+        for tracks in [json!([ids[1].0]), json!([])] {
+            assert!(e.execute("track.coalesce_vca", &json!({"tracks": tracks})).is_err());
+        }
+        let levels: Vec<f32> = e.session().tracks.iter().map(|t| t.mixer.volume_db).collect();
+        assert_eq!(levels, [0.0, -6.0]);
     }
 
     #[test]
