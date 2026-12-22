@@ -668,6 +668,29 @@ fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 4800);
 }
 
+/// With nothing monitored, what the filter still holds at the end is not played: a converted file has no
+/// frames after its end either.
+#[test]
+fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
+    let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
+    st.fill(&mut [0.0], 1);
+    let mut s = Session::clone(&st.session);
+    s.tracks.iter_mut().for_each(|t| t.mixer.input_monitor = false);
+    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Play { from: 0, end: Some(4800), looped: None }).unwrap();
+    let mut out = vec![0.0; 6000];
+    for callback in out.chunks_mut(256) {
+        st.fill(callback, 1);
+    }
+    let level = out[4000];
+    assert!(level > 0.1, "the clip plays");
+    let converted = soundcraft_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
+    for (n, (x, expected)) in out.iter().zip(&converted).enumerate().skip(4000) {
+        assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
+    }
+    assert!(out[converted.len()..].iter().all(|x| *x == 0.0), "the last frame heard is {:?}", out.iter().rposition(|x| *x != 0.0));
+}
+
 #[test]
 fn what_was_rendered_ahead_of_the_playhead_is_not_heard_after_a_stop() {
     let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
