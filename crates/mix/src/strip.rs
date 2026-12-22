@@ -1146,7 +1146,8 @@ mod apply_params_tests {
         let tr = s.track_mut(t).unwrap();
         tr.automation = vec![lane(0, crate::AUDITION_PARAM, Some(4.0))];
         let ins = Insert::new("cleanq");
-        let (mut slot, _) = recorder_of("cleanq");
+        // The real plugin: the lane compares what it sent with the value the plugin reports.
+        let mut slot = PluginSlot::new("cleanq".into(), 2, soundcraft_dsp::create("cleanq").unwrap());
         // Several blocks each: the lane must not take the band back while the audition holds it.
         let mut play = |audition: Option<f32>, tr: &Track| {
             slot.audition = audition;
