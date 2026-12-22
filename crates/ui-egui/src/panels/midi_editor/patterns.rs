@@ -330,12 +330,11 @@ pub(crate) fn close_name(app: &mut SoundApp) {
     }
 }
 
-/// After Undo or Redo: a name being typed for a clip that is gone goes with it, as a new clip can
-/// get the same id.
-pub(crate) fn forget_gone_name(app: &mut SoundApp) {
-    if app.midi.patterns.rename.as_ref().is_some_and(|r| app.engine.session().find_clip(r.clip).is_none()) {
-        app.midi.patterns.rename = None;
-    }
+/// After Undo or Redo: a name being typed is dropped, as the Rename Clip dialog is. Kept later, it
+/// would be a new edit, which clears what Redo can bring back; and its clip can be gone, and a new
+/// one get the same id.
+pub(crate) fn forget_name(app: &mut SoundApp) {
+    app.midi.patterns.rename = None;
 }
 
 /// Rename the clip as typed; what to say about it, when there was something to do.

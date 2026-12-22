@@ -172,6 +172,39 @@ fn a_name_being_typed_is_kept_when_the_editor_goes_out_of_sight() {
 }
 
 #[test]
+fn undo_and_redo_drop_a_name_being_typed_and_redo_still_works() {
+    for moved in ["edit.undo", "edit.redo"] {
+        let (mut h, ids) = harness("step_grid");
+        let name = |h: &Harness<'_, SoundApp>, id| h.state().engine.session().find_clip(id).unwrap().1.name.clone();
+        for new in ["Verse A", "Verse B"] {
+            h.state_mut().run("clip.rename", json!({"clip": ids[1], "name": new})).unwrap();
+        }
+        if moved == "edit.redo" {
+            for _ in 0..2 {
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+            }
+        }
+        h.state_mut().run("midi.pattern_select", json!({"clip": ids[0]})).unwrap();
+        h.run_steps(2);
+        menu(&h, "Intro, bars 1 to 8").click();
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Button, "Rename...").click();
+        h.run_steps(4);
+        h.event(Event::Text("Bridge".into()));
+        h.run_steps(2);
+        h.state_mut().run(moved, json!({})).unwrap();
+        h.run_steps(2);
+        assert!(h.query_by_role_and_label(Role::TextInput, "Pattern name").is_none(), "{moved}: the field closes");
+        // Leaving the editor would keep a name still being typed.
+        h.state_mut().run("window.midi_back", json!({})).unwrap();
+        h.run_steps(2);
+        assert_eq!((name(&h, ids[0]), name(&h, ids[1])), ("Intro".into(), "Verse A".into()), "{moved}: the session is as it left it");
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        assert_eq!(name(&h, ids[1]), "Verse B", "{moved}: Redo still goes on");
+    }
+}
+
+#[test]
 fn alt_up_and_down_switch_in_every_view_and_leave_the_grid_cursor() {
     for view in VIEWS {
         let (mut h, ids) = harness(view);
