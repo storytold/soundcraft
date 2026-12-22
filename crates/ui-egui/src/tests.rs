@@ -61,19 +61,21 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
-/// The status line says how many of the tracks have no send for the volume's curve, and says nothing when all have one.
+/// The status line says how many of the tracks have no send for the volume's curve, and screen readers hear it. When all
+/// have one, it says nothing, not even what an earlier copy left out.
 #[test]
 fn copy_to_send_says_how_many_tracks_it_left_out() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     for (tracks, said) in [
-        (json!(["Snare"]), ""),
         (json!(["Snare", "Kick"]), "1 track skipped: it has no Send A"),
+        (json!(["Snare"]), ""),
         (json!(["Snare", "Kick", "Bass"]), "2 tracks skipped: they have no Send A"),
+        (json!(["Kick", "Bass"]), "none of the tracks has a send in slot A"),
     ] {
-        app.ui.status.clear();
-        app.run("automation.copy_to_send", json!({"tracks": tracks})).unwrap();
-        assert_eq!(app.ui.status, said);
-        assert_eq!(app.ui.announcement, said);
+        let before = app.ui.announcements;
+        let _ = app.run("automation.copy_to_send", json!({"tracks": tracks}));
+        assert!(app.ui.status.ends_with(said) && app.ui.status.is_empty() == said.is_empty(), "{said:?}: {}", app.ui.status);
+        assert_eq!(app.ui.announcements > before && app.ui.announcement == app.ui.status, !said.is_empty(), "{said:?} is heard");
     }
 }
 

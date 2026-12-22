@@ -45,12 +45,13 @@ impl SoundApp {
         }
     }
 
-    /// Say on the status line, and through its live region, how many of the tracks have no such send.
+    /// Say on the status line, and through its live region, how many of the tracks have no such send. When all have one,
+    /// the line is cleared, so that it doesn't show how an earlier copy went.
     fn announce_copy_to_send(&mut self, result: &Value) {
         let n = result["skipped"].as_array().map_or(0, Vec::len);
         let which = char::from(b'A' + result["slot"].as_u64().unwrap_or(0) as u8);
         match n {
-            0 => {}
+            0 => self.ui.status.clear(),
             1 => self.ui.say(crate::localized_format!("1 track skipped: it has no Send {which}", which = which)),
             _ => self.ui.say(crate::localized_format!("{n} tracks skipped: they have no Send {which}", n = n, which = which)),
         }
@@ -193,8 +194,8 @@ impl SoundApp {
             }
             Err(e) => {
                 self.ui.status = crate::localization::error_text(&e.to_string());
-                if id == "edit.move_clips" {
-                    // A refused drop is heard, like one that lands.
+                if id == "edit.move_clips" || id == "automation.copy_to_send" {
+                    // A refused drop is heard, like one that lands, and so is a copy that finds no send.
                     self.ui.announce_status();
                 }
                 log::warn!("{id}: {e}");
