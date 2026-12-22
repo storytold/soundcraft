@@ -246,6 +246,18 @@ impl SavedMarks {
         values.iter().copied().find(|v| self.views.contains(&format!("{setting}={v}"))).or_else(|| values.first().copied())
     }
 
+    /// Do both show the same settings? Retry metadata (lineage and revisions) is not shown, so a save that changes only
+    /// that is no change to a window.
+    fn same_shown(&self, other: &Self) -> bool {
+        self.favorites == other.favorites
+            && self.hidden == other.hidden
+            && self.seen == other.seen
+            && self.formats_off == other.formats_off
+            && self.folders == other.folders
+            && self.views == other.views
+            && self.recent == other.recent
+    }
+
     fn has(&self, mark: Mark, id: &str) -> bool {
         match mark {
             Mark::Favorite => self.is_favorite(id),
@@ -382,7 +394,6 @@ struct PendingMark {
     revision_floor: u64,
     key_revision: Option<u64>,
     disk_value: bool,
-    missing_generation: Option<u64>,
 }
 
 impl PendingMark {
@@ -416,9 +427,6 @@ impl PluginMarks {
     fn pending_matches(&self, pending: &PendingMark, marks: &SavedMarks) -> bool {
         if !pending.retryable || pending.revision_floor != marks.revision_floor {
             return false;
-        }
-        if let Some(generation) = pending.missing_generation {
-            return self.known_missing && generation == self.retry_generation && marks.lineage.is_none();
         }
         if self.known_missing || pending.lineage.is_none() || pending.lineage != marks.lineage {
             return false;
@@ -456,8 +464,11 @@ impl PluginMarks {
         format!("{mark}:{id}")
     }
 
+    /// Only a versioned file this engine read can prove what a retry would replace. A missing file proves nothing:
+    /// it may be one that other engines wrote and a reset removed since, so a mark that fails to save then stays
+    /// in memory for this run only.
     fn has_retry_baseline(&self) -> bool {
-        (self.save_observed || self.lock_snapshot) && (self.known_missing || self.disk.lineage.is_some())
+        (self.save_observed || self.lock_snapshot) && !self.known_missing && self.disk.lineage.is_some()
     }
 
     fn pending(&self, mark: Mark, id: &str, value: bool, retryable: bool) -> PendingMark {
@@ -471,7 +482,6 @@ impl PluginMarks {
             revision_floor: self.disk.revision_floor,
             key_revision: self.disk.mark_revisions.get(&key).copied(),
             disk_value: self.disk.has(mark, id),
-            missing_generation: self.known_missing.then_some(self.retry_generation),
         }
     }
 
@@ -501,7 +511,7 @@ impl PluginMarks {
         // away, or a file the caller can (or no longer can) read.
         let before = self.current();
         let read = self.read(force, false);
-        if self.current() != before {
+        if !self.current().same_shown(&before) {
             self.changes += 1;
         }
         read
@@ -972,13 +982,14 @@ impl PluginMarks {
                 current_keys.sort();
                 current_keys.dedup();
                 advance_revisions(&mut current_only, &current_keys);
+                // The rotation a move-aside forces is part of what is written, so the retries are judged against it.
+                if self.moved_aside {
+                    rotate_lineage(&mut current_only, &current_keys);
+                }
                 if included.iter().any(|pending| !self.pending_matches(pending, &current_only)) {
                     return Err(Refusal::TooLarge(format!(
                         "plugin favorites would be larger than {MAX_PREFS_BYTES} bytes while preserving pending marks"
                     )));
-                }
-                if self.moved_aside {
-                    rotate_lineage(&mut current_only, &current_keys);
                 }
                 let text = match serialize(&current_only) {
                     Ok(text) => text,
@@ -1140,8 +1151,8 @@ mod retry_order_tests {
         assert!(mark_store.write(dir, &blocked_temp, next, &[(Mark::Favorite, "compressor".into())]).is_err());
         std::fs::remove_dir(&blocked_temp).unwrap();
         let pending = mark_store.pending(Mark::Favorite, "compressor", true, true);
-        assert!(pending.retryable && pending.missing_generation == Some(mark_store.retry_generation));
-        mark_store.unsaved.push(pending);
+        assert!(!pending.retryable, "a missing file is no baseline for a retry");
+        mark_store.run_only.push(pending);
     }
 
     #[test]
@@ -1402,14 +1413,83 @@ mod retry_order_tests {
 
     #[test]
     fn a_known_missing_file_can_retry_its_first_mark_after_transient_write_failure() {
+        // The maintainers chose the opposite of what this name says: a first mark that fails while the file is missing
+        // is kept for this run only and reported unsaved, because a later save cannot tell a transient failure from a
+        // settings reset in between.
         let dir = settings_dir("missing-first-write");
-        let mut marks = PluginMarks::new(&dir);
-        defer_favorite_on_missing_file(&mut marks, &dir);
-        save(&mut marks, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+        let prefs = dir.join(PREFS_FILE);
+        let (mut waiting, mut other) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
+        defer_favorite_on_missing_file(&mut waiting, &dir);
+        assert!(waiting.unsaved.is_empty(), "the mark holds no retry");
+        assert!(!waiting.saved(), "the mark is reported unsaved");
+
+        // Another engine writes the file and a reset removes it before the waiting engine reads it again.
+        save(&mut other, &dir, &[(Mark::Favorite, "compressor", false)]);
+        std::fs::remove_file(&prefs).unwrap();
+        save(&mut waiting, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+
         let mut fresh = PluginMarks::new(&dir);
         assert_eq!(fresh.read(true, false), (None, true));
-        assert!(fresh.current().is_favorite("compressor"));
-        assert!(fresh.current().is_hidden("room_reverb"));
+        assert!(fresh.current().is_hidden("room_reverb"), "the later save keeps its own change");
+        assert!(!fresh.current().is_favorite("compressor"), "the earlier mark cannot return after a reset");
+        assert!(waiting.current().is_favorite("compressor"), "the mark stays visible for this run");
+        assert!(!waiting.saved(), "the mark is still reported unsaved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_changes_only_retry_metadata_is_no_change_to_a_window() {
+        let dir = settings_dir("metadata-only-save");
+        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
+        let (mut shown, mut other) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
+        assert_eq!(shown.refresh(true), (None, true));
+        assert_eq!(other.read(true, false), (None, true));
+        let changes = shown.changes();
+        // The other engine explicitly clears a mark that is already clear: the revision advances, nothing shown does.
+        save(&mut other, &dir, &[(Mark::Favorite, "limiter", false)]);
+        assert_eq!(shown.refresh(false), (None, true));
+        assert_eq!(shown.changes(), changes);
+        save(&mut other, &dir, &[(Mark::Favorite, "limiter", true)]);
+        assert_eq!(shown.refresh(false), (None, true));
+        assert!(shown.changes() > changes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retry_queued_after_a_quarantine_survives_a_size_fallback() {
+        let size = |marks: &SavedMarks| serde_json::to_vec(marks).unwrap().len();
+        let mut baseline = versioned_settings();
+        baseline.recent = (0..RECENT_CAP - 1).map(|i| format!("recent-{i}")).collect();
+        baseline.recent.push(String::new());
+        let mut favorite = baseline.clone();
+        favorite.apply(&(Mark::Favorite, "compressor".into(), true));
+        advance_revisions(&mut favorite, &[PluginMarks::revision_key(Mark::Favorite, "compressor")]);
+        let mut unversioned = baseline.clone();
+        unversioned.apply(&(Mark::Hidden, "room_reverb".into(), true));
+        unversioned.lineage = None;
+        // Room for the rotated lineage a quarantine forces on the next write.
+        let padding = MAX_PREFS_BYTES as usize - size(&baseline).max(size(&favorite)).max(size(&unversioned)) - 64;
+        baseline.recent.last_mut().unwrap().push_str(&"x".repeat(padding));
+        let dir = settings_dir("cap-after-quarantine");
+        let path = dir.join(PREFS_FILE);
+        std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+        let mut marks = PluginMarks::new(&dir);
+        assert_eq!(marks.read(true, false), (None, true));
+        std::fs::write(&path, b"{damaged generation").unwrap();
+        assert!(marks.refresh(true).0.expect("the damaged file is reported").contains("kept as"));
+        assert!(marks.moved_aside);
+        defer_favorite(&mut marks, &dir);
+        assert_eq!(marks.unsaved.len(), 1);
+
+        assert!(matches!(marks.set(Mark::Hidden, "room_reverb", Some(true), true), SetOutcome::Done { saved: Err(_), .. }));
+        assert!(!path.exists(), "the refused save wrote nothing");
+        assert_eq!(marks.unsaved.len(), 1, "the retry stays queued instead of turning run-only after the rotation");
+        assert!(marks.unsaved[0].retryable);
+
+        assert!(marks.note_recent("delay").is_ok());
+        let mut fresh = PluginMarks::new(&dir);
+        assert_eq!(fresh.read(true, false), (None, true));
+        assert!(fresh.current().is_favorite("compressor"), "the retry saved with the later, smaller save");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
