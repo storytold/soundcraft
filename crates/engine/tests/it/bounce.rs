@@ -311,6 +311,454 @@ fn demo_bounce_levels_are_pinned() {
     }
 }
 
+/// An engine whose session is one stereo track playing `samples` from 0.
+fn engine_with(samples: Vec<f32>) -> soundcraft_engine::Engine {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = samples.len();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Source"));
+    let source = soundcraft_engine::io::add_source(s, "source", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "source", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    e
+}
+
+fn sine(amp: f32, secs: f32) -> Vec<f32> {
+    (0..(48_000.0 * secs) as usize).map(|i| amp * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin()).collect()
+}
+
+fn bounce_to(e: &mut soundcraft_engine::Engine, path: &std::path::Path, extra: serde_json::Value) -> serde_json::Value {
+    let mut p = serde_json::json!({"path": path, "bit_depth": "32f", "dither": false});
+    if let (Some(o), Some(x)) = (p.as_object_mut(), extra.as_object()) {
+        o.extend(x.clone());
+    }
+    e.execute("file.bounce_mix", &p).unwrap()
+}
+
+/// `target_lufs` brings the integrated loudness to the target when the true-peak ceiling allows it.
+#[test]
+fn loudness_target_is_reached_under_the_ceiling() {
+    let dir = scratch("bounce-lufs-reached");
+    let mut e = engine_with(sine(0.05, 3.0));
+    let r = bounce_to(&mut e, &dir.join("Mix.wav"), serde_json::json!({"target_lufs": -16.0, "true_peak_ceiling_db": -1.0}));
+    let lufs = r["lufs"].as_f64().unwrap();
+    assert!((lufs + 16.0).abs() < 0.1, "{r}");
+    assert!(r["true_peak_db"].as_f64().unwrap() <= -1.0, "{r}");
+    assert!(r["gain_db"].as_f64().unwrap() > 0.0 && r.get("warning").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the target would push the true peak over the ceiling, the gain stops at the ceiling and the
+/// result says how loud the file came out, with a warning.
+#[test]
+fn loudness_target_held_by_the_true_peak_ceiling_says_so() {
+    let dir = scratch("bounce-lufs-ceiling");
+    // Quiet tone with sharp spikes: a peak far above its loudness.
+    let mut samples = sine(0.02, 3.0);
+    for i in (0..samples.len()).step_by(4800) {
+        samples[i] = 0.5;
+    }
+    let mut e = engine_with(samples);
+    let r = bounce_to(&mut e, &dir.join("Mix.wav"), serde_json::json!({"target_lufs": -10.0, "true_peak_ceiling_db": -1.0}));
+    let (lufs, tp) = (r["lufs"].as_f64().unwrap(), r["true_peak_db"].as_f64().unwrap());
+    assert!(lufs < -11.0, "short of the target: {r}");
+    assert!((tp + 1.0).abs() < 0.05, "the true peak sits at the ceiling: {r}");
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("ceiling") && warning.contains(&format!("{lufs:.1} LUFS")), "{warning}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Silence, or audio shorter than one 400 ms gating block, has no loudness to move: the file is written
+/// at unity gain, with a warning.
+#[test]
+fn unmeasurable_loudness_is_written_at_unity_with_a_warning() {
+    let dir = scratch("bounce-lufs-unmeasured");
+    for (name, samples) in [("silence", vec![0.0; 48_000]), ("short", sine(0.1, 0.2))] {
+        let mut e = engine_with(samples.clone());
+        let path = dir.join(format!("{name}.wav"));
+        let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -16.0}));
+        assert!(r["warning"].as_str().unwrap().contains("too short"), "{name}: {r}");
+        assert_eq!(r["gain_db"].as_f64(), Some(0.0), "{name}: {r}");
+        let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+        let mix = soundcraft_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
+        assert_eq!(file.channels, mix, "{name}: unity gain");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The true-peak ceiling is hard: a loud clip too short to measure is not normalized, but it is
+/// lowered to the ceiling (never raised), and the warning says so.
+#[test]
+fn a_short_loud_clip_is_lowered_to_the_true_peak_ceiling() {
+    let dir = scratch("bounce-lufs-short-loud");
+    // 0.3 s near full scale: under one gating block, true peak far over -1 dBTP.
+    let samples = sine(0.99, 0.3);
+    let mut e = engine_with(samples.clone());
+    let path = dir.join("Mix.wav");
+    let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -16.0, "true_peak_ceiling_db": -1.0}));
+    let tp = r["true_peak_db"].as_f64().unwrap();
+    assert!(tp <= -1.0 + 1e-3, "the written true peak stays under the ceiling: {r}");
+    assert!(r["gain_db"].as_f64().unwrap() < 0.0, "{r}");
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("too short") && warning.contains("-1 dBTP true-peak ceiling"), "{r}");
+    // The file holds what was measured: it decodes to the mix lowered by that gain.
+    let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    let gain = 10f32.powf(r["gain_db"].as_f64().unwrap() as f32 / 20.0);
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
+    for (f, m) in file.channels.iter().flatten().zip(mix.iter().flatten()) {
+        assert!((f - m * gain).abs() < 1e-6, "{f} vs {}", m * gain);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sound longer than a gating block whose every 400 ms block is under the -70 LUFS absolute gate has
+/// no integrated loudness either: written at unity gain, with a warning that says it is too quiet
+/// rather than silent or short.
+#[test]
+fn loudness_too_quiet_to_measure_is_written_at_unity_and_says_so() {
+    let dir = scratch("bounce-lufs-too-quiet");
+    // About -74 LUFS, for 2 s.
+    let samples = sine(0.0002, 2.0);
+    let mut e = engine_with(samples.clone());
+    let path = dir.join("Mix.wav");
+    let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -16.0}));
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("too quiet") && warning.contains("-70 LUFS gate"), "{r}");
+    assert_eq!(r["gain_db"].as_f64(), Some(0.0), "{r}");
+    let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
+    assert_eq!(file.channels, mix, "unity gain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A target near the -70 LUFS gate can take the quieter blocks under it: the written file then
+/// measures louder than the target, and the result says so instead of calling the target reached.
+#[test]
+fn a_target_at_the_gate_that_the_file_misses_says_so() {
+    let dir = scratch("bounce-lufs-at-gate");
+    // 2 s at about -26 LUFS, then 2 s 6 dB quieter: both halves count before the gain.
+    let mut samples = sine(0.05, 2.0);
+    samples.extend(sine(0.025, 2.0));
+    let mut e = engine_with(samples);
+    let r = bounce_to(&mut e, &dir.join("Mix.wav"), serde_json::json!({"target_lufs": -69.0}));
+    let lufs = r["lufs"].as_f64().unwrap();
+    assert!(lufs > -68.5, "the quieter half fell under the gate: {r}");
+    let warning = r["warning"].as_str().map(str::to_string).unwrap_or_default();
+    assert!(warning.contains(&format!("{lufs:.1} LUFS, not the -69 LUFS target")), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ceiling can hold the gain so low that every 400 ms block falls under the -70 LUFS gate: the
+/// file's loudness cannot be measured, and the warning says that instead of quoting the sentinel.
+#[test]
+fn a_ceiling_that_takes_every_block_under_the_gate_says_so() {
+    let dir = scratch("bounce-lufs-ceiling-gate");
+    // A subsonic tone is nearly inaudible to the K-weighting, but its true peak is far over the ceiling.
+    let samples: Vec<f32> = (0..48_000 * 4).map(|i| 1.5 * (std::f32::consts::TAU * 0.18 * i as f32 / 48_000.0).sin()).collect();
+    let mut e = engine_with(samples);
+    let r = bounce_to(&mut e, &dir.join("Mix.wav"), serde_json::json!({"target_lufs": -16.0, "true_peak_ceiling_db": -1.0}));
+    assert!(r["lufs"].as_f64().unwrap() <= -70.0 && r["gain_db"].as_f64().unwrap() < 0.0, "{r}");
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("ceiling lowered the gain") && warning.contains("cannot be measured"), "{r}");
+    assert!(!warning.contains("-144"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BS.1770 leaves the LFE out of loudness. A 7.1 bounce whose only sound is a low-level LFE tone
+/// has nothing to measure, so it must not be raised toward the target.
+#[test]
+fn a_7_1_lfe_only_passage_is_not_raised() {
+    let dir = scratch("bounce-lufs-lfe");
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("setup.main_format", &serde_json::json!({"format": "7.1"})).unwrap();
+    let sr = e.session().sample_rate.hz();
+    // 7.1 is L R C LFE Lrs Rrs Lss Rss: a 60 Hz tone on the LFE only, about -30 dBFS.
+    let frames = 96_000;
+    let mut channels = vec![vec![0.0f32; frames]; 8];
+    channels[3] = (0..frames).map(|i| 0.03 * (std::f32::consts::TAU * 60.0 * i as f32 / 48_000.0).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Surround71, Some("LFE"));
+    let source = soundcraft_engine::io::add_source(s, "lfe", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "lfe", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    let path = dir.join("Mix.wav");
+    let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -16.0}));
+    let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    assert_eq!(file.channels.len(), 8, "an unfolded 7.1 bounce: {r}");
+    let lfe_peak = file.channels[3].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(lfe_peak > 0.02, "the tone reaches the LFE channel: {lfe_peak}");
+    assert_eq!(r["gain_db"].as_f64(), Some(0.0), "not raised: {r}");
+    assert!(r["warning"].as_str().unwrap_or_default().contains("too quiet"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A loudness target is reached by the BS.1770 weights of the bounced format's speakers. The written
+/// file is measured here with those weights spelled out, so a bounce that weighs a channel wrong
+/// lands off the target: 7.1's side surrounds (90 degrees) count 1.41, its rears (150 degrees) 1.
+#[test]
+fn a_loudness_target_is_reached_with_the_sound_in_any_speakers() {
+    let dir = scratch("bounce-lufs-speakers");
+    let surround_71 = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.41, 1.41];
+    // (name, main format, track format, channels with sound, weights of the main format)
+    let cases: [(&str, &str, &str, &[usize], &[f32]); 6] = [
+        ("7.1 sides", "7.1", "7.1", &[6, 7], &surround_71),
+        ("7.1 rears", "7.1", "7.1", &[4, 5], &surround_71),
+        ("7.1 front", "7.1", "7.1", &[0, 1], &surround_71),
+        ("5.1 surrounds", "5.1", "5.1", &[4, 5], &[1.0, 1.0, 1.0, 0.0, 1.41, 1.41]),
+        ("stereo", "stereo", "stereo", &[0, 1], &[1.0, 1.0]),
+        ("mono track", "stereo", "mono", &[0], &[1.0, 1.0]),
+    ];
+    for (name, main, format, sounding, weights) in cases {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("setup.main_format", &serde_json::json!({"format": main})).unwrap();
+        let fmt = soundcraft_model::ChannelFormat::from_id(format).unwrap();
+        let tone = sine(0.05, 3.0);
+        let frames = tone.len();
+        let mut channels = vec![vec![0.0f32; frames]; fmt.channels()];
+        for &c in sounding {
+            channels[c].clone_from(&tone);
+        }
+        let s = e.session_mut();
+        let audio = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, fmt, Some(name));
+        let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        soundcraft_engine::edit::place_clip(s, track, clip);
+        let path = dir.join(format!("{name}.wav"));
+        let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -20.0}));
+        let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+        assert_eq!(file.channels.len(), weights.len(), "{name}: {r}");
+        let mut m = soundcraft_dsp::meter::LoudnessMeter::new(48_000.0, weights.len());
+        for (c, w) in weights.iter().enumerate() {
+            m.set_channel_weight(c, *w);
+        }
+        m.process(&file.channels, frames);
+        let written = m.integrated_lufs();
+        assert!((written + 20.0).abs() < 0.1, "{name}: the file measures {written} LUFS, not -20: {r}");
+        assert!(r.get("warning").is_none(), "{name}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A range that ends on a transient at its last sample has inter-sample peaks past that sample.
+/// The ceiling and the reported true peak must count them: measured with silence after it, the
+/// written file stays at or under the ceiling and reads what the result says.
+#[test]
+fn a_bounce_ending_on_a_transient_keeps_its_true_peak_under_the_ceiling() {
+    let dir = scratch("bounce-lufs-end-transient");
+    let mut samples = sine(0.02, 1.0);
+    samples.extend([0.7, 0.7, -0.7, -0.7]);
+    let mut e = engine_with(samples.clone());
+    let path = dir.join("Mix.wav");
+    let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -10.0, "true_peak_ceiling_db": -1.0}));
+    let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    assert_eq!(file.channels[0].len(), samples.len(), "the range ends on the transient: {r}");
+    let mut m = soundcraft_dsp::meter::LoudnessMeter::new(48_000.0, file.channels.len());
+    m.process(&file.channels, samples.len());
+    m.process(&vec![vec![0.0; 32]; file.channels.len()], 32);
+    let written = f64::from(m.true_peak_db());
+    assert!(written <= -1.0 + 1e-3, "the file's true peak is over the ceiling: {written} dBTP, {r}");
+    let reported = r["true_peak_db"].as_f64().unwrap();
+    assert!((reported - written).abs() < 1e-3, "reported {reported}, written {written}: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loudness_options_are_checked() {
+    let dir = scratch("bounce-lufs-params");
+    let mut e = engine_with(sine(0.1, 1.0));
+    let p = |x: serde_json::Value| {
+        let mut p = serde_json::json!({"path": dir.join("Mix.wav")});
+        p.as_object_mut().unwrap().extend(x.as_object().unwrap().clone());
+        p
+    };
+    for (bad, why) in [
+        (serde_json::json!({"target_lufs": -16, "normalize": true}), "together"),
+        (serde_json::json!({"target_lufs": 3}), "between -70 and 0"),
+        (serde_json::json!({"target_lufs": -16, "true_peak_ceiling_db": 1}), "between -30 and 0"),
+        (serde_json::json!({"true_peak_ceiling_db": -1}), "goes with `target_lufs`"),
+        (serde_json::json!({"target_lufs": "loud"}), "must be a number"),
+    ] {
+        let err = e.execute("file.bounce_mix", &p(bad.clone())).unwrap_err().to_string();
+        assert!(err.contains(why), "{bad}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The loudness a playback engine measures while it plays a range (issue #1633) is the loudness
+/// the bounce of that range reports, whatever the device's block size.
+#[test]
+fn loudness_measured_while_playing_matches_the_bounce_report() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let s = e.session();
+    let dir = scratch("bounce-live-loudness");
+    let r = Range::new(s.sample_rate.samples(10.0), s.sample_rate.samples(16.0));
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let mut bounce = Bounce::new(e.session_arc(), &dir.join("Mix.wav"), r, &opts, None, false, false).unwrap();
+    let done = loop {
+        if let Some(done) = bounce.step(|| false).unwrap() {
+            break done;
+        }
+    };
+    assert!(done.lufs > -60.0 && done.true_peak_db > -60.0, "the range is not silent: {} LUFS, {} dBTP", done.lufs, done.true_peak_db);
+    for block in [64usize, 480, 512] {
+        let mut live = soundcraft_mix::MixEngine::new(s.sample_rate.as_f64() as f32, 512);
+        live.measure_loudness(true);
+        let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(s)];
+        let mut pos = r.start;
+        while pos < r.end {
+            let n = block.min(usize::try_from(r.end - pos).unwrap());
+            live.render(s, pos, n, &mut out);
+            pos += n as i64;
+        }
+        let l = live.main_loudness;
+        assert!((l.integrated_lufs - done.lufs).abs() < 0.05, "block {block}: integrated {} against the bounce's {}", l.integrated_lufs, done.lufs);
+        assert!(
+            (l.true_peak_db - done.true_peak_db).abs() < 0.05,
+            "block {block}: true peak {} against the bounce's {}",
+            l.true_peak_db,
+            done.true_peak_db
+        );
+        assert!(l.max_momentary_lufs >= l.momentary_lufs && l.short_term_lufs > -60.0, "{l:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A main format with as many channels in another layout (7.1.2 to 5.1.4) is another programme: the live
+/// measurement starts again, as it does when the channel count changes.
+#[test]
+fn loudness_starts_again_when_the_main_format_changes_at_the_same_channel_count() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    e.execute("setup.main_format", &serde_json::json!({"format": "7.1.2"})).unwrap();
+    let rate = e.session().sample_rate;
+    let mut live = soundcraft_mix::MixEngine::new(rate.as_f64() as f32, 512);
+    live.measure_loudness(true);
+    let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(e.session())];
+    assert_eq!(out.len(), 10);
+    let mut pos = rate.samples(10.0);
+    for _ in 0..100 {
+        live.render(e.session(), pos, 512, &mut out);
+        pos += 512;
+    }
+    assert!(live.main_loudness.integrated_lufs > -60.0, "{:?}", live.main_loudness);
+    // An edit that keeps the format keeps the measurement.
+    live.sync(e.session());
+    assert!(live.main_loudness.integrated_lufs > -60.0);
+    e.execute("setup.main_format", &serde_json::json!({"format": "5.1.4"})).unwrap();
+    assert_eq!(soundcraft_mix::main_channels(e.session()), 10);
+    live.sync(e.session());
+    assert_eq!(live.main_loudness, soundcraft_mix::Loudness::default());
+}
+
+#[test]
+fn bounce_delivery_rate_leaves_default_and_session_unchanged() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let sr = e.session().sample_rate.hz();
+    let before = e.session_arc();
+    let dir = scratch("bounce-delivery-rate");
+    for normalize in [false, true] {
+        let mut outcomes = Vec::new();
+        for explicit in [false, true] {
+            let path = dir.join(format!("default-{normalize}-{explicit}.wav"));
+            let mut p = serde_json::json!({
+                "path": path, "bit_depth": "32f", "dither": false,
+                "normalize": normalize, "start": 1001, "end": 14003,
+            });
+            if explicit {
+                p["sample_rate"] = serde_json::json!(sr);
+            }
+            let mut result = e.execute("file.bounce_mix", &p).unwrap();
+            result.as_object_mut().unwrap().remove("path");
+            outcomes.push((std::fs::read(&path).unwrap(), result));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+    }
+    assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn converted_bounce_preserves_channels_output_meter_and_timecode() {
+    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    let rate = 48_000u32;
+    let mut e = soundcraft_engine::Engine::default();
+    let s = e.session_mut();
+    s.timecode_start = i64::from(rate) * 60;
+    s.outputs[0].format = ChannelFormat::Surround60;
+    let n = rate as usize + 7;
+    let channels: Vec<Vec<f32>> = (0..6)
+        .map(|ch| {
+            (0..n).map(|i| (std::f32::consts::TAU * (220.0 + ch as f32 * 71.0) * i as f32 / rate as f32).sin() * (ch + 1) as f32 / 24.0).collect()
+        })
+        .collect();
+    let id = soundcraft_engine::io::add_source(s, "synthetic", craft_audio::AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Surround60, Some("Test"));
+    let c = Clip::audio(s.new_clip_id(), "Test", id, 0, 0, i64::try_from(n).unwrap());
+    soundcraft_engine::edit::place_clip(s, t, c);
+    let dir = scratch("bounce-converted-surround");
+    let path = dir.join("Converted.wav");
+    let delivery = 44_100;
+    let from = 1001i64;
+    let to = 46_813i64;
+    let result = e
+        .execute(
+            "file.bounce_mix",
+            &serde_json::json!({
+                "path":path, "sample_rate":delivery, "start":from, "end":to, "bit_depth":"32f", "dither":false, "normalize":true,
+            }),
+        )
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, decoded) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+    let info = craft_audio::probe(&bytes, Some("wav")).unwrap();
+    let convert = |count: i64| u64::try_from((count * i64::from(delivery) + i64::from(rate / 2)) / i64::from(rate)).unwrap();
+    assert_eq!(decoded.sample_rate, delivery);
+    assert_eq!(decoded.frames() as u64, convert(to - from));
+    assert_eq!(result["frames"].as_u64(), Some(decoded.frames() as u64));
+    assert_eq!(info.bwf.unwrap().time_reference, convert(i64::from(rate) * 60 + from));
+    assert_eq!(decoded.channels.len(), 6);
+    let peaks: Vec<_> = decoded.channels.iter().map(|ch| ch.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
+    assert!(peaks.windows(2).all(|p| p[1] > p[0]));
+    assert!((peaks.last().unwrap() - soundcraft_dsp::db_to_gain(-0.1)).abs() < 1e-6);
+    let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(delivery as f32, 6);
+    // The bounce weighs each channel by its speaker, not by the channel count alone.
+    for (c, sp) in ChannelFormat::Surround60.speakers().iter().enumerate() {
+        meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
+    }
+    meter.process(&decoded.channels, decoded.frames());
+    // The bounce completes the true-peak interpolation past the last sample before it reports.
+    meter.flush_true_peak();
+    assert_eq!(result["lufs"].as_f64(), Some(f64::from(meter.integrated_lufs())));
+    assert_eq!(result["true_peak_db"].as_f64(), Some(f64::from(meter.true_peak_db())));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_converted_bounce_preserves_destination() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-conversion-cancel");
+    let path = dir.join("Mix.wav");
+    std::fs::write(&path, b"existing file").unwrap();
+    let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
+    let delivery = soundcraft_engine::io::BounceDelivery {
+        sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(),
+        normalize: false,
+        fold_stereo: false,
+    };
+    let mut job = Bounce::new_at_rate(e.session_arc(), &path, Range::new(0, 12_003), &opts, None, delivery).unwrap();
+    while job.progress() <= 0.36 {
+        assert!(job.step(|| false).unwrap().is_none());
+    }
+    assert!(job.progress() < 0.85);
+    drop(job);
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
     use craft_audio::EncodeFormat;
@@ -327,4 +775,20 @@ fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
         assert_eq!(std::fs::read(&path).unwrap(), b"previous delivery");
         assert_eq!(folder.path().read_dir().unwrap().count(), 1, "no staging file");
     }
+}
+
+#[test]
+fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("long.wav");
+    let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
+    let delivery =
+        soundcraft_engine::io::BounceDelivery { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), normalize: true, fold_stereo: true };
+    let range = Range::new(0, e.session().sample_rate.samples(3600.0));
+    let mut bounce = Bounce::new_at_rate(e.session_arc(), &path, range, &opts, None, delivery).unwrap();
+    assert_eq!(bounce.frames(), 44_100 * 3600);
+    assert!(bounce.step(|| false).unwrap().is_none());
+    drop(bounce);
+    assert_eq!(folder.path().read_dir().unwrap().count(), 0);
 }
