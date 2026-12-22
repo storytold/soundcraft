@@ -1365,6 +1365,19 @@ impl Side {
         self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
     }
 
+    /// Whether `key`'s instance is the one `prepare` keeps for a session that needs `spec` there
+    /// (plugin, channel count and state generation), or, with no `spec`, none: a slot the player
+    /// knows nothing of.
+    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, u64)>) -> bool {
+        match (self.shadow.get(&key), spec) {
+            (None, None) => true,
+            (Some((id, ch, _)), Some((want_id, want_ch, generation))) => {
+                id == want_id && *ch == want_ch && self.made_for.get(&key).copied().unwrap_or(0) == generation
+            }
+            _ => false,
+        }
+    }
+
     /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
     /// built-ins with an impulse response to work out) and that the audio thread does not have yet:
     /// for a slot whose plugin, channel count, state generation (`gens`) or impulse response

@@ -1,6 +1,7 @@
 //! Track menu commands.
 use super::{
     CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
+    validate_automation_target,
 };
 
 use crate::no_input::NewTrackInputs;
@@ -1526,7 +1527,11 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
         .iter()
         .map(|t| {
             let tr = e.session().track(*t).ok_or_else(|| bad("track.view", "no track"))?;
-            Ok((*t, super::mix::stored_view(tr, &v, "track.view")?))
+            let stored = super::mix::stored_view(tr, &v, "track.view")?;
+            if let Some(param) = soundcraft_model::parse_auto_param(&stored) {
+                validate_automation_target(e, "track.view", &[*t], &param)?;
+            }
+            Ok((*t, stored))
         })
         .collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();

@@ -569,6 +569,16 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         destinations.push(super::mix::resolve_automation_lane(tr, &parsed, id)?);
     }
     let cb = e.clipboard.clone();
+    // Refuse a plugin parameter the plugin marks as not automatable (whether forced or taken
+    // from a track's current view) before any lane is written.
+    for (i, t) in tracks.iter().enumerate() {
+        let Some(lanes) = cb.automation.get(i % cb.automation.len().max(1)) else { continue };
+        if lanes.iter().all(|l| l.points.is_empty()) {
+            continue;
+        }
+        let Some(dst) = destinations.get(i) else { continue };
+        super::validate_automation_target(e, id, &[*t], dst)?;
+    }
     let s = e.session_mut();
     let mut written = 0;
     for (i, (t, dst)) in tracks.iter().zip(destinations.iter()).enumerate() {

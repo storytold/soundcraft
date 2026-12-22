@@ -1,7 +1,7 @@
 //! Mixer, insert, send and automation commands.
 use super::{
     CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, range_param, str_param,
-    track_param, tracks_required,
+    track_param, tracks_required, validate_automation_target,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
@@ -1838,6 +1838,14 @@ pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -
     })
 }
 
+/// A resolved lane the plug-in doesn't offer for automation is refused, before any track is written.
+fn validate_automation_lanes(e: &Engine, cmd: &str, lanes: &[(TrackId, AutoParam)]) -> Result<()> {
+    for (t, lane) in lanes {
+        validate_automation_target(e, cmd, &[*t], lane)?;
+    }
+    Ok(())
+}
+
 fn resolve_automation_lanes(session: &Session, tracks: &[TrackId], param: &AutoParam, cmd: &str) -> Result<Vec<(TrackId, AutoParam)>> {
     let mut out = Vec::with_capacity(tracks.len());
     for id in tracks {
@@ -1874,6 +1882,7 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     // Resolve every track before writing, so one unknown name leaves the others untouched.
     check_instrument_lane(e, cmd, &tracks, &parsed)?;
     let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
+    validate_automation_lanes(e, cmd, &lanes)?;
     let s = e.session_mut();
     for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
@@ -1896,6 +1905,7 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
     check_instrument_lane(e, cmd, &tracks, &parsed)?;
     let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
+    validate_automation_lanes(e, cmd, &lanes)?;
     let s = e.session_mut();
     for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
@@ -1994,7 +2004,11 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             v
         } else {
             let parsed = soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
-            vec![resolve_automation_lane(tr, &parsed, cmd)?]
+            // The lane written is the one in the track's view, which can name a parameter the plug-in
+            // in that slot has since stopped offering for automation.
+            let lane = resolve_automation_lane(tr, &parsed, cmd)?;
+            validate_automation_target(e, cmd, &[*t], &lane)?;
+            vec![lane]
         };
         plan.push((*t, params));
     }

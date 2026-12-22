@@ -364,10 +364,17 @@ mod tests {
 
     #[test]
     fn filter_uses_unicode_lowercase_and_rejects_more_than_200_characters() {
-        let param =
-            ParamInfo {
-                id: "größe", name: "Résonance Über", min: 0.0, max: 1.0, default: 0.5, unit: Unit::None, taper: Taper::Linear, choices: &[]
-            };
+        let param = ParamInfo {
+            id: "größe",
+            name: "Résonance Über",
+            min: 0.0,
+            max: 1.0,
+            default: 0.5,
+            unit: Unit::None,
+            taper: Taper::Linear,
+            choices: &[],
+            automatable: true,
+        };
         assert!(matches_filter(&param, &"RÉSONANCE".to_lowercase()));
         assert!(matches_filter(&param, &"ÜBER".to_lowercase()));
 
@@ -397,6 +404,7 @@ mod tests {
             unit: Unit::None,
             taper: Taper::Linear,
             choices: &[],
+            automatable: true,
         };
         let value = parameter_json(&param, &Insert::new("test"), false, None);
         assert_eq!(value.get("id"), Some(&json!("hostile")));
@@ -525,7 +533,17 @@ mod tests {
         let ids: Vec<&'static str> = (0..775).map(|i| &*format!("p{i:03}").leak()).collect();
         let params: &'static [ParamInfo] = ids
             .iter()
-            .map(|&id| ParamInfo { id, name: id, min: 0.0, max: 1.0, default: 0.5, unit: Unit::None, taper: Taper::Linear, choices: &[] })
+            .map(|&id| ParamInfo {
+                id,
+                name: id,
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                unit: Unit::None,
+                taper: Taper::Linear,
+                choices: &[],
+                automatable: true,
+            })
             .collect::<Vec<_>>()
             .leak();
         let info = PluginInfo { id: "big", name: "Big", short_name: "Big", category: Category::Eq, params, is_instrument: false, audiosuite: false };

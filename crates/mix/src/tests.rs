@@ -3527,6 +3527,7 @@ const fn unsorted_param(id: &'static str) -> soundcraft_dsp::ParamInfo {
         unit: soundcraft_dsp::Unit::None,
         taper: soundcraft_dsp::Taper::Linear,
         choices: &[],
+        automatable: true,
     }
 }
 

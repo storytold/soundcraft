@@ -36,8 +36,10 @@ fn info_exposes_visible_params_with_names() {
     assert_eq!(ids, vec!["7", "3"], "hidden param 9 is skipped");
     let gain = info.param("7").unwrap();
     assert_eq!((gain.name, gain.min, gain.max, gain.default), ("Gain", 0.0, 2.0, 1.0));
+    assert!(gain.automatable);
     let mode = info.param("3").unwrap();
     assert_eq!(mode.unit, Unit::Choice);
+    assert!(!mode.automatable, "IS_STEPPED|IS_ENUM do not imply IS_AUTOMATABLE");
     // Choice labels come from `value_to_text`, which is [main-thread]. Test threads are not the
     // main thread on any platform, so the labels fall back to numbers here; the real labels are
     // checked in `editor_main_thread`.

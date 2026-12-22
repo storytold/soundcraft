@@ -247,7 +247,7 @@ mod tests {
     use soundcraft_dsp::{Category, ParamInfo, PluginInfo, Taper, Unit};
 
     const fn param(id: &'static str, name: &'static str) -> ParamInfo {
-        ParamInfo { id, name, min: 0.0, max: 1.0, default: 0.0, unit: Unit::None, taper: Taper::Linear, choices: &[] }
+        ParamInfo { id, name, min: 0.0, max: 1.0, default: 0.0, unit: Unit::None, taper: Taper::Linear, choices: &[], automatable: true }
     }
 
     fn plugin(params: &'static [ParamInfo]) -> PluginInfo {
