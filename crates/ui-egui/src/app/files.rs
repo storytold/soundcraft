@@ -10,6 +10,12 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        #[cfg(any(unix, windows))]
+        let before = self.ui.announcements;
+        crate::wave_editor::stop_batch(self);
+        self.wave_editor = None;
+        self.wave_origin = None;
+        self.play_loop = None;
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
@@ -23,6 +29,18 @@ impl SoundApp {
         self.take_plan = None;
         #[cfg(any(unix, windows))]
         {
+            // Cancel workers holding snapshots of the old session and release their slots.
+            for (pending, message) in [
+                (self.pending_paste.take().is_some(), "Paste canceled because the session changed."),
+                (self.pending_warp.take().is_some(), "Remove Warp canceled because the session changed."),
+            ] {
+                if !pending {
+                    continue;
+                }
+                let message = crate::localization::text(message);
+                self.ui.status = if self.ui.announcements != before { format!("{message} {}", self.ui.status) } else { message.to_owned() };
+                self.ui.announce_status();
+            }
             self.media.search_after_load();
             self.imports.cancel_links();
         }
@@ -186,6 +204,7 @@ impl SoundApp {
                 if keep_current_take {
                     self.release_autosave(true);
                 }
+                let prior = self.ui.announcements;
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
                 if self.write_autosave() && keep_plan.is_none() {
@@ -224,6 +243,11 @@ impl SoundApp {
                     status = format!("{status} {elsewhere}");
                 }
                 self.ui.status = status;
+                if prior != self.ui.announcements {
+                    self.ui.status.push(' ');
+                    self.ui.status.push_str(&self.ui.announcement);
+                    self.ui.announcement.clone_from(&self.ui.status);
+                }
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
         }
