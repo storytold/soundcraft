@@ -126,8 +126,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
-                    let open = app.player.as_ref().is_some_and(|p| p.editor_open(tid, slot));
-                    let available = app.player.as_ref().is_some_and(|p| p.has_editor(tid, slot));
+                    let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
+                    let available = app.player().is_some_and(|p| p.has_editor(tid, slot));
                     let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
                     let resp = ui.add_enabled(available, egui::Button::new(label));
                     let resp = if available {
@@ -136,7 +136,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         resp.on_disabled_hover_text(crate::localization::text("This plugin has no editor of its own, or it is not loaded"))
                     };
                     if resp.clicked()
-                        && let Some(p) = &app.player
+                        && let Some(p) = app.player()
                     {
                         if open {
                             p.close_editor(tid, slot);
@@ -362,7 +362,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             let shown = if instrument {
                                 crate::sampler_window::format_param(&ins.plugin, p, x)
                             } else {
-                                app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
+                                app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
                             };
                             ui.label(egui::RichText::new(shown).font(mono(11.0)));
                         }

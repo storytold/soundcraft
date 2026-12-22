@@ -19,6 +19,8 @@ pub mod file_access;
 pub mod folders;
 pub mod inspect;
 pub mod io;
+#[cfg(test)]
+mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
@@ -56,6 +58,14 @@ pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use soundcraft_model as model;
+pub use soundcraft_model::{LivePlugins, LiveSlot};
+
+/// Where a command may read a hosted plugin's parameter text: the app's live instance, and
+/// whether a temporary instance may be loaded ([`Engine::set_temporary_plugins`]).
+pub(crate) struct PluginSources<'a> {
+    pub(crate) live: Option<&'a mut dyn LivePlugins>,
+    pub(crate) temporary: bool,
+}
 
 /// Upper bound on journaled commands, so a long session cannot grow memory without limit.
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
@@ -300,6 +310,9 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
+    /// True while `execute_merged` runs a command that continues the current gesture, whose
+    /// step it will drop (see `merge_snapshot_mut`).
+    merge_continuing: bool,
     /// Times (ms) of the current tap-tempo series, oldest first (see `event.tap_tempo`).
     tap_times: Vec<f64>,
     /// The document the tap series' undo step restores and the one its last change left: later taps join that step
@@ -326,6 +339,11 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
+    live_plugins: Option<Box<dyn LivePlugins>>,
+    /// Whether a command may load a temporary plugin instance to read parameter text (see
+    /// [`Engine::set_temporary_plugins`]).
+    temporary_plugins: bool,
     /// Which session this is ([`Engine::session_serial`]).
     serial: u64,
     /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
@@ -463,6 +481,7 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
+            merge_continuing: false,
             tap_times: Vec::new(),
             tap_step: None,
             tap_event: None,
@@ -474,6 +493,8 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            live_plugins: None,
+            temporary_plugins: true,
             serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
@@ -481,6 +502,38 @@ impl Engine {
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
+    }
+
+    /// Installs (or removes) the desktop player's live plugin instances. Commands consult them
+    /// before creating a temporary plugin to parse text or probe values.
+    pub fn set_live_plugins(&mut self, live: Option<Box<dyn LivePlugins>>) {
+        self.live_plugins = live;
+    }
+
+    /// Whether [`set_live_plugins`](Self::set_live_plugins) installed a source.
+    pub fn has_live_plugins(&self) -> bool {
+        self.live_plugins.is_some()
+    }
+
+    /// Whether commands may load a temporary plugin instance to read parameter text a live
+    /// instance cannot answer. On by default (CLI, MCP without the app). The desktop app turns it
+    /// off, which also covers MCP connected to the app:
+    /// loading a large hosted plugin there would stall the window, so text for a plugin that is
+    /// not running in its slot yet is refused with an error that says so.
+    pub fn set_temporary_plugins(&mut self, allowed: bool) {
+        self.temporary_plugins = allowed;
+    }
+
+    /// The live instances and whether a temporary one may be loaded, for one command.
+    pub(crate) fn plugin_sources(&mut self) -> PluginSources<'_> {
+        let temporary = self.temporary_plugins;
+        PluginSources { live: self.live_plugins_mut(), temporary }
+    }
+
+    pub(crate) fn live_plugins_mut(&mut self) -> Option<&mut dyn LivePlugins> {
+        // `&mut dyn Trait` is invariant in the trait object's lifetime, so `as_deref_mut` will not
+        // hand back the `'static` object for this shorter borrow. The cast reborrows it.
+        self.live_plugins.as_mut().map(|live| &mut **live as &mut dyn LivePlugins)
     }
 
     /// Points the per-user settings the engine keeps itself (the plugin favorites and hidden
@@ -637,6 +690,7 @@ impl Engine {
         self.undo.clear();
         self.redo.clear();
         self.state_gens = Arc::default();
+        self.merge_key = None;
         self.merge_start = None;
         self.last_selection = None;
         self.tap_times.clear();
@@ -754,6 +808,8 @@ impl Engine {
     /// Restore the previous document while retaining current edit mode, view, Options settings and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
+        // The newest step is now another edit's: the gesture's next tick starts a step of its own.
+        self.merge_key = None;
         self.merge_start = None;
         // The next edit's step can restore this same document, so a later tap must not take it for the series' own.
         self.tap_step = None;
@@ -774,6 +830,8 @@ impl Engine {
     /// Restore the next document while retaining current edit mode, view, Options settings and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
+        // The newest step is now another edit's: the gesture's next tick starts a step of its own.
+        self.merge_key = None;
         self.merge_start = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
@@ -963,7 +1021,16 @@ impl Engine {
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
-        if !Arc::ptr_eq(&before, &self.doc) {
+        // A locate that adds no undo step of its own, while a step is held (an automation pass),
+        // leaves it to the host: the pass writes where the playhead leaves into the step it ends,
+        // then calls `end_merge`. Ending it here would put those points in the step after.
+        let locates = !spec.undoable
+            && self.merge_hold.is_some()
+            && self
+                .transport_requests
+                .get(side_effects.2.len()..)
+                .is_some_and(|new| new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero)));
+        if !Arc::ptr_eq(&before, &self.doc) && !locates {
             // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;
             self.merge_start = None;
@@ -1043,7 +1110,9 @@ impl Engine {
             None
         };
         let journaled = self.journaled;
+        self.merge_continuing = continuing && before_len > 0;
         let r = self.execute(id, params);
+        self.merge_continuing = false;
         self.history_limit = limit;
         // The first tick's step, if it pushed one, took the capture.
         let pushed = !continuing && self.merge_capture.take().is_none();
@@ -1093,6 +1162,17 @@ impl Engine {
     /// The gesture `execute_merged` is continuing, if any.
     pub fn merge_key(&self) -> Option<&str> {
         self.merge_key.as_deref()
+    }
+
+    /// The pre-gesture document of the merge the running command continues, if any: only inside
+    /// an `execute_merged` call whose own undo step will be dropped. A plain `execute`, or a merged
+    /// call that starts a new gesture, gets `None` even while an earlier gesture's key is set.
+    pub(crate) fn merge_snapshot_mut(&mut self) -> Option<&mut Session> {
+        if !self.merge_continuing {
+            return None;
+        }
+        let entry = self.undo.last_mut()?;
+        Some(Arc::make_mut(&mut entry.doc))
     }
 
     /// End a gesture started with `execute_merged`.
@@ -1511,6 +1591,20 @@ mod merge_tests {
         e.hold_merge(None);
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -6.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 2);
+    }
+
+    /// Undo inside a gesture hands the newest step back to history: the next tick starts a step.
+    #[test]
+    fn undo_mid_gesture_does_not_fold_the_next_tick_into_an_older_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.mute", &json!({"track": t.0})).unwrap();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        e.undo();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        assert_eq!(e.undo_history().len(), 2);
+        e.undo();
+        assert!(e.session().track(t).unwrap().mixer.mute, "the mute is still its own step");
     }
 
     /// Undo of a gesture takes back the settings its ticks changed, not ones set between ticks.
