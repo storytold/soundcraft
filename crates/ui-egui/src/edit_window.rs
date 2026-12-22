@@ -120,6 +120,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
+    crate::control::status_pixels(app, ui.ctx());
     let status = capped_status(&app.ui.status);
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
