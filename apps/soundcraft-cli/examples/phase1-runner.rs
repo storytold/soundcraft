@@ -1,0 +1,300 @@
+//! Steps 5 and 6 of the Phase 1 finish lines (#2497, #2880), for a tester at a machine with a screen
+//! and an audio device. Steps 1 to 4 run in CI (`apps/soundcraft-cli/tests/it/typical_project.rs`).
+//! The runner starts the desktop app itself, drives it over the control channel and prints `PASS`
+//! or `FAIL` for the step; the exit status is 0 only for `PASS`.
+//!
+//! ```sh
+//! cargo build --release -p soundcraft
+//! cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft crash
+//! cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft dropouts
+//! ```
+//!
+//! `crash` edits a session, kills the app it started (never another process), starts it again on the
+//! same settings folder and asks you to click Recover: the recovered session must equal the one before
+//! the kill. `dropouts` opens the output at 256 samples and 48 kHz, plays the session, and reads
+//! `audio.health` (`docs/control-protocol.md`): `xruns` and `late_callbacks` must both be 0.
+//! Both run on the typical test project, which the runner builds; `--tracks 100` builds the big one and
+//! `--session` takes a session of your own. The app runs on a scratch settings folder, so your own
+//! settings, presets and autosaves are not touched.
+
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use soundcraft_automation::{ControlTarget, Remote};
+use soundcraft_engine::autosave::create_unique_folder;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+#[path = "../tests/it/typical_session.rs"]
+mod typical_session;
+
+/// Playback time left out of the reading: the first blocks create plugins and may read late.
+const WARM_UP: u64 = 5;
+/// Tracks of the typical project that are not audio tracks: two instruments, the aux and the folder.
+const OTHER_TRACKS: usize = 4;
+
+/// Why a step stopped: the runner could not do its part, the app refused a call, or the reading failed.
+#[derive(Debug, thiserror::Error)]
+enum Fail {
+    #[error("{0}")]
+    Setup(String),
+    #[error("{0}")]
+    Call(String),
+    #[error("{0}")]
+    Reading(String),
+}
+
+type Step5or6 = Result<String, Fail>;
+
+#[derive(Parser)]
+struct Args {
+    /// The desktop app's executable (`target/release/soundcraft`)
+    #[arg(long)]
+    app: PathBuf,
+    /// A session file to run on instead of the typical test project
+    #[arg(long)]
+    session: Option<PathBuf>,
+    /// Tracks of the typical test project, 100 for the big one
+    #[arg(long, default_value_t = 10, conflicts_with = "session", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(6..=1000))]
+    tracks: usize,
+    #[command(subcommand)]
+    step: Step,
+}
+
+#[derive(Subcommand)]
+enum Step {
+    /// Step 5: edit, kill the app, start it again, recover: every edit is back
+    Crash,
+    /// Step 6: play at 256 samples and 48 kHz, then read `xruns`, `late_callbacks` and `worst_load`
+    Dropouts {
+        /// How long to read, in seconds, after a warm-up of 5 (default: to the end of the session)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        seconds: Option<u64>,
+    },
+}
+
+/// The scratch settings folder; removed when dropped, so also after a failed step. Declared before
+/// the `App` that uses it, so the app is gone (and its files closed) before the folder is removed.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, Fail> {
+        create_unique_folder(&std::env::temp_dir(), "soundcraft-phase1").map(Self).map_err(|e| Fail::Setup(format!("scratch folder: {e}")))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A running app and its control channel. Dropping it kills the process the runner started.
+struct App {
+    child: Child,
+    remote: Remote,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl App {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Fail> {
+        self.remote.request(method, params).map_err(|e| Fail::Call(format!("{method}: {e}")))
+    }
+
+    fn run(&mut self, command: &str, params: Value) -> Result<Value, Fail> {
+        self.call("engine.execute", json!({"command": command, "params": params}))
+    }
+
+    fn require_playing(&mut self, hint: &str) -> Result<(), Fail> {
+        let playing = self.call("ui.inspect", json!({}))?["playing"].as_bool().unwrap_or(false);
+        if playing { Ok(()) } else { Err(Fail::Reading(format!("the transport is not playing ({hint})"))) }
+    }
+
+    /// The document as `session.inspect` reports it, without what recovering changes on purpose
+    /// (the session's path, its unsaved state, the undo labels, and where unsaved sources now live).
+    fn document(&mut self) -> Result<Value, Fail> {
+        let mut v = self.call("session.inspect", json!({"detail": "full"}))?;
+        for key in ["path", "dirty", "undo", "redo"] {
+            v.as_object_mut().map(|o| o.remove(key));
+        }
+        for source in v["sources"].as_array_mut().into_iter().flatten() {
+            source.as_object_mut().map(|o| o.remove("path"));
+        }
+        Ok(v)
+    }
+}
+
+/// Forwards each line a stream prints.
+fn forward(stream: impl std::io::Read + Send + 'static, lines: std::sync::mpsc::Sender<String>) {
+    std::thread::spawn(move || BufReader::new(stream).lines().map_while(Result::ok).for_each(|l| drop(lines.send(l))));
+}
+
+/// The two lines the app prints once its control channel is up. If the app ends first, its own
+/// output so far is the error.
+fn control_lines(lines: &Receiver<String>) -> Result<(u16, PathBuf), Fail> {
+    let (mut port, mut token) = (None, None);
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while port.is_none() || token.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = lines.recv_timeout(left).map_err(|e| match e {
+            RecvTimeoutError::Timeout => Fail::Setup("the app did not announce its control port within 90 s".into()),
+            RecvTimeoutError::Disconnected => {
+                Fail::Setup(format!("the app ended before it announced its control port; it printed: {}", seen.join(" | ")))
+            }
+        })?;
+        port = port.or_else(|| line.strip_prefix("SOUNDCRAFT_CONTROL_PORT=").and_then(|p| p.trim().parse().ok()));
+        token = token.or_else(|| line.strip_prefix("SOUNDCRAFT_CONTROL_TOKEN_FILE=").map(|t| PathBuf::from(t.trim())));
+        seen.push(line);
+    }
+    port.zip(token).ok_or_else(|| Fail::Setup("no control port".into()))
+}
+
+/// The session to run on: `--session`, else the typical test project, built and saved in `scratch`.
+fn session_file(args: &Args, scratch: &Path) -> Result<PathBuf, Fail> {
+    if let Some(file) = &args.session {
+        return if file.is_file() { Ok(file.clone()) } else { Err(Fail::Setup(format!("--session {}: not a file", file.display()))) };
+    }
+    println!("Building the typical test project with {} tracks.", args.tracks);
+    let sources = scratch.join("sources");
+    std::fs::create_dir(&sources).map_err(|e| Fail::Setup(format!("{}: {e}", sources.display())))?;
+    let mut engine = typical_session::build(&sources, args.tracks - OTHER_TRACKS);
+    let file = scratch.join("project").join("typical.scraft");
+    std::fs::create_dir(scratch.join("project")).map_err(|e| Fail::Setup(format!("{}: {e}", file.display())))?;
+    engine.execute("session.save", &json!({"path": file})).map_err(|e| Fail::Setup(format!("session.save: {e}")))?;
+    Ok(file)
+}
+
+/// Starts the app with its settings in `config`, a control channel, and `session` open.
+fn launch(args: &Args, config: &Path, no_audio: bool, session: Option<&Path>) -> Result<App, Fail> {
+    let mut cmd = Command::new(&args.app);
+    cmd.env("SOUNDCRAFT_CONFIG_DIR", config).args(["--control", "0"]);
+    if no_audio {
+        cmd.arg("--no-audio");
+    }
+    if let Some(file) = session {
+        cmd.arg("--").arg(file);
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| Fail::Setup(format!("{}: {e}", args.app.display())))?;
+    let (tx, lines) = channel();
+    forward(child.stdout.take().ok_or_else(|| Fail::Setup("no stdout".into()))?, tx.clone());
+    forward(child.stderr.take().ok_or_else(|| Fail::Setup("no stderr".into()))?, tx);
+    // Until `App` owns the child, a failure kills it here.
+    let found = control_lines(&lines);
+    let (port, token) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let remote = Remote::control(&ControlTarget { host: None, port }, Some(token));
+    Ok(App { child, remote })
+}
+
+/// Waits until the autosave folder holds the edits (the writer runs at most once a second).
+fn wait_for_autosave(config: &Path, marker: &str) -> Result<(), Fail> {
+    let found = || {
+        let mut folders = std::fs::read_dir(config.join("Autosave")).into_iter().flatten().flatten();
+        folders.any(|d| std::fs::read_to_string(d.path().join("session.scraft")).is_ok_and(|s| s.contains(marker)))
+    };
+    for _ in 0..100 {
+        if found() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(Fail::Reading(format!("no autosave with `{marker}` appeared in {} within 10 s", config.join("Autosave").display())))
+}
+
+fn crash(args: &Args) -> Step5or6 {
+    let scratch = Scratch::new()?;
+    let file = session_file(args, &scratch.0)?;
+    let mut app = launch(args, &scratch.0, true, Some(&file))?;
+    for (name, db) in [("Crash test A", -6), ("Crash test B", -9)] {
+        let track = app.run("track.new", json!({"name": name}))?["tracks"][0].clone();
+        app.run("mix.volume", json!({"tracks": [track], "db": db}))?;
+    }
+    app.run("markers.add", json!({"name": "Crash test marker", "at": {"seconds": 5}}))?;
+    let before = app.document()?;
+    // The last edit, so the autosave on disk is complete (the writer may hold earlier edits back for a second).
+    wait_for_autosave(&scratch.0, "Crash test marker")?;
+    drop(app); // kills the process the runner started, as a crash would
+    let mut app = launch(args, &scratch.0, true, None)?;
+    println!("The app asks to recover unsaved work. Click Recover in its window, then press Enter here.");
+    std::io::stdin().lock().read_line(&mut String::new()).map_err(|e| Fail::Setup(e.to_string()))?;
+    let after = app.document()?;
+    if before == after { Ok("the recovered session equals the one before the kill".into()) } else { Err(Fail::Reading(diff(&before, &after))) }
+}
+
+/// The first top-level key of the two documents that differs, with both values.
+fn diff(before: &Value, after: &Value) -> String {
+    let keys = before.as_object().into_iter().flat_map(|o| o.keys());
+    let key = keys.into_iter().find(|k| before.get(k.as_str()) != after.get(k.as_str()));
+    key.map_or_else(|| "the documents differ".into(), |k| format!("`{k}` differs: before {} after {}", before[k.as_str()], after[k.as_str()]))
+}
+
+fn dropouts(args: &Args, seconds: Option<u64>) -> Step5or6 {
+    let scratch = Scratch::new()?;
+    let file = session_file(args, &scratch.0)?;
+    let mut app = launch(args, &scratch.0, false, Some(&file))?;
+    let session = app.call("session.inspect", json!({}))?;
+    let (length, rate) = (session["length_samples"].as_u64().unwrap_or(0), session["sample_rate"].as_u64().unwrap_or(0));
+    let have = length.checked_div(rate).unwrap_or(0);
+    // A second short of the end, so playback still runs when the reading is taken.
+    let most = have.saturating_sub(WARM_UP + 1);
+    let seconds = seconds.unwrap_or(most);
+    if seconds == 0 || seconds > most {
+        return Err(Fail::Reading(format!("the session is {have} s long, which leaves {most} s to read after the warm-up")));
+    }
+    app.run("transport.rtz", json!({}))?;
+    let device = app.run("ui.audio_device", json!({"sample_rate": 48000, "buffer_size": 256}))?;
+    app.run("transport.play", json!({}))?;
+    std::thread::sleep(Duration::from_secs(WARM_UP));
+    app.require_playing("is the session empty, or the output closed?")?;
+    app.call("audio.health", json!({"reset": true}))?;
+    std::thread::sleep(Duration::from_secs(seconds));
+    app.require_playing("playback ended before the run did: use a longer session or a shorter --seconds")?;
+    let h = app.call("audio.health", json!({}))?;
+    app.run("transport.stop", json!({}))?;
+    let _ = app.call("app.quit", json!({}));
+    let (xruns, late, callbacks) = (h["health"]["xruns"].as_u64(), h["health"]["late_callbacks"].as_u64(), h["health"]["callbacks"].as_u64());
+    let summary = format!(
+        "{seconds} s, device {}, {} Hz, {} frames, callbacks {callbacks:?}, xruns {xruns:?}, late_callbacks {late:?}, worst_load {}",
+        h["device"], h["sample_rate"], h["buffer_frames"], h["health"]["worst_load"]
+    );
+    if h["silent"] == true || h["buffer_frames"] != 256 || h["sample_rate"] != 48000 {
+        return Err(Fail::Reading(format!(
+            "the output (silent clock or not 256 frames at 48000 Hz) did not open as asked, so this run does not count: {summary}; open reply: {device}"
+        )));
+    }
+    if callbacks.unwrap_or(0) == 0 {
+        return Err(Fail::Reading(format!("the output ran no callbacks, so this run does not count: {summary}")));
+    }
+    if (xruns, late) == (Some(0), Some(0)) { Ok(summary) } else { Err(Fail::Reading(summary)) }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let (name, result) = match args.step {
+        Step::Crash => ("step 5 crash recovery", crash(&args)),
+        Step::Dropouts { seconds } => ("step 6 dropouts", dropouts(&args, seconds)),
+    };
+    match result {
+        Ok(note) => println!("PASS {name}: {note}"),
+        Err(e) => {
+            println!("FAIL {name}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}

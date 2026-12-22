@@ -181,6 +181,32 @@ argument to run the bundled command-line program. For example:
 The second command lists bounce commands without opening a window. Relative paths remain relative
 to the directory from which you launched the AppImage.
 
+## Phase 1 checks for testers
+
+Two of the Phase 1 finish lines can't run in CI: they need the desktop app, a screen and, for the
+second, an audio device. `phase1-runner` starts the app itself on a scratch settings folder (your
+own settings, presets and autosaves stay untouched), drives it over the control channel
+([control-protocol.md](control-protocol.md)) and prints `PASS` or `FAIL` with the readings. Its exit
+status is 0 only for `PASS`. Build the app, then run a step:
+
+```sh
+cargo build --release -p soundcraft
+cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft crash
+cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft dropouts
+```
+
+| Step | What it does | PASS when |
+|---|---|---|
+| `crash` | Edits a session (two tracks, volumes, a marker), waits for the autosave, kills the app it started, starts it again on the same settings folder and asks you to click Recover | the recovered `session.inspect` (`detail: "full"`, ignoring `path`, `dirty`, `undo`, `redo` and each source's `path`, which moves into the autosave folder) equals the one taken before the kill |
+| `dropouts` | Opens the output at 48 kHz and 256 samples, plays the session, calls `audio.health {reset: true}` five seconds into playback and reads it a second before the end (or after `--seconds`) | `xruns` and `late_callbacks` are both 0 and the output ran callbacks; `worst_load` and the device are printed. A run whose output did not open at 256 frames and 48 kHz (or fell back to the silent clock) counts as `FAIL` |
+
+Both steps run on the typical test project (#2880), which the runner builds itself: 2 minutes, 10 tracks.
+`--tracks 100` builds the big one from the same parts, and `--session FILE` takes a session of your own.
+On Windows, ASIO4ALL and WASAPI can report 0 `xruns` while
+callbacks run late: read `late_callbacks`, not only `xruns`. Close other audio programs first and
+say which device ran in your report (`audio.health` names it). The runner kills only the app it
+started.
+
 ## Man pages and completions
 
 The Linux `.deb` and `.rpm` packages install `man soundcraft-cli` (plus a page per subcommand, such

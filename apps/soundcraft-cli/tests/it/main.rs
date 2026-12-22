@@ -15,3 +15,4 @@ mod run;
 mod script_status;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod typical_project;
+mod typical_session;
