@@ -1194,7 +1194,8 @@ mod tests {
         e.execute("mix.volume", &json!({"tracks": [ids[1].0], "db": -6.0})).unwrap();
         e.execute("track.make_inactive", &json!({"tracks": [ids[1].0], "inactive": true})).unwrap();
         for tracks in [json!([ids[1].0]), json!([])] {
-            assert!(e.execute("track.coalesce_vca", &json!({"tracks": tracks})).is_err());
+            let err = e.execute("track.coalesce_vca", &json!({"tracks": tracks})).unwrap_err().to_string();
+            assert!(err.contains("select an active VCA master"), "{err}");
         }
         let levels: Vec<f32> = e.session().tracks.iter().map(|t| t.mixer.volume_db).collect();
         assert_eq!(levels, [0.0, -6.0]);
