@@ -120,3 +120,21 @@ fn a_text_field_keeps_its_chords() {
     assert_eq!(volume(&h), before - 7.0, "Ctrl+Z is the field's");
     assert!(h.state().engine.session().find_clip(clip).is_some(), "so is Ctrl+X");
 }
+
+#[test]
+fn a_chord_right_after_one_that_opened_search_stays_off_the_session() {
+    let mut h = harness();
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    // Search has a key of its own only on macOS. Both presses in one pass.
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let cmd = Modifiers::COMMAND | Modifiers::MAC_CMD;
+    for (key, modifiers) in [(Key::S, cmd | Modifiers::CTRL), (Key::Z, cmd)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(2);
+    assert!(h.state().ui.show_search);
+    assert_eq!(volume(&h), before - 7.0, "Undo does not run behind Search");
+}
