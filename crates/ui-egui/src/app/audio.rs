@@ -151,7 +151,7 @@ impl SoundApp {
         }
         if !self.output_wait_said {
             self.output_wait_said = true;
-            self.ui.status = crate::localization::text("Audio output: the device has not answered yet. There is no sound until it does.").into();
+            self.ui.say(crate::localization::text("Audio output: the device has not answered yet. There is no sound until it does.").into());
         }
         if self.engine.transport.recording {
             return;
@@ -166,10 +166,12 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
             if !p.output_pending() {
-                self.ui.status = crate::localization::text(
-                    "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.",
-                )
-                .into();
+                self.ui.say(
+                    crate::localization::text(
+                        "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.",
+                    )
+                    .into(),
+                );
             }
             return;
         };
@@ -186,10 +188,11 @@ impl SoundApp {
         self.recorder_failed = false;
         self.attach_midi(&player);
         player.locate(at);
-        self.ui.status = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
+        let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
         if let Some(lost) = unread_settings_status(self.engine.session(), &unread) {
-            self.ui.status = format!("{} {lost}", self.ui.status);
+            said = format!("{said} {lost}");
         }
+        self.ui.say(said);
         self.player = Some(player);
     }
 }

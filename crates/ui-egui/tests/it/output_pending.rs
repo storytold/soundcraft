@@ -108,6 +108,23 @@ fn the_input_is_not_opened_while_the_output_has_not_answered() {
     assert!(!app.engine.transport.recording, "a pass started without its input");
 }
 
+/// Record asked for before the app has said that the output has not answered: the reason Record
+/// gives stays on the status line, where the notice of the waiting would have taken its place in
+/// the same frame.
+#[test]
+fn record_refused_before_the_waiting_notice_keeps_its_reason() {
+    let (mut app, _answer) = app_waiting_for_its_output();
+    let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("mix.record_arm", json!({"tracks": [t], "value": true})).unwrap();
+    let _ = app.run("transport.record", json!({}));
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame(&ctx, &mut app);
+    }
+    assert!(app.ui.status.contains("Cannot record: the audio output device has not answered yet"), "status: {}", app.ui.status);
+    assert!(app.recorder.is_none() && !app.engine.transport.recording);
+}
+
 /// The player on the late device is made with the engine's plugin state generations, as every
 /// other player is: its instance of a plugin is the one the session's state is for, so a state
 /// read from it afterwards is stored and not dropped as an older one's.

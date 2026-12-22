@@ -268,7 +268,6 @@ struct OpenOutput {
     running: Option<u32>,
 }
 
-/// What opening the output device came to.
 /// An output device's answer that did not come within the time limit.
 #[cfg(not(target_arch = "wasm32"))]
 enum Late {
@@ -278,6 +277,7 @@ enum Late {
     Here(Tried),
 }
 
+/// What opening the output device came to.
 enum Tried {
     Opened(Box<OpenOutput>),
     /// The device is there, but no stream configuration starts on it.
