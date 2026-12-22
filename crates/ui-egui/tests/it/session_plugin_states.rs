@@ -76,7 +76,7 @@ fn a_save_right_after_a_session_is_opened_keeps_its_plugin_settings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Recovering writes a new autosave before the player has the session, and then drops the one it came from.
+/// The same for unsaved work that an earlier run left behind.
 #[test]
 fn a_session_recovered_after_another_was_open_keeps_its_plugin_settings() {
     let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-recover-{}", std::process::id()));
