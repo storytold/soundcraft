@@ -2736,6 +2736,21 @@ fn a_level_handed_from_the_vca_to_its_member_during_playback_stays_the_same() {
 }
 
 #[test]
+fn a_vca_moved_where_the_automation_of_its_member_jumps_leaves_the_jump_at_its_sample() {
+    let (mut s, member, vca) = session_under(TrackKind::Vca);
+    s.track_mut(member).unwrap().lane_mut(&AutoParam::Volume).points =
+        [(511, 0.0), (512, -20.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).to_vec();
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    mixer.render(&s, 0, 512, &mut out);
+    let at = [-20.0, -32.0].map(|db| out[0][511] * db_to_gain(db));
+    s.track_mut(vca).unwrap().mixer.volume_db = -12.0;
+    mixer.render(&s, 512, 512, &mut out);
+    assert!((out[0][0] - at[0]).abs() < 1e-5, "{} for {}", out[0][0], at[0]);
+    assert!((out[0][511] - at[1]).abs() < 1e-5, "{} for {}", out[0][511], at[1]);
+}
+
+#[test]
 fn an_empty_block_keeps_a_pending_fader_ramp() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let mut mixer = MixEngine::new(48_000.0, 512);
