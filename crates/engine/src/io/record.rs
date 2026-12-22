@@ -359,12 +359,10 @@ fn add_recording_in(
         // pre-roll or before the punch, and keeps its files.
         let held = files.iter().fold(0, |n: Samples, f| n.saturating_add(f.len));
         let first = files.first().map(|f| f.path.clone());
+        // A pass stopped in the pre-roll arrives with its punch range cut to nothing at the
+        // punch-in, so neither way keeps the audio a negative offset's tail took in after it.
         let unshifted = shift.saturating_add(record_offset);
-        // A negative record offset kept a punch's input open that much longer after the
-        // punch-out (its tail): without the offset the take would have ended that much sooner.
-        let tail = if punch.is_some() { record_offset.min(0).saturating_neg() } else { 0 };
-        let held_without = held.saturating_sub(tail);
-        let kept_without_offset = record_offset != 0 && held > 0 && !kept_spans(start, unshifted, held_without, pass, punch).is_empty();
+        let kept_without_offset = record_offset != 0 && held > 0 && !kept_spans(start, unshifted, held, pass, punch).is_empty();
         let kept_without_offset = kept_without_offset && all_read && e.session().track(tid).is_some();
         let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
@@ -998,15 +996,25 @@ mod record_tests {
         assert_eq!(done.kept_for_offset, vec![punch.clone()]);
         assert!(punch.exists(), "the offset moved it out: the recording stays on disk");
 
-        // Stopped 0.5 s before the punch-in (at 24,000, after a pre-roll from 0) with -96,000:
-        // the punch tail kept the input open 96,000 samples longer for that offset, so the file
-        // holds 120,000. Without the offset there would have been no such tail, and the take
-        // would end before the punch-in too: a pre-roll stop, removed, not kept for the offset.
+        // Stopped 0.5 s before the punch-in (at 24,000, after a pre-roll from 0) with -96,000: the
+        // punch tail kept the input open 96,000 samples longer, so the file holds 120,000, and
+        // the Stop cut the punch range to nothing at the punch-in. Removed, not kept for the
+        // offset.
         let before = dir.join("Audio Files/Vox_02.wav");
         write_take(&before, 120_000);
-        let done = finish_recording(&mut e, &plan(0, -96_000, &before), vec![(vox, before.clone())]);
+        let mut stopped = plan(0, -96_000, &before);
+        stopped.punch = Some(Range::new(48_000, 48_000));
+        let done = finish_recording(&mut e, &stopped, vec![(vox, before.clone())]);
         assert!(done.clips.is_empty() && done.kept_for_offset.is_empty(), "the tail the offset added is not counted");
         assert!(!before.exists(), "a pre-roll stop with a negative offset still cleans up");
+
+        // Punched through with -96,000, but the input went away 4,000 samples into the tail: the
+        // take holds the pre-roll, the whole punch and a little of the tail, which the offset
+        // moves wholly before the punch-in. Without the offset it holds the punch: kept.
+        let short = dir.join("Audio Files/Vox_04.wav");
+        write_take(&short, 100_000);
+        let done = finish_recording(&mut e, &plan(0, -96_000, &short), vec![(vox, short.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset == vec![short.clone()] && short.exists());
 
         // Stopped 20,000 samples into a pre-roll from 0: before the punch-in with the offset or
         // without it, so the file is removed as before.
