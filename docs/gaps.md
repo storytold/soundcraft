@@ -120,6 +120,13 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   copies. This is not a limit on total memory. Choose an existing destination folder in either mode.
   On Windows, export writes only new AAF files: replacing one is refused until another export can
   be kept out while the file is swapped.
+  File access: on macOS, Linux and FreeBSD the AAF and its linked WAV files get the same
+  permissions. A new export is private to its owner, and replacing an AAF keeps that AAF's mode and
+  group for the new WAV files too. An audio folder that already exists keeps its own permissions; a
+  note says so when it lets fewer people in than the AAF. On Windows, export sets no permissions: the
+  AAF and a new audio folder inherit those of the destination folder, and the WAV files inherit
+  the audio folder's. With ordinary inherited permissions they agree; an audio folder that already
+  exists with permissions of its own passes those to the new WAV files, without a note.
   Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
