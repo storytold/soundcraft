@@ -104,8 +104,8 @@ fn midi_history_harness() -> (Harness<'static, SoundApp>, ClipId) {
 fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
     let rect = panel(&h.ctx);
     let x = rect.left() + 48.0 + (start + 70) as f32 / 1920.0 * (rect.width() - 52.0);
-    // The roll starts under the toolbar, whose lowest controls leave 6 points below them.
-    let roll = h.get_by_role_and_label(egui::accesskit::Role::Button, "Quantize").rect().bottom() + 6.0;
+    // The roll starts under the toolbar, whose lowest controls leave 4 points below them.
+    let roll = h.get_by_role_and_label(egui::accesskit::Role::Button, "Quantize").rect().bottom() + 4.0;
     let y = roll + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
     let point = pos2(x, y);
     h.event(Event::PointerMoved(point));

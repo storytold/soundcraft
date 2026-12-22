@@ -100,15 +100,15 @@ fn a_velocity_change_keeps_the_selection() {
 #[test]
 fn the_grid_menu_names_and_sets_the_editor_grid() {
     let (mut h, _) = harness(480);
-    open(&mut h, "Grid: 1/4 note");
+    open(&mut h, "Grid: 1/4");
     h.get_by_label("1/8 note").click();
     h.run_steps(3);
     // The menu's name follows, in the words of its items, so the value is heard without opening it.
-    h.get_by_role_and_label(Role::Button, "Grid: 1/8 note");
-    open(&mut h, "Grid: 1/8 note");
+    h.get_by_role_and_label(Role::Button, "Grid: 1/8");
+    open(&mut h, "Grid: 1/8");
     h.get_by_label("Triplet").click();
     h.run_steps(3);
-    h.get_by_role_and_label(Role::Button, "Grid: 1/8 note, triplet");
+    h.get_by_role_and_label(Role::Button, "Grid: 1/8, triplet");
 }
 
 #[test]

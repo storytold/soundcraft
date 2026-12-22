@@ -167,7 +167,7 @@ pub(super) fn menu(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> 
 
 fn paint_button(ui: &Ui, r: Rect, now: &Pattern, lit: bool, focused: bool) {
     let t = Tokens::current();
-    ui.painter().rect(r, 3.0, t.panel_bg, Stroke::new(1.0, if lit { t.text } else { t.text_dim }), StrokeKind::Inside);
+    ui.painter().rect(r, 3.0, t.panel_bg, Stroke::new(1.0, if lit { t.text } else { t.control_outline }), StrokeKind::Inside);
     let caret = pos2(r.max.x - 10.0, r.center().y);
     let arrow = vec![caret + vec2(-3.5, -2.0), caret + vec2(3.5, -2.0), caret + vec2(0.0, 2.5)];
     ui.painter().add(egui::Shape::convex_polygon(arrow, t.text, Stroke::NONE));
@@ -601,7 +601,7 @@ mod tests {
                 ("the line under the shown part on the header", t.text_dim, t.panel_bg2, 3.0),
                 ("the name on the button", t.text, t.panel_bg, 4.5),
                 ("the bars on the button", t.text_dim, t.panel_bg, 4.5),
-                ("the button's edge on the header", t.text_dim, t.panel_bg2, 3.0),
+                ("the button's edge on the header", t.control_outline, t.panel_bg2, 3.0),
                 ("a menu row under the pointer", t.text, t.row_selected, 4.5),
                 ("the selected name in the name field", t.on_selection, t.accent, 4.5),
             ];

@@ -706,7 +706,7 @@ fn header_radio(ui: &mut Ui, r: Rect, key: (&str, &str), icon: &str, name: &str,
     let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, available, on, name));
     let color = toolbar::paint_button(ui, r, on, available && resp.hovered(), resp.has_focus());
-    let icon_rect = Rect::from_center_size(r.center(), vec2(18.0, 18.0));
+    let icon_rect = Rect::from_center_size(r.center(), vec2(toolbar::ICON, toolbar::ICON));
     crate::icons::draw(ui.painter(), icon_rect, icon, if available || on { color } else { t.text_dim });
     if !available {
         // A slash over the icon, so "not available" is not told by colour alone.

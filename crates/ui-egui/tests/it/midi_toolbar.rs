@@ -69,7 +69,17 @@ fn setting(h: &mut Harness<'_, SoundApp>, id: &str) -> Value {
 #[test]
 fn no_control_is_lost_cut_off_or_covered_at_any_size() {
     for view in ["piano_roll", "step_grid", "fretboard"] {
-        for (width, height) in [(420.0, 260.0), (420.0, 320.0), (420.0, 700.0), (560.0, 320.0), (700.0, 320.0), (900.0, 320.0), (1500.0, 320.0)] {
+        for (width, height) in [
+            (420.0, 260.0),
+            (1500.0, 200.0),
+            (700.0, 220.0),
+            (420.0, 320.0),
+            (420.0, 700.0),
+            (560.0, 320.0),
+            (700.0, 320.0),
+            (900.0, 320.0),
+            (1500.0, 320.0),
+        ] {
             let (h, _) = harness(width, height, view);
             let editor = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
             let rects: Vec<(&str, Rect)> = controls(view).into_iter().map(|name| (name, control(&h, name).rect())).collect();
@@ -85,9 +95,19 @@ fn no_control_is_lost_cut_off_or_covered_at_any_size() {
 }
 
 #[test]
-fn a_roomy_editor_gets_taller_controls_than_a_cramped_one() {
-    let height = |width, height| control(&harness(width, height, "piano_roll").0, "Quantize").rect().height();
-    assert!(height(1500.0, 320.0) > height(420.0, 260.0));
+fn a_cramped_editor_gets_lower_rows_than_a_roomy_one() {
+    let bottom = |height| control(&harness(1500.0, height, "piano_roll").0, "Quantize").rect().bottom();
+    assert!(bottom(200.0) < bottom(320.0));
+}
+
+/// A long value (a dotted or triplet note) widens its menu instead of running past its edge.
+#[test]
+fn a_menu_grows_to_hold_a_longer_value() {
+    let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
+    let short = control(&h, "Length: ").rect().width();
+    h.state_mut().run("midi.note_length", json!({"length": "1/16t"})).unwrap();
+    h.run_steps(2);
+    assert!(control(&h, "Length: ").rect().width() > short);
 }
 
 #[test]
@@ -125,7 +145,7 @@ fn choose(h: &mut Harness<'_, SoundApp>, menu: &str, item: &str) {
 fn each_menu_opens_on_its_value_and_gives_the_focus_back() {
     let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
     for (menu, item, now) in
-        [("Note color: ", "Channel", "Note color: Channel"), ("Length: ", "1/2 note", "Length: 1/2 note"), ("Grid: ", "1/32 note", "Grid: 1/32 note")]
+        [("Note color: ", "Channel", "Note color: Channel"), ("Length: ", "1/2 note", "Length: 1/2"), ("Grid: ", "1/32 note", "Grid: 1/32")]
     {
         choose(&mut h, menu, item);
         assert!(h.query_by_label(item).is_none(), "{menu}: a choice closes the menu");

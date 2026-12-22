@@ -248,6 +248,8 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// The outline of an idle control on a panel, quieter than text but still 3:1 on `panel_bg2`.
+    pub control_outline: Color32,
     /// The MIDI Editor's notes when they are colored by velocity, from the softest to the loudest.
     pub midi_velocity: [Color32; 4],
     /// The same colored by pitch (the first twelve, from C) and by MIDI channel.
@@ -391,6 +393,7 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(120, 120, 123),
         midi_velocity: MIDI_VELOCITY,
         midi_notes: MIDI_NOTES,
     };
@@ -496,6 +499,7 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(116, 119, 125),
         midi_velocity: MIDI_VELOCITY,
         midi_notes: MIDI_NOTES,
     };

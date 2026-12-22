@@ -3,10 +3,10 @@
 //! swing, and the switch that keeps the editor on the selected track. Everything it changes goes
 //! through a registered command.
 //!
-//! The controls come in groups. With room they are [`FULL`]: tall, with a small label above each
-//! menu and field. A group that doesn't fit beside the others goes on a further row, and when the
-//! rows would leave the notes too little height they are all [`COMPACT`]: lower, with the label
-//! beside the value. Nothing is ever left out or cut off.
+//! The controls come in groups, as high as the Edit window's own toolbar buttons. With room the
+//! rows are [`FULL`]: a small label stands above each menu and field. A group that doesn't fit
+//! beside the others goes on a further row, and when the rows would leave the notes too little
+//! height they are all [`COMPACT`], if that helps: lower rows, with the label beside the value. Nothing is ever left out or cut off.
 use super::{announce, clip_notes, header_radio, tool_icon_and_name, view_icon_and_name};
 use crate::SoundApp;
 use crate::localization::text;
@@ -19,11 +19,12 @@ use soundcraft_midi::Note;
 use soundcraft_model::ClipId;
 use soundcraft_time::{GridValue, NoteValue};
 
+/// A control's height, the least a click target may have.
+const CONTROL_H: f32 = 24.0;
+
 /// One of the toolbar's two sizes.
 #[derive(Clone, Copy)]
 struct Size {
-    /// A control's height.
-    control: f32,
     /// The room above each row's controls, for the labels where they are above.
     above: f32,
     below: f32,
@@ -33,34 +34,36 @@ struct Size {
     icon_w: f32,
 }
 
-const FULL: Size = Size { control: 32.0, above: 18.0, below: 6.0, labels_above: true, view_w: 40.0, icon_w: 32.0 };
-const COMPACT: Size = Size { control: 24.0, above: 2.0, below: 2.0, labels_above: false, view_w: 28.0, icon_w: 28.0 };
+const FULL: Size = Size { above: 14.0, below: 4.0, labels_above: true, view_w: 30.0, icon_w: 26.0 };
+const COMPACT: Size = Size { above: 2.0, below: 2.0, labels_above: false, view_w: 28.0, icon_w: 24.0 };
 
 impl Size {
     fn row(self) -> f32 {
-        self.above + self.control + self.below
+        self.above + CONTROL_H + self.below
     }
 }
 
 /// The height the full-size toolbar must leave the notes and the velocity lane.
 const MIN_BODY: f32 = 180.0;
 /// The toolbar's margin at each side.
-const MARGIN: f32 = 8.0;
+const MARGIN: f32 = 6.0;
 /// The space between the controls of a group.
-const ITEM_GAP: f32 = 4.0;
+const ITEM_GAP: f32 = 3.0;
 /// The space between groups, with a line down its middle.
-const GROUP_GAP: f32 = 15.0;
+const GROUP_GAP: f32 = 11.0;
 /// The room a menu's arrow takes.
-const CARET_W: f32 = 16.0;
-/// The width of a percentage's box.
-const FIELD_W: f32 = 54.0;
+const CARET_W: f32 = 14.0;
+/// The space beside the words in a menu or button.
+const PAD: f32 = 7.0;
+/// The side of a control's icon.
+pub(super) const ICON: f32 = 14.0;
 
 fn font() -> FontId {
-    regular(12.0)
+    regular(11.0)
 }
 
 fn label_font() -> FontId {
-    bold(9.5)
+    bold(8.5)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,9 +134,18 @@ fn text_width(ui: &Ui, words: &str, font: FontId) -> f32 {
     ui.painter().layout_no_wrap(words.to_owned(), font, Color32::PLACEHOLDER).size().x
 }
 
-/// A note value with its dot or triplet, as the menus show it.
+/// A note value in short, for a menu's button: its items write out "1/16 note".
+fn short_name(value: NoteValue) -> &'static str {
+    match value {
+        NoteValue::Bar => note_value_name(value),
+        NoteValue::Whole => text("Whole"),
+        _ => note_value_id(value),
+    }
+}
+
+/// A note value in short with its dot or triplet.
 fn value_name(value: NoteValue, dotted: bool, triplet: bool) -> String {
-    let name = note_value_name(value);
+    let name = short_name(value);
     if triplet {
         crate::localized_format!("{value}, triplet", value = name)
     } else if dotted {
@@ -187,6 +199,11 @@ fn labelled(app: &SoundApp, item: Item) -> Option<(&'static str, String, String)
     })
 }
 
+/// The width of a percentage's box, room for "100%".
+fn field_width(item: Item) -> f32 {
+    if item == Item::Swing { 46.0 } else { 52.0 }
+}
+
 fn field_label(item: Item) -> &'static str {
     if item == Item::Swing { text("Swing") } else { text("Strength") }
 }
@@ -196,15 +213,14 @@ fn field_label(item: Item) -> &'static str {
 fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size) -> f32 {
     match item {
         Item::View(_) => size.view_w,
-        Item::Tool(_) | Item::FollowTrack => size.icon_w,
-        Item::Actions => text_width(ui, text("Actions"), font()) + 16.0 + CARET_W,
-        Item::Quantize => text_width(ui, text("Quantize"), font()) + 16.0,
+        Item::Tool(_) | Item::Quantize | Item::FollowTrack => size.icon_w,
+        Item::Actions => text_width(ui, text("Actions"), font()) + PAD + 4.0 + CARET_W,
         Item::Strength | Item::Swing => {
             let label = field_label(item);
             if size.labels_above {
-                FIELD_W.max(text_width(ui, &label.to_uppercase(), label_font()))
+                field_width(item).max(text_width(ui, &label.to_uppercase(), label_font()))
             } else {
-                text_width(ui, label, font()) + 5.0 + FIELD_W
+                text_width(ui, label, font()) + 5.0 + field_width(item)
             }
         }
         Item::Color | Item::Grid | Item::Length => {
@@ -214,12 +230,13 @@ fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size) -> f32 {
             let values = if item == Item::Color {
                 MidiNoteColor::ALL.into_iter().map(|c| of(color_name(c))).fold(shown, f32::max)
             } else {
-                NoteValue::ALL.into_iter().map(|v| of(note_value_name(v))).fold(shown, f32::max)
+                NoteValue::ALL.into_iter().map(|v| of(short_name(v))).fold(shown, f32::max)
             };
+            let least = if item == Item::Color { 80.0 } else { 64.0 };
             if size.labels_above {
-                (values + 16.0 + CARET_W).max(text_width(ui, &label.to_uppercase(), label_font()))
+                (values + PAD + CARET_W).max(text_width(ui, &label.to_uppercase(), label_font())).max(least)
             } else {
-                of(&name) - shown + values + 14.0 + CARET_W
+                of(&name) - shown + values + PAD + CARET_W
             }
         }
     }
@@ -244,9 +261,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
         let placed = flow(&widths, full.width() - 2.0 * MARGIN);
         (size, widths, placed)
     };
-    let whole = place(FULL);
-    let fits = full.max.y - top - rows(&whole.2) as f32 * FULL.row() >= MIN_BODY;
-    let (size, widths, placed) = if fits { whole } else { place(COMPACT) };
+    let height = |(size, _, placed): &(Size, Vec<Vec<f32>>, Vec<Vec<(usize, f32)>>)| rows(placed) as f32 * size.row();
+    let (whole, compact) = (place(FULL), place(COMPACT));
+    // Labels beside the values can take the compact rows one line further, and then they save nothing.
+    let fits = full.max.y - top - height(&whole) >= MIN_BODY || height(&compact) >= height(&whole);
+    let (size, widths, placed) = if fits { whole } else { compact };
     let bar = Rect::from_min_max(pos2(full.min.x, top), pos2(full.max.x, top + rows(&placed) as f32 * size.row()));
     ui.painter().rect_filled(bar, 0.0, t.panel_bg2);
     ui.painter().hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0, t.border));
@@ -255,7 +274,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
     for ((group, widths), placed) in groups.iter().zip(&widths).zip(&placed) {
         for (i, ((item, width), (row, x))) in group.iter().zip(widths).zip(placed).enumerate() {
             let min = pos2(bar.min.x + MARGIN + x, bar.min.y + *row as f32 * size.row() + size.above);
-            let r = Rect::from_min_size(min, vec2(*width, size.control));
+            let r = Rect::from_min_size(min, vec2(*width, CONTROL_H));
             if i == 0 && before == Some(*row) {
                 ui.painter().vline(r.min.x - GROUP_GAP / 2.0, r.y_range(), Stroke::new(1.0, t.border_light));
             }
@@ -359,10 +378,14 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, grid_ti
             let resp = ui.interact(r, ui.scope_id().with("midi_quantize"), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
             let color = paint_button(ui, r, false, resp.hovered(), resp.has_focus());
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(), color);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, text("Q"), bold(11.0), color);
             let MidiQuantize { strength, swing } = MidiQuantize::current(s);
             let params = json!({"grid": grid_ticks, "strength": strength, "swing": swing});
-            resp.on_hover_text(text("Quantize to the grid")).clicked().then_some(Run::Notes { label, id: "event.quantize", params })
+            let resp = resp.on_hover_ui(|ui| {
+                ui.label(label);
+                ui.label(text("Moves the notes toward the grid"));
+            });
+            resp.clicked().then_some(Run::Notes { label, id: "event.quantize", params })
         }
         Item::Strength | Item::Swing => percent(app, ui, item, r, size),
         Item::FollowTrack => {
@@ -370,7 +393,7 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, grid_ti
             let resp = ui.interact(r, ui.scope_id().with("midi_follow_track"), Sense::click());
             resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
             let color = paint_button(ui, r, on, resp.hovered(), resp.has_focus());
-            crate::icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), "track_to_editor", color);
+            crate::icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(ICON, ICON)), "track_to_editor", color);
             let tip = if on { text("Selecting a track shows its clip here") } else { text("Selecting a track keeps this clip here") };
             let resp = resp.on_hover_ui(|ui| {
                 ui.label(name);
@@ -392,7 +415,7 @@ pub(super) fn paint_button(ui: &Ui, r: Rect, on: bool, lit: bool, focused: bool)
         t.button
     };
     // The outline is what marks an idle button off from the toolbar.
-    ui.painter().rect(r, 5.0, fill, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
+    ui.painter().rect(r, 4.0, fill, Stroke::new(1.0, if on { t.accent } else { t.control_outline }), StrokeKind::Inside);
     if focused {
         crate::widgets::focus_ring(ui.painter(), r);
     }
@@ -418,7 +441,7 @@ fn labelled_menu(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, i
 /// The small label above a menu or field.
 fn above(ui: &Ui, r: Rect, label: &str) {
     let t = Tokens::current();
-    ui.painter().text(pos2(r.min.x, r.min.y - 3.0), Align2::LEFT_BOTTOM, label.to_uppercase(), label_font(), t.text_dim);
+    ui.painter().text(pos2(r.min.x, r.min.y - 1.0), Align2::LEFT_BOTTOM, label.to_uppercase(), label_font(), t.text_dim);
 }
 
 /// A menu button in `r` showing `words`, called `name`. Escape and a choice give the button the
@@ -429,10 +452,10 @@ fn menu(ui: &mut Ui, r: Rect, key: &str, words: &str, name: &str, items: impl Fn
     let was_open = Popup::is_id_open(ui.ctx(), popup);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     let color = paint_button(ui, r, false, resp.hovered() || was_open, resp.has_focus());
-    let caret = pos2(r.max.x - 11.0, r.center().y);
-    let arrow = vec![caret + vec2(-3.5, -2.0), caret + vec2(3.5, -2.0), caret + vec2(0.0, 2.5)];
+    let caret = pos2(r.max.x - 8.0, r.center().y);
+    let arrow = vec![caret + vec2(-3.0, -1.5), caret + vec2(3.0, -1.5), caret + vec2(0.0, 2.0)];
     ui.painter().add(egui::Shape::convex_polygon(arrow, color, Stroke::NONE));
-    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, words, font(), color);
+    ui.painter().text(pos2(r.min.x + PAD, r.center().y), Align2::LEFT_CENTER, words, font(), color);
     let opening = popup.with("opening");
     if resp.clicked() && !was_open {
         ui.data_mut(|d| d.insert_temp(opening, true));
@@ -534,7 +557,7 @@ fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
         r
     } else {
         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, font(), t.text);
-        Rect::from_min_max(pos2(r.max.x - FIELD_W, r.min.y), r.max)
+        Rect::from_min_max(pos2(r.max.x - field_width(item), r.min.y), r.max)
     };
     let now = MidiQuantize::current(app.engine.session());
     let (key, was, min, tip) = if item == Item::Swing {
@@ -546,8 +569,8 @@ fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("midi_quantize", key)).max_rect(field));
     let widgets = &mut child.visuals_mut().widgets;
     for w in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
-        w.bg_stroke = Stroke::new(1.0, t.text_dim);
-        w.corner_radius = 5.0.into();
+        w.bg_stroke = Stroke::new(1.0, t.control_outline);
+        w.corner_radius = 4.0.into();
         w.expansion = 0.0;
     }
     widgets.inactive.weak_bg_fill = t.button;
@@ -589,7 +612,7 @@ mod tests {
     /// reading order.
     #[test]
     fn controls_wrap_without_overlapping_at_any_width() {
-        let groups = vec![vec![40.0; 3], vec![32.0; 3], vec![80.0], vec![90.0, 110.0, 110.0], vec![70.0, 54.0, 54.0], vec![32.0]];
+        let groups = vec![vec![30.0; 3], vec![26.0; 3], vec![62.0], vec![80.0, 64.0, 100.0], vec![26.0, 52.0, 46.0], vec![26.0]];
         let mut most = 0;
         for width in (120u16..1200).step_by(7).map(f32::from) {
             let placed = flow(&groups, width);
@@ -611,7 +634,7 @@ mod tests {
                 ("a compact label", t.text, t.panel_bg2, 4.5),
                 ("a value", t.text, t.button, 4.5),
                 ("a value under the pointer", t.text, t.button_hi, 4.5),
-                ("an idle button's outline", t.text_dim, t.panel_bg2, 3.0),
+                ("an idle button's outline", t.control_outline, t.panel_bg2, 3.0),
                 ("a chosen button", t.accent, t.panel_bg2, 3.0),
                 ("a chosen button's icon", t.on_selection, t.accent, 3.0),
             ];
