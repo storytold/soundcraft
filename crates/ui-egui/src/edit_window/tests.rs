@@ -2060,6 +2060,46 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
 }
 
+#[test]
+fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "pencil"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    for x in 1..=40 {
+        let at = sample_at(h.state().engine.session(), tl, tl.min.x + 10.0 * x as f32);
+        h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    h.run_steps(2);
+    let before = volume_points(&h, kick);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let y = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl).center().y;
+    // Two strokes, so that the first one's undo step also shows not to take in the second.
+    drag(&mut h, pos2(tl.min.x + 100.0, y), pos2(tl.min.x + 200.0, y));
+    let first = volume_points(&h, kick);
+    drag(&mut h, pos2(tl.min.x + 250.0, y), pos2(tl.min.x + 350.0, y));
+    for (old, new) in [(&before, &first), (&first, &volume_points(&h, kick))] {
+        let drawn: Vec<_> = new.iter().filter(|p| !old.contains(p)).copied().collect();
+        let (start, end) = (drawn[0].0, drawn[drawn.len() - 1].0);
+        assert!(drawn.len() > 2 && drawn.iter().all(|(_, db)| *db > -30.0), "{drawn:?}");
+        let kept: Vec<_> = old.iter().filter(|(at, _)| *at < start || *at > end).copied().collect();
+        assert_eq!(new.iter().filter(|p| old.contains(p)).copied().collect::<Vec<_>>(), kept, "only what is under the stroke goes");
+    }
+    for want in [first, before] {
+        h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volume_points(&h, kick), want, "one undo step for each stroke");
+    }
+}
+
+#[test]
+fn a_pencil_stroke_that_goes_back_leaves_its_later_part() {
+    let there_and_back = [(0, 1.0), (10, 1.0), (20, 1.0), (30, 1.0), (15, 2.0), (5, 2.0)];
+    assert_eq!(super::drag::stroke_curve(&there_and_back).into_iter().collect::<Vec<_>>(), [(0, 1.0), (5, 2.0), (15, 2.0), (30, 1.0)]);
+}
+
 /// A lane left behind by a replaced plug-in is still drawn. A drag the engine refuses must not
 /// delete the point it started from.
 #[test]

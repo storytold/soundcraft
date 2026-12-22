@@ -5,6 +5,7 @@ use super::{
     Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
 };
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// A Grabber gesture and the resolved move shown by its latest preview.
 #[derive(Clone, Debug)]
@@ -288,10 +289,7 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
             if let Some(param) = s.track(track).and_then(|t| AutoParam::parse(&t.view)) {
-                let pid = automation_id(&param);
-                for (a, v) in points {
-                    let _ = app.run("automation.set_point", json!({"track": track.0, "param": pid, "at": a, "value": v}));
-                }
+                write_stroke(app, track, &automation_id(&param), &points);
             }
         }
         Some(Gesture::ZoomBox { start }) => {
@@ -305,6 +303,33 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
             }
         }
         _ => {}
+    }
+}
+
+/// The curve that a Pencil stroke leaves: where it went back over itself, only its later part.
+pub(super) fn stroke_curve(points: &[(Samples, f32)]) -> BTreeMap<Samples, f32> {
+    let mut curve = BTreeMap::new();
+    let mut last = None;
+    for &(at, value) in points {
+        let from = last.replace(at).unwrap_or(at);
+        curve.retain(|t, _| *t <= from.min(at) || *t >= from.max(at));
+        curve.insert(at, value);
+    }
+    curve
+}
+
+/// Puts a Pencil stroke in the place of the breakpoints under it, in one undo step.
+fn write_stroke(app: &mut SoundApp, track: TrackId, param: &str, points: &[(Samples, f32)]) {
+    let key = format!("pencil:{}", track.0);
+    let mut last = None;
+    for (at, value) in stroke_curve(points) {
+        // Nothing lies between a point and itself, so the first one takes no others away.
+        let from = last.replace(at).unwrap_or(at);
+        let point = json!({"track": track.0, "param": param, "at": at, "value": value, "from": from});
+        if let Err(e) = app.engine.execute_merged("automation.set_point", &point, &key) {
+            app.ui.status = crate::localization::error_text(&e.to_string());
+            return;
+        }
     }
 }
 
