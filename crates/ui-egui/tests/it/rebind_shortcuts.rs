@@ -320,3 +320,23 @@ fn a_command_that_needs_a_choice_is_refused_and_keeps_its_keys() {
     assert_eq!(h.state().engine.session().edit.tool, tool, "K picks no tool");
     assert!(!h.state().ui.status.contains("bad parameters"), "and nothing fails: {}", h.state().ui.status);
 }
+
+/// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
+/// leaves Space playing and stopping for the others.
+#[test]
+fn space_plays_and_stops_while_a_command_that_has_it_is_left() {
+    for id in ["transport.play", "transport.stop", "transport.toggle"] {
+        for keys in [["Space", "Cmd+Alt+K"].as_slice(), &["Cmd+Alt+K"]] {
+            let mut app = demo();
+            app.ui.shortcuts.0.insert(id.to_owned(), keys.iter().map(|&k| k.to_owned()).collect());
+            let mut h = harness(app);
+            press(&mut h, Modifiers::NONE, Key::Space);
+            assert!(h.state().is_playing(), "{id} on {keys:?}: Space plays");
+            press(&mut h, Modifiers::NONE, Key::Space);
+            assert!(!h.state().is_playing(), "{id} on {keys:?}: Space stops");
+            for other in ["transport.play", "transport.stop", "transport.toggle"].into_iter().filter(|other| *other != id) {
+                assert_eq!(h.state().ui.shortcuts.shortcut_of(other).as_deref(), Some("Space"), "{id} on {keys:?}: {other} keeps Space");
+            }
+        }
+    }
+}

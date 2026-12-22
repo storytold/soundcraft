@@ -102,18 +102,32 @@ impl Rebinds {
         default_of(id).filter(|d| self.taker_of(d, id).is_none()).map(str::to_owned)
     }
 
+    /// The chords given to a command by a change, with the command. Its own default, kept beside another chord, was not
+    /// given: another command can have the same one by default (Play and Stop), and keeps it.
+    fn given(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().flat_map(|(id, chords)| {
+            let default = default_of(id);
+            chords.iter().filter(move |c| !default.is_some_and(|d| same_chord(d, c))).map(move |c| (id.as_str(), c.as_str()))
+        })
+    }
+
     /// The command, other than `but`, that was given `chord` by a change.
     fn taker_of(&self, chord: &str, but: &str) -> Option<&str> {
-        self.0.iter().find(|(id, chords)| id.as_str() != but && chords.iter().any(|c| same_chord(c, chord))).map(|(id, _)| id.as_str())
+        self.given().find(|(id, c)| *id != but && same_chord(c, chord)).map(|(id, _)| id)
+    }
+
+    /// Whether `id` still has its default shortcut: it was not changed, or was given another beside it.
+    fn has_default(&self, id: &str) -> bool {
+        self.0.get(id).is_none_or(|chords| default_of(id).is_some_and(|d| chords.iter().any(|c| same_chord(c, d))))
     }
 
     /// The command, other than `but`, that `chord` runs now: one that was given it, else the one
-    /// whose default it is and that was not changed.
+    /// whose default it is and that still has it.
     pub fn holder_of(&self, chord: &str, but: &str) -> Option<&'static str> {
         if let Some(id) = self.taker_of(chord, but) {
             return known(id);
         }
-        commands().find(|(id, _, _, default)| *id != but && !self.0.contains_key(*id) && default.is_some_and(|d| same_chord(d, chord))).map(|c| c.0)
+        commands().find(|(id, _, _, default)| *id != but && self.has_default(id) && default.is_some_and(|d| same_chord(d, chord))).map(|c| c.0)
     }
 
     /// Give `id` the shortcut `chord`, or none. A command that had those keys by a change loses
@@ -209,7 +223,7 @@ impl Rebinds {
 
     /// The command a changed chord runs for this key press.
     fn rebound_command(&self, matches: impl Fn(Modifiers, Key) -> bool) -> Option<&'static str> {
-        self.0.iter().find(|(_, chords)| chords.iter().filter_map(|c| parse(c)).any(|(m, k)| matches(m, k))).and_then(|(id, _)| known(id))
+        self.given().find(|(_, c)| parse(c).is_some_and(|(m, k)| matches(m, k))).and_then(|(id, _)| known(id))
     }
 }
 
@@ -223,16 +237,27 @@ pub fn rebound_command(matches: impl Fn(Modifiers, Key) -> bool) -> Option<&'sta
     current().rebound_command(matches)
 }
 
+/// Commands that switch between two others and have the same default keys as they do. The keys then
+/// do what the switch does.
+const SWITCHES: [(&str, [&str; 2]); 2] =
+    [("transport.toggle", ["transport.play", "transport.stop"]), ("window.toggle_mix_edit", ["window.mix", "window.edit"])];
+
 /// Whether a key press that `matches` tells from a chord's keys is the default of a command that
-/// was changed: those keys were let go, so they no longer have the meaning
-/// [`crate::shortcuts`] gives them by itself either. A command that still has them runs.
+/// no longer has it: those keys were let go, so they have lost the meaning [`crate::shortcuts`]
+/// gives them by itself too. The keys of a switch ([`SWITCHES`]) keep theirs while it has them, or
+/// both commands it switches between do. A command that still has them runs.
 pub fn released(matches: impl Fn(Modifiers, Key) -> bool) -> bool {
-    current().0.keys().filter_map(|id| default_of(id)).filter_map(parse).any(|(m, k)| matches(m, k))
+    let rebinds = current();
+    let has = |id: &str| rebinds.has_default(id);
+    let switched =
+        |id: &str| SWITCHES.iter().any(|(switch, two)| (*switch == id || two.contains(&id)) && (has(switch) || two.iter().all(|id| has(id))));
+    let gone = rebinds.0.keys().filter(|id| !has(id) && !switched(id));
+    gone.filter_map(|id| default_of(id)).filter_map(parse).any(|(m, k)| matches(m, k))
 }
 
-/// Whether `id` keeps its default shortcut for dispatch: it was not changed.
+/// Whether `id` keeps its default shortcut for dispatch.
 pub fn keeps_default(id: &str) -> bool {
-    !current().is_changed(id)
+    current().has_default(id)
 }
 
 /// The registry's name for a key: the inverse of [`parse`].
