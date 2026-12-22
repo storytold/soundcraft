@@ -1,0 +1,129 @@
+//! The IR Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
+//! the part that Length leaves out dimmed, and the buttons that load one from an audio file and
+//! take it away. An audio file dropped on the window loads too. All of it goes through
+//! `mix.impulse_load` and `mix.impulse_clear`, so it undoes and scripts like any edit.
+
+use crate::SoundApp;
+use crate::theme::{Tokens, mono, regular};
+use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use serde_json::json;
+use soundcraft_model::{Insert, TrackId};
+
+/// The built-in IR Reverb's plugin id.
+pub const REVERB: &str = "ir_reverb";
+
+/// What the window says about the response in `ins`: its name, length, width and rate, that its
+/// audio is missing, or that there is none.
+pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
+    let s = app.engine.session();
+    let source = ins.sample.and_then(|id| s.source(id));
+    let audio = ins.sample.and_then(|id| s.pool.get(id));
+    match (source, audio) {
+        (Some(src), Some(a)) => {
+            let rate = a.buffer.sample_rate.max(1);
+            let secs = a.frames() as f64 / f64::from(rate);
+            let width = match a.buffer.num_channels() {
+                1 => "mono".to_string(),
+                2 => "stereo".to_string(),
+                n => format!("{n} ch"),
+            };
+            format!("{} · {secs:.2} s · {width} · {:.1} kHz", src.name, f64::from(rate) / 1000.0)
+        }
+        (Some(src), None) => format!("{}: missing", src.name),
+        _ => crate::localization::text("No impulse response: the track passes unchanged").to_string(),
+    }
+}
+
+/// The response line and its buttons, shown above the reverb's parameters.
+pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
+    ui.horizontal(|ui| {
+        let can_pick = app.services.pick_open.is_some();
+        let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Impulse Response…")));
+        let load = if can_pick {
+            load
+        } else {
+            load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a response with the mix.impulse_load command"))
+        };
+        if load.clicked()
+            && let Some(pick) = &app.services.pick_open
+            && let Some(path) = pick("mix.impulse_load", craft_audio::DECODE_EXTENSIONS)
+        {
+            match crate::dialogs::unicode(&path) {
+                Ok(path) => {
+                    let _ = app.run("mix.impulse_load", json!({"track": tid.0, "slot": slot, "path": path}));
+                }
+                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+            }
+        }
+        if ins.sample.is_some() && ui.button(crate::localization::text("Clear Impulse Response")).clicked() {
+            let _ = app.run("mix.impulse_clear", json!({"track": tid.0, "slot": slot}));
+        }
+    });
+    let line = response_line(app, ins);
+    let said = ui.label(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim));
+    // A screen reader hears the new response when one is loaded or cleared.
+    ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    response_picture(app, ui, ins);
+}
+
+/// The share of the response that the Length parameter of `ins` lets through, 0 to 1.
+pub fn heard_share(ins: &Insert) -> f32 {
+    let default = soundcraft_dsp::plugin_info(REVERB).and_then(|i| i.param("length")).map_or(100.0, |p| p.default);
+    (ins.params.get("length").copied().unwrap_or(default) / 100.0).clamp(0.0, 1.0)
+}
+
+/// The response as a waveform (the part the reverb plays: its first thirty seconds), with what
+/// Length leaves out dimmed. The line above it says the same in words, so the picture is not read out.
+fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
+    let t = Tokens::current();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 72.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 4.0, t.playlist_bg);
+    p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
+    let Some(audio) = ins.sample.and_then(|id| app.engine.session().pool.get(id)) else {
+        p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an impulse response here"), regular(12.0), t.text_dim);
+        return;
+    };
+    let played = (f64::from(audio.buffer.sample_rate) * f64::from(soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS)) as usize;
+    let frames = audio.frames().clamp(1, played.max(1));
+    crate::sampler_window::waveform(&p, r, audio, frames, t.text.gamma_multiply(0.8));
+    let cut = r.min.x + r.width() * heard_share(ins);
+    if cut < r.max.x - 0.5 {
+        p.rect_filled(Rect::from_min_max(pos2(cut, r.min.y), r.max), 0.0, t.playlist_bg.gamma_multiply(0.75));
+        p.line_segment([pos2(cut, r.min.y), pos2(cut, r.max.y)], Stroke::new(1.5, t.accent));
+    }
+}
+
+/// Remembers `r` as a place where a dropped audio file becomes the response of the IR Reverb in
+/// `slot` of track `t`, and outlines it while files are dragged over it.
+pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId, slot: usize) {
+    app.impulse_drop_targets.push((r, t, slot));
+    app.impulse_drop_fronts.push(crate::sampler_window::front(ctx, layer));
+    let over = ctx.input(|i| !i.raw.hovered_files.is_empty() && i.pointer.latest_pos().is_some_and(|p| r.contains(p)));
+    if over {
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("impulse_drop", t.0, slot)))).rect_stroke(
+            r,
+            2.0,
+            Stroke::new(2.0, Tokens::current().accent),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+impl SoundApp {
+    /// The IR Reverb a drop at `pos` loads into: the window under the pointer. Without a position
+    /// (some platforms report none during a drag), a single open IR Reverb window takes it.
+    /// With it, how far to the front its window is drawn (0 without a position): of windows
+    /// that overlap under the pointer, the one in front is taken.
+    pub(crate) fn drop_reverb_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize, usize)> {
+        if let Some(p) = pos {
+            let under = self.impulse_drop_targets.iter().zip(&self.impulse_drop_fronts).filter(|((r, ..), _)| r.contains(p));
+            return under.max_by_key(|(_, front)| **front).map(|((_, t, slot), front)| (*t, *slot, *front));
+        }
+        let mut open = self.impulse_drop_targets.iter();
+        match (open.next(), open.next()) {
+            (Some((_, t, slot)), None) => Some((*t, *slot, 0)),
+            _ => None,
+        }
+    }
+}

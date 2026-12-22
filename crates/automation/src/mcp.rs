@@ -108,14 +108,15 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "import_audio",
             "Import Audio",
-            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them.",
+            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them; media_folder: the path of a Media Folder to copy them into instead of the session.",
             json!({
-                "path": {"type": "string"},
-                "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "path": {"type": ["string", "null"]},
+                "paths": {"type": ["array", "null"], "items": {"type": "string"}},
                 "track": {"type": ["string", "integer"]},
                 "at": {},
-                "new_tracks": {"type": "boolean", "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
+                "new_tracks": {"type": ["boolean", "null"], "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
                 "link": {"type": "boolean"},
+                "media_folder": {"type": "string"},
             }),
             &[],
             Effect::Files,
@@ -409,6 +410,24 @@ mod tests {
                 assert_eq!(t["annotations"]["openWorldHint"], true, "{name} openWorldHint");
             }
         }
+    }
+
+    #[test]
+    fn tools_list_advertises_accepted_import_audio_optional_values() {
+        let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let response: Value = serde_json::from_str(text.trim()).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let import = tools.iter().find(|tool| tool["name"] == "import_audio").unwrap();
+        let schema = &import["inputSchema"];
+        let properties = &schema["properties"];
+
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(properties["path"]["type"], json!(["string", "null"]));
+        assert_eq!(properties["paths"]["type"], json!(["array", "null"]));
+        assert!(properties["paths"].get("minItems").is_none());
+        assert_eq!(properties["paths"]["items"]["type"], "string");
+        assert_eq!(properties["new_tracks"]["type"], json!(["boolean", "null"]));
+        assert_eq!(properties["track"]["type"], json!(["string", "integer"]));
     }
 
     #[test]
