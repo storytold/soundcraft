@@ -1344,3 +1344,26 @@ fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy
     drop(_limit);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
+    let mut e = crate::demo::demo_engine();
+    let ids: Vec<_> = e.session().tracks.iter().map(|t| t.id).take(2).collect();
+    let (kept, left) = (ids[0], ids[1]);
+    e.execute("markers.add", &json!({"name": "Kept", "at": 1000, "track": kept.0})).unwrap();
+    e.execute("markers.add", &json!({"name": "Left", "at": 2000, "track": left.0})).unwrap();
+    e.execute("markers.add", &json!({"name": "Song", "at": 3000})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Part.scraft");
+    e.execute("file.export_selected_tracks_as_session", &json!({"path": path.to_string_lossy(), "tracks": [kept.0]})).unwrap();
+    for name in ["Kept", "Left", "Song"] {
+        assert!(e.session().markers.iter().any(|m| m.name == name), "the open session keeps every marker: {name}");
+    }
+
+    let mut part = Engine::default();
+    part.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let markers = &part.session().markers;
+    assert!(markers.iter().all(|m| m.name != "Left"), "a left-out track's marker is dropped");
+    assert!(markers.iter().any(|m| m.name == "Kept" && m.track == Some(kept)), "a kept track's marker stays on it");
+    assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
+}
