@@ -4,9 +4,9 @@ use egui::accesskit::Role;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+use soundcraft_model::{ChannelFormat, FileFormat, Insert, TrackKind};
 use soundcraft_playback::Player;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{Services, SoundApp, dialogs};
 
 const NOT_INSTALLED: &str = "clap:org.soundcraft.test.not-installed";
 
@@ -17,21 +17,8 @@ fn refusing() -> Insert {
     insert
 }
 
-/// The app with a real player, after the session called `name` was opened: a track for each of `inserts`, with that plugin.
-fn opened(name: &str, inserts: &[(&str, Insert)]) -> Harness<'static, SoundApp> {
-    crate::track_preset_state::install_clap_fixture();
-    let _hosts = crate::plugin_manager::scanning_hosts();
-    let mut saved = Engine::default();
-    for (track, insert) in inserts {
-        let id = saved.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some(track));
-        saved.session_mut().track_mut(id).unwrap().mixer.inserts[0] = Some(insert.clone());
-    }
-    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-trouble-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{name}.scraft"));
-    saved.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
-
+/// The app with a real player.
+fn app() -> Harness<'static, SoundApp> {
     let e = Engine::default();
     let player = Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let mut h =
@@ -43,6 +30,29 @@ fn opened(name: &str, inserts: &[(&str, Insert)]) -> Harness<'static, SoundApp> 
             SoundApp::new(e, Some(player), Services::default()),
         );
     h.run_steps(2);
+    h
+}
+
+/// A session with a track for each of `inserts`, with that plugin.
+fn with_plugins(inserts: &[(&str, Insert)]) -> Engine {
+    let mut e = Engine::default();
+    for (track, insert) in inserts {
+        let id = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some(track));
+        e.session_mut().track_mut(id).unwrap().mixer.inserts[0] = Some(insert.clone());
+    }
+    e
+}
+
+/// The app after such a session, called `name`, was opened.
+fn opened(name: &str, inserts: &[(&str, Insert)]) -> Harness<'static, SoundApp> {
+    crate::track_preset_state::install_clap_fixture();
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-trouble-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.scraft"));
+    with_plugins(inserts).execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut h = app();
     h.state_mut().run("session.open", json!({"path": path.to_string_lossy()})).unwrap();
     h.run_steps(2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -66,6 +76,30 @@ fn an_opened_session_names_a_plugin_that_is_not_installed() {
 fn an_opened_session_names_a_plugin_that_refuses_its_saved_settings() {
     let h = opened("refusing", &[("Vox", refusing())]);
     assert_said(&h, "Fixture Gain on Vox didn't accept its saved settings and plays with its defaults.");
+}
+
+/// The plugin loads, but has more ports than SoundCraft offers, so it isn't started.
+#[test]
+fn an_opened_session_names_a_plugin_that_does_not_start() {
+    let h = opened("inert", &[("Vox", Insert::new("clap:org.soundcraft.test.wide17ports"))]);
+    assert_said(&h, "Fixture Wide 17 ports on Vox isn't installed or didn't load, so the session plays without it.");
+}
+
+/// In the browser, opening a session says how much of its media is missing.
+#[test]
+fn the_plugins_of_an_opened_session_are_named_behind_its_missing_media() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    let mut saved = with_plugins(&[("Vox", Insert::new(NOT_INSTALLED))]);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+    soundcraft_engine::io::add_source(saved.session_mut(), "take", audio, None, FileFormat::Wav);
+    let bytes = saved.session().to_json().unwrap().into_bytes();
+    let mut h = app();
+    dialogs::open_session_bytes(h.state_mut(), "Song.scraft".into(), bytes);
+    h.run_steps(2);
+    assert_said(
+        &h,
+        &format!("Opened Song.scraft (1 missing media). {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."),
+    );
 }
 
 #[test]

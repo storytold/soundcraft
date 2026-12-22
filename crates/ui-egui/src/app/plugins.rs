@@ -267,10 +267,10 @@ impl SoundApp {
 
     /// Says which third-party plugins the player couldn't start as the session has them.
     pub(crate) fn tell_plugin_trouble(&mut self) {
+        let told_of_session = std::mem::take(&mut self.told_of_session);
         let Some(p) = &self.player else { return };
-        if let Some(message) = plugin_trouble_status(self.engine.session(), &p.take_plugin_trouble()) {
-            self.ui.say(message);
-        }
+        let Some(message) = plugin_trouble_status(self.engine.session(), &p.take_plugin_trouble()) else { return };
+        self.ui.say(if told_of_session { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message });
     }
 
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).

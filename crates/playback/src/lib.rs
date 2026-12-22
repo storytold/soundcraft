@@ -154,7 +154,7 @@ pub type EditorEdit = (TrackId, usize, String, f32);
 /// Why a third-party plugin doesn't play as the session has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginTrouble {
-    /// It isn't installed, or didn't load.
+    /// It isn't installed, or didn't load or start.
     NotLoaded,
     /// It refused its stored settings and plays with its defaults.
     SettingsRefused,

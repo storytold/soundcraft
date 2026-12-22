@@ -1281,6 +1281,7 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.trouble.retain(|(slot, _)| *slot != key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
@@ -1428,11 +1429,11 @@ impl Side {
             self.forget(key);
             self.made_for.insert(key, generation);
             let made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
-            match &made {
-                None => self.trouble.push((key, super::PluginTrouble::NotLoaded)),
-                Some(new) if new.refused_state => self.trouble.push((key, super::PluginTrouble::SettingsRefused)),
-                Some(_) => {}
-            }
+            let trouble = match &made {
+                Some(new) if new.plugin.is_ready() => new.refused_state.then_some(super::PluginTrouble::SettingsRefused),
+                _ => Some(super::PluginTrouble::NotLoaded),
+            };
+            self.trouble.extend(trouble.map(|trouble| (key, trouble)));
             if let Some(impulse) = impulse {
                 self.impulses.insert(key, Arc::downgrade(impulse));
             }

@@ -278,6 +278,10 @@ impl Plugin for ClapPlugin {
         }
     }
 
+    fn is_ready(&self) -> bool {
+        self.inst.is_active() && self.max_block > 0
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // `clap.render`: plugins without it render the same way either way.
         self.inst.set_render_mode(offline);
@@ -326,7 +330,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        if !self.inst.is_active() || self.max_block == 0 {
+        if !self.is_ready() {
             return;
         }
         let ch = self.channels.min(io.len());

@@ -247,6 +247,11 @@ pub struct Transport {
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
+    /// Whether the last `prepare` left it able to play. A hosted plugin that didn't start, or not with this many
+    /// channels, passes audio through or, as an instrument, is silent.
+    fn is_ready(&self) -> bool {
+        true
+    }
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
     /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`): some
     /// use better algorithms then, or wait for what they load instead of playing on without it.

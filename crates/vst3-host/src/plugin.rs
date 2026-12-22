@@ -349,6 +349,10 @@ impl Plugin for Vst3Plugin {
         self.requeue_all_values();
     }
 
+    fn is_ready(&self) -> bool {
+        self.inst.is_active() && self.max_block > 0
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // `processMode`, set up by the next `prepare`.
         self.inst.set_offline(offline);
@@ -420,7 +424,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        if !self.inst.is_active() || self.max_block == 0 {
+        if !self.is_ready() {
             return;
         }
         let ch = self.channels.min(io.len());

@@ -59,6 +59,7 @@ impl SoundApp {
             take_plan: None,
             ui: UiState::default(),
             document_command_status: None,
+            told_of_session: false,
             audio_health_report: None,
             services,
             native_menu_bar: false,
@@ -329,7 +330,6 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
-        self.tell_plugin_trouble();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();
@@ -338,6 +338,7 @@ impl SoundApp {
         if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
+        self.tell_plugin_trouble();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
