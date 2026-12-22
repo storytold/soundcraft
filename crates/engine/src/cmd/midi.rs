@@ -4,7 +4,7 @@ use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, 
 use super::more_util::{set_text, text};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::{KeyScale, Note, Scale, Sequence, parse_pitch_class};
+use soundcraft_midi::{KeyScale, Note, Scale, Sequence, parse_pitch_class, pitch_class_name};
 use soundcraft_model::{Clip, ClipContent, ClipId, EditState, Session, TrackId};
 use soundcraft_time::{Samples, TICKS_PER_QUARTER};
 
@@ -58,9 +58,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "MIDI Editor Scale",
             [],
             None,
-            "{scale: 'follow'|'none'|'major'|'natural_minor'|…, root?: 'C'…'B' or 0–11} — rows the MIDI Editor highlights; 'follow' uses the session key at the edited clip's start",
+            "{scale?: 'follow'|'none'|'major'|'natural_minor'|…, root?: 'C'…'B' or 0–11} (without scale: the current one) — rows the MIDI Editor highlights; 'follow' uses the session key at the edited clip's start",
             always,
-            set_scale
+            editor_scale
         ),
     ]
 }
@@ -399,9 +399,10 @@ pub fn session_key_at(s: &Session, at: Samples) -> Option<KeyScale> {
     s.key_signatures.iter().rev().find(|(t, _)| *t <= at).and_then(|(_, k)| KeyScale::parse(k))
 }
 
-fn set_scale(e: &mut Engine, p: &Value) -> Result<Value> {
+/// Set (or, without `scale`, report) the scale the MIDI Editor highlights. The reply names it as the
+/// parameters do, so a script can put back what it read.
+fn editor_scale(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.scale";
-    let scale = p.get("scale").and_then(Value::as_str).ok_or_else(|| bad(CMD, "`scale` is required: follow, none or a scale id"))?;
     let root = match p.get("root") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
@@ -412,10 +413,20 @@ fn set_scale(e: &mut Engine, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(CMD, "`root` must be a note name C to B or a number 0 to 11"))?,
         ),
     };
-    let value = match scale {
+    if p.get("scale").is_none_or(Value::is_null) {
+        // Not read as a query: the root asked for would be dropped without a word.
+        if root.is_some() {
+            return Err(bad(CMD, "`root` needs a `scale`"));
+        }
+        return Ok(scale_reply(midi_editor_scale(e.session())));
+    }
+    let Some(scale) = str_param(p, "scale") else {
+        return Err(bad(CMD, "`scale` must be a string: follow, none or a scale id"));
+    };
+    let choice = match scale {
         "follow" | "none" if root.is_some() => return Err(bad(CMD, format!("`root` does not apply to `{scale}`"))),
-        "follow" => None,
-        "none" => Some("none".to_string()),
+        "follow" => ScaleChoice::Follow,
+        "none" => ScaleChoice::Off,
         id => {
             let scale = Scale::from_id(id).ok_or_else(|| {
                 let ids: Vec<_> = Scale::ALL.iter().map(|s| s.id()).collect();
@@ -425,18 +436,26 @@ fn set_scale(e: &mut Engine, p: &Value) -> Result<Value> {
                 ScaleChoice::Fixed(k) => k.root,
                 _ => 0,
             });
-            Some(KeyScale::new(root, scale).storage())
+            ScaleChoice::Fixed(KeyScale::new(root, scale))
         }
     };
-    set_text(&mut e.session_mut().edit, SCALE_SETTING, value.as_deref());
-    Ok(json!({"choice": choice_text(midi_editor_scale(e.session())), "scales": Scale::ALL.map(Scale::id)}))
+    let value = match choice {
+        ScaleChoice::Follow => None,
+        ScaleChoice::Off => Some("none".to_string()),
+        ScaleChoice::Fixed(k) => Some(k.storage()),
+    };
+    if scale_setting(&e.session().edit) != value {
+        set_scale_setting(&mut e.session_mut().edit, value.as_deref());
+    }
+    Ok(scale_reply(choice))
 }
 
-fn choice_text(c: ScaleChoice) -> String {
-    match c {
-        ScaleChoice::Follow => "follow".into(),
-        ScaleChoice::Off => "none".into(),
-        ScaleChoice::Fixed(k) => k.storage(),
+fn scale_reply(choice: ScaleChoice) -> Value {
+    let scales = Scale::ALL.map(Scale::id);
+    match choice {
+        ScaleChoice::Follow => json!({"scale": "follow", "scales": scales}),
+        ScaleChoice::Off => json!({"scale": "none", "scales": scales}),
+        ScaleChoice::Fixed(k) => json!({"scale": k.scale.id(), "root": pitch_class_name(k.root), "scales": scales}),
     }
 }
 
@@ -658,7 +677,7 @@ mod tests {
         let mut e = Engine::default();
         assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Follow);
         let r = e.execute("midi.scale", &json!({"scale": "dorian", "root": "D"})).unwrap();
-        assert_eq!(r["choice"], "D dorian");
+        assert_eq!((&r["scale"], &r["root"]), (&json!("dorian"), &json!("D")));
         let dorian = ScaleChoice::Fixed(KeyScale::new(2, Scale::Dorian));
         let back = Session::from_json(&e.session().to_json().unwrap()).unwrap();
         assert_eq!(midi_editor_scale(&back), dorian, "the choice is saved with the session");
@@ -671,6 +690,21 @@ mod tests {
         assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Off);
         e.execute("midi.scale", &json!({"scale": "follow"})).unwrap();
         assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Follow);
+    }
+
+    #[test]
+    fn a_scale_read_without_parameters_can_be_put_back() {
+        let mut e = Engine::default();
+        for choice in [json!({"scale": "follow"}), json!({"scale": "none"}), json!({"scale": "harmonic_minor", "root": "F#"})] {
+            e.execute("midi.scale", &choice).unwrap();
+            let (before, chosen) = (e.session().edit.flags.clone(), midi_editor_scale(e.session()));
+            let read = e.execute("midi.scale", &json!({})).unwrap();
+            assert_eq!((&read["scale"], read.get("root")), (&choice["scale"], choice.get("root")));
+            assert_eq!(e.session().edit.flags, before, "reading changes nothing");
+            e.execute("midi.scale", &json!({"scale": "major", "root": "C"})).unwrap();
+            e.execute("midi.scale", &read).unwrap();
+            assert_eq!(midi_editor_scale(e.session()), chosen, "{read}");
+        }
     }
 
     #[test]
@@ -693,7 +727,8 @@ mod tests {
         e.execute("midi.scale", &json!({"scale": "lydian", "root": 5})).unwrap();
         let before = e.session().edit.flags.clone();
         for p in [
-            json!({}),
+            json!({"root": "D"}),
+            json!({"scale": 2}),
             json!({"scale": "klezmer"}),
             json!({"scale": "major", "root": "H"}),
             json!({"scale": "major", "root": 12}),
