@@ -43,10 +43,13 @@ Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Ha
 
 Per-language hours exclude the shared catalog and script work above. Every UI family appends the
 system's Japanese, Chinese and Korean faces (desktop, never redistributed; the web build uses the
-bundled OFL subset and no system faces), ordered by the interface language: a Japanese face first
-for Japanese, the Han face before the Korean one for Chinese, and the Korean face first for Korean,
-so shared Han ideographs draw in the shape the interface language expects. Traditional Chinese
-would need its own Han face, since the Han list is Simplified-first.
+bundled OFL subset and no system faces), ordered by the interface language (`cjk_order` in
+`fonts.rs`): the Han face first for Chinese (`zh-Hans`), the Japanese face first for Japanese, the
+Hangul face first for Korean, and the Japanese face first for every other language (main's order).
+The first face with a glyph wins, so shared Han ideographs draw in the language's own shapes for
+Chinese, Japanese and Korean, and in Japanese shapes for every other language; the Han face still
+answers the Simplified-only characters (页, 选). Traditional Chinese would need its own Han face,
+since the Han list is Simplified-first.
 
 ## Usage
 

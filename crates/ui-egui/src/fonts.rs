@@ -181,13 +181,15 @@ fn add_fallback(fonts: &mut FontDefinitions, name: &'static str, font: FontData)
 ///
 /// - Korean (`ko`) draws Han and Hangul from the Korean face: Hangul first, then Japanese, then Han.
 /// - Japanese (`ja`) draws shared ideographs in Japanese shapes: Japanese first, then Han, then Hangul.
-/// - Every other language, Simplified Chinese included, keeps Japanese shapes for shared
-///   ideographs while the [`HAN`] face answers the Simplified-only characters (页, 选…): Japanese,
-///   then Han, then Hangul. Traditional Chinese (`zh-Hant`) keeps that order too; only the Han face
-///   itself would become Traditional Chinese.
+/// - Chinese (`zh-*`, Simplified and Traditional alike) draws shared ideographs in the Han face's
+///   shapes: Han first, then Japanese, then Hangul. The Japanese face still answers characters the
+///   Han face lacks (kana).
+/// - Every other language keeps `main`'s order, Japanese shapes for shared ideographs while the
+///   [`HAN`] face answers the Simplified-only characters (页, 选…): Japanese, then Han, then Hangul.
 #[cfg(not(target_arch = "wasm32"))]
 fn cjk_order(language: &str) -> [&'static str; 3] {
     match language.split(['-', '_']).next() {
+        Some("zh") => ["system-han", "system-japanese", "system-hangul"],
         Some("ko") => ["system-hangul", "system-japanese", "system-han"],
         Some("ja") => ["system-japanese", "system-han", "system-hangul"],
         _ => ["system-japanese", "system-han", "system-hangul"],
@@ -348,17 +350,18 @@ mod tests {
     }
 
     /// The interface language orders the three CJK fallbacks: a Chinese interface draws Han glyphs
-    /// from the Han face before the Korean one, Japanese from the Japanese face first, Korean from
-    /// the Korean face before both.
+    /// from the Han face first, Japanese from the Japanese face first, Korean from the Korean face
+    /// before both, and every other language keeps `main`'s order (Japanese before Han).
     #[test]
     fn cjk_fallback_order_follows_the_interface_language() {
-        // Simplified Chinese: Japanese shapes for shared ideographs, Han for what the Japanese
-        // face lacks, Hangul last.
-        assert_eq!(cjk_order("zh-Hans"), ["system-japanese", "system-han", "system-hangul"]);
+        // Chinese: Han shapes for shared ideographs, Japanese for what the Han face lacks (kana),
+        // Hangul last.
+        assert_eq!(cjk_order("zh-Hans"), ["system-han", "system-japanese", "system-hangul"]);
+        assert_eq!(cjk_order("zh-Hant"), ["system-han", "system-japanese", "system-hangul"]);
+        // Every non-CJK language keeps main's order: Japanese shapes for shared ideographs, Han
+        // for what the Japanese face lacks, Hangul last.
         assert_eq!(cjk_order("en"), ["system-japanese", "system-han", "system-hangul"]);
-        // A future Traditional Chinese catalog keeps the same order; only the Han face would
-        // become Traditional Chinese.
-        assert_eq!(cjk_order("zh-Hant"), ["system-japanese", "system-han", "system-hangul"]);
+        assert_eq!(cjk_order("pt-BR"), ["system-japanese", "system-han", "system-hangul"]);
         // Japanese draws shared ideographs in Japanese shapes first.
         assert_eq!(cjk_order("ja"), ["system-japanese", "system-han", "system-hangul"]);
         assert_eq!(cjk_order("ja-jp"), ["system-japanese", "system-han", "system-hangul"]);
