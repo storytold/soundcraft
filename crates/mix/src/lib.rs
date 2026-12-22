@@ -1036,6 +1036,9 @@ fn is_aux(t: &Track) -> bool {
 /// each bar. Settings come from `setup.click_countoff` (`click.*` values).
 mod click;
 
+/// Supported explicit metronome note denominators, shared by playback and the control API.
+pub const CLICK_NOTE_DENOMINATORS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+
 #[cfg(test)]
 mod tests;
 
