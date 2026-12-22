@@ -67,6 +67,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.config_new", "New Configuration", "Window > Configurations > New Configuration...", None),
     ("window.config_update", "Update Active Configuration", "Window > Configurations > Update Active Configuration", None),
     ("window.config_auto_update", "Auto-Update Active Configuration", "Window > Configurations > Auto-Update Active Configuration", None),
+    ("window.waveform_editor", "Waveform Editor", "Clip > Waveform Editor", None),
     ("window.renderer", "Renderer", "Window > Renderer", None),
     ("window.loudness", "Loudness", "", None),
     ("meters.loudness", "Read Loudness", "", None),
@@ -182,6 +183,7 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 /// Commands that open a dialog when invoked from a menu (programmatic calls never do).
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
+    "clip.remove_warp",
     "clip.unloop",
     "track.delete",
     "markers.add",
@@ -281,6 +283,7 @@ pub fn tree() -> Vec<MenuNode> {
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
+    insert_path(&mut roots, "Clip > Waveform Editor");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -791,7 +794,47 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
+fn close_floating_windows(app: &mut SoundApp) -> Result<Value, String> {
+    app.ui.show_transport = false;
+    app.ui.show_big_counter = false;
+    app.ui.show_memory_locations = false;
+    app.ui.show_undo_history = false;
+    app.ui.show_plugins = false;
+    app.ui.show_plugin_browser = false;
+    app.ui.show_plugin_slot = false;
+    app.ui.show_session_info = false;
+    app.ui.show_audio_health = false;
+    app.ui.show_preferences = false;
+    crate::preferences::discard_drafts(app);
+    app.ui.show_automation = false;
+    app.extra.show_loudness = false;
+    app.close_all_plugin_windows();
+    app.ui.output_window = None;
+    app.ui.audiosuite = None;
+    // The waveform editor is local-only. A refusal must not prevent the
+    // other windows from closing or be reported as a complete close.
+    if app.wave_editor.is_some() {
+        if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+            let msg = crate::localization::text("Other floating windows closed. Close the waveform editor locally.").to_owned();
+            app.ui.status.clone_from(&msg);
+            app.ui.announce_status();
+            return Err(msg);
+        }
+        crate::wave_editor::open(app, &json!({"value":false}))?;
+    }
+    Ok(json!({}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "window.waveform_editor" {
+        let result = crate::wave_editor::open(app, p);
+        if let Err(message) = &result {
+            app.ui.announcement = message.clone();
+            app.ui.announcements += 1;
+            app.ui.status = message.clone();
+        }
+        return Some(result);
+    }
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
     }
@@ -988,6 +1031,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.status.clear();
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             let v = serde_json::to_value(&snap).unwrap_or_default();
             if id == "window.config_update" && !app.ui.configurations.is_empty() {
@@ -1010,25 +1054,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.universe" => toggle(&mut app.ui.show_universe),
         "window.video" => toggle(&mut app.ui.show_video),
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
-        "window.close" | "window.hide_floating" => {
-            app.ui.show_transport = false;
-            app.ui.show_big_counter = false;
-            app.ui.show_memory_locations = false;
-            app.ui.show_undo_history = false;
-            app.ui.show_plugins = false;
-            app.ui.show_plugin_browser = false;
-            app.ui.show_plugin_slot = false;
-            app.ui.show_session_info = false;
-            app.ui.show_audio_health = false;
-            app.ui.show_preferences = false;
-            crate::preferences::discard_drafts(app);
-            app.ui.show_automation = false;
-            app.extra.show_loudness = false;
-            app.close_all_plugin_windows();
-            app.ui.output_window = None;
-            app.ui.audiosuite = None;
-            json!({})
-        }
+        "window.close" | "window.hide_floating" => return Some(close_floating_windows(app)),
         "view.mix_section" => {
             let sec = p.get("section").and_then(Value::as_str).unwrap_or("");
             match sec {

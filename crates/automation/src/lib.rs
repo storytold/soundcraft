@@ -57,6 +57,19 @@ const NO_WINDOW: &str = "needs the open SoundCraft window, and this session has 
 in (without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; \
 with it, the ArtCraft Launcher's Settings › AI agents switch), then restart the MCP session, or start `soundcraft-cli mcp --when-closed launch`";
 
+/// Bound direct CLI and headless automation equally, including sessions
+/// with unrestricted local file access. The engine validates item details.
+pub fn check_wave_batch(engine: &Engine, params: &Value) -> Result<(), &'static str> {
+    let ids = params["clips"].as_array().filter(|v| (1..=128).contains(&v.len())).ok_or("Select 1 to 128 clips")?;
+    if ids.len() > 1 && params.get("dir").is_some() {
+        return Err("Submit one batch clip at a time through automation");
+    }
+    if soundcraft_engine::cmd::waveform::batch::exceeds_budget(engine.session(), ids) {
+        return Err("Submit smaller groups of clips for analysis");
+    }
+    Ok(())
+}
+
 impl Headless {
     pub fn new(engine: Engine) -> Self {
         Headless { engine, roots: None, no_window: false }
@@ -83,6 +96,9 @@ impl Headless {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
                 }
                 let p = params.get("params").cloned().unwrap_or(json!({}));
+                if id == "file.wave_batch" {
+                    check_wave_batch(&self.engine, &p)?;
+                }
                 let r = self.engine.execute(id, &p).map_err(|e| e.to_string());
                 // Headless has no audio engine: drop transport requests but keep the playhead.
                 self.engine.transport_requests.clear();
@@ -229,9 +245,9 @@ pub struct Remote {
     last_reply: Option<std::time::Instant>,
 }
 
-/// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
+/// Admitted waveform writes may take two 90-second reply intervals. A longer silence
 /// means the reply is lost or late.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const READ_TIMEOUT: Duration = Duration::from_secs(210);
 
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
