@@ -9,18 +9,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// The app's side of it, in [`Player`](super::Player).
 pub(crate) struct Asked {
-    last: Mutex<Request>,
+    sent: Mutex<Sent>,
     /// How many of these commands the callback has taken. Only the callback writes it.
     taken: Arc<AtomicU64>,
 }
 
-/// What the commands the callback has not taken yet ask for (`None`: they leave that to it), up to the `number`th
-/// command ever sent.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Request {
-    number: u64,
-    pub(crate) playing: Option<bool>,
-    pub(crate) position: Option<Samples>,
+/// How many of these commands were sent, and what was asked for last, each with the number of the command that asked
+/// for it. A Stop says nothing of the place, a Locate nothing of whether it plays.
+#[derive(Default)]
+struct Sent {
+    count: u64,
+    playing: Option<(u64, bool)>,
+    position: Option<(u64, Samples)>,
 }
 
 impl Asked {
@@ -28,26 +28,33 @@ impl Asked {
     pub(crate) fn new(tx: &Sender<Cmd>) -> Asked {
         let taken = Arc::default();
         let _ = tx.send(Cmd::Taken(Arc::clone(&taken)));
-        Asked { last: Mutex::default(), taken }
+        Asked { sent: Mutex::default(), taken }
     }
 
-    /// What the callback has not taken yet; nothing once it has taken all.
-    pub(crate) fn waiting(&self) -> Request {
-        self.left_of(*self.last.lock().unwrap_or_else(PoisonError::into_inner))
+    /// Whether it was asked to play; `None` once the callback has taken that.
+    pub(crate) fn playing(&self) -> Option<bool> {
+        self.waiting(|sent| sent.playing)
     }
 
-    fn left_of(&self, last: Request) -> Request {
+    /// Where it was asked to go; `None` once the callback has taken that.
+    pub(crate) fn position(&self) -> Option<Samples> {
+        self.waiting(|sent| sent.position)
+    }
+
+    fn waiting<T>(&self, what: impl Fn(&Sent) -> Option<(u64, T)>) -> Option<T> {
+        let (number, asked) = what(&self.sent.lock().unwrap_or_else(PoisonError::into_inner))?;
         // What the callback reported before it counted is read after this.
-        let taken = self.taken.load(Ordering::Acquire);
-        if taken >= last.number { Request { number: last.number, ..Request::default() } } else { last }
+        (self.taken.load(Ordering::Acquire) < number).then_some(asked)
     }
 
     /// Sends `cmd` (Play, Stop or Locate), which sets whether the transport plays, where it is, or both.
     pub(crate) fn ask(&self, tx: &Sender<Cmd>, playing: Option<bool>, position: Option<Samples>, cmd: Cmd) {
         // Held until `cmd` is sent, so the numbers follow the order in which the callback takes them.
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = self.left_of(*last);
-        *last = Request { number: before.number + 1, playing: playing.or(before.playing), position: position.or(before.position) };
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.count += 1;
+        let number = sent.count;
+        sent.playing = playing.map(|p| (number, p)).or(sent.playing);
+        sent.position = position.map(|p| (number, p)).or(sent.position);
         let _ = tx.send(cmd);
     }
 }
@@ -177,6 +184,33 @@ mod tests {
         let mut l = Late::playing();
         l.player.locate(96_000);
         l.player.stop();
+        l.render();
+        assert_eq!(l.read(), (false, 96_000));
+        l.deliver();
+        l.render();
+        assert_eq!(l.read(), (false, 96_000));
+    }
+
+    /// The place of the Play is the callback's again once it has taken the Play, whatever else is waiting.
+    #[test]
+    fn a_player_told_to_stop_as_it_begins_is_where_the_callback_got_to() {
+        let mut l = Late::new();
+        l.player.play(48_000, None, None);
+        l.deliver();
+        l.player.stop();
+        l.render();
+        assert_eq!(l.read(), (false, 48_512));
+        l.deliver();
+        l.render();
+        assert_eq!(l.read(), (false, 48_512));
+    }
+
+    #[test]
+    fn a_player_told_to_go_elsewhere_as_its_range_runs_out_has_stopped() {
+        let mut l = Late::new();
+        l.player.play(0, Some(256), None);
+        l.deliver();
+        l.player.locate(96_000);
         l.render();
         assert_eq!(l.read(), (false, 96_000));
         l.deliver();

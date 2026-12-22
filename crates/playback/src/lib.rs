@@ -676,13 +676,13 @@ impl Player {
 
     /// Where the playhead is: where it was asked to go, until the audio callback has taken that.
     pub fn position(&self) -> Samples {
-        self.asked.waiting().position.unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
+        self.asked.position().unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
     }
 
     /// Whether the transport plays, or was asked to, while the audio callback has not taken that yet.
     pub fn is_playing(&self) -> bool {
         // A failed engine takes no command any more.
-        !self.fault.failed.load(Ordering::Relaxed) && self.asked.waiting().playing.unwrap_or_else(|| self.shared.playing.load(Ordering::Relaxed))
+        !self.fault.failed.load(Ordering::Relaxed) && self.asked.playing().unwrap_or_else(|| self.shared.playing.load(Ordering::Relaxed))
     }
 
     /// The output latency the audio backend reports: from an output callback to when its first
