@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 #[derive(Default)]
 pub struct MediaCatalog {
     /// The folders as edited in Preferences and not applied yet.
-    draft: Option<(Settings, Settings, bool)>,
+    draft: Option<(Settings, Settings, ExplicitChoices)>,
     page: usize,
     pub(crate) announcement: String,
     scan: Option<Scan>,
@@ -26,6 +26,12 @@ pub struct MediaCatalog {
     files: Vec<MediaFile>,
     /// What the last search couldn't read: folders not connected, and broken files.
     problems: Vec<String>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ExplicitChoices {
+    preferred: bool,
+    record: bool,
 }
 
 struct PendingSearch {
@@ -148,7 +154,7 @@ const SECTION: [&str; 4] = ["Media Catalog", "Enable Media Catalog", "Media Fold
 
 /// The body of Preferences' Media Catalog section.
 pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let mut explicit = app.media.draft.as_ref().is_some_and(|(_, _, explicit)| *explicit);
+    let mut explicit = app.media.draft.as_ref().map(|(_, _, explicit)| *explicit).unwrap_or_default();
     let mut media = app.media.draft.as_ref().map(|(_, edited, _)| edited.clone()).unwrap_or_else(|| app.engine.media_catalog.clone());
     let before = media.clone();
     ui.checkbox(&mut media.enabled, text("Enable Media Catalog"))
@@ -166,8 +172,17 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                         .checkbox(&mut preferred, text("Prefer"))
                         .on_hover_text(text("Play from this folder when several hold the same recording."));
                     if named(check, &label).changed() {
-                        explicit = true;
+                        explicit.preferred = true;
                         media.preferred = preferred.then(|| folder.clone());
+                    }
+                    let mut record = media.record_to.as_ref() == Some(folder);
+                    let label = crate::localized_format!("Record into {folder}", folder = shown);
+                    let check = ui.checkbox(&mut record, text("Record")).on_hover_text(text(
+                        "Make new recordings in this folder instead of the session's. While it isn't connected, Record says so and doesn't start.",
+                    ));
+                    if named(check, &label).changed() {
+                        explicit.record = true;
+                        media.record_to = record.then(|| folder.clone());
                     }
                     if named(ui.small_button(text("Remove")), &crate::localized_format!("Remove {folder}", folder = shown)).clicked() {
                         remove = Some(i);
@@ -180,7 +195,11 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
             let gone = media.folders.remove(i);
             if media.preferred.as_ref() == Some(&gone) {
                 media.preferred = None;
-                explicit = false;
+                explicit.preferred = false;
+            }
+            if media.record_to.as_ref() == Some(&gone) {
+                media.record_to = None;
+                explicit.record = false;
             }
         }
         if app.services.pick_folder.is_some() && ui.button(text("Add Media Folder…")).clicked() {
@@ -212,7 +231,13 @@ pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
             current.folders.push(f.clone());
         }
     }
-    if explicit {
+    if explicit.record {
+        current.record_to = edited.record_to.clone();
+    }
+    if current.record_to.as_ref().is_some_and(|p| !current.folders.contains(p)) {
+        current.record_to = None;
+    }
+    if explicit.preferred {
         current.preferred = edited.preferred.clone();
     }
     if current.preferred.as_ref().is_some_and(|p| !current.folders.contains(p)) {

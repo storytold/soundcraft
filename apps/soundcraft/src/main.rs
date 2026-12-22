@@ -175,15 +175,33 @@ fn save_filter(purpose: &str) -> (&'static str, Vec<&'static str>) {
     }
 }
 
+// rfd sends the Linux portal a case-sensitive *.ext glob for each extension.
+#[cfg(any(target_os = "linux", test))]
+fn linux_open_extensions(extensions: &[&str]) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for &ext in extensions {
+        patterns.push(ext.to_owned());
+        let upper = ext.to_ascii_uppercase();
+        if upper != ext {
+            patterns.push(upper);
+        }
+    }
+    patterns
+}
+
+fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
+    #[cfg(target_os = "linux")]
+    let extensions = &linux_open_extensions(extensions);
+    rfd::FileDialog::new().add_filter(name, extensions)
+}
+
 fn services() -> Services {
     Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
             let (name, exts) = open_filter(purpose);
-            rfd::FileDialog::new().add_filter(name, &exts).pick_file()
+            open_dialog(name, &exts).pick_file()
         })),
-        pick_open_many: Some(Box::new(|_purpose: &str| {
-            rfd::FileDialog::new().add_filter("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default()
-        })),
+        pick_open_many: Some(Box::new(|_purpose: &str| open_dialog("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default())),
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
             let (name, exts) = save_filter(purpose);
             let mut d = rfd::FileDialog::new().add_filter(name, &exts);
@@ -557,6 +575,18 @@ fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::set_title;
+
+    #[test]
+    fn linux_open_filters_show_uppercase_files_without_adding_formats() {
+        let extensions = ["scraft", "mid", "aaf", "wav", "mp3", "123"];
+        let patterns = super::linux_open_extensions(&extensions);
+        for ext in extensions {
+            assert!(patterns.iter().any(|p| p == ext));
+            assert!(patterns.contains(&ext.to_ascii_uppercase()));
+        }
+        assert_eq!(patterns.iter().filter(|p| *p == "123").count(), 1);
+        assert!(patterns.iter().all(|p| extensions.iter().any(|ext| p.eq_ignore_ascii_case(ext))));
+    }
 
     #[test]
     fn the_title_is_sent_only_when_it_changes() {
