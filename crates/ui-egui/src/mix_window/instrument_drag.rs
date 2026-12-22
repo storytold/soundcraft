@@ -83,7 +83,7 @@ fn notice_at(track: TrackId) -> egui::Id {
 /// line, translated.
 pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: TrackId, copy: bool) -> Result<(), String> {
     let params = json!({"track": from.track.0, "to_track": to.0, "copy": copy});
-    app.run("mix.instrument_transfer", params)?;
+    app.run_quietly("mix.instrument_transfer", params)?;
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let ins = app.engine.session().track(to).and_then(|t| t.instrument.clone());
     let name = ins.map(|i| super::plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())).unwrap_or_default();

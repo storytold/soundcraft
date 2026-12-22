@@ -337,7 +337,7 @@ fn group<R>(ui: &mut Ui, t: &Tokens, title: &str, add: impl FnOnce(&mut Ui) -> R
 /// Run a command and put any warning the engine queued meanwhile in the status line and the window.
 fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     let before = app.engine.messages_total();
-    let r = app.run(id, params);
+    let r = app.run_quietly(id, params);
     let warnings: Vec<String> = app.engine.messages_since(before).to_vec();
     if let Some(last) = warnings.last() {
         app.ui.status.clone_from(last);

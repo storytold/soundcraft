@@ -106,16 +106,14 @@ pub fn run(app: &mut SoundApp, action: &Action) {
     if let Action::SetInstrument { document, track, .. } | Action::EditInstrument { document, track } = action
         && (*document != app.doc_epoch || super::instrument_track(app.engine.session()) != Some(*track))
     {
-        app.ui.status = text("The selected track changed: choose the instrument again").to_string();
+        app.ui.say(text("The selected track changed: choose the instrument again").to_string());
         return;
     }
     match action {
         Action::OpenRecent(path) => crate::recent::open_session(app, path),
         Action::ClearRecent => crate::recent::clear(app),
         Action::SetInstrument { track, plugin, .. } => {
-            if let Err(e) = app.run("mix.instrument", json!({"track": track.0, "plugin": plugin})) {
-                app.ui.status = e;
-            }
+            let _ = app.run("mix.instrument", json!({"track": track.0, "plugin": plugin}));
         }
         Action::EditInstrument { track, .. } => {
             let w = (*track, soundcraft_mix::INSTRUMENT_SLOT);

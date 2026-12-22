@@ -597,9 +597,7 @@ pub(crate) fn finish(app: &mut SoundApp) {
     if super::ask_to_save(app, &cmd, &params) {
         return;
     }
-    if let Err(e) = super::run_then(app, &cmd, params) {
-        app.ui.status = e;
-    }
+    let _ = super::run_then(app, &cmd, params);
 }
 
 /// New Session's held Create, once pressed: runs `session.new` while the form waits. It closes the form when the
@@ -620,7 +618,8 @@ fn held_create(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
         close(app, id);
         return;
     }
-    match super::run_then(app, &cmd, params) {
+    // The form's status row says why.
+    match app.run_quietly(&cmd, params) {
         Ok(_) => {
             app.dialogs.hosted = None;
             close(app, id);
@@ -660,10 +659,8 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     app.dialogs.open = None;
     app.dialogs.hosted = None;
     close(app, id);
-    if let Some((cmd, params)) = command
-        && let Err(e) = super::run_then(app, &cmd, params)
-    {
-        app.ui.status = e;
+    if let Some((cmd, params)) = command {
+        let _ = super::run_then(app, &cmd, params);
     }
 }
 

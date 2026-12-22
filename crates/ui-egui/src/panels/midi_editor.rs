@@ -571,9 +571,9 @@ fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 
         }
     }
     if let Some(view) = chosen
-        && let Err(e) = app.run("midi.editor_view", json!({"view": view.id()}))
+        && let Err(e) = app.run_quietly("midi.editor_view", json!({"view": view.id()}))
     {
-        announce(app, e);
+        announce(app, crate::localization::error_text(&e));
     }
     x + SWITCH_GAP
 }
@@ -720,18 +720,18 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
     if let Some((label, id, mut p)) = run {
         if id == "event.change_velocity" {
-            match app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
+            match app.run_quietly("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
                 Ok(reply) => {
                     app.midi.follow_moves(&reply);
                     announce(app, crate::localized_format!("Done: {action}", action = label));
                 }
-                Err(e) => announce(app, e),
+                Err(e) => announce(app, crate::localization::error_text(&e)),
             }
             return (bar.min.x, bottom);
         }
         p["clips"] = json!([cid.0]);
         let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
-        match app.run(id, p) {
+        match app.run_quietly(id, p) {
             Ok(_) => {
                 // A velocity change leaves every note where it was, so the selection still names
                 // the same notes. Anything that moved, re-sorted or removed a note would leave the
@@ -744,7 +744,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                 }
                 announce(app, crate::localized_format!("Done: {action}", action = label));
             }
-            Err(e) => announce(app, e),
+            Err(e) => announce(app, crate::localization::error_text(&e)),
         }
     }
     (bar.min.x, bottom)

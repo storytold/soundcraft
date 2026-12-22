@@ -121,7 +121,7 @@ impl SoundApp {
             return Ok(true);
         }
         let message = crate::localization::text("Could not preserve the unplaced recording. The session was not changed.").to_owned();
-        self.ui.status = message.clone();
+        self.ui.say(message.clone());
         Err(message)
     }
 

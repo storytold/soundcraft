@@ -806,7 +806,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
 /// Keep a view choice through the engine; say so when it holds for this run only.
 fn remember(app: &mut SoundApp, setting: &str, value: &str) {
     let unsaved = crate::localization::text("This view is kept for this run only.");
-    match app.run("plugins.set_view", json!({"setting": setting, "value": value})) {
+    match app.run_quietly("plugins.set_view", json!({"setting": setting, "value": value})) {
         // Saved now: an earlier "kept for this run only" no longer holds once every setting it was about is saved
         // (any other note stays).
         Ok(v) if v["saved"] == true => {

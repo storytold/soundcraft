@@ -1249,7 +1249,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         } else {
                             // Something replaced the named tracks while the question was open: delete nothing.
                             keep = false;
-                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                            app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
                         }
                     }
                 }
@@ -1456,9 +1456,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
         && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
     {
-        app.ui.status = e;
+        let _ = run_then(app, &then, params);
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1478,8 +1477,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
     }
     match run_then(app, cmd, params) {
         Ok(v) => report(app, cmd, &v),
-        Err(e) => {
-            app.ui.status = e;
+        Err(_) => {
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.

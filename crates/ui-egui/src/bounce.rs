@@ -8,14 +8,14 @@ use serde_json::Value;
 /// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it.
 pub fn start(app: &mut SoundApp, params: &Value) {
     if app.bounce.is_some() {
-        app.ui.status = crate::localization::text("A bounce is already running").into();
+        app.ui.say(crate::localization::text("A bounce is already running").into());
         return;
     }
     // Third-party plugins keep state the session can't see: store it first.
     app.capture_plugin_states();
     match soundcraft_engine::cmd::bounce_job(&app.engine, params) {
         Ok(job) => app.bounce = Some(job),
-        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
 }
 
@@ -23,7 +23,7 @@ pub fn start(app: &mut SoundApp, params: &Value) {
 /// the window is hidden as long as a repaint is requested, so a bounce doesn't pause then.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &mut app.bounce else { return };
-    app.ui.status = match job.step(slice()) {
+    app.ui.say(match job.step(slice()) {
         Ok(None) => {
             ctx.request_repaint();
             return;
@@ -37,7 +37,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             )
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
-    };
+    });
     app.bounce = None;
 }
 
@@ -45,7 +45,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
 /// out of memory. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
     if app.bounce.is_some() {
-        app.ui.status = crate::localization::text("Finish or cancel the bounce first").into();
+        app.ui.say(crate::localization::text("Finish or cancel the bounce first").into());
     }
     app.bounce.is_some()
 }

@@ -278,7 +278,7 @@ fn finish(app: &mut SoundApp) {
             }
             app.engine.drop_offered_imports();
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.ui.say(e),
     }
 }
 
@@ -294,13 +294,7 @@ fn linking(params: &Value) -> bool {
 
 /// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
 fn run_now(app: &mut SoundApp, params: Value) -> bool {
-    match app.run("file.import_audio", params) {
-        Ok(_) => true,
-        Err(e) => {
-            app.ui.status = e;
-            false
-        }
-    }
+    app.run("file.import_audio", params).is_ok()
 }
 
 /// A small, non-blocking note while files import, with Cancel: the rest of the app stays usable.

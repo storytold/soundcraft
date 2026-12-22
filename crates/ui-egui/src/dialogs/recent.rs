@@ -155,7 +155,7 @@ pub(crate) fn clear(app: &mut SoundApp) {
 pub(crate) fn open_session(app: &mut SoundApp, path: &str) {
     if let Err(e) = crate::dialogs::run_or_ask(app, "session.open", json!({"path": path})) {
         log::warn!("{path}: {e}");
-        app.ui.status = crate::localized_format!("Could not open {path}: {e}", path = path, e = e);
+        app.ui.say(crate::localized_format!("Could not open {path}: {e}", path = path, e = e));
     }
 }
 

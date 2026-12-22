@@ -969,7 +969,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
             && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
         {
-            app.ui.status = e;
+            app.ui.say(e);
             return;
         }
         ui.add_space(4.0);
@@ -1005,7 +1005,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         "whenAppClosed": next.when_app_closed,
     });
     if let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, params) {
-        app.ui.status = e;
+        app.ui.say(e);
     }
 }
 

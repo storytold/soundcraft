@@ -56,7 +56,7 @@ impl SoundApp {
         }
     }
 
-    /// Run a command; errors go to the status line. Returns the result.
+    /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         self.add_timeline_width(id, &mut params);
@@ -85,7 +85,7 @@ impl SoundApp {
             let failed = self.capture_plugin_states_checked();
             if self.engine.plugin_slots_moved(id, &params).iter().any(|k| failed.contains(k)) {
                 let why = "couldn't read the plugin's current settings, so it wasn't moved";
-                self.ui.status = crate::localization::text(why).to_string();
+                self.ui.say(crate::localization::text(why).to_string());
                 return Err(why.to_string());
             }
         } else if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
@@ -180,15 +180,21 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
-                self.ui.status = crate::localization::error_text(&e.to_string());
-                if id == "edit.move_clips" {
-                    // A refused drop is heard, like one that lands.
-                    self.ui.announce_status();
-                }
+                self.ui.say(crate::localization::error_text(&e.to_string()));
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
         }
+    }
+
+    /// [`Self::run`] for a caller with a live region of its own that says why the command was refused: the status line
+    /// only shows it, so it isn't heard twice.
+    pub(crate) fn run_quietly(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let result = self.run(id, params);
+        if result.is_err() {
+            self.ui.announcement.clear();
+        }
+        result
     }
 
     fn changed_send_pre_fader(&self, id: &str, params: &Value) -> Option<((TrackId, usize), bool)> {

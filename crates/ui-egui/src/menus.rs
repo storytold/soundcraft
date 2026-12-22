@@ -687,7 +687,7 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static str> {
     let Some(clip) = crate::dialogs::selected_audio_clip(&app.engine) else {
         let message = app.ui.language.text("Select an audio clip.");
-        app.ui.status = message.to_owned();
+        app.ui.say(message.to_owned());
         return Err(message);
     };
     app.dialogs.open_clip_gain(app.engine.session(), clip);
@@ -697,7 +697,7 @@ pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if let Some((item, why)) = unavailable_parts(id, path) {
-        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
+        app.ui.say(crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why)));
         return;
     }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
@@ -842,7 +842,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             // reporting a check that will never run.
             if !app.update_services_allowed() {
                 let message = "SoundCraft Nightly is updated by ArtCraft Launcher; this build has no update check".to_owned();
-                app.ui.status = message.clone();
+                app.ui.say(message.clone());
                 return Some(Err(message));
             }
             crate::updates_ui::check(app);

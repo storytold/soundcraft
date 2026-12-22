@@ -247,7 +247,7 @@ pub(crate) fn slot_click(app: &mut SoundApp, at: Slot, keep: bool, opener: egui:
         app.run("window.plugin", p)
     };
     if let Err(e) = r {
-        app.ui.status = crate::localization::error_text(&e);
+        app.ui.say(crate::localization::error_text(&e));
     }
 }
 

@@ -104,6 +104,19 @@ fn a_bounce_renders_across_frames_with_progress_until_its_file_is_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// It ends by itself, maybe minutes later, wherever the focus is by then.
+#[test]
+fn the_end_of_a_bounce_is_heard() {
+    let dir = scratch("bounce-heard");
+    let mut h = harness();
+    bounce_from_dialog(&mut h, &dir.join("Heard.wav"));
+    finish_bounce(&mut h);
+    let heard =
+        h.query_all_by_label_contains("Bounced Heard.wav").filter(|n| n.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite));
+    assert_eq!(heard.count(), 1, "{}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_bounce_keeps_going_while_the_window_is_hidden() {
     let dir = scratch("bounce-hidden");
