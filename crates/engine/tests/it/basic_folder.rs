@@ -210,3 +210,24 @@ fn track_view_refuses_an_automation_view_on_a_basic_folder() {
     let s = e.session();
     assert_eq!((s.track(kick).unwrap().view.as_str(), s.track(drums).unwrap().view.as_str()), ("pan", stored.as_str()));
 }
+
+/// A basic folder has nothing to automate: `mix.automation_mode` refuses it alone, changing
+/// nothing, and beside an audible track sets only that track.
+#[test]
+fn automation_mode_refuses_a_basic_folder() {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let kick = dc_track(s, "Kick", 0.25);
+    let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+    s.track_mut(kick).unwrap().folder = Some(drums);
+    let before = e.session().to_json().unwrap();
+    let err = e.execute("mix.automation_mode", &json!({"tracks": [drums.0], "mode": "write"})).unwrap_err().to_string();
+    assert!(err.contains("no audio path"), "{err}");
+    assert_eq!(e.session().to_json().unwrap(), before);
+
+    let stored = e.session().track(drums).unwrap().mixer.automation_mode;
+    e.execute("mix.automation_mode", &json!({"tracks": [drums.0, kick.0], "mode": "write"})).unwrap();
+    let s = e.session();
+    assert_ne!(s.track(kick).unwrap().mixer.automation_mode, stored, "the member takes the mode");
+    assert_eq!(s.track(drums).unwrap().mixer.automation_mode, stored, "the folder keeps its own");
+}

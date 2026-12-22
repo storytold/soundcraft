@@ -282,9 +282,10 @@ mod tests {
 
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
 /// record-enabled or input-monitored. A MIDI or instrument track listens to MIDI devices, so
-/// arming one does not open an audio device or complain that there is none.
+/// arming one does not open an audio device or complain that there is none. A basic folder has no
+/// audio path, so a Record or Input Monitor flag a session file left on one opens nothing either.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm))
+    s.tracks.iter().any(|t| !t.kind.is_midi() && t.kind != soundcraft_model::TrackKind::BasicFolder && (t.mixer.input_monitor || t.mixer.record_arm))
 }
 
 #[cfg(test)]
@@ -385,6 +386,22 @@ mod audio_input_tests {
         s.track_mut(vox).unwrap().mixer.input_monitor = false;
         s.track_mut(vox).unwrap().mixer.record_arm = true;
         assert!(wants_audio_input(&s));
+    }
+
+    /// A basic folder has no audio path: Record or Input Monitor left on one (as a session file
+    /// may) does not open the audio input, while its armed audio member still does.
+    #[test]
+    fn an_armed_or_monitored_basic_folder_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+        let kick = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Kick"));
+        s.track_mut(kick).unwrap().folder = Some(drums);
+        let folder = s.track_mut(drums).unwrap();
+        folder.mixer.record_arm = true;
+        folder.mixer.input_monitor = true;
+        assert!(!wants_audio_input(&s), "an armed, monitored basic folder records and hears nothing");
+        s.track_mut(kick).unwrap().mixer.record_arm = true;
+        assert!(wants_audio_input(&s), "its armed audio member still opens the input");
     }
 }
 

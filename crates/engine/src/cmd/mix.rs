@@ -564,6 +564,12 @@ fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn automation_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "mix.automation_mode", p)?;
+    // A basic folder has no audio path, so nothing to automate: refuse when it is all there is,
+    // rather than report a mode nothing took. Beside other tracks it is skipped (`grouped_ids`).
+    let s = e.session();
+    if !tracks.is_empty() && tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.kind == TrackKind::BasicFolder)) {
+        return Err(bad("mix.automation_mode", "a Basic Folder Track has no audio path to automate"));
+    }
     let m = str_param(p, "mode").and_then(AutomationMode::from_id).ok_or_else(|| bad("mix.automation_mode", "unknown mode"))?;
     let s = e.session_mut();
     for t in &tracks {
