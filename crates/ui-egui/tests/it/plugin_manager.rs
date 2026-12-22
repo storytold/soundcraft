@@ -5,12 +5,17 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, plugin_manager};
 
-/// The hosts' scan lists are shared by every test in this binary: a test that changes them, or that counts on the
-/// window staying idle, holds this so the others' scans don't count as changes under it.
-static HOSTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A scan anywhere in this binary tells every open Manager and Browser to read again. Even with the same
+/// matches, that read can replace an action's announcement with the count. Only scans need exclusive access.
+static HOSTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-fn hosts_to_itself() -> std::sync::MutexGuard<'static, ()> {
-    HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) fn stable_hosts() -> std::sync::RwLockReadGuard<'static, ()> {
+    HOSTS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Includes installing a fixture and looking up a hosted plugin before the first scan.
+pub(crate) fn scanning_hosts() -> std::sync::RwLockWriteGuard<'static, ()> {
+    HOSTS.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
@@ -36,7 +41,7 @@ fn opened(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
 
 #[test]
 fn it_opens_with_the_search_focused_and_reads_the_list_once() {
-    let _hosts = hosts_to_itself();
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()));
     let before = h.state().plugin_manager.lists_read();
@@ -47,6 +52,7 @@ fn it_opens_with_the_search_focused_and_reads_the_list_once() {
 
 #[test]
 fn engine_warnings_show_in_the_window_and_the_status_line() {
+    let _hosts = stable_hosts();
     let dir = std::env::temp_dir().join(format!("sc-plugin-manager-warn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -61,6 +67,7 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
 
 #[test]
 fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     h.state_mut().ui.status = "an older result".into();
     let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
@@ -77,6 +84,7 @@ fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
 
 #[test]
 fn reopening_by_docking_reads_the_list_again() {
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     h.state_mut().run("ui.dock", json!({"operation": "close", "panel": "plugins"})).unwrap();
     h.run_steps(3);
@@ -108,7 +116,7 @@ fn a_search_announces_how_many_match() {
 
 #[test]
 fn a_plugin_command_from_elsewhere_shows_without_reopening() {
-    let _hosts = hosts_to_itself();
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let before = h.state().plugin_manager.lists_read();
@@ -124,7 +132,7 @@ fn a_plugin_command_from_elsewhere_shows_without_reopening() {
 
 #[test]
 fn a_scan_run_elsewhere_shows_in_the_open_window() {
-    let _hosts = hosts_to_itself();
+    let _hosts = scanning_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     h.run_steps(10);
     let before = h.state().plugin_manager.lists_read();
@@ -143,7 +151,7 @@ fn a_scan_run_elsewhere_shows_in_the_open_window() {
 
 #[test]
 fn a_rescan_from_elsewhere_that_finds_the_same_counts_shows_in_the_open_window() {
-    let _hosts = hosts_to_itself();
+    let _hosts = scanning_hosts();
     let dir = std::env::temp_dir().join(format!("sc-manager-host-rescan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Swapped.clap");
@@ -219,6 +227,7 @@ fn a_narrow_window_scrolls_to_a_focused_toolbar_button() {
 
 #[test]
 fn an_outside_change_that_alters_the_rows_is_announced() {
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
