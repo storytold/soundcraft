@@ -531,6 +531,8 @@ fn grabbed_first(s: &Session, clips: &[ClipId], from: TrackId) -> Vec<ClipId> {
 }
 
 fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
+    // Before the drop is checked: a take placed as the clips land could change where they fit.
+    app.finish_waiting_pass();
     let (plan, delta, from, to) = (&drag.plan, drag.delta, drag.from, drag.to);
     let s = app.engine.session();
     // Treat a structural change as a cancelled drag. The engine skips missing or locked
