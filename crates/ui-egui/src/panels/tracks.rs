@@ -325,7 +325,9 @@ fn group_menu_actions(app: &mut SoundApp, ui: &mut Ui, id: u64, members: &[u64],
     let member_tracks: Vec<(u64, String)> = s.tracks.iter().filter(|t| members.contains(&t.id.0)).map(|t| (t.id.0, t.name.clone())).collect();
     let all_hidden = s.tracks.iter().filter(|t| members.contains(&t.id.0)).all(|t| t.hidden);
     let show_only = soundcraft_engine::cmd::group_show_only_available(s, soundcraft_model::GroupId(id));
-    let any_hidden = s.tracks.iter().any(|t| t.hidden);
+    // With every track shown, it can still have an earlier view to forget.
+    let any_hidden =
+        s.tracks.iter().any(|t| t.hidden) || soundcraft_engine::find_command("track.restore_shown").is_some_and(|c| (c.enabled)(&app.engine).is_ok());
     if ui.add_enabled(free_letter, egui::Button::new(crate::localization::text("Duplicate…"))).clicked() {
         // The dialog comes up filled in from this group; the copy is made only on its OK.
         if app.dialogs.open_duplicate_group(&app.engine, soundcraft_model::GroupId(id)) {

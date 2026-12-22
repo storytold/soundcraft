@@ -833,8 +833,10 @@ fn restore_shown_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session_mut();
     for t in &mut s.tracks {
         t.hidden = s.edit.flag(&format!("{SHOWN_BEFORE}.{}", t.id.0));
-        // Show Only opened the folders holding the group's tracks.
-        t.folder_open &= !s.edit.flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0));
+        // Show Only opened the folders holding the group's tracks, and others may have been closed since.
+        if t.is_folder() {
+            t.folder_open = !s.edit.flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0));
+        }
     }
     forget_shown(s);
     Ok(json!({"hidden": s.tracks.iter().filter(|t| t.hidden).map(|t| t.id).collect::<Vec<_>>()}))

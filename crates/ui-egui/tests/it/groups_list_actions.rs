@@ -471,7 +471,10 @@ fn display_leaves_out_the_groups_that_do_not_link_edits_and_the_title_says_so() 
     groups_menu(&mut h);
     h.get_by_label("Display").click();
     h.run_steps(3);
-    assert!(h.get_by_role_and_label(Role::RadioButton, "All Groups").accesskit_node().toggled().is_some(), "the choice in force is marked");
+    assert!(
+        h.get_by_role_and_label(Role::RadioButton, "All Groups").accesskit_node().toggled() == Some(egui::accesskit::Toggled::True),
+        "the choice in force is marked"
+    );
     h.get_by_role_and_label(Role::RadioButton, "Edit Groups").click();
     h.run_steps(3);
     assert!(h.query_by_role_and_label(Role::CheckBox, "Pair").is_some());
@@ -508,4 +511,18 @@ fn an_arrow_key_moves_into_the_groups_menu_opened_with_the_pointer() {
     assert!(h.get_by_role_and_label(Role::Button, "New Group…").is_focused(), "the first item, not the second");
     press(&mut h, Key::Enter);
     assert!(create_group_members(h.state()).is_some(), "Enter chooses it");
+}
+
+/// Show Only on a group of every track leaves none hidden, but there is an earlier view to forget.
+#[test]
+fn show_all_tracks_can_be_chosen_while_there_is_a_view_to_restore() {
+    let mut app = session(5);
+    let all: Vec<u64> = app.engine.session().tracks.iter().map(|t| t.id.0).collect();
+    app.run("track.group", json!({"tracks": all, "name": "Everything"})).unwrap();
+    app.run("track.hide", json!({"tracks": [all[0]], "hidden": true})).unwrap();
+    app.run("track.group_show_only", json!({"group": "Everything"})).unwrap();
+    assert!(app.engine.session().tracks.iter().all(|t| !t.hidden));
+    let mut h = harness(app);
+    group_menu(&mut h);
+    assert!(!h.get_by_label("Show All Tracks").accesskit_node().is_disabled());
 }

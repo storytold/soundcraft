@@ -83,3 +83,14 @@ fn undoing_an_edit_leaves_the_groups_on_display_alone() {
     e.execute("view.groups_display", &json!({"show": "all"})).unwrap();
     assert!(!e.session().edit.flag("groups_display_mix"));
 }
+
+#[test]
+fn restore_opens_a_folder_closed_since() {
+    let mut e = engine();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["A", "B"], "name": "F"})).unwrap();
+    e.execute("track.group_hide", &json!({"group": "First"})).unwrap();
+    e.execute("track.folder_toggle", &json!({"track": "F", "open": false})).unwrap();
+    e.execute("track.restore_shown", &json!({})).unwrap();
+    let shown = |n: &str| e.session().track_shown(e.session().track_by_name(n).unwrap());
+    assert!(shown("A") && shown("B"));
+}
