@@ -1646,6 +1646,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Imported {name}" => "Importado: {name}",
         "Opened {name}" => "Aberto: {name}",
         "Opened {name} ({missing} missing media)" => "Aberto: {name} ({missing} mídias ausentes)",
+        "{name} ({n})" => "{name} ({n})",
         "Redo {l}" => "Refazer: {l}",
         "Saved preset {clean}" => "Preset salvo: {clean}",
         "Undo {l}" => "Desfazer: {l}",
