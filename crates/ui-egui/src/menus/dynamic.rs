@@ -82,7 +82,7 @@ pub struct Contents {
 /// Each of [`SUBMENUS`], in the interface language. A host calls this outside
 /// [`SoundApp::logic`], whose language scope has ended by then, so it enters its own.
 pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
-    let _language = crate::localization::enter(app.ui.language);
+    let _language = crate::localization::enter(app.effective_language());
     // The egui menu bar disables every entry while Preferences is open; so does this one.
     let open = !app.ui.show_preferences;
     let recent = crate::recent::entries(app);
@@ -102,7 +102,7 @@ pub fn run(app: &mut SoundApp, action: &Action) {
     if app.ui.show_preferences {
         return;
     }
-    let _language = crate::localization::enter(app.ui.language);
+    let _language = crate::localization::enter(app.effective_language());
     if let Action::SetInstrument { document, track, .. } | Action::EditInstrument { document, track } = action
         && (*document != app.doc_epoch || super::instrument_track(app.engine.session()) != Some(*track))
     {

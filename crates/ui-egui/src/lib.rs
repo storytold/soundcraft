@@ -667,6 +667,8 @@ pub struct SoundApp {
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
+    /// Whether the one-shot status notice explaining an unavailable Hebrew font has been shown.
+    hebrew_font_notice_shown: bool,
     /// The palette last applied to the context (light?), so visuals are set only on a change.
     theme_applied: Option<bool>,
     /// The OS theme Follow System uses, as `before_input` read it, and the frame (`cumulative_frame_nr`) it is for. None
