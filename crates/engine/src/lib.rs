@@ -630,15 +630,7 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
-        // An instance that the last document had in the same slot doesn't hold the state stored there now.
-        self.state_gens = Arc::default();
-        let doc = Arc::clone(&self.doc);
-        for t in &doc.tracks {
-            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
-            for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
-                self.replace_plugin_state(t.id, slot);
-            }
-        }
+        self.renew_state_generations();
         self.merge_start = None;
         self.last_selection = None;
         self.tap_times.clear();
@@ -649,6 +641,19 @@ impl Engine {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.serial = next_session_serial();
+    }
+
+    /// Gives each plugin slot of a document that takes the place of another a generation not used before: an instance
+    /// that the last document had in the same slot doesn't hold the state stored there now.
+    pub(crate) fn renew_state_generations(&mut self) {
+        self.state_gens = Arc::default();
+        let doc = Arc::clone(&self.doc);
+        for t in &doc.tracks {
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
+            for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
+                self.replace_plugin_state(t.id, slot);
+            }
+        }
     }
 
     /// A number that changes whenever another session is opened or a new one started (and only

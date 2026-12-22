@@ -2,6 +2,7 @@
 
 use serde_json::json;
 use soundcraft_engine::Engine;
+use soundcraft_engine::autosave::{Autosaver, leftovers};
 use soundcraft_model::b64;
 use soundcraft_playback::Player;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -72,6 +73,23 @@ fn a_save_right_after_a_session_is_opened_keeps_its_plugin_settings() {
     app.run("session.open", json!({"path": second})).unwrap();
     app.run("session.save", json!({})).unwrap();
     assert_eq!(stored(&app), Some(gain_state(1.5)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Recovering writes a new autosave before the player has the session, and then drops the one it came from.
+#[test]
+fn a_session_recovered_after_another_was_open_keeps_its_plugin_settings() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-recover-{}", std::process::id()));
+    let (mut app, [first, second]) = two_sessions(&dir);
+    let mut lost = Engine::default();
+    lost.execute("session.open", &json!({"path": second})).unwrap();
+    let autosaves = dir.join("Autosave");
+    Autosaver::new(autosaves.clone()).write(lost.session_arc(), None, None);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    app.recover(&leftovers(&autosaves)[0]);
+    app.capture_plugin_states();
+    assert_eq!(stored(&app), Some(gain_state(1.5)), "{}", app.ui.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

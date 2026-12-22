@@ -399,6 +399,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
+    e.renew_state_generations();
     e.path = origin;
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
@@ -767,6 +768,29 @@ mod tests {
         let mixer = &recovered.session().track(track).unwrap().mixer;
         assert!(!mixer.record_arm && !mixer.input_monitor);
         assert_eq!(mixer.volume_db, -6.0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The session open before, or another one recovered, can have the same plugin in the same slot of the same track.
+    #[test]
+    fn a_recovered_session_gives_each_of_its_plugin_slots_a_generation_not_seen_before() {
+        let root = folder("plugin-slot-recovery");
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("mix.instrument", &json!({"track": "Keys", "plugin": "sampler"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Keys", "plugin": "gain", "slot": 2})).unwrap();
+        let track = e.session().tracks[0].id;
+        let mut autosave = Autosave::create(&root, "Plugins").unwrap();
+        autosave.write(e.session(), None, None).unwrap();
+        drop(autosave);
+        let left = leftovers(&root);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            for slot in [2, soundcraft_mix::INSTRUMENT_SLOT] {
+                assert!(seen.insert((slot, e.state_generation(track, slot))), "slot {slot} goes on with the last session's instance");
+            }
+            recover(&mut e, &left[0]).unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
