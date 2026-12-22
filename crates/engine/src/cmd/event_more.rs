@@ -668,6 +668,8 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"chords": chords, "markers": marks.len()}))
 }
 
+pub const BEAT_ANALYSIS_MAX_MINUTES: u32 = 20;
+
 fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.beat_detective";
     let tracks = tracks_required(e, id, p)?;
@@ -675,7 +677,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     if r.is_empty() {
         return Err(bad(id, "select a range to analyse"));
     }
-    if r.len() > e.session().sample_rate.samples(20.0 * 60.0) {
+    if r.len() > e.session().sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0) {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);

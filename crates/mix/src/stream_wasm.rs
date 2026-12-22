@@ -30,6 +30,14 @@ impl StreamedAudio {
     pub fn power(&self) -> &[Vec<f32>] {
         match self.0 {}
     }
+
+    pub fn whole_reads(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn for_each_block(&self, _: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
+        match self.0 {}
+    }
 }
 
 pub fn streamed(_: &SourceAudio) -> Option<Arc<StreamedAudio>> {
@@ -51,6 +59,10 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
 
 pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
+    Ok(None)
+}
+
+pub fn open_streamed_until(_: &Path, _: u32, _: u64, _: &dyn Fn() -> bool) -> Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
 }
 
