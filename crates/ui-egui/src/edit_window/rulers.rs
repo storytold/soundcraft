@@ -126,6 +126,61 @@ fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[MarkerStop
     ui.painter().with_clip_rect(row).line_segment([pos2(x, row.min.y + 1.0), pos2(x, row.max.y - 1.0)], Stroke::new(2.0, Tokens::current().accent));
 }
 
+/// The timeline selection, which is the edit selection while the two are linked.
+fn timeline_selection(s: &Session) -> Range {
+    if s.edit.link_timeline_edit { s.edit.selection } else { s.edit.timeline_selection }
+}
+
+/// A primary-button drag along a timebase ruler: the sample under the press, where that was, and whether the pointer has
+/// moved sideways enough to select a range.
+#[derive(Clone, Copy)]
+struct RulerDrag {
+    from: Samples,
+    origin_x: f32,
+    slid: bool,
+}
+
+/// A click on a timebase ruler locates. A drag along it selects the range from the press to the pointer, on the grid in
+/// Grid mode, as the timeline selection. A press held in one place is a click however long it lasts.
+fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &egui::Response) {
+    let primary = egui::PointerButton::Primary;
+    let key = resp.id.with("ruler_drag");
+    if resp.drag_started_by(primary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+    {
+        let drag = RulerDrag { from: sample_at(s, tl, origin.x).max(0), origin_x: origin.x, slid: false };
+        ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
+    }
+    let drag = ui.ctx().memory(|mem| mem.data.get_temp::<RulerDrag>(key));
+    // Escape stops a drag too, but is not a release: the range stays as it was last shown.
+    let released = resp.drag_stopped_by(primary);
+    if resp.drag_stopped() {
+        ui.ctx().memory_mut(|mem| mem.data.remove::<RulerDrag>(key));
+    }
+    let Some(p) = resp.interact_pointer_pos() else { return };
+    let at = sample_at(s, tl, p.x).max(0);
+    let mut click = resp.clicked();
+    if let Some(mut drag) = drag
+        && (released || resp.dragged_by(primary))
+    {
+        drag.slid |= (p.x - drag.origin_x).abs() >= MARKER_SLIDE;
+        if drag.slid {
+            let (from, to) = (snap(s, drag.from), snap(s, at));
+            let range = Range::new(from.min(to), from.max(to));
+            if range != timeline_selection(s) {
+                let _ = app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true}));
+            }
+        }
+        click = released && !drag.slid;
+        if !released {
+            ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
+        }
+    }
+    if click {
+        let _ = app.run("transport.locate", json!({"at": at}));
+    }
+}
+
 /// A "nice" step in samples for ruler labels at the current zoom.
 fn nice_step(spp: f64, sr: f64, min_px: f64) -> i64 {
     let min = spp * min_px;
@@ -452,6 +507,8 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     soundcraft_time::FrameRate::Fps25
                 };
                 timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
+                let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
+                locate_or_select(app, ui, &s, tl, &resp);
             }
             "markers" | "markers2" | "markers3" | "markers4" | "markers5" | "chords" => {
                 marker_ruler(app, ui, &painter, &s, id, &RulerRow { tl, row, view, bottom: false });
@@ -459,19 +516,13 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             _ => {
                 if let Some(f) = fmt {
                     timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate);
-                    // Clicking a timebase ruler locates.
                     let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
-                    if (resp.clicked() || resp.dragged())
-                        && let Some(p) = resp.interact_pointer_pos()
-                    {
-                        let at = sample_at(&s, tl, p.x).max(0);
-                        let _ = app.run("transport.locate", json!({"at": at}));
-                    }
+                    locate_or_select(app, ui, &s, tl, &resp);
                 }
             }
         }
         if i == main {
-            let sel = s.edit.selection;
+            let sel = timeline_selection(&s);
             let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
             // The start's left half reaches out to the left of the timeline when the start is at its
             // edge (a new session: insertion at 0, scroll 0), so the clip widens by that much, over

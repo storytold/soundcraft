@@ -3542,6 +3542,83 @@ fn overlay_draws_the_playback_line_neutral_and_the_record_line_red() {
     assert_eq!(playback_line_colour(true), Some(t.playhead));
 }
 
+/// The demo session with `ruler` as its only ruler.
+fn harness_with_ruler(ruler: &str, commands: &[(&str, serde_json::Value)]) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec![ruler.into()];
+    for (id, params) in commands {
+        engine.execute(id, params).unwrap();
+    }
+    harness_with(engine)
+}
+
+/// The point of the ruler row `dx` px into the timeline.
+fn ruler_point(h: &Harness<SoundApp>, dx: f32) -> Pos2 {
+    timeline(h).min + vec2(dx, -11.5)
+}
+
+/// A drag along a timebase ruler selects the range it covers, on the grid in Grid mode (#1925).
+#[test]
+fn a_drag_along_a_timebase_ruler_selects_the_range_it_covers() {
+    for (mode, ruler) in [("slip", "min_secs"), ("slip", "timecode2"), ("grid", "bars_beats")] {
+        let mut h = harness_with_ruler(ruler, &[("edit.mode", json!({"mode": mode}))]);
+        let s = h.state().engine.session_arc();
+        let at = |h: &Harness<SoundApp>, dx: f32| super::input::snap(&s, sample_at(&s, timeline(h), ruler_point(h, dx).x));
+        let covered = Range::new(at(&h, 110.0), at(&h, 430.0));
+        for (from, to) in [(110.0, 430.0), (430.0, 110.0)] {
+            h.state_mut().run("edit.select", json!({"start": 0})).unwrap();
+            let (from, to) = (ruler_point(&h, from), ruler_point(&h, to));
+            drag(&mut h, from, to);
+            let edit = &h.state().engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (covered, covered), "{ruler} in {mode} mode, {from} to {to}");
+            assert_eq!(edit.selected_tracks, s.edit.selected_tracks, "the selected tracks stay");
+        }
+    }
+}
+
+/// egui takes a press held for most of a second as a drag; on a timebase ruler it still locates.
+#[test]
+fn a_press_on_a_timebase_ruler_locates_however_long_it_is_held() {
+    let mut h = harness_with_ruler("min_secs", &[]);
+    for (held, dx) in [(0, 110.0), (90, 430.0)] {
+        let p = ruler_point(&h, dx);
+        let at = sample_at(h.state().engine.session(), timeline(&h), p.x);
+        h.hover_at(p);
+        h.drag_at(p);
+        h.run_steps(held);
+        h.drop_at(p);
+        h.step();
+        let edit = &h.state().engine.session().edit;
+        assert_eq!((edit.playhead, edit.selection), (at, Range::point(at)), "held for {held} frames");
+    }
+}
+
+/// Unlinked, a drag along a ruler leaves what is selected for editing alone, and the ruler marks the range it set (#1925).
+#[test]
+fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {
+    let _palette = crate::theme::lock_test_palette();
+    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let commands = [("edit.select", json!({"clips": [clip.0]})), ("options.link_timeline_edit", json!({"value": false}))];
+    let mut h = harness_with_ruler("min_secs", &commands);
+    let before = h.state().engine.session().edit.clone();
+    let (from, to) = (ruler_point(&h, 110.0), ruler_point(&h, 430.0));
+    drag(&mut h, from, to);
+    h.run_steps(2);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    assert_eq!(s.edit.timeline_selection, Range::new(sample_at(s, tl, from.x), sample_at(s, tl, to.x)));
+    assert_eq!((s.edit.selection, &s.edit.selected_clips), (before.selection, &before.selected_clips), "the edit selection stays");
+    let shapes: Vec<Shape> = h.output().shapes.iter().map(|c| c.shape.clone()).collect();
+    let marked: Vec<_> = fills(&shapes)
+        .into_iter()
+        .filter(|(c, _)| *c == Tokens::current().accent)
+        .map(|piece| extent(&[piece]))
+        .filter(|(_, _, top, bottom)| (*top..=*bottom).contains(&from.y))
+        .collect();
+    let (start, end) = (x_of(s, tl, s.edit.timeline_selection.start), x_of(s, tl, s.edit.timeline_selection.end));
+    assert!(marked.iter().any(|(_, right, ..)| (right - start).abs() < 0.01), "no marker at the start, {start}: {marked:?}");
+    assert!(marked.iter().any(|(left, ..)| (left - end).abs() < 0.01), "no marker at the end, {end}: {marked:?}");
+}
+
 #[test]
 fn alt_click_on_a_marker_deletes_it() {
     let mut engine = soundcraft_engine::demo::demo_engine();

@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             repeat_to_fill
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
-        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups)}", always, select),
+        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -542,10 +542,11 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         p.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::ClipId).collect::<Vec<_>>());
     let sources =
         p.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::SourceId).collect::<Vec<_>>());
-    let list_changes = clips.is_some() || sources.is_some() || st.is_some();
     let exact = bool_or(p, "exact", false);
     let s = e.session();
     let mut ed = s.edit.clone();
+    let timeline_only = bool_or(p, "timeline", false) && !ed.link_timeline_edit;
+    let list_changes = clips.is_some() || sources.is_some() || (st.is_some() && !timeline_only);
     if let Some(mut t) = tracks {
         // Active edit groups select all their members together.
         if !exact {
@@ -553,9 +554,10 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         ed.selected_tracks = t;
     }
+    let range = if timeline_only { &mut ed.timeline_selection } else { &mut ed.selection };
     match (st, en) {
-        (Some(a), Some(b)) => ed.selection = soundcraft_time::Range::new(a.max(0), b.max(0)),
-        (Some(a), None) => ed.selection = soundcraft_time::Range::point(a.max(0)),
+        (Some(a), Some(b)) => *range = soundcraft_time::Range::new(a.max(0), b.max(0)),
+        (Some(a), None) => *range = soundcraft_time::Range::point(a.max(0)),
         _ => {}
     }
     if let Some(c) = clips {
