@@ -299,3 +299,27 @@ fn a_path_another_track_uses_is_bold_in_the_io_menus() {
     type_text(&mut h, "e");
     assert_eq!(in_use(&h, &["Verb", "Delay"]), ["Verb"], "the search's rows, too");
 }
+
+/// A bus can have the name of a hardware input. They are two paths.
+#[test]
+fn a_used_input_and_a_bus_of_its_name_are_told_apart_in_the_input_menu() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["Vox", "Drums", "Keys"] {
+        engine.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap();
+    }
+    engine.execute("track.input", &json!({"track": "Vox", "input": "In 3"})).unwrap();
+    for name in ["In 3", "In 4"] {
+        engine.execute("setup.io", &json!({"action": "create_bus", "name": name})).unwrap();
+    }
+    engine.execute("track.input", &json!({"track": "Drums", "input": "In 4"})).unwrap();
+    let mut h = harness(engine);
+    open(&mut h, "Input for Keys");
+    let used = |h: &Harness<SoundApp>, label: &str| -> Vec<bool> {
+        h.get_all_by_role_and_label(Role::Button, label).map(|row| row.accesskit_node().description().is_some()).collect()
+    };
+    // The input's row, then the bus's: Vox has the input In 3, Drums the bus In 4.
+    let expected = (vec![true, false], vec![false, true]);
+    assert_eq!((used(&h, "In 3"), used(&h, "In 4")), expected);
+    type_text(&mut h, "In");
+    assert_eq!((used(&h, "In 3"), used(&h, "In 4")), expected, "the search's rows, too");
+}
