@@ -85,9 +85,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let shown = window.show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let mut kept = role == Role::Kept;
-                let toggle = ui
-                    .checkbox(&mut kept, crate::localization::text("Keep this window"))
-                    .on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
+                let toggle = ui.checkbox(&mut kept, crate::localization::text("Keep this window"));
                 // Every plugin window has this toggle: its name also says which window it is.
                 let name = format!("{}, {place}", crate::localization::text("Keep this window"));
                 toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
@@ -98,9 +96,22 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     toggle.request_focus();
                 }
                 // A role another window took from this toggle, said where focus is.
-                if let Some((_, words)) = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, _)| *s == at) {
-                    let said = ui.label(egui::RichText::new(words).color(Tokens::current().text_dim));
-                    ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                // It is said once and then goes: the words describe a change, not a state.
+                // As the toggle's tooltip it takes no room in the window, so nothing moves when it comes or goes.
+                let now = app.last_frame.unwrap_or_default();
+                let note = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at).and_then(|(_, words, made)| {
+                    let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (now - made);
+                    (left > 0.0).then_some((words, left))
+                });
+                if let Some((words, left)) = note {
+                    // In place of the toggle's hover text, and a click on what it covers still lands there.
+                    egui::Popup::from_response(&toggle).kind(egui::PopupKind::Tooltip).interactable(false).show(|ui| {
+                        let said = ui.label(words.as_str());
+                        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    });
+                    ui.ctx().request_repaint_after_secs(left as f32);
+                } else {
+                    toggle.on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
                 }
                 // Bypass and presets act on insert slots.
                 if !instrument {

@@ -208,8 +208,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
-    // play, stop and record from there as from the session (#2007). Enter still presses a focused button.
-    let transport_only = wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx);
+    // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
+    // Sequencer cell does the same, so Space plays and stops while a pattern is programmed and Enter toggles the step.
+    let transport_only = wants_keys && (crate::panels::plugin_window_has_keyboard(app, ctx) || crate::panels::step_grid_has_keyboard(ctx));
     if wants_keys && !transport_only {
         return;
     }
@@ -825,18 +826,24 @@ fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
-    app.ui.show_midi_editor
+    piano_roll_shown(app)
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
 }
 
 /// Whether the pointer is over the MIDI editor, whose piano roll moves the selected notes with the arrow keys.
 fn piano_roll_has_pointer(app: &SoundApp) -> bool {
-    app.ui.show_midi_editor
+    piano_roll_shown(app)
         && app.docking_context.as_ref().is_some_and(|c| {
             let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
             c.pointer_hover_pos().zip(body).is_some_and(|(p, r)| r.contains(p))
         })
+}
+
+/// The MIDI editor is open on the piano roll: the Step Sequencer view has no notes to select or move.
+fn piano_roll_shown(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
+        && soundcraft_engine::cmd::MidiEditorView::current(app.engine.session()) == soundcraft_engine::cmd::MidiEditorView::PianoRoll
 }
 
 fn digit(key: Key) -> u8 {
