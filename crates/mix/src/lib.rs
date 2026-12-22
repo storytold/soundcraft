@@ -366,6 +366,7 @@ impl MixEngine {
             s.held.clear();
             s.chase = true;
             s.fader_db = None;
+            s.vca_db = None;
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
@@ -659,6 +660,7 @@ impl MixEngine {
                     st.chase = true;
                     st.live.clear();
                     st.fader_db = None;
+                    st.vca_db = None;
                 }
             }
             self.last_end = pos.saturating_add(frames as i64);
@@ -798,7 +800,8 @@ impl MixEngine {
                     }
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.
-                copy_with_gain(&[volume_level(t)], pos, frames, f32::INFINITY, &strip.buf, &mut self.main);
+                let level = volume_level(t).ramped(&mut strip.fader_db, pos, frames);
+                copy_with_gain(&[level], pos, frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, 0.0);
                 m.plugin_failures = strip.failures;

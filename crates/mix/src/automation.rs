@@ -38,6 +38,30 @@ pub(crate) enum Level<'a> {
 }
 
 impl Level<'_> {
+    /// This level for the block of `frames` at `pos`. A static fader that moved since the previous
+    /// block (a fader drag during playback) ramps linearly in dB across this block from its
+    /// `previous` level, so the change does not step at the block boundary. A fresh strip (every
+    /// offline bounce) has no previous level and renders as before.
+    pub(crate) fn ramped(self, previous: &mut Option<f32>, pos: Samples, frames: usize) -> Self {
+        // An empty block renders nothing, so it must not consume a pending ramp.
+        if frames == 0 {
+            return self;
+        }
+        let Level::Fixed(db) = self else {
+            *previous = None;
+            return self;
+        };
+        match previous.replace(db).filter(|p| *p != db && p.is_finite() && db.is_finite()) {
+            // A one-frame block has no room for a ramp, so the new level applies at once;
+            // a ramp with from == to would keep the old level for that frame.
+            Some(start) if frames > 1 => {
+                let to = pos.saturating_add(i64::try_from(frames - 1).unwrap_or(i64::MAX));
+                Level::Ramp { from: pos, to, start, end: db }
+            }
+            _ => self,
+        }
+    }
+
     fn at(&self, pos: Samples) -> f32 {
         match self {
             Level::Fixed(v) => *v,
