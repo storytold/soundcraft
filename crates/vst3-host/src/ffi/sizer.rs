@@ -751,13 +751,14 @@ mod tests {
             .expect("test thread");
     }
 
-    /// A plugin `resizeView` whose `onSize` refuses the size puts the window back to the size the
-    /// view last took, rather than leaving it at the refused one.
+    /// A plugin `resizeView` whose `onSize` refuses the size puts the window back at the full
+    /// bounds it had before the request, rather than restoring only the size at a corrected position.
     #[cfg(windows)]
     #[test]
     fn a_plugin_resize_the_view_refuses_puts_the_window_back() {
         use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
         // Windows are created on the app's UI thread, named "main" here.
         std::thread::Builder::new()
             .name("main".into())
@@ -777,17 +778,50 @@ mod tests {
                 let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
                 sizer.set_view(Some(view.clone()), true);
                 assert_eq!(client(win.raw()), (320, 240));
+                let hwnd = win.raw().cast();
+                // SAFETY: `hwnd` is a live window of this thread.
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                // SAFETY: zero is a valid bit pattern for this plain Win32 struct before `cbSize` is set.
+                let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                // SAFETY: `monitor` is valid for this window and `info` is valid, writable memory.
+                assert_ne!(unsafe { GetMonitorInfoW(monitor, &mut info) }, 0);
+                let work = info.rcWork;
+                let mut before = RECT::default();
+                // SAFETY: a live window of this thread; `before` is valid, writable memory.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut before) }, 0);
+                let (width, height) = (before.right - before.left, before.bottom - before.top);
+                let (x, y) = (work.right - width, work.bottom - height);
+                // SAFETY: a live window of this thread; only its position changes.
+                assert_ne!(unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }, 0);
+                // SAFETY: as above.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut before) }, 0);
+                assert_eq!((before.left, before.top, before.right, before.bottom), (x, y, x + width, y + height));
                 fake.size_answer.store(sb::kResultFalse, Ordering::Relaxed);
                 let mut r = sb::ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
                 // SAFETY: our own frame, called with the attached view and a valid rect.
                 assert_ne!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
                 assert_eq!(*fake.sizes.lock().unwrap(), vec![(640, 480)], "the view was asked");
                 assert_eq!(client(win.raw()), (320, 240), "the window kept a size the view refused");
-                // An accepted size moves the window.
+                let mut after = RECT::default();
+                // SAFETY: as above.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut after) }, 0);
+                assert_eq!(
+                    (after.left, after.top, after.right, after.bottom),
+                    (before.left, before.top, before.right, before.bottom),
+                    "a refused resize left the window moved"
+                );
+                // An accepted size still gets its position correction once the view has taken it.
                 fake.size_answer.store(sb::kResultOk, Ordering::Relaxed);
                 // SAFETY: as above.
                 assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
                 assert_eq!(client(win.raw()), (640, 480));
+                // SAFETY: as above.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut after) }, 0);
+                assert!(
+                    after.left >= work.left && after.top >= work.top && after.right <= work.right && after.bottom <= work.bottom,
+                    "an accepted resize was not corrected back inside the work area"
+                );
                 win.close();
             })
             .expect("spawn")

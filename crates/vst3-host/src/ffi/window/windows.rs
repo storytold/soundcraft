@@ -421,24 +421,58 @@ fn place_inside(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
     (x, y)
 }
 
-/// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
-/// The negotiated size itself is kept; only the position is corrected when the resized window
-/// would otherwise leave the visible monitor work areas (#1448).
-pub fn resize(window: *mut c_void, w: f64, h: f64) {
+/// The outer size and current outer rectangle for a host window resize, or `None` when the
+/// handle is not a live window of the main thread.
+fn resize_geometry(window: *mut c_void, w: f64, h: f64) -> Option<(i32, i32, RECT)> {
     // SAFETY: `IsWindow` accepts any value.
     if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
-        return;
+        return None;
     }
     let (ow, oh) = outer_for(window, w, h);
     let mut rect = RECT::default();
     // SAFETY: a live window of this thread; `rect` is valid, writable memory.
     if unsafe { GetWindowRect(window, &mut rect) } == 0 {
+        return None;
+    }
+    Some((ow, oh, rect))
+}
+
+/// Where the resized window should go, or its current position when no correction is needed.
+fn corrected_position(window: *mut c_void, ow: i32, oh: i32, rect: RECT) -> (i32, i32) {
+    let candidate = rect_at(rect.left, rect.top, ow, oh);
+    resize_position(rect.left, rect.top, ow, oh, &work_areas_intersecting(candidate), work_area_of(window))
+}
+
+/// Resizes a host window's client area, optionally correcting its position in the same call.
+fn resize_window(window: *mut c_void, w: f64, h: f64, correct_position: bool) {
+    let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
+    let (x, y) = if correct_position { corrected_position(window, ow, oh, rect) } else { (rect.left, rect.top) };
+    // SAFETY: a live window of this thread; the window keeps its negotiated size.
+    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
+/// The negotiated size itself is kept; only the position is corrected when the resized window
+/// would otherwise leave the visible monitor work areas (#1448).
+pub fn resize(window: *mut c_void, w: f64, h: f64) {
+    resize_window(window, w, h, true);
+}
+
+/// Resizes a host window's client area without moving it yet. Plugin-initiated VST3 resizes use
+/// this until `onSize` accepts, so a refusal can restore the size without losing the position.
+pub fn resize_without_moving(window: *mut c_void, w: f64, h: f64) {
+    resize_window(window, w, h, false);
+}
+
+/// Corrects the position of a host window whose client resize was accepted, leaving its size alone.
+pub fn correct_resize_position(window: *mut c_void, w: f64, h: f64) {
+    let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
+    let (x, y) = corrected_position(window, ow, oh, rect);
+    if (x, y) == (rect.left, rect.top) {
         return;
     }
-    let candidate = rect_at(rect.left, rect.top, ow, oh);
-    let (x, y) = resize_position(rect.left, rect.top, ow, oh, &work_areas_intersecting(candidate), work_area_of(window));
-    // SAFETY: as above; the window keeps its negotiated size and stays reachable.
-    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
+    // SAFETY: a live window of this thread; only its position changes.
+    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 /// Dispatches up to 32 `WM_TIMER`s pending on this thread (main thread only). The cap keeps a timer
