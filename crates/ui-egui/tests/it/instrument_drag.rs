@@ -143,7 +143,7 @@ fn gain_state(gain: f64) -> Vec<u8> {
 /// player has it, Bass plays B, and Undo brings A back to the slot and its live instance.
 #[test]
 fn a_copied_instrument_wins_over_the_live_one_it_replaces() {
-    crate::track_preset_state::common::fixture_dir();
+    crate::track_preset_state::install_clap_fixture();
     let (a, b) = (gain_state(0.5), gain_state(1.5));
     let mut e = soundcraft_engine::Engine::default();
     let mut ids = Vec::new();
@@ -212,6 +212,7 @@ fn a_transfer_onto_an_instrument_whose_state_cant_be_read_is_refused() {
 /// here) can still be moved from its menu.
 #[test]
 fn an_unknown_instrument_still_has_move_to() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
     let mut h = mix();
     let keys = h.state().engine.session().track_by_name("Keys").unwrap().id;
     h.state_mut().engine.session_mut().track_mut(keys).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.not-installed"));

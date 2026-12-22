@@ -33,6 +33,17 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
+    /// still waits in its plan.
+    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+        if replacing {
+            self.release_autosave(keep_take);
+        } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
+            self.release_autosave(false);
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -75,6 +86,7 @@ impl SoundApp {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let keep_take = replacing && self.preserve_unplaced_take()?;
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -128,9 +140,7 @@ impl SoundApp {
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
-                if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
-                    self.release_autosave(false);
-                }
+                self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }

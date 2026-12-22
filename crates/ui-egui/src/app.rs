@@ -143,6 +143,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
+            panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
