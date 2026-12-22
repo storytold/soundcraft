@@ -50,6 +50,7 @@ mod midi_header_menus;
 mod midi_inputs;
 mod midi_panel;
 mod midi_quantize;
+mod midi_reference;
 mod midi_tools;
 mod midi_view_switch;
 mod mix_all_views_insert_instrument;
