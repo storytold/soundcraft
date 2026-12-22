@@ -6,7 +6,7 @@
 //! A linked take outside the session has its peak file here too, so nothing is ever written next
 //! to audio the session doesn't own.
 //!
-//! A session kept inside a Media Folder saves none: on Windows a scan of the folder fails on a file
+//! None is saved inside a Media Folder, where a session may be kept: on Windows a scan of the folder fails on a file
 //! being written, and everywhere on a folder that changes under it, and opening a session starts one.
 
 use super::{Path, PathBuf};
@@ -18,6 +18,8 @@ use std::sync::{Arc, OnceLock};
 
 /// The folder of the peak files, in the session's folder.
 pub(super) const FOLDER: &str = "Waveform Cache";
+/// A part file untouched for this long is not being written any more.
+const ABANDONED: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// The peak files of the session in one folder.
 #[derive(Clone, Debug)]
@@ -31,7 +33,11 @@ impl Overviews {
     /// Those of the session file at `session`, opened in `e`.
     pub(crate) fn of_session(session: &Path, e: &Engine) -> Option<Overviews> {
         let full = std::path::absolute(session).ok()?;
-        Some(Overviews { dir: full.parent()?.to_path_buf(), save: !e.media_catalog.holds(session) })
+        let dir = full.parent()?.to_path_buf();
+        // The folder itself once there is one: it may be a link, or a Media Folder of its own.
+        let folder = dir.join(FOLDER);
+        let save = !e.media_catalog.holds(if super::canonical_path(&folder).is_ok() { &folder } else { &dir });
+        Some(Overviews { dir, save })
     }
 
     /// The peak file of the audio file at `audio`. It is named after the audio file's place in
@@ -65,7 +71,7 @@ impl soundcraft_mix::OverviewStore for OverviewFile {
     /// Hands the overview to a thread that writes it: opening a session never waits for it.
     fn save(&self, built: BuiltOverview) {
         if !self.save {
-            return not_saved(&"the session is in a Media Folder");
+            return not_saved(&"it would be in a Media Folder");
         }
         let roots = file_access::current();
         match file_access::check_write(&self.path) {
@@ -116,9 +122,14 @@ fn write(path: &Path, built: &BuiltOverview) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new(""));
     // The session's own folder is not made: a session deleted meanwhile does not come back.
     super::make_folder_in_place(dir)?;
-    // Parts left by a run that stopped while it wrote this file.
+    // Parts left by a run that stopped while it wrote this file. A recent one may be another
+    // run's, still being written.
+    let abandoned = |n: &str| {
+        let changed = super::file_stamp(dir.join(n)).ok().flatten();
+        changed.and_then(|(_, at)| at.elapsed().ok()).is_some_and(|age| age > ABANDONED)
+    };
     if let Some(stem) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-        super::remove_files_named(dir, |n| n.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".part")));
+        super::remove_files_named(dir, |n| n.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".part")) && abandoned(n));
     }
     for tmp in super::temp_names(path) {
         let Some(file) = super::create_new_file(&tmp)? else { continue };

@@ -557,7 +557,34 @@ mod save_tests {
         e.execute("media.configure", &json!({"enabled": true, "folders": [dir.0]})).unwrap();
         open_session(&mut e, &path).unwrap();
         assert_eq!(loaded(&e), [false]);
-        assert!(!dir.0.join("Long").join(super::super::overviews::FOLDER).exists());
+        let cache = dir.0.join("Long").join(super::super::overviews::FOLDER);
+        assert!(!cache.exists());
+
+        // Nor when only the folder they would go into is a Media Folder.
+        std::fs::create_dir(&cache).unwrap();
+        e.execute("media.configure", &json!({"enabled": true, "folders": [cache]})).unwrap();
+        open_session(&mut e, &path).unwrap();
+        assert_eq!(loaded(&e), [false]);
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_an_old_part_of_an_overview_is_cleaned_up() {
+        // Another SoundCraft that has the session open may still be writing a recent one.
+        let dir = Scratch::new("overviews-parts");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        assert_eq!(loaded(&reopen(&path)), [false]);
+        let saved = peak_files(&dir.0.join("Long")).remove(0);
+        let part = |n: &str| PathBuf::from(format!("{}.{n}.part", saved.display()));
+        let (live, old) = (part("0-0"), part("0-1"));
+        for file in [&live, &old, &saved] {
+            std::fs::write(file, b"half").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
+        std::fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(long_ago).unwrap();
+        assert_eq!(loaded(&reopen(&path)), [false], "the damaged overview is written again");
+        assert_eq!((live.exists(), old.exists()), (true, false));
     }
 
     #[test]

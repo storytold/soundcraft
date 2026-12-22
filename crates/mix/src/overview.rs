@@ -95,15 +95,21 @@ impl<'a> Kept<'a> {
         Some(Kept { keep, stamp, source })
     }
 
-    /// The saved overview, when it is whole and was built from this take.
+    /// The saved overview, when it is whole and was built from this take, unless the take changed
+    /// while it was read.
     pub fn load(&self) -> Option<Overview> {
         let file = self.keep.store.open()?;
-        read(file, &self.source).inspect_err(|why| log::info!("a saved waveform overview is not used: {why}")).ok()
+        let saved = read(file, &self.source).inspect_err(|why| log::info!("a saved waveform overview is not used: {why}")).ok()?;
+        self.unchanged().then_some(saved)
+    }
+
+    fn unchanged(&self) -> bool {
+        stamp(self.keep.audio) == Some(self.stamp)
     }
 
     /// Hands the overview just built to the store, unless the file changed while it was read.
     pub fn save(&self, levels: PeakLevels) {
-        if levels.frames() == self.source.frames() && stamp(self.keep.audio) == Some(self.stamp) {
+        if levels.frames() == self.source.frames() && self.unchanged() {
             self.keep.store.save(BuiltOverview { source: self.source, levels });
         }
     }
@@ -115,13 +121,21 @@ pub(crate) fn builder(channels: usize) -> Result<PeakBuilder, PeakFileError> {
     PeakBuilder::new(channels, PeakOptions::default().with_frames_per_bucket(OVERVIEW_FRAMES as u32))
 }
 
+/// The finest level of a peak file. The coarser ones (a seventh as much again) are read only for
+/// their checksums, so a file damaged anywhere is replaced.
 fn read(file: File, source: &SourceIdentity) -> Result<Overview, PeakFileError> {
     let mut file = PeakFile::open(file, source)?;
     let finest = file.levels().first().filter(|l| l.frames_per_bucket == OVERVIEW_FRAMES as u64);
-    let buckets = finest.ok_or(PeakFileError::Invalid("another bucket length"))?.buckets;
+    finest.ok_or(PeakFileError::Invalid("another bucket length"))?;
     let mut out = Overview::new(usize::from(source.channels()));
-    for first in (0..buckets).step_by(READ_BUCKETS as usize) {
-        out.push(file.read(0, first, READ_BUCKETS.min(buckets - first))?.buckets());
+    let levels: Vec<u64> = file.levels().iter().map(|l| l.buckets).collect();
+    for (level, buckets) in levels.into_iter().enumerate() {
+        for first in (0..buckets).step_by(READ_BUCKETS as usize) {
+            let run = file.read(level, first, READ_BUCKETS.min(buckets - first))?;
+            if level == 0 {
+                out.push(run.buckets());
+            }
+        }
     }
     Ok(out)
 }
@@ -268,6 +282,31 @@ mod tests {
         assert!(open(&path, &saved).overview_loaded(), "the overview of the changed take replaced the old one");
     }
 
+    /// A saved overview whose take is written to while it is being read.
+    struct Overtaken<'a>(&'a PathBuf, &'a Path);
+
+    impl OverviewStore for Overtaken<'_> {
+        fn open(&self) -> Option<File> {
+            let take = std::fs::OpenOptions::new().write(true).open(self.1).unwrap();
+            take.set_modified(take.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(1)).unwrap();
+            OverviewStore::open(self.0)
+        }
+
+        fn save(&self, _: BuiltOverview) {
+            panic!("an overview of a take that changed meanwhile is not saved");
+        }
+    }
+
+    #[test]
+    fn a_take_changed_while_its_overview_loads_is_scanned_again() {
+        let dir = Scratch::new("overtaken");
+        let (path, saved) = (dir.0.join("take.wav"), dir.0.join("take.peaks"));
+        write_take(&path, 1, EncodeFormat::Wav, BitDepth::Int16);
+        open(&path, &saved);
+        let st = streamed(&open_streamed_kept(&path, 48_000, 0, &Overtaken(&saved, &path)).unwrap().unwrap()).unwrap();
+        assert!(!st.overview_loaded());
+    }
+
     #[test]
     fn a_damaged_or_cut_peak_file_is_not_used() {
         let dir = Scratch::new("damaged");
@@ -278,7 +317,8 @@ mod tests {
         let mut bad: Vec<Vec<u8>> = [0, 5, 95, 100, good.len() / 2, good.len() - 1].iter().map(|&n| good[..n].to_vec()).collect();
         bad.push([&good[..], b"more"].concat());
         bad.push(b"not a peak file at all, but longer than its header would be".repeat(4));
-        for at in [0, 9, 20, 50, 61, 75, 90, 100, good.len() / 3] {
+        // The last one is in the coarsest level, which nothing is drawn from.
+        for at in [0, 9, 20, 50, 61, 75, 90, 100, good.len() / 3, good.len() - 1] {
             let mut flipped = good.clone();
             flipped[at] ^= 0x40;
             bad.push(flipped);

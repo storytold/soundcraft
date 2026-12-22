@@ -49,7 +49,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | ReCycle / REX | import | ❌ | — | Loops |
 | MXF audio (OP-Atom, OP1a) | import | 🟡 | ❌ | PCM OP-Atom files in a Media Folder can be linked (#1946), not copied into a session |
 | iXML / polyphonic field-recorder metadata | read | ❌ | ❌ | G-17 |
-| Peak overviews | `.wfm` cache | ✅ (own) | ✅ (own) | Takes played from disk: `craft_audio::peak_file`, one `.peaks` file per audio file in `Waveform Cache` beside the session, rebuilt when missing, damaged or out of date (#2229). Audio held in memory: `craft_audio::peaks`, computed on open, not saved |
+| Peak overviews | `.wfm` cache | ✅ (own) | ✅ (own) | Takes played from disk: `craft_audio::peak_file`, one `.peaks` file per audio file in `Waveform Cache` beside the session, rebuilt when missing, damaged or out of date (#2229); none are saved inside a Media Folder. Audio held in memory: `craft_audio::peaks`, computed on open, not saved |
 
 ## MIDI and notation
 
