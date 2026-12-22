@@ -45,7 +45,7 @@ pub use record::{
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
-pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub use render::{commit_track, consolidate, merge_to_stereo, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{SourceReader, linked, open_session_linked};

@@ -563,13 +563,14 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
     let tid = id.0;
-    let items: [(&str, &str); 10] = [
+    let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
         ("Make Inactive", "track.make_inactive"),
         ("Hide", "track.hide"),
         ("Delete", "track.delete"),
         ("Split into Mono", "track.split_into_mono"),
+        ("Merge into Stereo", "track.merge_to_stereo"),
         ("Commit...", "track.commit"),
         ("Freeze", "track.freeze"),
         ("Move to New Folder...", "track.move_to_new_folder"),
@@ -585,7 +586,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         } else {
             label
         };
-        if ui.button(label).clicked() {
+        let on = cmd != "track.merge_to_stereo" || soundcraft_engine::cmd::can_merge_to_stereo(app.engine.session(), &selection);
+        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);

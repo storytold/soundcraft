@@ -97,6 +97,15 @@ pub fn specs() -> Vec<CommandSpec> {
             duplicate
         ),
         cmd!("track.split_into_mono", "Split into Mono", ["Track"], None, "{tracks?}", has_selection, split_mono),
+        cmd!(
+            "track.merge_to_stereo",
+            "Merge into Stereo",
+            ["Track"],
+            None,
+            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard; no inserts, faders or pan). The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
+            has_mono_pair,
+            merge_to_stereo
+        ),
         cmd!("track.make_inactive", "Make Inactive", ["Track"], None, "{tracks?, inactive?: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -991,6 +1000,60 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
     }
     Ok(())
 }
+/// The two mono audio tracks to merge out of `tracks`, upper one first; at least one has a clip that sounds.
+fn mono_pair(s: &Session, tracks: &[TrackId]) -> std::result::Result<(TrackId, TrackId), String> {
+    let mut found = s.tracks.iter().filter(|t| tracks.contains(&t.id));
+    match (found.next(), found.next(), found.next()) {
+        (Some(a), Some(b), None) if [a, b].iter().all(|t| t.kind == TrackKind::Audio && t.channels() == 1) => {
+            let sounds = [a, b].iter().any(|t| t.clips().iter().any(|c| !c.muted && c.length > 0 && c.end() > 0));
+            if sounds { Ok((a.id, b.id)) } else { Err("the tracks have no clips to merge".into()) }
+        }
+        _ => Err("select two mono audio tracks".into()),
+    }
+}
+
+/// Whether Merge into Stereo takes `tracks` (ids): two mono audio tracks.
+pub fn can_merge_to_stereo(s: &Session, tracks: &[u64]) -> bool {
+    mono_pair(s, &tracks.iter().copied().map(TrackId).collect::<Vec<_>>()).is_ok()
+}
+
+fn has_mono_pair(e: &Engine) -> std::result::Result<(), String> {
+    mono_pair(e.session(), &e.session().edit.selected_tracks).map(|_| ())
+}
+
+/// `name` without a closing L or R that a separator sets off ("Piano.L", "Piano R"), and whether it was an L.
+fn stereo_side(name: &str) -> Option<(&str, bool)> {
+    let base = name.strip_suffix(['L', 'R', 'l', 'r'])?;
+    let trimmed = base.trim_end_matches(['.', '-', '_', ' ']);
+    (!trimmed.is_empty() && trimmed.len() < base.len()).then_some((trimmed, name.ends_with(['L', 'l'])))
+}
+
+fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "track.merge_to_stereo";
+    let tracks = tracks_required(e, id, p)?;
+    let (upper, lower) = mono_pair(e.session(), &tracks).map_err(|why| bad(id, why))?;
+    let name = |t: TrackId| e.session().track(t).map_or("", |t| t.name.as_str());
+    let (left, right, name) = match (stereo_side(name(upper)), stereo_side(name(lower))) {
+        (Some((a, false)), Some((b, true))) if a == b => (lower, upper, a.to_owned()),
+        (Some((a, true)), Some((b, false))) if a == b => (upper, lower, a.to_owned()),
+        _ => (upper, lower, name(upper).to_owned()),
+    };
+    let new = crate::io::merge_to_stereo(e, id, left, right, &name)?;
+    let s = e.session_mut();
+    // In the lower track's folder, and through its output, which is the bus of a folder that sums its tracks.
+    let (folder, output) = s.track(lower).map_or((None, Route::Main), |t| (t.folder, t.mixer.output.clone()));
+    if let Some(from) = s.track_index(new) {
+        let mut track = s.tracks.remove(from);
+        track.folder = folder;
+        track.mixer.output = output;
+        let at = s.track_index(lower).map_or(from, |i| i + 1);
+        s.tracks.insert(at.min(s.tracks.len()), track);
+    }
+    s.edit.selected_tracks = vec![new];
+    s.edit.selected_clips.clear();
+    Ok(json!({"track": new, "left": left, "right": right}))
+}
+
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
