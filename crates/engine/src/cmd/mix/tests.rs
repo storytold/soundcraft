@@ -1908,6 +1908,13 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
         assert_eq!(e.undo_history().len(), steps, "{id} adds no undo step");
     }
     assert!(e.redo(), "the mute can still be redone");
+
+    // A lane left on an empty slot has no current value either: no zeroes are written into it.
+    e.session_mut().track_mut(open).unwrap().mixer.inserts[0] = None;
+    for id in ["automation.write_to_current", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+        e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
+        assert_eq!(lane(&e, open), drawn, "{id} leaves the lane of an empty slot alone");
+    }
 }
 
 /// A plugin inserted on many tracks at once is a new instance on each, as on one track.
