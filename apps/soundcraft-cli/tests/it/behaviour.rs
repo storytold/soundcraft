@@ -486,6 +486,20 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
     );
 }
 
+/// `--save s` writes `s.scraft`, so that is the file that may not be the session.
+#[test]
+fn a_save_without_its_extension_is_refused_too_when_it_would_replace_the_session() {
+    let dir = sandbox_with_session("out-is-in-short");
+    let session = std::fs::read(dir.join("s.scraft")).unwrap();
+    for (args, out) in [
+        (&["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "s"][..], "s.scraft"),
+        (&["script", "s.txt", "--in", "./s.scraft", "--save", "./s"], "./s.scraft"),
+    ] {
+        assert_usage_error(&invoke(&dir, args), &format!("--save {out} is the --in session"));
+    }
+    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_output_linked_to_the_input_is_refused() {
@@ -555,8 +569,10 @@ fn in_place_through_a_link_replaces_the_linked_input() {
     assert_eq!(rate_of(&dir, "in.wav"), 44_100);
     let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link.scraft", "--in-place"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    // s.scraft holds that track, so the next one is the second.
-    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[2]}\n");
+    // s.scraft holds that track, so the next one is the second. The save adds the extension that is left out here.
+    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link", "--in-place"]);
+    assert_eq!(got.stdout.lines().next(), Some("track.new: {\"tracks\":[2]}"), "{}", got.stderr);
+    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[3]}\n");
     for link in ["link.wav", "link.scraft"] {
         assert!(dir.join(link).symlink_metadata().unwrap().file_type().is_symlink(), "{link}");
     }

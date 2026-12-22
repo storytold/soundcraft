@@ -61,7 +61,7 @@ those paths must be valid Unicode (`--bounce`, `--save`, and the `--in` session 
 `--in-place`: exit 1).
 
 An output that is one of the inputs is a usage error too, however the path is spelt (`a.wav`,
-`./a.wav`, a symbolic or hard link):
+`./a.wav`, a symbolic or hard link, or `--save a`, which writes `a.scraft`):
 
 | Subcommand | Inputs | Outputs | `--in-place` lets an output replace |
 |---|---|---|---|

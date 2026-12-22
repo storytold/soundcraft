@@ -291,14 +291,20 @@ impl ConvertArgs {
 
 impl EngineArgs {
     /// The file --save writes: its path, or the file it links to when it replaces --in in place.
-    pub(crate) fn save_path(&self) -> Option<Cow<'_, Path>> {
-        self.save.as_deref().map(|save| in_place_target(self.in_place, self.input.as_deref(), save))
+    pub(crate) fn save_path(&self) -> Option<PathBuf> {
+        self.save_file().map(|save| in_place_target(self.in_place, self.input.as_deref(), &save).into_owned())
+    }
+
+    /// `--save s` writes `s.scraft`: the engine adds the extension. A path that isn't Unicode never gets there.
+    fn save_file(&self) -> Option<PathBuf> {
+        self.save.as_ref().map(|save| save.to_str().map_or_else(|| save.clone(), soundcraft_engine::io::session_file))
     }
 
     /// `script` is the script file `script` runs, which no flag lets an output replace. --in-place
     /// lets only --save replace the --in session: a bounce would turn it into audio.
     fn check_outputs(&self, script: Option<&Path>) -> Result<(), OutputError> {
-        for (flag, path) in [("--bounce", &self.bounce), ("--save", &self.save)] {
+        let save = self.save_file();
+        for (flag, path) in [("--bounce", &self.bounce), ("--save", &save)] {
             let Some(path) = path else { continue };
             if script.is_some_and(|script| same_file(script, path)) {
                 return Err(OutputError::ReplacesScript { output: flag, path: path.clone() });
@@ -310,13 +316,13 @@ impl EngineArgs {
         {
             return Err(OutputError::BounceReplacesInput(bounce.clone()));
         }
-        if let Some(save) = &self.save
+        if let Some(save) = &save
             && !self.in_place
             && replaces_input(save)
         {
             return Err(OutputError::ReplacesInput { output: "--save", input: "--in session", path: save.clone() });
         }
-        match (&self.bounce, &self.save) {
+        match (&self.bounce, &save) {
             (Some(bounce), Some(save)) if same_file(bounce, save) => Err(OutputError::SameOutputs(save.clone())),
             _ => Ok(()),
         }
