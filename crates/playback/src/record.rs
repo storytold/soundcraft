@@ -389,13 +389,37 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         t.write_header();
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
-            let _ = std::fs::remove_file(&t.path);
+            // Only remove the file this take created: if the pathname now names something else
+            // (a folder above it was swapped for a link, the file was replaced), leave it alone.
+            if still_the_created_file(&t.file, &t.path) {
+                let _ = std::fs::remove_file(&t.path);
+            }
         } else {
             done.push((t.id, t.path));
         }
         problem = problem.or(t.error);
     }
     (done, problem)
+}
+
+/// Whether `path` still names the regular file `file` is open on. On Unix that compares device
+/// and inode, which also catches a folder above `path` replaced by a link; elsewhere it checks
+/// that the pathname is a regular file that is not a link.
+fn still_the_created_file(file: &File, path: &Path) -> bool {
+    let Ok(opened) = file.metadata() else { return false };
+    let Ok(named) = std::fs::symlink_metadata(path) else { return false };
+    if !named.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        opened.len() == named.len()
+    }
 }
 
 /// One take's files. After an error it stops writing; the header of its file keeps covering what
@@ -535,6 +559,26 @@ mod tests {
 
     /// Files no take in these tests fills.
     const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+
+    #[test]
+    fn empty_take_cleanup_only_removes_the_file_the_take_created() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-empty-take-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        assert!(still_the_created_file(&take.file, &path));
+        // The pathname is now a different file with the same name: it is not ours to remove.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"someone else's").unwrap();
+        assert!(!still_the_created_file(&take.file, &path));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &path).unwrap();
+            assert!(!still_the_created_file(&take.file, &path));
+        }
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_managed_take_cannot_recreate_a_disconnected_folder() {
