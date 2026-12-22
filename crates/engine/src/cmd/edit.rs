@@ -1,7 +1,7 @@
 //! Edit menu commands.
 use super::{
     CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, flag_param, has_clipboard, has_range, has_selection,
-    has_tracks, i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
+    has_tracks, i64_or, ids_param, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
 };
 use soundcraft_time::Samples;
 
@@ -399,7 +399,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.clear", p)?;
     let range = range_param(e, "edit.clear", p)?;
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.clear", p)?;
     let sh = shuffle(e.session());
     let s = e.session_mut();
     let mut n = 0;
@@ -428,8 +428,8 @@ fn retain_existing_clip_selection(s: &mut Session) {
     s.edit.selected_clips.retain(|id| !missing.contains(id));
 }
 
-fn reset_clip_gain(e: &mut Engine, p: &Value, _id: &str) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn reset_clip_gain(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
+    let ids = clip_ids_param(e, id, p)?;
     let s = e.session_mut();
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
@@ -539,9 +539,9 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     let st = position_param(e, "edit.select", p, "start")?;
     let en = position_param(e, "edit.select", p, "end")?;
     let clips =
-        p.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::ClipId).collect::<Vec<_>>());
-    let sources =
-        p.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::SourceId).collect::<Vec<_>>());
+        ids_param(p, "edit.select", "clips", "clip ids (numbers)")?.map(|ids| ids.into_iter().map(soundcraft_model::ClipId).collect::<Vec<_>>());
+    let sources = ids_param(p, "edit.select", "sources", "audio file ids (numbers)")?
+        .map(|ids| ids.into_iter().map(soundcraft_model::SourceId).collect::<Vec<_>>());
     let list_changes = clips.is_some() || sources.is_some() || st.is_some();
     let exact = bool_or(p, "exact", false);
     let s = e.session();
@@ -629,7 +629,7 @@ fn repeat(e: &mut Engine, p: &Value) -> Result<Value> {
 fn shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let by = position_param(e, "edit.shift", p, "by")?.ok_or_else(|| bad("edit.shift", "`by` is required"))?;
     let later = bool_or(p, "later", true);
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.shift", p)?;
     let s = e.session_mut();
     let n = ops::move_clips(s, &ids, if later { by } else { -by }, &[]);
     Ok(json!({"moved": n}))
@@ -737,7 +737,7 @@ fn trim_edge(e: &mut Engine, p: &Value, start: bool) -> Result<Value> {
 }
 
 fn trim_to_file(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.trim_to_file_boundaries", p)?;
     let s = e.session_mut();
     let mut n = 0;
     for id in ids {
@@ -755,7 +755,7 @@ fn trim_to_file(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn trim_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "edit.trim_to_fill_selection", p)?;
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.trim_to_fill_selection", p)?;
     let s = e.session_mut();
     let mut n = 0;
     for id in ids {
@@ -794,7 +794,7 @@ fn trim_limits(s: &Session, id: ClipId) -> Option<(Samples, Samples, Samples)> {
 }
 
 fn mute_clips(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.mute_clips", p)?;
     let s = e.session_mut();
     let any_unmuted = ids.iter().any(|id| s.find_clip(*id).is_some_and(|(_, c)| !c.muted));
     for id in &ids {
@@ -808,7 +808,8 @@ fn mute_clips(e: &mut Engine, p: &Value) -> Result<Value> {
 /// Invert each clip independently so a second invocation restores a mixed selection.
 fn invert_clip_mute(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut seen = std::collections::HashSet::new();
-    let ids: Vec<_> = clip_ids_param(e, p).into_iter().filter(|id| seen.insert(*id) && e.session().find_clip(*id).is_some()).collect();
+    let ids: Vec<_> =
+        clip_ids_param(e, "edit.invert_clip_mute", p)?.into_iter().filter(|id| seen.insert(*id) && e.session().find_clip(*id).is_some()).collect();
     if ids.is_empty() {
         return Ok(json!({"clips": 0}));
     }
@@ -982,7 +983,7 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let value = if bool_or(p, "next", false) { s.edit.nudge.stepped(true) } else { s.edit.nudge };
     let step = value.step_samples(s.edit.selection.start, s.sample_rate, &s.tempo, s.frame_rate) * count * if dir == 0 { 1 } else { dir };
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.nudge", p)?;
     let s = e.session_mut();
     let n = if ids.is_empty() { 0 } else { ops::move_clips(s, &ids, step, &[]) };
     s.edit.selection = s.edit.selection.shifted(step);
@@ -994,7 +995,7 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Same-track placement at the existing start is a no-op; quantization is a separate command.
 fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.move_clips", p)?;
     if ids.is_empty() {
         return Err(bad("edit.move_clips", "no clips"));
     }

@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, |e, p| {
             let st = i64_or(p, "semitones", 0).clamp(-127, 127) as i32;
-            midi_op(e, p, move |n| soundcraft_midi::ops::transpose(n, st))
+            midi_op(e, "event.transpose", p, move |n| soundcraft_midi::ops::transpose(n, st))
         }),
         cmd!(
             "event.change_velocity",
@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             duration
         ),
         cmd!("event.remove_duplicate_notes", "Remove Duplicate Notes", ["Event"], None, "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "event.remove_duplicate_notes", p)?;
             let s = e.session_mut();
             let mut n = 0;
             for id in ids {
@@ -295,8 +295,8 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"removed": r.len()}))
 }
 
-fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn midi_op(e: &mut Engine, cmd: &str, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
+    let ids = clip_ids_param(e, cmd, p)?;
     let s = e.session_mut();
     let mut n = 0;
     for id in ids {
@@ -337,7 +337,7 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
         ..QuantizeOptions::default()
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::quantize(n, &opts))
+    midi_op(e, "event.quantize", p, move |n| soundcraft_midi::ops::quantize(n, &opts))
 }
 
 fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -350,7 +350,7 @@ fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         VelocityOp::Limit { min: i64_or(p, "min", 1).clamp(1, 127) as u8, max: i64_or(p, "max", 127).clamp(1, 127) as u8 }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_velocity(n, op))
+    midi_op(e, "event.change_velocity", p, move |n| soundcraft_midi::ops::change_velocity(n, op))
 }
 
 fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -363,11 +363,11 @@ fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         DurationOp::Legato { gap: i64_or(p, "legato", 0).max(0) }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_duration(n, op))
+    midi_op(e, "event.change_duration", p, move |n| soundcraft_midi::ops::change_duration(n, op))
 }
 
 fn add_note(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "event.midi_note", p)?;
     let id = *ids.first().ok_or_else(|| bad("event.midi_note", "`clip` required"))?;
     let note = soundcraft_midi::Note {
         pitch: i64_or(p, "pitch", 60).clamp(0, 127) as u8,

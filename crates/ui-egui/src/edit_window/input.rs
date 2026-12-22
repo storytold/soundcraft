@@ -670,7 +670,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
     // Each item shows its command's shortcut only when pressing it would do the same as clicking the item. With no
     // clip given, a shortcut acts on the selected clips or else the clips the edit selection touches.
-    let shortcut_clips = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}));
+    let shortcut_clips = app.engine.target_clips();
     let same_clips = in_selection || shortcut_clips == [c];
     for (label, cmd) in [
         ("Mute/Unmute", "edit.mute_clips"),

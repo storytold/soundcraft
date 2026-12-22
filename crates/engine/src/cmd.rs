@@ -327,9 +327,30 @@ pub fn track_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option
     Err(bad(cmd, format!("`{key}` must be a track id or name")))
 }
 
+/// The list given as `key`, or `None` when it is left out or null. Anything else is refused: taken as left out, a
+/// single name or id would turn the command on the selection instead of what it names. `of` says what is listed.
+pub fn list_param<'a>(p: &'a Value, cmd: &str, key: &str, of: &str) -> Result<Option<&'a [Value]>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(list)) => Ok(Some(list)),
+        Some(_) => Err(not_a_list(cmd, key, of)),
+    }
+}
+
+/// `key` isn't a list, or lists something that isn't one of `of`.
+pub fn not_a_list(cmd: &str, key: &str, of: &str) -> EngineError {
+    bad(cmd, format!("`{key}` must be a list of {of}"))
+}
+
+/// The ids listed as `key`, in the order given, or `None` when it is left out or null.
+pub fn ids_param(p: &Value, cmd: &str, key: &str, of: &str) -> Result<Option<Vec<u64>>> {
+    let Some(list) = list_param(p, cmd, key, of)? else { return Ok(None) };
+    list.iter().map(|v| v.as_u64().ok_or_else(|| not_a_list(cmd, key, of))).collect::<Result<_>>().map(Some)
+}
+
 /// Tracks to act on: `tracks` (array of ids/names) or `track`, else the selected tracks.
 pub fn tracks_param(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
-    if let Some(arr) = p.get("tracks").and_then(Value::as_array) {
+    if let Some(arr) = list_param(p, cmd, "tracks", "track ids or names")? {
         let s = e.session();
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -425,32 +446,24 @@ pub fn clip_id(p: &Value, cmd: &str) -> Result<ClipId> {
     p.get("clip").and_then(Value::as_u64).map(ClipId).ok_or_else(|| bad(cmd, "`clip` id required"))
 }
 
-pub fn clip_ids_param(e: &Engine, p: &Value) -> Vec<ClipId> {
-    if let Some(arr) = p.get("clips").and_then(Value::as_array) {
+/// Clips to act on: `clips` (array of ids) or `clip`, else the selected clips ([`Engine::target_clips`]).
+pub fn clip_ids_param(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<ClipId>> {
+    if let Some(ids) = ids_param(p, cmd, "clips", "clip ids (numbers)")? {
         // Each clip once, in the order given: a repeated id would otherwise be processed (and,
         // for a render, re-rendered into another source) once per repeat.
         let mut seen = std::collections::HashSet::new();
-        return arr.iter().filter_map(Value::as_u64).map(ClipId).filter(|id| seen.insert(*id)).collect();
+        return Ok(ids.into_iter().map(ClipId).filter(|id| seen.insert(*id)).collect());
     }
-    if let Some(n) = p.get("clip").and_then(Value::as_u64) {
-        return vec![ClipId(n)];
+    match p.get("clip") {
+        None | Some(Value::Null) => Ok(e.target_clips()),
+        Some(v) => v.as_u64().map(|n| vec![ClipId(n)]).ok_or_else(|| bad(cmd, "`clip` must be a clip id (a number)")),
     }
-    let s = e.session();
-    if !s.edit.selected_clips.is_empty() {
-        return s.edit.selected_clips.clone();
-    }
-    // Clips touched by the edit selection on selected tracks.
-    let r = s.edit.selection;
-    s.tracks
-        .iter()
-        .filter(|t| s.edit.selected_tracks.contains(&t.id))
-        .flat_map(|t| t.clips().iter().filter(move |c| if r.is_empty() { c.range().contains(r.start) } else { c.range().overlaps(&r) }).map(|c| c.id))
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn ids_are_unique_and_documented() {
@@ -478,5 +491,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The demo session with the Kick track and its first clip selected.
+    fn kick_selected() -> Engine {
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+        e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip]})).unwrap();
+        e
+    }
+
+    /// Gives every command that documents `key?` each of `values` for it: all must be refused and leave the session alone.
+    fn every_command_refuses(key: &str, values: &[Value]) {
+        let mut e = kick_selected();
+        let before = e.session().clone();
+        let optional = format!("{key}?");
+        let takes_it = |c: &&CommandSpec| c.params.split(|ch: char| !(ch.is_ascii_alphanumeric() || "_?".contains(ch))).any(|word| word == optional);
+        let commands: Vec<_> = command_specs().iter().filter(takes_it).collect();
+        assert!(commands.len() > 3, "only {} commands document `{optional}`", commands.len());
+        for c in commands {
+            for v in values {
+                let r = e.execute(c.id, &json!({key: v}));
+                assert!(r.is_err(), "{} took {v} as `{key}`: {r:?}", c.id);
+                assert_eq!(*e.session(), before, "{} with {v} as `{key}`", c.id);
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_refuses_tracks_that_are_no_list() {
+        every_command_refuses("tracks", &[json!("Pad"), json!(1), json!({"Pad": true})]);
+    }
+
+    #[test]
+    fn every_command_refuses_clips_that_are_no_list_of_ids() {
+        every_command_refuses("clips", &[json!(1), json!("1"), json!(["1"]), json!([1, null])]);
+    }
+
+    #[test]
+    fn every_command_refuses_a_clip_that_is_no_id() {
+        every_command_refuses("clip", &[json!("1"), json!([1])]);
+    }
+
+    #[test]
+    fn a_refused_target_says_what_the_parameter_takes() {
+        let mut e = kick_selected();
+        for (id, params, why) in [
+            ("track.delete", json!({"tracks": "Pad"}), "`tracks` must be a list of track ids or names"),
+            ("clip.gain", json!({"clips": 1, "db": -6}), "`clips` must be a list of clip ids (numbers)"),
+            ("clip.gain", json!({"clips": ["1"], "db": -6}), "`clips` must be a list of clip ids (numbers)"),
+            ("clip.gain", json!({"clip": "1", "db": -6}), "`clip` must be a clip id (a number)"),
+            ("edit.select", json!({"sources": 1}), "`sources` must be a list of audio file ids (numbers)"),
+        ] {
+            assert_eq!(e.execute(id, &params).unwrap_err().to_string(), format!("bad parameters for `{id}`: {why}"), "{params}");
+        }
+    }
+
+    #[test]
+    fn a_target_that_is_null_means_the_selection() {
+        let mut e = kick_selected();
+        assert_eq!(e.execute("clip.gain", &json!({"clips": null, "clip": null, "db": -6})).unwrap(), json!({"clips": 1}));
+        assert_eq!(e.session().track_by_name("Kick").unwrap().clips()[0].gain_db, -6.0);
+        e.execute("mix.mute", &json!({"tracks": null, "value": true})).unwrap();
+        let muted: Vec<_> = e.session().tracks.iter().filter(|t| t.mixer.mute).map(|t| t.name.as_str()).collect();
+        assert_eq!(muted, ["Kick"]);
     }
 }

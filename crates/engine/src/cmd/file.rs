@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav}", always, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.export_clips", "`dir` required"))?.to_string();
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "file.export_clips", p)?;
             if ids.is_empty() {
                 return Err(bad("file.export_clips", "no clips selected"));
             }
@@ -207,7 +207,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "file.export_clip_groups", "Export Clip Groups...", [], None, "{path, clips?} — writes a .scgrp clip group file with its audio", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_clip_groups", "`path` required"))?.to_string();
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "file.export_clip_groups", p)?;
             let n = crate::clip_group_file::export(e, &ids, &path)?;
             Ok(json!({"path": path, "clips": n}))
         }),
