@@ -17,13 +17,13 @@ use craft_automation::protocol::REPLY_DEADLINE;
 use craft_automation::security::{self, AuthStep, ServerHandshake};
 use serde_json::{Value, json};
 use soundcraft_ui_egui::ControlRequest;
-use soundcraft_ui_egui::control::Dispatch;
+use soundcraft_ui_egui::control::{Dispatch, expired_error};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -257,8 +257,9 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
                 match tx.try_send(req) {
                     Ok(()) => {
                         ctx.request_repaint();
-                        let mut r =
-                            rrx.recv_timeout(limits.reply).unwrap_or_else(|_| json!({"ok": false, "error": no_reply(&dispatch, limits.reply)}));
+                        let mut r = rrx
+                            .recv_timeout(limits.reply)
+                            .unwrap_or_else(|why| json!({"ok": false, "error": no_reply(&dispatch, why, limits.reply)}));
                         if let Some(o) = r.as_object_mut() {
                             o.insert("id".into(), id);
                         }
@@ -282,11 +283,19 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
     }
 }
 
-/// What a client is told whose request got no reply in `waited`: whether it still can run. The shared texts name the
-/// agents channel's shorter deadline.
-fn no_reply(dispatch: &Dispatch, waited: Duration) -> String {
-    let [shared, waited] = [REPLY_DEADLINE, waited].map(|d| format!("{}s", d.as_secs()));
-    dispatch.give_up().replacen(&shared, &waited, 1)
+/// What a client is told whose request got no reply: whether it still can run. After `waited` that is a shared text,
+/// which names the agents channel's shorter deadline.
+fn no_reply(dispatch: &Dispatch, why: RecvTimeoutError, waited: Duration) -> String {
+    let told = dispatch.give_up();
+    match why {
+        RecvTimeoutError::Timeout => {
+            let [shared, waited] = [REPLY_DEADLINE, waited].map(|d| format!("{}s", d.as_secs()));
+            told.replacen(&shared, &waited, 1)
+        }
+        // The app let go of the request, as it does when it quits: nothing was waited for.
+        RecvTimeoutError::Disconnected if told == expired_error() => "not run: the app dropped the request before it started".into(),
+        RecvTimeoutError::Disconnected => "no reply: the app dropped the request after it had started, so it may have applied".into(),
+    }
 }
 
 /// Read sign-in frames until the connection is signed in with `token` (`true`) or refused, gone or out of time
@@ -494,8 +503,27 @@ mod tests {
         for started in [false, true] {
             let dispatch = Dispatch::default();
             assert!(!started || dispatch.start());
-            let told = no_reply(&dispatch, REPLY_TIMEOUT);
+            let told = no_reply(&dispatch, RecvTimeoutError::Timeout, REPLY_TIMEOUT);
             assert!(told.starts_with("timeout") && told.contains("90s") && !told.contains("60s"), "started: {started}: {told}");
+        }
+    }
+
+    /// A request the app lets go of without a reply, as when it quits, is answered then, and not as timed out.
+    #[test]
+    fn a_dropped_request_is_not_answered_as_timed_out() {
+        let (addr, rx) = serve_queue(LIMITS);
+        let c = signed_in(addr);
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        for started in [false, true] {
+            writeln!(&c, "{}", json!({"id": 1, "method": "ping"})).unwrap();
+            let req = rx.recv().unwrap();
+            assert!(!started || req.dispatch.start());
+            drop(req);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let told = v["error"].as_str().unwrap();
+            assert!(!told.contains("timeout") && told.contains("not run") != started, "started: {started}: {told}");
         }
     }
 

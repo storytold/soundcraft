@@ -25,7 +25,7 @@
 
 use crate::SoundApp;
 use crate::capture::CaptureSlot;
-pub use craft_automation::control::Dispatch;
+pub use craft_automation::control::{Dispatch, expired_error};
 use craft_ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use soundcraft_engine::file_access::{self, AutomationRoots};
