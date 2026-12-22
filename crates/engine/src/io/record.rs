@@ -974,7 +974,7 @@ mod record_tests {
         moved.takes[0].input_offset = -400;
         let done = finish_recording(&mut e, &moved, vec![(vox, by_input.clone())]);
         assert!(done.clips.is_empty() && done.before_start, "the input offset moved the whole take before the record start");
-        assert!(!by_input.exists());
+        assert!(by_input.exists(), "its file stays: a mistyped pair of offsets must not cost the recording");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
