@@ -321,10 +321,6 @@ fn saving_over_an_existing_file_outside_does_not_report_that_it_exists() {
     let mut srv = demo_server(Some(&f.read), Some(&f.write));
     // Without `replace`, an existing target is reported as existing: not for a path outside the root.
     refused(&mut srv, "session.save_as", json!({"path": s(f.outside.join("song.scraft"))}), "outside the write root");
-    // Nor is the folder a clip group's audio would go to: the refusal names the file that was asked for.
-    std::fs::create_dir(f.outside.join("Take Audio")).unwrap();
-    let group = f.outside.join("Take.scgrp");
-    refused(&mut srv, "file.export_clip_groups", json!({"path": s(&group), "clips": [kick_clip()]}), &s(&group));
 }
 
 #[test]

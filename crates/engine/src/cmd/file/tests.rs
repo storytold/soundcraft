@@ -118,26 +118,29 @@ fn exports_need_replace_to_overwrite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `Take.scgrp` and `Take.out` keep their audio in one folder, where the same source has the same file name.
+/// A clip group's audio goes to a folder that another group can share, where the same source has the same file
+/// name. What is there stays, and audio that is there already isn't written again.
 #[test]
-fn exporting_a_clip_group_needs_replace_to_write_into_anothers_audio_folder() {
+fn exporting_a_clip_group_leaves_the_audio_of_another_alone() {
     let dir = std::env::temp_dir().join(format!("sc-export-group-audio-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut e = crate::demo::demo_engine();
     let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
-    let mut export =
-        |name: &str, replace: bool| e.execute("file.export_clip_groups", &json!({"path": dir.join(name), "clips": [clip.0], "replace": replace}));
-    export("Take", false).unwrap();
-    let folder = dir.join("Take Audio");
-    let wav = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
-    std::fs::write(&wav, "keep me").unwrap();
-    let err = export("Take.out", false).unwrap_err();
-    assert!(err.to_string().contains(&format!("{} already exists", folder.display())), "{err}");
-    assert_eq!(std::fs::read(&wav).unwrap(), b"keep me");
-    assert!(!dir.join("Take.out").exists());
-    export("Take.out", true).unwrap();
-    assert_ne!(std::fs::read(&wav).unwrap(), b"keep me");
+    let mut export = |name: &str, replace: bool| {
+        e.execute("file.export_clip_groups", &json!({"path": dir.join(name), "clips": [clip.0], "replace": replace})).unwrap()
+    };
+    let audio = || std::fs::read_dir(dir.join("Take Audio")).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    export("Take.scgrp", false);
+    let [wav] = audio().try_into().unwrap();
+    export("Take.scgrp", true);
+    assert_eq!(audio(), [wav.clone()]);
+    std::fs::write(&wav, "another group's audio").unwrap();
+    export("Take.out", false);
+    assert_eq!(std::fs::read(&wav).unwrap(), b"another group's audio");
+    let import = |name: &str| Engine::default().execute("file.import_clip_groups", &json!({"path": dir.join(name), "at": 0}));
+    assert!(import("Take.out").is_ok(), "the group doesn't name the audio it wrote");
+    assert!(import("Take.scgrp").is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

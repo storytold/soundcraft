@@ -41,8 +41,7 @@ fn saving_over_another_session_takes_the_replace_button() {
 /// A file that an export would write over is named, and stays until Replace is clicked.
 #[test]
 fn exporting_over_a_file_takes_the_replace_button() {
-    // The dot is no extension: this is a folder on the way to the files.
-    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export.replace-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-replace-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut engine = soundcraft_engine::demo::demo_engine();

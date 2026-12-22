@@ -1367,16 +1367,10 @@ pub fn session_file(path: &str) -> PathBuf {
 }
 
 /// The file `command` writes when given `path`: a session and a clip group file get their extension
-/// when it has none. For a new clip group file it is the audio folder, when that is there already.
+/// when it has none.
 pub fn written_file(command: &str, path: &str) -> PathBuf {
     match command {
-        "file.export_clip_groups" => {
-            let file = crate::clip_group_file::with_extension(path);
-            let audio = file.with_file_name(crate::clip_group_file::audio_dir_name(&file));
-            // As in `session_file`, only a path the write root allows is probed.
-            let new = crate::file_access::check_write(&file).is_ok() && !file.is_file();
-            if new && audio.is_dir() { audio } else { file }
-        }
+        "file.export_clip_groups" => crate::clip_group_file::with_extension(path),
         c if c.starts_with("session.") || c == "file.export_selected_tracks_as_session" => session_file(path),
         _ => PathBuf::from(path),
     }
@@ -1396,8 +1390,8 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.export_sibelius"
         | "file.send_to_sibelius"
         | "file.print_score"
+        | "file.export_clip_groups"
         | "track.save_preset" => file.is_file(),
-        "file.export_clip_groups" => file.is_file() || (crate::clip_group_file::names_audio_dir(file) && file.is_dir()),
         _ => false,
     }
 }
@@ -1411,7 +1405,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
 /// written. Where the automation roots allow writing in `dir` but not reading (only a write root),
 /// an existing file is never compared, so each save writes a new numbered WAV.
-fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
+pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
         let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
