@@ -182,17 +182,23 @@ impl SoundApp {
         self.player.as_mut()
     }
 
+    /// Get the player ready to be dropped: the engine lets go of its live plugins, it stops, and its
+    /// plugin editor windows close. That must happen here, on the main thread: the instances may be
+    /// dropped on another one, which can't close a window and would leave it on screen.
+    pub(crate) fn retire_player(&mut self) {
+        self.engine.set_live_plugins(None);
+        if let Some(old) = &self.player {
+            old.stop();
+            old.close_editors();
+        }
+    }
+
     /// Replace the audio player. The previous live source is cleared before the old player is
     /// dropped, and the new source is installed before the new player is stored. `None` leaves
     /// the engine with no live source.
     pub fn set_player(&mut self, player: Option<Player>) {
-        self.engine.set_live_plugins(None);
-        if let Some(old) = self.player.take() {
-            old.stop();
-            // Editor windows close on the main thread. The instances may otherwise be dropped
-            // where that is not allowed.
-            old.close_editors();
-        }
+        self.retire_player();
+        self.player = None;
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
             self.player = Some(player);

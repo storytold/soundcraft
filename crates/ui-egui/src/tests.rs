@@ -820,6 +820,21 @@ fn set_player_installs_live_plugins_and_none_clears_them() {
     assert!(!app.engine.has_live_plugins(), "clearing the player clears the live source");
 }
 
+/// A device change retires the old player before it opens the new device: on ASIO the old player is
+/// dropped there, too early for `set_player` to close its editors.
+#[test]
+fn a_retired_player_is_let_go_of_but_kept_until_it_is_replaced() {
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+    app.retire_player();
+    assert!(!app.engine.has_live_plugins(), "nothing asks the old player's plugins while a device opens");
+    assert!(app.player().is_some(), "a device that opens beside the old one keeps it until then");
+
+    let asio = soundcraft_playback::AudioConfig { system: Some("ASIO".into()), ..Default::default() };
+    app.apply_audio_config(asio).unwrap();
+    assert!(app.player().is_some() && app.engine.has_live_plugins(), "the new player is in place, with its live plugins");
+}
+
 #[test]
 fn two_instrument_editor_drags_store_its_state_twice() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
