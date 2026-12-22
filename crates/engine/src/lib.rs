@@ -414,12 +414,14 @@ impl Default for Engine {
 }
 
 /// View settings a new session starts with on top of the session format's defaults: Clip Gain
-/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with (except Monitor Input on Record-Enabled Tracks, which starts
-/// off on open: see `open_with_armed_input_monitoring_off`), so this is only for sessions made
-/// here, never ones opened.
+/// Info is on, so every audio clip shows its clip gain fader from the start, and so is the
+/// Transport window's counter. A saved session keeps the flags it was saved with (except Monitor
+/// Input on Record-Enabled Tracks, which starts off on open: see
+/// `open_with_armed_input_monitoring_off`), so this is only for sessions made here, never ones
+/// opened.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
+    s.edit.set_flag("view.transport.counters", true);
 }
 
 impl Engine {

@@ -243,6 +243,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_sessions_transport_window_has_the_counter_until_it_is_turned_off() {
+        let mut h = play_controls(true);
+        let counter = |h: &Harness<'_, SoundApp>| {
+            let (app, s) = (h.state(), h.state().engine.session());
+            h.query_by_label(&s.format_position(app.engine.counter_position(), s.edit.main_counter)).is_some()
+        };
+        assert!(counter(&h));
+        h.state_mut().run("view.transport_counters", json!({})).unwrap();
+        h.run_steps(2);
+        assert!(!counter(&h));
+    }
+
     fn assert_readout(h: &Harness<'_, SoundApp>, name: &str, value: &str) {
         let label = h.get_by_label(name).rect();
         assert!(
