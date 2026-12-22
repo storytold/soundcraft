@@ -236,3 +236,36 @@ fn recovering_keeps_audio_it_could_not_load() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn a_window_still_offering_a_recovery_cannot_discard_audio_another_window_kept() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-two-windows");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+    let audio = copied_audio(&root).remove(0);
+    std::fs::write(&audio, b"damaged").unwrap();
+
+    let (mut recovering, offering) = (launch(&root), launch(&root));
+    let left = recovering.leftovers[0].clone();
+    recovering.recover(&left);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            offering,
+        );
+    h.run_steps(3);
+    h.get_by_label("Discard").click();
+    h.run_steps(3);
+    assert!(h.state().leftovers.is_empty(), "the offer is answered");
+    assert!(audio.exists());
+    assert!(h.state().ui.status.contains("wasn't discarded"), "{}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}

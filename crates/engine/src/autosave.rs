@@ -17,6 +17,8 @@ const ORIGIN: &str = "origin";
 /// The length of the session file `ORIGIN` names, as it was when the folder was written.
 const ORIGIN_LEN: &str = "origin-length";
 const LOCK: &str = "lock";
+/// In a folder [`retire`] kept: it is never offered or deleted again.
+const KEPT: &str = "kept";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// While changes keep coming, the newest is written at most this often.
@@ -309,6 +311,9 @@ pub struct Leftover {
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
+        if is_kept(&dir) {
+            continue;
+        }
         let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)) else { continue };
         if lock.try_lock().is_err() {
             continue;
@@ -660,27 +665,43 @@ fn is_take_header(head: &[u8], block: u64, header: impl Fn(u64) -> std::io::Resu
 }
 
 /// Done with `left`, now recovered as `session` and autosaved again: delete it, unless it holds
-/// audio that `session` names but couldn't load. That may be the only copy, so the folder stays
-/// for good, without the lock file that has [`leftovers`] offer it, or delete it as outdated.
+/// audio that `session` names but couldn't load. That may be the only copy, so the folder is
+/// marked as kept for good: [`leftovers`] and [`discard`] then leave it alone.
 pub fn retire(left: &Leftover, session: &Session) {
     let audio = left.dir.join("Audio Files");
-    // By name: the folder may have moved since (a portable install on another drive letter).
+    // By name: the folder may have moved since (a portable install on another drive letter, or on
+    // a system that separates folders the other way).
     let kept = session.sources.iter().filter(|src| session.pool.get(src.id).is_none()).any(|src| {
-        let name = Path::new(&src.path).file_name();
+        let name = src.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty());
         name.is_some_and(|name| audio.join(name).try_exists().unwrap_or(true))
     });
     if !kept {
-        return discard(left);
+        discard(left);
+        return;
     }
     log::warn!("kept {}: it holds audio the recovery couldn't load", audio.display());
-    if let Err(err) = std::fs::remove_file(left.dir.join(LOCK)) {
-        log::warn!("{}: {err}", left.dir.display());
+    // Either of the two protects the folder, so one that fails (a lock file another program has
+    // open) doesn't cost the audio.
+    for done in [write_synced(&left.dir.join(KEPT), b""), std::fs::remove_file(left.dir.join(LOCK))] {
+        if let Err(err) = done {
+            log::warn!("{}: {err}", left.dir.display());
+        }
     }
 }
 
-/// Delete a leftover autosave.
-pub fn discard(left: &Leftover) {
+/// Whether [`retire`] kept the folder `dir`, or it can't be told not to have.
+fn is_kept(dir: &Path) -> bool {
+    dir.join(KEPT).try_exists().unwrap_or(true) || !dir.join(LOCK).try_exists().unwrap_or(false)
+}
+
+/// Delete a leftover autosave. `false` when its folder is left alone, because it was recovered
+/// since `left` was listed (in another window) and kept for the audio that couldn't be loaded.
+pub fn discard(left: &Leftover) -> bool {
+    if left.dir.exists() && is_kept(&left.dir) {
+        return false;
+    }
     let _ = std::fs::remove_dir_all(&left.dir);
+    true
 }
 
 /// Create `dir` and its missing parents under the autosave root. On Unix every folder made here is
@@ -1651,5 +1672,52 @@ mod tests {
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recovery that couldn't load the audio of an autosave keeps it, even when the lock file
+    /// can't be removed and the project, saved again, is newer than the autosave.
+    #[test]
+    fn audio_a_recovery_could_not_load_is_kept_when_the_lock_file_stays() {
+        let dir = Gone(folder("autosave-kept"));
+        let (root, path) = (dir.0.join("Autosave"), dir.0.join("Song.scraft"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut e = Engine::default();
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&root).remove(0);
+        let take = std::fs::read_dir(left.dir.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+        std::fs::write(&take, b"damaged").unwrap();
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &left).unwrap().len(), 1);
+        retire(&left, r.session());
+        std::fs::write(left.dir.join(LOCK), b"").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
+        assert!(leftovers(&root).is_empty(), "not offered again");
+        assert!(take.exists());
+    }
+
+    /// An autosave written on one system can be recovered on another, from a portable drive.
+    #[test]
+    fn audio_named_with_either_folder_separator_is_kept() {
+        for path in [r"E:\Portable\Autosave\Song 1\Audio Files\Take 1.wav", "/Volumes/Portable/Autosave/Song 1/Audio Files/Take 1.wav"] {
+            let root = Gone(folder("autosave-kept-separators"));
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            let mut a = Autosave::create(&root.0, "Song").unwrap();
+            a.write(e.session(), None, None).unwrap();
+            drop(a);
+            let left = leftovers(&root.0).remove(0);
+            let take = left.dir.join("Audio Files/Take 1.wav");
+            std::fs::write(&take, b"damaged").unwrap();
+            let mut s = e.session().clone();
+            s.pool = Default::default();
+            s.sources[0].path = path.into();
+            retire(&left, &s);
+            assert!(take.exists(), "{path}");
+        }
     }
 }
