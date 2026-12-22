@@ -91,6 +91,10 @@ struct Running {
     rx: Worker,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The decode was started while the file hovered over the Edit window, before it was dropped
+    /// ([`Prepared::Decoding`]). It holds the audio in memory and so refuses a file too long for that: when it
+    /// fails, the file is read again in its turn, as a picked file is, which converts such a file instead.
+    hovered: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -199,7 +203,7 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
             // Cancel lets go of it as of any other import; the worker, which holds the audio in memory and can't
             // stop early, is waited for before the next file is read.
             let (session, cancel) = (app.engine.session_serial(), Default::default());
-            app.imports.running = Some(Running { job, name, rate, session, rx, cancel, cancelled: false });
+            app.imports.running = Some(Running { job, name, rate, session, rx, cancel, hovered: true, cancelled: false });
             return;
         }
         _ if cfg!(target_arch = "wasm32") || !has_path => {
@@ -299,7 +303,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, rx, cancel, cancelled: false }),
+        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, rx, cancel, hovered: false, cancelled: false }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
@@ -333,9 +337,15 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { job, name, cancelled: false, .. }) = app.imports.running.take() else { return };
+    let Some(Running { job, name, hovered, cancelled: false, .. }) = app.imports.running.take() else { return };
     // Aimed at a place in a session that is no longer open: not placed in the one that is.
     if job.doc.is_some_and(|doc| doc != app.doc_epoch) {
+        return;
+    }
+    // What the decode started while hovering could not do, reading the file in its turn may: a file too long
+    // for memory is converted there. Its failure is the one that is shown.
+    if hovered && done.is_err() {
+        app.imports.queue.push_front(job);
         return;
     }
     match done {
@@ -444,6 +454,7 @@ mod tests {
             session: app.engine.session_serial(),
             rx,
             cancel: Default::default(),
+            hovered: false,
             cancelled: false,
         });
         app.run("session.new", json!({"sample_rate":96000})).unwrap();
@@ -459,6 +470,29 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().sources.len(), 1);
         assert!(app.ui.status.starts_with("Imported next.wav"));
+    }
+
+    /// A file dropped while the decode started for its ghost is still running waits for that decode. That one
+    /// holds the audio in memory and refuses a file too long for it: the file is then read in its turn, as a
+    /// picked file is (which converts such a file), and lands where it was dropped.
+    #[test]
+    fn a_dropped_file_whose_hover_decode_fails_is_read_again_in_its_turn() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"kind": "audio", "format": "stereo", "name": "FX"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let wav = tone_wav("hover-refused.wav");
+        let rate = app.engine.session().sample_rate.hz();
+        let (tx, rx) = std::sync::mpsc::channel();
+        place(&mut app, json!({"path": wav, "at": 480, "track": track.0, "new_tracks": false}), Prepared::Decoding { rate, rx });
+        step(&mut app, &ctx);
+        assert_eq!(app.imports.spawned, 0, "it waits for the decode under way");
+        tx.send(Err("hover-refused.wav: too large to import".into())).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(app.imports.spawned, 1, "read again in its turn");
+        assert!(app.ui.status.starts_with("Imported hover-refused.wav"), "{}", app.ui.status);
+        let s = app.engine.session();
+        assert_eq!((s.tracks.len(), s.track(track).unwrap().clips().len()), (1, 1), "on the track it was dropped on");
     }
 
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.
