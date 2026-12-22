@@ -48,7 +48,11 @@ fn key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
 }
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
-    h.get_by_label(label).click();
+    // The Play buttons are named "Play" (the toolbar's and the Transport window's); the first will do.
+    match label {
+        "transport.play" => h.query_all_by_label("Play").next().expect("a Play button").click(),
+        _ => h.get_by_label(label).click(),
+    }
     h.run_steps(3);
 }
 

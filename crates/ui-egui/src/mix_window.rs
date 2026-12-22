@@ -10,11 +10,15 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod drop_notice;
+mod insert_drag;
+mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
 mod route_context;
 mod routing;
+mod send_drag;
 mod sends;
 mod slots;
 
@@ -33,26 +37,20 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
+    // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
+    // strips stay in view, and all of it is on hover.
     if !app.ui.status.is_empty() {
         let t = Tokens::current();
-        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
-        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let wrap = (ui.available_width() - 20.0).max(40.0);
+        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
-            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+            crate::edit_window::status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), galley);
         });
     }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
-}
-
-/// The status line's text (as the Edit window has it, under its strips: the last message, such as
-/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
-/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
-fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
-    let mut text = status.to_owned();
-    soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
-    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -62,10 +60,13 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
     let id = separate_viewport();
-    ctx.show_viewport_immediate(id, builder, |ui, _class| {
+    ctx.show_viewport_immediate(id, builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
-        // Control gestures go to the main window; a key the host injects here marks the pass itself.
-        crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        // Embedded viewports share the root pass, which already dispatched clipboard chords.
+        // Only a native viewport has its own event stream and needs its own conversion.
+        if class != egui::ViewportClass::EmbeddedWindow {
+            crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        }
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -98,6 +99,20 @@ pub fn separate_closed(app: &mut SoundApp) {
     app.ui.window = crate::MainWindow::Mix;
 }
 
+/// A `Move to` or `Copy to` list of destinations, scrolled when it is taller than the window
+/// (a menu doesn't scroll by itself, so the last ones would be out of reach).
+pub(super) fn scrolled_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
+    egui::ScrollArea::vertical().id_salt("destinations").max_height(max_h).show(ui, add);
+}
+
+/// Scrolls an entry of a [`scrolled_menu`] into view when the keyboard moves to it.
+pub(super) fn keep_in_view(entry: &egui::Response) {
+    if entry.gained_focus() {
+        entry.scroll_to_me(None);
+    }
+}
+
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
 /// less video tracks, which have no mixer.
 pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
@@ -109,7 +124,8 @@ const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
-/// line runs: the lines stay in the margin round a strip's controls, never across them. With Track Color shown, the
+/// line runs: the lines stay in the margin round a strip's controls, never across them. A frame's side line steps
+/// in only for the lines of other frames down the same strip edge, see [`placed_runs`]. With Track Color shown, the
 /// top and bottom lines run instead along the colour bands' rows, each in the row of its folder's colour.
 const FRAME_INSET: f32 = FRAME_STROKE / 2.0;
 const FRAME_STEP: f32 = FRAME_STROKE + GUTTER;
@@ -117,9 +133,10 @@ const FRAME_STROKE: f32 = 1.5;
 /// The dark line between a colour band's folder rows, and round a nested frame, so neighbouring colours that are
 /// alike still read apart.
 const GUTTER: f32 = 1.0;
-/// How many nesting levels' lines the 4 pt margin holds. Past that, every folder still gets its outline: a strip
-/// nested deeper is wider by one [`FRAME_STEP`] each side per extra level, so its controls keep their width, and the
-/// strips' controls start one step lower per level the deepest strip has past this, so their rows still line up.
+/// How many frame lines the 4 pt margin holds side by side. Past that, every folder still gets its outline, and no
+/// strip moves or widens: the side lines of the deeper frames down one strip edge share the innermost of these slots
+/// (see [`placed_runs`]), and the strips' controls start one step lower per level the deepest strip has past this, so
+/// the top and bottom lines each keep their own row and their rows still line up.
 const MARGIN_LEVELS: usize = 2;
 /// The margin between a strip's edges and its controls.
 const STRIP_MARGIN: f32 = 4.0;
@@ -211,10 +228,8 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 ui.ctx().request_repaint();
             }
             if levels > 0 {
-                for level in 0..levels {
-                    for frame in folder_frames(&ids, &chains, &folders, &columns, level, color) {
-                        folder_frame(ui, &tracks, &frame);
-                    }
+                for frame in folder_frames(&ids, &chains, &folders, &columns, levels, color) {
+                    folder_frame(ui, &tracks, &frame);
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
@@ -252,8 +267,11 @@ fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
 /// or only its strip when it is closed or empty, or only members when another strip parts them from the folder's.
 struct FolderFrame {
     folder: TrackId,
-    /// How many folders this one is nested in: deeper frames are drawn further in, inside their parents'.
+    /// How many folders this one is nested in: deeper frames' top and bottom lines are drawn further in, inside their
+    /// parents'.
     level: usize,
+    /// The margin slots its left and right lines take, see [`placed_runs`].
+    slots: (usize, usize),
     /// The frame's outline, inset from the strips it encloses.
     rect: Rect,
     /// The member strips it encloses, in order, the folder's own left out. The first tells apart two frames of one
@@ -261,23 +279,65 @@ struct FolderFrame {
     members: Vec<TrackId>,
 }
 
-/// The frames of folders nested `level` deep: each folder's strip with the run of its members' strips beside it, as
-/// one block with no line between them; a closed folder's frame holds only its strip. Members parted from their
-/// folder's strip by another strip get a frame of their own.
-fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], columns: &[Rect], level: usize, bands: bool) -> Vec<FolderFrame> {
-    let side = FRAME_INSET + FRAME_STEP * level as f32;
-    // On the bands, a frame's line runs along the row of its folder's colour, see [`band_line`].
-    let ends = if bands { band_line(level) } else { side };
-    frame_runs(ids, chains, folders, level)
+/// The frames of folders nested up to `levels` deep, outermost first: each folder's strip with the run of its
+/// members' strips beside it, as one block with no line between them; a closed folder's frame holds only its strip.
+/// Members parted from their folder's strip by another strip get a frame of their own.
+fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], columns: &[Rect], levels: usize, bands: bool) -> Vec<FolderFrame> {
+    placed_runs(ids, chains, folders, levels)
         .into_iter()
-        .filter_map(|run| {
+        .filter_map(|PlacedRun { run, level, left, right }| {
+            // Every frame's top and bottom lines have a row of their own, one step in per level: the room past the
+            // margin is kept over and under the controls. On the bands, a frame's line runs along the row of its
+            // folder's colour, see [`band_line`].
+            let ends = if bands { band_line(level) } else { FRAME_INSET + FRAME_STEP * level as f32 };
             let (first, last) = (columns.get(run.start)?, columns.get(run.end - 1)?);
-            let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink2(vec2(side, ends));
+            let rect = Rect::from_min_max(
+                pos2(first.min.x + slot_inset(left), first.min.y + ends),
+                pos2(last.max.x - slot_inset(right), first.max.y.max(last.max.y) - ends),
+            );
             let members =
                 (run.start..run.end).filter(|i| member(chains, *i, level) == Some(run.folder)).filter_map(|i| ids.get(i).copied()).collect();
-            Some(FolderFrame { folder: run.folder, level, rect, members })
+            Some(FolderFrame { folder: run.folder, level, slots: (left, right), rect, members })
         })
         .collect()
+}
+
+/// How far in from a strip's edge a frame line in margin slot `slot` runs.
+fn slot_inset(slot: usize) -> f32 {
+    FRAME_INSET + FRAME_STEP * slot.min(MARGIN_LEVELS - 1) as f32
+}
+
+/// A folder's run of strips, nested `level` deep, and the margin slots its left and right lines take.
+struct PlacedRun {
+    run: FrameRun,
+    level: usize,
+    left: usize,
+    right: usize,
+}
+
+/// The frame runs of folders nested up to `levels` deep, outermost first, each with the slots its side lines take in
+/// the margin. A line takes the slot outside it only when the line of a frame round it runs down the same strip edge,
+/// so the lines down one edge sit outermost first, side by side, and a nested frame that starts or ends on a strip of
+/// its own has its line at the strip's edge. The margin holds [`MARGIN_LEVELS`] slots; deeper lines down an edge share
+/// the innermost, each frame drawn over its parents', so every frame keeps its own top and bottom lines and the
+/// corners where they meet that edge, and no strip widens however deep the folders nest.
+fn placed_runs(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], levels: usize) -> Vec<PlacedRun> {
+    // How many frames' lines already run down each strip's left and right edge.
+    let (mut lefts, mut rights) = (vec![0_usize; ids.len()], vec![0_usize; ids.len()]);
+    let take = |count: &mut usize| {
+        let slot = (*count).min(MARGIN_LEVELS - 1);
+        *count += 1;
+        slot
+    };
+    let mut placed = Vec::new();
+    for level in 0..levels {
+        for run in frame_runs(ids, chains, folders, level) {
+            let left = lefts.get_mut(run.start).map_or(0, take);
+            let right = rights.get_mut(run.end - 1).map_or(0, take);
+            placed.push(PlacedRun { run, level, left, right });
+        }
+    }
+    placed
 }
 
 /// The strips one folder's frame encloses, by index: from `start` to before `end`, its own strip and its members'.
@@ -318,15 +378,13 @@ fn frame_runs(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], level:
 /// frame, its left line and those of the frames round it that start there too; on the last, the right lines.
 fn frame_sides(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], levels: usize) -> Vec<(f32, f32)> {
     let mut sides = vec![(0.0_f32, 0.0_f32); ids.len()];
-    for level in 0..levels {
-        let reach = FRAME_STEP * level as f32 + FRAME_STROKE;
-        for run in frame_runs(ids, chains, folders, level) {
-            if let Some(s) = sides.get_mut(run.start) {
-                s.0 = s.0.max(reach);
-            }
-            if let Some(s) = sides.get_mut(run.end - 1) {
-                s.1 = s.1.max(reach);
-            }
+    let reach = |slot: usize| slot_inset(slot) + FRAME_STROKE / 2.0;
+    for PlacedRun { run, left, right, .. } in placed_runs(ids, chains, folders, levels) {
+        if let Some(s) = sides.get_mut(run.start) {
+            s.0 = s.0.max(reach(left));
+        }
+        if let Some(s) = sides.get_mut(run.end - 1) {
+            s.1 = s.1.max(reach(right));
         }
     }
     sides
@@ -354,13 +412,18 @@ fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>
     if !ui.is_rect_visible(frame.rect) {
         return;
     }
+    if frame.level > 0 {
+        // A gutter round a nested frame, between its line and its parent's: over and under it, and beside a side line
+        // that sits inside another's. A side line at the strip's edge has none beside it; that side of the gutter runs
+        // under the line, which is wider and drawn over it.
+        let gutter = Stroke::new(GUTTER, Tokens::current().border);
+        let out = (FRAME_STROKE + GUTTER) / 2.0;
+        let beside = |slot: usize| if slot > 0 { out } else { 0.0 };
+        let round = Rect::from_min_max(frame.rect.min - vec2(beside(frame.slots.0), out), frame.rect.max + vec2(beside(frame.slots.1), out));
+        ui.painter().rect_stroke(round, CornerRadius::ZERO, gutter, StrokeKind::Middle);
+    }
     let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
     ui.painter().rect_stroke(frame.rect, CornerRadius::ZERO, stroke, StrokeKind::Middle);
-    if frame.level > 0 {
-        // A gutter round a nested frame, between its line and its parent's.
-        let gutter = Stroke::new(GUTTER, Tokens::current().border);
-        ui.painter().rect_stroke(frame.rect.expand((FRAME_STROKE + GUTTER) / 2.0), CornerRadius::ZERO, gutter, StrokeKind::Middle);
-    }
     // The node takes only the frame's top edge, the strips' empty margin over their controls, so it never sits on a
     // control's pointer area.
     let edge = Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE));
@@ -465,7 +528,7 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
     p.galley(Align2::CENTER_CENTER.anchor_size(pos2(r.center().x, r.min.y + 7.0), galley.size()).min, galley, color);
 }
 
-/// Draw one mixer channel strip: preamp, instrument, object, insert and send sections, EQ curve, routing, fader and
+/// Draw one mixer channel strip: preamp, instrument, insert and send sections, EQ curve, routing, fader and
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
@@ -561,7 +624,7 @@ struct StripLayout {
 /// Returns the strip's `h` tall column and the height its controls need: the sections above the fader, the fader's
 /// least height and the footer. The track sits in the folders `chain`, and frame lines run `frame_sides` in from its
 /// left and right edges. Its controls keep `deep_top` clear above and below them for the lines of folders nested past
-/// the margin, and a strip nested past it is wider by its own. With Track Color shown, the colour bands at its top and
+/// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour bands at its top and
 /// foot take their height from the controls' area, so the fader gives it up.
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
     let StripPlace { chain, frame_sides, bands } = place;
@@ -569,12 +632,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
-    // A folder's own strip sits inside its frame, so its lines are one level deeper than its chain.
-    let lines = chain.len() + usize::from(track.is_folder());
-    let deep_side = lines.saturating_sub(MARGIN_LEVELS) as f32 * FRAME_STEP;
-    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow) + 2.0 * deep_side, h), Sense::hover());
+    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow), h), Sense::hover());
     let color = app.ui.mix_views.iter().any(|v| v == "color");
-    let mut r = column.shrink2(vec2(deep_side, deep_top));
+    let mut r = column.shrink2(vec2(0.0, deep_top));
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.
@@ -621,11 +681,10 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
         deep_top,
         comments_box_h: comments_box_h(ui),
     };
-    // Preamp, instrument and object rows keep their height on every strip so sections line up;
+    // Preamp and instrument rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
     y = preamp_section(app, ui, &cx, y);
     y = instrument_section(app, ui, &cx, y);
-    y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
     y = eq_section(ui, &cx, app.engine.session().sample_rate.hz() as f32, y);
     y = io_section(app, ui, &cx, y);
@@ -716,44 +775,32 @@ fn readout_style(style: &mut egui::Style, text: Color32) {
     style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
-/// The instrument slot.
+/// The instrument slot. Instrument and MIDI tracks, and any track already holding an instrument
+/// plugin, show it; other strips keep the row's height, an empty panel, so sections line up.
 fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "INSTRUMENT", narrow);
-        let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
         let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
-        match slot {
-            _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
-            Some(k) => insert_slot(app, ui, track, k, sr),
-            None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
-            }
-            None => {}
-        }
-        y = sec.max.y + 4.0;
-    }
-    y
-}
-
-/// The object/bed switch.
-fn object_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
-    let StripCtx { track, id, x0, inner_w, .. } = *cx;
-    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
-    if cx.shows("object") {
-        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0));
-        if has_input {
-            let on = app.engine.session().edit.flag(&format!("object.{}", id.0));
-            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-            let label = egui::RichText::new(crate::localization::text(if on { "OBJECT" } else { "BED" })).font(bold(9.0));
-            if c.add_sized(sec.size(), egui::Button::new(label).selected(on))
-                .on_hover_text(crate::localization::text("Route as an immersive object or to the bed"))
-                .clicked()
-            {
-                let _ = app.run("track.object", json!({"tracks": [id.0], "object": !on}));
+        let hosts = matches!(track.kind, TrackKind::Instrument | TrackKind::Midi) || slot.is_some();
+        if hosts {
+            section_label(ui, sec, "INSTRUMENT", narrow);
+            let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
+            // only instrument sits in an insert slot (and any other strip with one) shows that insert.
+            let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
+            match slot {
+                _ if own => instrument_slot(app, ui, track, sr),
+                // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+                // don't share egui's interaction and focus state.
+                Some(k) => {
+                    // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
+                    insert_slot(app, &mut child, track, k, sr);
+                }
+                None => {}
             }
         }
         y = sec.max.y + 4.0;
@@ -1333,7 +1380,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id));
+    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
+    crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
 }
 

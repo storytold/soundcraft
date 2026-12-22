@@ -34,7 +34,9 @@ impl SoundApp {
         self.lost_input = None;
         self.record_ready_lost = None;
         self.countoff_lost = None;
-        let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        let player = reopen(&mut self.player, &self.ui.audio, || {
+            soundcraft_playback::Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+        });
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
@@ -217,7 +219,9 @@ impl SoundApp {
         self.lost_input = None;
         self.record_ready_lost = None;
         self.countoff_lost = None;
-        let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        let player = reopen(&mut self.player, &self.ui.audio, || {
+            Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+        });
         self.attach_midi(&player);
         self.player = Some(player);
     }

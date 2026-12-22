@@ -24,9 +24,14 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     ("end", "transport.go_to_end"),
                     ("record", "transport.record_ready"),
                 ] {
+                    let size = vec2(34.0, 26.0);
+                    if cmd == "transport.play" {
+                        crate::toolbar::play_button(app, ui, size);
+                        continue;
+                    }
                     let record = cmd == "transport.record_ready";
                     let lit = record && crate::toolbar::record_lit(app, ui.ctx());
-                    let resp = crate::widgets::icon_button(ui, vec2(34.0, 26.0), icon, (cmd == "transport.play" && app.is_playing()) || lit, cmd);
+                    let resp = crate::widgets::icon_button(ui, size, icon, lit, cmd);
                     if record {
                         // Its state for assistive technology holds while the button flashes.
                         let on = app.engine.transport.recording || app.record_ready();
@@ -53,7 +58,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             let s = app.engine.session();
             let fmt = |x: i64| s.format_position(x, s.edit.main_counter);
             if flags.contains("view.transport.counters") || expanded || flags.is_empty() {
-                ui.label(egui::RichText::new(fmt(app.position())).font(mono(20.0)).color(t.counter_text));
+                ui.label(egui::RichText::new(fmt(app.engine.counter_position())).font(mono(20.0)).color(t.counter_text));
             }
             if expanded {
                 let e = s.edit.clone();
@@ -130,7 +135,7 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(520.0, 110.0))
         .show(ctx, |ui| {
             let s = app.engine.session();
-            let txt = s.format_position(app.position(), s.edit.main_counter);
+            let txt = s.format_position(app.engine.counter_position(), s.edit.main_counter);
             let r = ui.available_rect_before_wrap();
             let t = Tokens::current();
             ui.painter().rect_filled(r, 4.0, t.big_counter_bg);
@@ -143,9 +148,113 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::Services;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui::accesskit::{Role, Toggled};
+    use egui::os::OperatingSystem;
+    use egui::{Event, Modifiers, PointerButton};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    use soundcraft_engine::TransportRequest;
     use soundcraft_model::Session;
     use soundcraft_time::{Range, SampleRate, TICKS_PER_QUARTER, TimeFormat};
+
+    // Draw the real controls without draining their requests into an audio device.
+    fn play_controls(floating: bool) -> Harness<'static, SoundApp> {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.show_transport = floating;
+        app.engine.session_mut().edit.loop_playback = false;
+        let mut h = Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, false);
+            })
+            .with_size(vec2(1800.0, 800.0))
+            .build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    if floating {
+                        transport_window(app, ui.ctx());
+                    } else {
+                        crate::toolbar::show(app, ui);
+                    }
+                },
+                app,
+            );
+        h.run_steps(3);
+        h
+    }
+
+    fn play_click(h: &mut Harness<'_, SoundApp>, button: PointerButton, modifiers: Modifiers) {
+        let label = if h.state().engine.session().edit.loop_playback { "Play (Loop Playback)" } else { "Play" };
+        let pos = h.get_by_role_and_label(Role::Button, label).rect().center();
+        h.event(Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos, button, pressed, modifiers });
+            h.step();
+        }
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn play_clicks_choose_one_mode_without_restarting_a_live_pass() {
+        for floating in [false, true] {
+            let mut h = play_controls(floating);
+            h.ctx.set_os(OperatingSystem::Mac);
+            for (button, looped) in [(PointerButton::Primary, true), (PointerButton::Secondary, false)] {
+                play_click(&mut h, button, Modifiers::CTRL);
+                assert_eq!(h.state().engine.session().edit.loop_playback, looped);
+                assert!(h.state().engine.transport_requests.is_empty());
+                assert!(h.query_by_label("Half-Speed Playback").is_none());
+            }
+            play_click(&mut h, PointerButton::Primary, Modifiers::SHIFT);
+            assert_eq!(h.state().engine.transport_requests, [TransportRequest::HalfSpeed]);
+            h.state_mut().engine.transport_requests.clear();
+            h.state_mut().engine.transport.playing = true;
+            play_click(&mut h, PointerButton::Primary, Modifiers::SHIFT);
+            play_click(&mut h, PointerButton::Secondary, Modifiers::CTRL);
+            assert!(!h.state().engine.session().edit.loop_playback);
+            assert!(h.state().engine.transport_requests.is_empty());
+            h.state_mut().engine.transport.playing = false;
+            h.state_mut().engine.transport.recording = true;
+            play_click(&mut h, PointerButton::Primary, Modifiers::SHIFT);
+            play_click(&mut h, PointerButton::Primary, Modifiers::CTRL);
+            assert!(!h.state().engine.session().edit.loop_playback);
+            assert!(h.state().engine.transport_requests.is_empty());
+            h.state_mut().engine.transport.recording = false;
+            h.ctx.set_os(OperatingSystem::Windows);
+            for mods in [Modifiers::NONE, Modifiers { ctrl: true, command: true, ..Modifiers::NONE }] {
+                play_click(&mut h, PointerButton::Primary, mods);
+                assert_eq!(h.state().engine.transport_requests, [TransportRequest::Play]);
+                assert!(!h.state().engine.session().edit.loop_playback);
+                h.state_mut().engine.transport_requests.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn play_menu_shows_loop_state_and_starts_half_speed_only_when_chosen() {
+        for floating in [false, true] {
+            let mut h = play_controls(floating);
+            play_click(&mut h, PointerButton::Secondary, Modifiers::NONE);
+            let item = h.get_by_role_and_label(Role::CheckBox, "Loop Playback");
+            assert_eq!(item.accesskit_node().toggled(), Some(Toggled::False));
+            item.click();
+            h.run_steps(3);
+            assert!(h.state().engine.session().edit.loop_playback);
+            play_click(&mut h, PointerButton::Secondary, Modifiers::NONE);
+            assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Loop Playback").accesskit_node().toggled(), Some(Toggled::True));
+            assert!(h.state().engine.transport_requests.is_empty());
+            h.get_by_label("Half-Speed Playback").click();
+            h.run_steps(3);
+            assert_eq!(h.state().engine.transport_requests, [TransportRequest::HalfSpeed]);
+            h.state_mut().engine.transport_requests.clear();
+            h.state_mut().engine.transport.recording = true;
+            play_click(&mut h, PointerButton::Secondary, Modifiers::NONE);
+            assert!(h.get_by_label("Half-Speed Playback").accesskit_node().is_disabled());
+            assert!(h.get_by_role_and_label(Role::CheckBox, "Loop Playback").accesskit_node().is_disabled());
+        }
+    }
 
     fn assert_readout(h: &Harness<'_, SoundApp>, name: &str, value: &str) {
         let label = h.get_by_label(name).rect();
@@ -184,6 +293,13 @@ mod tests {
         );
         h.run_steps(4);
 
+        // Two one-second steps stay inside the Edit range. Only the counter moves.
+        for _ in 0..2 {
+            h.state_mut().run("transport.fast_forward", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        assert!(h.query_by_label("168000").is_some());
+        assert_eq!(h.state().position(), selection.start);
         assert_readout(&h, "Start", "72000");
         assert_readout(&h, "End", "192000");
         assert_readout(&h, "Length", "120000");
