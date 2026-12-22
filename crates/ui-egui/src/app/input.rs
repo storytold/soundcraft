@@ -87,7 +87,6 @@ impl SoundApp {
         }
         if let Some(modifiers) = self.synthetic_modifiers {
             // Widgets read the input state's modifiers, which a pointer event's own never reach.
-            // Every pass of the gesture sets them, so a key the person presses meanwhile can't.
             injected.push(egui::Event::ModifiersChanged(modifiers));
         }
         injected.extend(batch);
@@ -96,20 +95,16 @@ impl SoundApp {
         self.injected_events = injected;
     }
 
-    /// Once no scripted press is held (its release was applied, or it expired), put the host's modifiers back,
-    /// before `events`, the host's own for this pass, change them.
     fn release_scripted_modifiers(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
         if !self.synthetic_pointer_active && self.synthetic_modifiers.take().is_some() {
             let host = self.host_modifiers;
-            // An event too: the framework follows the modifiers by their events. The state itself, for a
-            // hidden tick whose events no pass reads.
+            // The framework follows the events; a hidden tick, whose events no pass reads, needs the state.
             ctx.input_mut(|i| i.modifiers = host);
             events.insert(0, egui::Event::ModifiersChanged(host));
         }
         for event in events {
             match event {
                 egui::Event::ModifiersChanged(modifiers) => self.host_modifiers = *modifiers,
-                // egui clears the modifiers when the window loses focus.
                 egui::Event::WindowFocused(false) => self.host_modifiers = egui::Modifiers::NONE,
                 _ => {}
             }
