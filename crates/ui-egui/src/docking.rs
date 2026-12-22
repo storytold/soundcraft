@@ -510,6 +510,10 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
     if edit {
         set_visible(workspace, Panel::Clips, app.ui.show_clip_list)?;
         set_visible(workspace, Panel::Midi, app.ui.show_midi_editor)?;
+        // Asked for (Step Sequencer, Bring to Front) while a tab behind another: brought to the front.
+        if app.ui.reveal_midi_editor && workspace.layout().panel_state(&Panel::Midi) == PanelState::Open {
+            checked(workspace, |next| next.apply(Action::reveal(Panel::Midi), false, permissions).map(drop))?;
+        }
     }
     Ok(())
 }
@@ -557,6 +561,7 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
         app.ui.show_midi_editor = layout.contains(&Panel::Midi);
+        app.ui.reveal_midi_editor = false;
     }
 }
 
