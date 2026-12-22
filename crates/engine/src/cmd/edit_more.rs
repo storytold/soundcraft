@@ -556,7 +556,7 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let forced = match str_param(p, "param") {
-        Some(x) => Some(AutoParam::parse(x).ok_or_else(|| bad(id, format!("unknown automation param `{x}`")))?),
+        Some(x) => Some(soundcraft_model::parse_auto_param(x).ok_or_else(|| bad(id, format!("unknown automation param `{x}`")))?),
         None => None,
     };
     let cb = e.clipboard.clone();
@@ -566,7 +566,7 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(lanes) = cb.automation.get(i % cb.automation.len().max(1)) else { continue };
         let Some(src) = lanes.iter().max_by_key(|l| l.points.len()).filter(|l| !l.points.is_empty()) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
-        let dst = forced.clone().unwrap_or_else(|| AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume));
+        let dst = forced.clone().unwrap_or_else(|| soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume));
         let lane = tr.lane_mut(&dst);
         lane.clear_range(at, at.saturating_add(cb.length));
         for pt in &src.points {
@@ -919,10 +919,15 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     let r = nonempty_range(e, p, id)?;
     // A plugin parameter the insert doesn't store has no current value to go to (see
     // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
-    let mut lanes = Vec::new();
+    let (mut lanes, mut skipped) = (Vec::new(), 0);
     for t in &tracks {
         let Some(tr) = e.session().track(*t) else { continue };
-        lanes.extend(trim_params(tr, pan_only).into_iter().filter_map(|param| Some((*t, super::mix::stored_current(tr, &param)?, param))));
+        for param in trim_params(tr, pan_only) {
+            match super::mix::stored_current(tr, &param) {
+                Some(cur) => lanes.push((*t, cur, param)),
+                None => skipped += 1,
+            }
+        }
     }
     if !lanes.is_empty() {
         let s = e.session_mut();
@@ -932,7 +937,7 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
             }
         }
     }
-    Ok(json!({"lanes": lanes.len()}))
+    Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {

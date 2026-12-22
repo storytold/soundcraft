@@ -1,12 +1,14 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
-    tracks_required,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, range_param, str_param,
+    track_param, tracks_required,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
+use soundcraft_model::{
+    AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind, TrackPlugins,
+};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -115,13 +117,21 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             insert_bypass
         ),
-        cmd!("mix.insert_param", "Set Plugin Parameter", [], None, "{track?, slot, param, value}", has_selection, insert_param),
+        cmd!(
+            "mix.insert_param",
+            "Set Plugin Parameter",
+            [],
+            None,
+            "{track?, slot: 0..9 | a..j | \"instrument\", param: id (string or number), value}",
+            has_selection,
+            insert_param
+        ),
         cmd!(
             "mix.insert_params",
             "Set Plugin Parameters",
             [],
             None,
-            "{track?, slot, params: {id: value}, preset?: name} (unknown ids and non-numeric values are errors)",
+            "{track?, slot: 0..9 | a..j | \"instrument\", params: {id: value}, preset?: name} (unknown ids and non-numeric values are errors)",
             has_selection,
             insert_params
         ),
@@ -187,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id>, at, value, from?}",
+            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id>|plugin:instrument:<id>, at, value, from?}",
             has_selection,
             set_point
         ),
@@ -576,6 +586,30 @@ pub(super) fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result
     Ok((t, slot))
 }
 
+/// The plugin a parameter command addresses: an insert slot, or the instrument of an
+/// instrument or MIDI track (`slot: "instrument"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginSlot {
+    Insert(usize),
+    Instrument,
+}
+
+fn track_plugin_slot(e: &Engine, p: &Value, cmd: &str) -> Result<(TrackId, PluginSlot)> {
+    if p.get("slot").and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("instrument")) {
+        let t = tracks_required(e, cmd, p)?.first().copied().ok_or_else(|| bad(cmd, "no track"))?;
+        return Ok((t, PluginSlot::Instrument));
+    }
+    track_slot(e, p, cmd, INSERT_SLOTS).map(|(t, i)| (t, PluginSlot::Insert(i)))
+}
+
+fn plugin_mut<'a>(s: &'a mut Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a mut Insert> {
+    let tr = s.track_mut(t).ok_or_else(|| bad(cmd, "no track"))?;
+    match slot {
+        PluginSlot::Insert(i) => tr.mixer.inserts.get_mut(i).and_then(Option::as_mut).ok_or_else(|| bad(cmd, "empty slot")),
+        PluginSlot::Instrument => tr.instrument.as_mut().ok_or_else(|| bad(cmd, "the track has no instrument")),
+    }
+}
+
 /// An optional `slot`: absent (or null) means "first free"; a present but invalid value is
 /// an error, never silently treated as absent.
 fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
@@ -658,7 +692,7 @@ fn new_insert(p: &Value, info: &soundcraft_dsp::PluginInfo) -> Result<Insert> {
             let Some(pi) = info.params.iter().find(|x| x.id == k) else {
                 return Err(bad("mix.insert", format!("`{}` has no parameter `{k}`", info.id)));
             };
-            let val = v.as_f64().map_or(pi.default, |f| (f as f32).clamp(pi.min, pi.max));
+            let val = v.as_f64().map_or(pi.default, |f| pi.clamp(f as f32));
             ins.params.insert(k.clone(), val);
         }
     }
@@ -868,20 +902,22 @@ fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.insert_param", INSERT_SLOTS)?;
-    let param = str_param(p, "param").ok_or_else(|| bad("mix.insert_param", "`param` required"))?.to_string();
+    let (t, slot) = track_plugin_slot(e, p, "mix.insert_param")?;
+    let param = param_id("mix.insert_param", p, "param")?;
     let value =
         p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.insert_param", "`value` must be a number"))? as f32;
-    let s = e.session_mut();
-    let ins =
-        s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad("mix.insert_param", "empty slot"))?;
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_param", "unknown plugin"))?;
+    let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_param")?;
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_param", format!("unknown plugin `{}`", ins.plugin)))?;
     let pi =
         info.params.iter().find(|x| x.id == param).ok_or_else(|| bad("mix.insert_param", format!("`{}` has no parameter `{param}`", info.id)))?;
-    let v = value.clamp(pi.min, pi.max);
+    let v = pi.clamp(value);
     ins.params.insert(param.clone(), v);
     let plugin = ins.plugin.clone();
-    let (linked, skipped) = link_plugin_controls(s, t, slot, &plugin, &[(param, v)], None);
+    // Linked controls belong to an insert slot; an instrument has none.
+    let (linked, skipped) = match slot {
+        PluginSlot::Insert(i) => link_plugin_controls(e.session_mut(), t, i, &plugin, &[(param, v)], None),
+        PluginSlot::Instrument => (Vec::new(), 0),
+    };
     Ok(json!({"value": v, "linked": linked, "skipped": skipped}))
 }
 
@@ -921,16 +957,11 @@ fn link_plugin_controls(
 /// Apply many parameters at once (preset recall); values are clamped. Unknown ids and
 /// non-numeric values are errors, not silent no-ops: a typo must not look like success.
 fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.insert_params", INSERT_SLOTS)?;
+    let (t, slot) = track_plugin_slot(e, p, "mix.insert_params")?;
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let preset = str_param(p, "preset").map(str::to_string);
-    let s = e.session_mut();
-    let ins = s
-        .track_mut(t)
-        .and_then(|tr| tr.mixer.inserts.get_mut(slot))
-        .and_then(Option::as_mut)
-        .ok_or_else(|| bad("mix.insert_params", "empty slot"))?;
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", "unknown plugin"))?;
+    let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_params")?;
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", format!("unknown plugin `{}`", ins.plugin)))?;
     let mut unknown: Vec<&str> = Vec::new();
     let mut non_numeric: Vec<&str> = Vec::new();
     for (k, v) in &obj {
@@ -951,7 +982,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut set: Vec<(String, f32)> = Vec::new();
     for (k, v) in obj {
         if let (Some(pi), Some(f)) = (info.params.iter().find(|x| x.id == k), v.as_f64().filter(|f| f.is_finite())) {
-            let v = (f as f32).clamp(pi.min, pi.max);
+            let v = pi.clamp(f as f32);
             ins.params.insert(k.clone(), v);
             set.push((k, v));
         }
@@ -962,7 +993,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = ins.plugin.clone();
     // Naming a preset without setting values (a save) stays on this insert: a linked member may hold
     // other settings, and the name must not be put on them.
-    let (linked, skipped) = if set.is_empty() { (Vec::new(), 0) } else { link_plugin_controls(s, t, slot, &plugin, &set, preset.as_deref()) };
+    let (linked, skipped) = match slot {
+        PluginSlot::Insert(i) if !set.is_empty() => link_plugin_controls(e.session_mut(), t, i, &plugin, &set, preset.as_deref()),
+        _ => (Vec::new(), 0),
+    };
     Ok(json!({"set": set.len(), "linked": linked, "skipped": skipped}))
 }
 
@@ -1200,20 +1234,27 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
-    str_param(p, "param").map_or(Ok(AutoParam::Volume), |s| AutoParam::parse(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
+    str_param(p, "param")
+        .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
-/// Refuses a plug-in lane whose parameter the plug-in in that slot doesn't have, on any of
-/// `tracks`: a typo must not look like success. An empty slot, and a plug-in whose parameters
-/// aren't known here, can't be checked and pass.
+/// Refuses a plug-in lane that would silently drive nothing (rule 15): one whose parameter the
+/// plug-in in that slot doesn't have, on any of `tracks`, or an instrument lane
+/// (`plugin:instrument:<id>`) on a track without an instrument. An empty insert slot, and a plug-in
+/// whose parameters aren't known here, can't be checked and pass.
 fn check_plugin_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
     let AutoParam::Plugin { slot, param: name } = param else {
         return Ok(());
     };
     for t in tracks {
-        let ins = e.session().track(*t).and_then(|tr| tr.mixer.inserts.get(usize::from(*slot))).and_then(Option::as_ref);
+        let track = e.session().track(*t);
+        let ins = if *slot == soundcraft_model::INSTRUMENT_AUTO_SLOT {
+            Some(track.and_then(|tr| tr.instrument.as_ref()).ok_or_else(|| bad(cmd, format!("track {} has no instrument", t.0)))?)
+        } else {
+            track.and_then(|tr| tr.mixer.inserts.get(usize::from(*slot))).and_then(Option::as_ref)
+        };
         if let Some(info) = ins.and_then(|i| super::clap::plugin_info(&i.plugin))
-            && !info.params.iter().any(|x| x.id == name.as_str())
+            && info.param(name).is_none()
         {
             return Err(bad(cmd, format!("`{}` has no parameter `{name}`", info.id)));
         }
@@ -1270,27 +1311,29 @@ pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> 
         AutoParam::SendLevel(i) => tr.mixer.sends.get(usize::from(*i)).and_then(Option::as_ref).map_or(-144.0, |s| s.level_db),
         AutoParam::SendPan(i) => tr.mixer.sends.get(usize::from(*i)).and_then(Option::as_ref).map_or(0.0, |s| s.pan),
         AutoParam::SendMute(i) => tr.mixer.sends.get(usize::from(*i)).and_then(Option::as_ref).map_or(0.0, |s| f32::from(u8::from(s.mute))),
-        AutoParam::Plugin { slot, param } => {
-            let Some(ins) = tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref) else {
-                return 0.0;
-            };
-            if let Some(v) = ins.params.get(param) {
-                return *v;
-            }
-            super::clap::plugin_info(&ins.plugin).and_then(|info| info.params.iter().find(|p| p.id == param).map(|p| p.default)).unwrap_or(0.0)
-        }
+        // A parameter the session holds no value for (a hosted instrument made by `track.new`)
+        // starts from the plugin's default, not 0.
+        AutoParam::Plugin { slot, param } => tr.plugin_at(*slot).map_or(0.0, |i| {
+            i.params
+                .get(param)
+                .copied()
+                .or_else(|| super::clap::plugin_info(&i.plugin).and_then(|info| info.param(param)).map(|pi| pi.default))
+                .unwrap_or(0.0)
+        }),
     }
 }
 
-/// The value Write, Trim and Glide to Current take for `param` on `tr`, or `None` for a plugin
-/// parameter the insert doesn't store, or whose slot is empty. Its current value is the plugin's own setting, which the
-/// session doesn't hold, and the default the plugin reports needn't be it, so those commands leave
-/// such a lane alone rather than fill it with a value the user never had (#2917).
+/// The value Write, Trim and Glide to Current take for `param` on `tr`. `None` for a lane on an
+/// empty slot, and for a hosted plugin's parameter the session doesn't store: its current value is
+/// the plugin's own setting, and the default the plugin reports needn't be it, so those commands
+/// leave such a lane alone rather than fill it with a value the user never had (#2917). A built-in
+/// plugin does start from its default.
 pub(crate) fn stored_current(tr: &soundcraft_model::Track, param: &AutoParam) -> Option<f32> {
-    if let AutoParam::Plugin { slot, param: key } = param
-        && tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref).is_none_or(|ins| !ins.params.contains_key(key))
-    {
-        return None;
+    if let AutoParam::Plugin { slot, param: key } = param {
+        let ins = tr.plugin_at(*slot)?;
+        if soundcraft_mix::is_third_party(&ins.plugin) && !ins.params.contains_key(key) {
+            return None;
+        }
     }
     Some(current_value(tr, param))
 }
@@ -1334,7 +1377,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let r = range_param(e, "automation.write_to_current", p)?;
     // What to write is settled first: only a real change may touch the session, so a call that
     // skips every lane leaves no undo step and keeps Redo.
-    let mut writes = Vec::new();
+    let (mut writes, mut skipped) = (Vec::new(), 0);
     for t in &tracks {
         if let Some(tr) = e.session().track(*t) {
             let params: Vec<AutoParam> = if all {
@@ -1344,12 +1387,18 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
                 v.dedup();
                 v
             } else {
-                vec![AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume)]
+                vec![soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume)]
             };
-            writes.extend(params.into_iter().filter_map(|param| Some((*t, stored_current(tr, &param)?, param))));
+            for param in params {
+                match stored_current(tr, &param) {
+                    Some(v) => writes.push((*t, v, param)),
+                    None => skipped += 1,
+                }
+            }
         }
     }
-    if !writes.is_empty() {
+    let lanes = writes.len();
+    if lanes > 0 {
         let s = e.session_mut();
         for (t, v, param) in writes {
             if let Some(tr) = s.track_mut(t) {
@@ -1357,7 +1406,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({}))
+    Ok(json!({"lanes": lanes, "skipped": skipped}))
 }
 
 /// Clip-gain envelope value in dB. An empty envelope contributes nothing, and the last point holds.

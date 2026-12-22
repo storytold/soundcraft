@@ -150,6 +150,7 @@ impl SoundApp {
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
             frame_ms: 0.0,

@@ -4,7 +4,7 @@
 
 use soundcraft_dsp::{Category, Taper, Unit};
 
-use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
+use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, set_fixture_gain_hidden, take_fixture_calls};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
@@ -471,6 +471,30 @@ fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
     p.reactivate().unwrap();
     assert_eq!(block(&mut p), 1.5, "the saved value was queued again after the plugin reset itself");
     set_fixture_activation_mode(false, false);
+}
+
+/// The plugin's own value of a parameter it can't report (here from its saved state) survives
+/// `prepare` and `reactivate`: neither sends the reported default over it. A value the session
+/// sets is sent as usual.
+#[test]
+fn a_value_the_plugin_cannot_report_is_not_replaced_by_its_default() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    p.set_param("7", 1.5);
+    assert_eq!(block(&mut p), 1.5);
+    let state = p.save_state().unwrap();
+    set_fixture_gain_hidden(true);
+    let mut p = fixture_gain();
+    assert!(p.load_state(&state));
+    assert_eq!(p.param("7"), None, "the plugin reports no gain");
+    p.prepare(44_100.0, 256, 2);
+    assert_eq!(block(&mut p), 1.5, "after prepare");
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 1.5, "after reactivate");
+    p.set_param("7", 0.5);
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 0.5, "the session's value is sent again");
+    set_fixture_gain_hidden(false);
 }
 
 #[test]

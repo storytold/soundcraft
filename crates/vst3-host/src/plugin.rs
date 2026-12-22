@@ -211,10 +211,15 @@ impl Vst3Plugin {
     }
 
     /// Queues every parameter value for the next block, so a re-activated plugin matches the
-    /// session even when it reset its parameters while activating.
+    /// session even when it reset its parameters while activating. One the plugin could never
+    /// report is left out: there is only its reported default, and sending that would overwrite
+    /// the plugin's own value.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
+            if !self.known.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
                 self.pending.push((id, n));
             }

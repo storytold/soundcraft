@@ -593,6 +593,132 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
+fn instrument_params(e: &Engine, t: TrackId) -> std::collections::BTreeMap<String, f32> {
+    e.session().track(t).and_then(|tr| tr.instrument.as_ref()).map(|i| i.params.clone()).unwrap_or_default()
+}
+
+#[test]
+fn the_instrument_slot_takes_parameters_like_an_insert() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    let t = e.session().tracks[0].id;
+    let r = e.execute("mix.insert_param", &json!({"track": t.0, "slot": "Instrument", "param": "cutoff", "value": 5000})).unwrap();
+    assert_eq!(r["value"], 5000.0);
+    assert_eq!(instrument_params(&e, t).get("cutoff"), Some(&5000.0));
+    let r = e.execute("mix.insert_params", &json!({"track": t.0, "slot": "instrument", "params": {"cutoff": 1.0e9, "level": -12}})).unwrap();
+    assert_eq!(r["set"], 2);
+    assert_eq!(instrument_params(&e, t).get("cutoff"), Some(&20_000.0), "clamped");
+    assert_eq!(instrument_params(&e, t).get("level"), Some(&-12.0));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(instrument_params(&e, t).get("cutoff"), Some(&5000.0));
+
+    // Same checks as on an insert: unknown ids and bad values change nothing.
+    for bad in [
+        json!({"track": t.0, "slot": "instrument", "param": "nope", "value": 1}),
+        json!({"track": t.0, "slot": "instrument", "param": "cutoff", "value": "open"}),
+        json!({"track": t.0, "slot": "instrument", "param": -3, "value": 1}),
+        json!({"track": t.0, "slot": "instrument", "param": 1.5, "value": 1}),
+        json!({"track": t.0, "slot": "instruments", "param": "cutoff", "value": 1}),
+    ] {
+        assert!(e.execute("mix.insert_param", &bad).is_err(), "{bad}");
+    }
+    assert!(e.execute("mix.insert_params", &json!({"track": t.0, "slot": "instrument", "params": {"nope": 1}})).is_err());
+    assert_eq!(instrument_params(&e, t).get("cutoff"), Some(&5000.0));
+
+    // An audio track has no instrument; other insert commands keep refusing the name.
+    e.execute("track.new", &json!({})).unwrap();
+    let audio = e.session().tracks[1].id.0;
+    let err = e.execute("mix.insert_param", &json!({"track": audio, "slot": "instrument", "param": "cutoff", "value": 1})).unwrap_err();
+    assert!(err.to_string().contains("no instrument"), "{err}");
+    assert!(e.execute("mix.insert_remove", &json!({"track": t.0, "slot": "instrument"})).is_err());
+    assert!(e.execute("mix.insert_bypass", &json!({"track": t.0, "slot": "instrument"})).is_err());
+}
+
+#[test]
+fn instrument_automation_lanes_take_the_stored_value() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.instrument_param", &json!({"track": t.0, "param": "cutoff", "value": 800})).unwrap();
+    let param = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+    let tr = e.session().track(t).unwrap();
+    assert_eq!(current_value(tr, &param), 800.0);
+    e.execute("automation.set_point", &json!({"tracks": [t.0], "param": "plugin:instrument:cutoff", "at": 0, "value": 300})).unwrap();
+    let lane = e.session().track(t).and_then(|tr| tr.lane(&param)).map(|l| l.value_at(0, 0.0));
+    assert_eq!(lane, Some(300.0));
+}
+
+#[test]
+fn an_instrument_lane_without_an_instrument_or_parameter_is_refused() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    e.execute("track.new", &json!({})).unwrap();
+    let (synth, audio) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    for cmd in ["automation.set_point", "automation.write_range"] {
+        let p = |t: TrackId, param: &str| json!({"tracks": [t.0], "param": param, "at": 0, "start": 0, "end": 48_000, "value": 300});
+        let err = e.execute(cmd, &p(audio, "plugin:instrument:cutoff")).unwrap_err();
+        assert!(err.to_string().contains("no instrument"), "{cmd}: {err}");
+        let err = e.execute(cmd, &p(synth, "plugin:instrument:no_such_param")).unwrap_err();
+        assert!(err.to_string().contains("no parameter `no_such_param`"), "{cmd}: {err}");
+        e.execute(cmd, &p(synth, "plugin:instrument:cutoff")).unwrap();
+    }
+    let param = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+    assert!(e.session().track(audio).and_then(|tr| tr.lane(&param)).is_none(), "a refused lane is not written");
+}
+
+#[test]
+fn toggles_and_choices_are_rounded_like_instrument_param() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "eq_7band", "params": {"hpf_on": 0.7}})).unwrap();
+    let stored = |e: &Engine, k: &str| e.session().track(t).and_then(|tr| tr.mixer.inserts[0].as_ref()).and_then(|i| i.params.get(k).copied());
+    assert_eq!(stored(&e, "hpf_on"), Some(1.0), "mix.insert");
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "hpf_on", "value": 0.3})).unwrap();
+    assert_eq!(stored(&e, "hpf_on"), Some(0.0), "mix.insert_param");
+    e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"hpf_slope": 1.6}})).unwrap();
+    assert_eq!(stored(&e, "hpf_slope"), Some(2.0), "mix.insert_params");
+}
+
+#[test]
+fn a_lane_written_on_an_unstored_instrument_parameter_starts_from_its_default() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    let t = e.session().tracks[0].id;
+    if let Some(ins) = e.session_mut().track_mut(t).and_then(|tr| tr.instrument.as_mut()) {
+        ins.params.clear();
+    }
+    let default = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).map(|p| p.default).unwrap();
+    e.execute("automation.write_range", &json!({"tracks": [t.0], "param": "plugin:instrument:cutoff", "start": 48_000, "end": 96_000, "value": 300}))
+        .unwrap();
+    let param = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+    let lane = e.session().track(t).and_then(|tr| tr.lane(&param)).cloned().unwrap();
+    assert_eq!(lane.value_at(0, f32::NAN), default, "before the range: the default, not 0");
+    assert_eq!(lane.value_at(72_000, f32::NAN), 300.0);
+}
+
+/// Apple's DLS synth ships with every Mac: a hosted instrument's parameters can be set by
+/// numeric id on its slot, which used to answer "not a built-in instrument".
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hosted_instruments_parameters_are_set_by_numeric_id() {
+    let id = "au:aumu:dls :appl";
+    let Some(pi) = super::super::clap::plugin_info(id).and_then(|i| i.params.iter().find(|p| p.unit != soundcraft_dsp::Unit::Choice)) else {
+        return; // no parameters reported on this system
+    };
+    let n: u32 = pi.id.parse().unwrap();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "instrument": id})).unwrap();
+    let t = e.session().tracks[0].id;
+    let v = (pi.min + pi.max) / 2.0;
+    e.execute("mix.instrument_param", &json!({"track": t.0, "param": n, "value": v})).unwrap();
+    assert_eq!(instrument_params(&e, t).get(pi.id), Some(&v));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": "instrument", "param": n, "value": pi.max})).unwrap();
+    assert_eq!(instrument_params(&e, t).get(pi.id), Some(&pi.max));
+    let auto = format!("plugin:instrument:{n}");
+    e.execute("automation.set_point", &json!({"tracks": [t.0], "param": auto, "at": 0, "value": pi.min})).unwrap();
+}
+
 /// Two mono tracks, each with a Gain insert and a send in every slot, grouped with `attributes`.
 fn linked_pair(attributes: &[&str]) -> Engine {
     let mut e = Engine::default();
@@ -1870,13 +1996,13 @@ fn an_unstored_plugin_param_anchors_a_write_at_its_reported_default() {
 /// (#2917). A stored value is still written.
 #[test]
 fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
-    let reported = soundcraft_dsp::plugin_info("signal_generator").unwrap().params.iter().find(|p| p.id == "level").unwrap().default;
-    let stored = reported * 0.5;
+    let stored = 0.3;
+    let hosted = "clap:test.not.installed";
     let mut s = Session::default();
     let open = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let held = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    s.track_mut(open).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
-    let mut with = Insert::new("signal_generator");
+    s.track_mut(open).unwrap().mixer.inserts[0] = Some(Insert::new(hosted));
+    let mut with = Insert::new(hosted);
     with.params.insert("level".into(), stored);
     s.track_mut(held).unwrap().mixer.inserts[0] = Some(with);
     for t in [open, held] {
@@ -1887,7 +2013,8 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
     let param = AutoParam::parse("plugin:a:level").unwrap();
     let lane = |e: &Engine, t: TrackId| e.session().track(t).unwrap().lane(&param).map(|l| l.points.clone()).unwrap_or_default();
 
-    e.execute("automation.write_to_current", &json!({"tracks": [open.0, held.0]})).unwrap();
+    let r = e.execute("automation.write_to_current", &json!({"tracks": [open.0, held.0]})).unwrap();
+    assert_eq!((&r["lanes"], &r["skipped"]), (&json!(1), &json!(1)), "the reply says a lane was skipped");
     assert!(lane(&e, open).is_empty(), "nothing written for the unstored key: {:?}", lane(&e, open));
     assert!(lane(&e, held).iter().any(|p| (p.value - stored).abs() < 1e-3), "the stored value is written: {:?}", lane(&e, held));
 
@@ -1901,9 +2028,7 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
     let steps = e.undo_history().len();
     for id in ["automation.write_to_current", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
         let r = e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
-        if id != "automation.write_to_current" {
-            assert_eq!(r["lanes"], 0, "{id} counts no lane");
-        }
+        assert_eq!((&r["lanes"], &r["skipped"]), (&json!(0), &json!(1)), "{id} counts it as skipped");
         assert_eq!(lane(&e, open), drawn, "{id} leaves the lane alone");
         assert_eq!(e.undo_history().len(), steps, "{id} adds no undo step");
     }
@@ -1914,6 +2039,29 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
     for id in ["automation.write_to_current", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
         e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
         assert_eq!(lane(&e, open), drawn, "{id} leaves the lane of an empty slot alone");
+    }
+}
+
+/// Write to Current still writes a lane whose current value is known: a value stored for the
+/// track's instrument, and a built-in plugin's default, which is what it plays with.
+#[test]
+fn write_to_current_takes_an_instruments_stored_value_and_a_built_in_default() {
+    let reported = soundcraft_dsp::plugin_info("signal_generator").unwrap().param("level").unwrap().default;
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let mut inst = Insert::new("clap:test.not.installed");
+    inst.params.insert("7".into(), 0.3);
+    tr.instrument = Some(inst);
+    let mut e = Engine::new(s);
+    for (view, want) in [("plugin:instrument:7", 0.3), ("plugin:a:level", reported)] {
+        e.session_mut().track_mut(t).unwrap().view = view.into();
+        let r = e.execute("automation.write_to_current", &json!({"tracks": [t.0], "start": 100, "end": 200})).unwrap();
+        assert_eq!(r["lanes"], 1, "{view}");
+        let param = soundcraft_model::parse_auto_param(view).unwrap();
+        let v = e.session().track(t).unwrap().lane(&param).map(|l| l.value_at(150, f32::NAN)).unwrap();
+        assert!((v - want).abs() < 1e-3, "{view}: {v}, not {want}");
     }
 }
 

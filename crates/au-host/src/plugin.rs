@@ -82,6 +82,13 @@ impl AuPlugin {
         }
     }
 
+    /// What `prepare` sends again, so a re-initialized unit matches the session: every value but
+    /// those the unit could never report. For these there is only the reported default, and
+    /// sending it would overwrite the unit's own value.
+    fn known_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.ids.iter().zip(&self.values).zip(&self.known).filter(|&(_, &known)| known).map(|((&id, &v), _)| (id, v))
+    }
+
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
     /// allocates on the audio thread).
     fn push_event(&mut self, e: MidiEvent) {
@@ -120,8 +127,7 @@ impl Plugin for AuPlugin {
                 *k = true;
             }
         }
-        // Re-send every value so a re-initialized unit matches the session.
-        for (&id, &v) in self.ids.iter().zip(&self.values) {
+        for (id, v) in self.known_values() {
             self.inst.set_param(id, v);
         }
     }
@@ -286,5 +292,42 @@ impl Plugin for AuPlugin {
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link();
         Some(Box::new(move || link.save_state()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_dsp::{Category, ParamInfo, Taper, Unit};
+
+    /// A parameter the unit can't report, also once initialized, is not sent its reported default
+    /// by `prepare`; once the session sets it, it is.
+    #[test]
+    fn prepare_sends_no_default_for_a_parameter_the_unit_cannot_report() {
+        let four = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let Ok(inst) = Instance::new(four(b"aufx"), four(b"lpas"), four(b"appl"), true) else {
+            eprintln!("AULowpass not installed; skipping");
+            return;
+        };
+        // AULowpass has parameters 0 (cutoff) and 1 (resonance), and none with the other id.
+        const fn param(id: &'static str) -> ParamInfo {
+            ParamInfo { id, name: "P", min: 0.0, max: 20_000.0, default: 500.0, unit: Unit::Hz, taper: Taper::Linear, choices: &[] }
+        }
+        static PARAMS: [ParamInfo; 2] = [param("0"), param("4242")];
+        static INFO: PluginInfo = PluginInfo {
+            id: "au:test",
+            name: "Test",
+            short_name: "Test",
+            category: Category::Eq,
+            params: &PARAMS,
+            is_instrument: false,
+            audiosuite: false,
+        };
+        let mut p = AuPlugin::new(inst, &INFO, true, false);
+        p.prepare(48_000.0, 512, 2);
+        let sent = |p: &AuPlugin| p.known_values().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(sent(&p), [0], "only the parameter the unit reports");
+        assert!(p.set_param("4242", 700.0));
+        assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
     }
 }
