@@ -104,7 +104,6 @@ mod during_a_trim {
         Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
     }
 
-    /// (start, length) of each note, in clip order.
     fn notes(app: &SoundApp, clip: u64) -> Vec<(i64, i64)> {
         match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
             Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (n.start, n.length)).collect(),
@@ -112,8 +111,6 @@ mod during_a_trim {
         }
     }
 
-    /// The Keys track's new clip in the editor with three notes on three pitches (so no trim is held
-    /// back by a neighbour of the same pitch), and a trim held on the middle note's end.
     fn holding_a_trim() -> (egui::Context, SoundApp, u64, Pos2) {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         app.ui.show_midi_editor = true;
@@ -138,7 +135,6 @@ mod during_a_trim {
         app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
         app.midi.selected.clear();
         frame(&ctx, &mut app, vec![]);
-        // The rightmost point on the middle note's row that shows the trim cursor is in its end zone.
         let y = body.top() + rows[1].1;
         let end = (0..200)
             .map(|dx| pos2(body.left() + rows[1].0 + dx as f32, y))
@@ -160,8 +156,6 @@ mod during_a_trim {
         }
     }
 
-    /// Holds a trim on the middle note's end, presses `key` `times` part way, releases: the note that
-    /// took the trimmed note's place in the clip keeps its length (#2849).
     fn trim_with(key: Key, times: usize) {
         let (ctx, mut app, clip, at) = holding_a_trim();
         let before = notes(&app, clip);
@@ -186,7 +180,6 @@ mod during_a_trim {
 
     #[test]
     fn an_arrow_nudge_while_trimming_changes_no_other_note() {
-        // Twice: one grid step can leave the nudged note level with the next, which keeps the order.
         trim_with(Key::ArrowRight, 2);
     }
 

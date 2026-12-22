@@ -915,8 +915,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
             app.midi.band = Some(p);
         }
     }
-    // A drag that ended while the editor wasn't drawn (hidden mid-drag, say) was never released here:
-    // drop it, so it neither commits later nor keeps the note keys waiting.
+    // A drag that ended while the editor was hidden was never released here.
     if app.midi.drag.is_some() && !resp.dragged() && !resp.drag_stopped() {
         app.midi.drag = None;
     }
@@ -1153,8 +1152,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         } else {
             0
         };
-        // Not while a note drag is held: the drag names its note by index, and a nudge or a Delete
-        // changes which note that index names, so the release would edit another note (#2849).
+        // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
         if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
             let moved = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
