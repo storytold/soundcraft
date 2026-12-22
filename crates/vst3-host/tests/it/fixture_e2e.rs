@@ -4,7 +4,7 @@
 
 use soundcraft_dsp::{Category, Taper, Unit};
 
-use crate::common::{fixture_dir, fixture_received_freq, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
+use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
@@ -183,7 +183,8 @@ fn log_param_reaches_the_processor_at_the_frequency_set() {
         assert!((grid - grid.round()).abs() > 0.1, "{hz} Hz is on the grid");
         assert!(p.set_param("12", hz));
         p.process(&mut io, 64);
-        let n = fixture_received_freq();
+        let calls = take_fixture_calls();
+        let n: f64 = calls.last().and_then(|c| c.strip_prefix("freq=")).expect("the processor got a frequency").parse().unwrap();
         assert!((0.0..=1.0).contains(&n), "{hz} Hz: received {n}");
         let heard = 20.0 * 1000f64.powf(n);
         assert!((heard / f64::from(hz)).ln().abs() < tenth_cent, "{hz} Hz: the processor got {heard} Hz");

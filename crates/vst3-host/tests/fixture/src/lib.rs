@@ -83,7 +83,7 @@ unsafe fn channels<'a>(bus: &AudioBusBuffers, frames: usize) -> Vec<&'a mut [f32
 thread_local! {
     /// The Fixture Gain component's `setActive`/`setProcessing` calls made on this thread, oldest
     /// first. Thread-local so tests running in parallel do not see each other's calls.
-    static CALLS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -93,9 +93,9 @@ thread_local! {
     static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The last normalized Freq (12) value the Fixture Gain processor received on this thread;
-    /// NaN until one arrives.
-    static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::NAN) };
+    /// The last normalized Freq (12) value the Fixture Gain processor received on this thread,
+    /// from the default the parameter starts at.
+    static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(0.5) };
 }
 
 /// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
@@ -113,15 +113,8 @@ extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
 }
 
-/// Test hook: the last normalized Freq value the Fixture Gain processor received in `process` on
-/// this thread (NaN when none), so tests can check what the host's conversion sent.
-#[unsafe(no_mangle)]
-extern "C" fn fixture_received_freq() -> f64 {
-    RECEIVED_FREQ.with(|c| c.get())
-}
-
-fn log_call(call: &'static str) {
-    let _ = CALLS.try_with(|c| c.borrow_mut().push(call));
+fn log_call(call: impl Into<String>) {
+    let _ = CALLS.try_with(|c| c.borrow_mut().push(call.into()));
 }
 
 /// Test hook: writes this thread's logged calls, comma separated, into `buf` (at most `cap`
@@ -281,7 +274,12 @@ impl IAudioProcessorTrait for GainProcessor {
                 match unsafe { q.getParameterId() } {
                     7 => self.gain.store(v.to_bits(), Ordering::Relaxed),
                     3 => self.mode.store(v.to_bits(), Ordering::Relaxed),
-                    12 => RECEIVED_FREQ.with(|c| c.set(v)),
+                    12 => {
+                        // The default the host sends first is not worth a line.
+                        if (RECEIVED_FREQ.replace(v) - v).abs() > 1e-4 {
+                            log_call(format!("freq={v}"));
+                        }
+                    }
                     _ => {}
                 }
             }
