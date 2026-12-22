@@ -111,8 +111,8 @@ impl SoundApp {
             if keep && reusable == Some(at) {
                 self.ui.reusable_plugin_window = None;
             }
-            if self.instance_outdated(at) {
-                // The editor open now is the replaced plugin's: the new one's opens instead.
+            if self.player_behind() {
+                // The editor open now may be the replaced plugin's: the new one's opens instead.
                 self.open_slot_editor(at);
             } else if let Some(p) = &self.player
                 && p.editor_open(at.0, at.1)
@@ -151,11 +151,12 @@ impl SoundApp {
     }
 
     /// Opens the own editor of the hosted plugin in `at`, if it has one, as its window opens. A
-    /// failure goes to the status line. When a command just gave the slot another plugin, the
-    /// player doesn't have it yet (it takes the session after the commands of a frame): the editor
-    /// then opens once it does (see `open_pending_editors`).
+    /// failure goes to the status line. When a command just changed the session, the player
+    /// doesn't have the change yet (it takes the session after the commands of a frame) and may
+    /// replace the slot's instance with it: the editor then opens once the player has caught up
+    /// (see `open_pending_editors`).
     pub(crate) fn open_slot_editor(&mut self, at: Slot) {
-        if self.instance_outdated(at) {
+        if self.player_behind() {
             if !self.pending_editors.contains(&at) {
                 self.pending_editors.push(at);
             }
@@ -174,12 +175,12 @@ impl SoundApp {
         }
     }
 
-    /// Whether the player has yet to take the session and its instance in `at`, if any, isn't the
-    /// one the session now holds there.
-    fn instance_outdated(&self, at: Slot) -> bool {
-        let Some(p) = &self.player else { return false };
-        let behind = self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count;
-        behind && p.state_generation(at.0, at.1) != Some(self.engine.state_generation(at.0, at.1))
+    /// Whether the player has yet to take the session, so its instance in `at` may not be the one
+    /// the session now holds there. A change that keeps the slot's state generation can still
+    /// replace the instance (a track's width, another document), so only the player being up to
+    /// date, not the generations alone, tells that the instance is the session's.
+    fn player_behind(&self) -> bool {
+        self.player.is_some() && (self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count)
     }
 
     fn open_editor_now(&mut self, at: Slot) {

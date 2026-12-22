@@ -416,6 +416,20 @@ mod tests {
     }
 
     #[test]
+    fn a_window_shown_after_a_width_change_opens_its_editor_once_the_player_has_caught_up() {
+        let (mut app, t, open) = app_with_editors();
+        // The player is up to date; a change that leaves every state generation as it is follows.
+        app.last_rev = app.engine.revision;
+        app.last_gen_count = app.engine.state_generation_count();
+        app.run("track.change_width", json!({"tracks": [t], "format": "mono"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        assert!(app.plugin_window_role((soundcraft_model::TrackId(t), 0)).is_some());
+        assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor of the instance the player is about to replace stays closed");
+        app.open_inserted();
+        assert!(open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor opens once the player has caught up");
+    }
+
+    #[test]
     fn an_editor_waiting_for_the_player_stays_closed_when_its_window_closes_first() {
         let (mut app, t, open) = app_with_editors();
         app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "chorus"})).unwrap();
