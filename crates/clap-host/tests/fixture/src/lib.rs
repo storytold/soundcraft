@@ -17,6 +17,9 @@
 //! The gain plugin also implements `clap.state` (gain and mode as two little-endian f64s) and a
 //! floating-only `clap.gui` without a real window: showing it "edits" the gain to 0.25 in the GUI,
 //! reported as an output parameter event by the next `process`.
+//!
+//! `fixture_set_scan_gate` arms a test gate in the plugin factory, so a host test can hold a scan
+//! inside real plugin code until it releases the gate.
 #![allow(clippy::missing_safety_doc, non_upper_case_globals)]
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -38,6 +41,7 @@ use clap_sys::plugin::*;
 use clap_sys::process::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Features<const N: usize>([*const c_char; N]);
 unsafe impl<const N: usize> Sync for Features<N> {}
@@ -620,7 +624,37 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 
 // ---- factory + entry ----
 
+static SCAN_GATE_ARMED: AtomicBool = AtomicBool::new(false);
+static SCAN_GATE_ENTERED: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: while armed, factory counts wait inside the plugin until released. Arming again
+/// clears the entered mark first.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_scan_gate(armed: bool) {
+    if armed {
+        SCAN_GATE_ENTERED.store(false, Ordering::SeqCst);
+    }
+    SCAN_GATE_ARMED.store(armed, Ordering::SeqCst);
+}
+
+/// Test hook: whether a factory count is inside the scan gate.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_scan_gate_entered() -> bool {
+    SCAN_GATE_ENTERED.load(Ordering::SeqCst)
+}
+
+fn scan_gate_wait() {
+    if !SCAN_GATE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    SCAN_GATE_ENTERED.store(true, Ordering::SeqCst);
+    while SCAN_GATE_ARMED.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
+    scan_gate_wait();
     5
 }
 

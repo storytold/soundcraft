@@ -34,6 +34,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 x11rb = "0.13"
 libc = "0.2"
 
+[dev-dependencies]
+# The cross-format scanner test holds a real CLAP scan inside its fixture while a VST3 scan runs.
+soundcraft-clap-host.workspace = true
+
 [[test]]
 name = "editor_main_thread"
 harness = false

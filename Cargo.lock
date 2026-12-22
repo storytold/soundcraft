@@ -6869,6 +6869,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
+ "soundcraft-clap-host",
  "soundcraft-dsp",
  "thiserror 2.0.21",
  "vst3",
