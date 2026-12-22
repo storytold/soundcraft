@@ -220,6 +220,8 @@ struct FolderPreview<'a> {
 }
 
 /// Size from the unclipped lane so scrolling past its edges does not change which members fit.
+/// Every fitted row stays in the preview, even one scrolled out of `clip`, so the description names
+/// it; its band is the unclipped one, and painting is clipped by the caller's painter.
 fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Range, lane: Rect, clip: Rect) -> FolderPreview<'a> {
     const MIN_ROW: f32 = 4.0;
     const MAX_ROW: f32 = 10.0;
@@ -236,10 +238,7 @@ fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Ra
         .enumerate()
         .filter_map(|(index, row)| {
             let y = top + index as f32 * height;
-            let band = Rect::from_min_max(pos2(lane.min.x, y + 0.5), pos2(lane.max.x, y + height - 0.5)).intersect(clip);
-            if !band.is_positive() {
-                return None;
-            }
+            let band = Rect::from_min_max(pos2(lane.min.x, y + 0.5), pos2(lane.max.x, y + height - 0.5));
             Some(FolderPreviewRow { member: s.track(row.track)?, spans: visible_folder_spans(&row.ranges, view), band })
         })
         .collect();
