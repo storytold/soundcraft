@@ -39,7 +39,6 @@ pub(crate) fn offset_for(offsets: &[InputOffset], channel: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     const ADAT: InputOffset = InputOffset { first: 15, last: 22, samples: 42 };
 
