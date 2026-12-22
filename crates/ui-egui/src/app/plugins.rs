@@ -1,4 +1,4 @@
-use super::{SoundApp, TrackId, json, mix_window};
+use super::{SoundApp, TrackId, json};
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -95,9 +95,11 @@ impl SoundApp {
     }
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
-    /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
-    /// window moves on to another insert or closes.
+    /// plugin's own editor with it (`show_plugin_window` opens it). The editor belongs to that
+    /// window (#2242): it closes when the window moves on to another insert or closes. Editors of
+    /// windows shown before the player had the session open first.
     pub(crate) fn open_inserted(&mut self) {
+        self.open_pending_editors();
         let Some(d) = self.pending_open.take() else { return };
         if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
             return;
@@ -113,21 +115,14 @@ impl SoundApp {
             }
             return;
         }
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| {
-            let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
-            ins.map(|i| i.plugin.clone())
-        }) else {
+        if crate::plugin_windows::slot_plugin(self, (track, slot)).is_none() {
             return;
-        };
+        }
+        let was_open = self.plugin_window_role((track, slot)).is_some();
         self.show_plugin_window((track, slot), keep);
-        if soundcraft_mix::is_third_party(&plugin)
-            && let Some(p) = &self.player
-            && p.has_editor(track, slot)
-            && let Err(e) = p.open_editor(track, slot)
-        {
-            let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
-            let reason = crate::localization::error_text(&e.to_string());
-            self.ui.status = format!("{name}: {reason}");
+        // A replaced insert in an open window has a new, closed editor, which the window does not open.
+        if was_open && self.player.as_ref().is_some_and(|p| !p.editor_open(track, slot)) {
+            self.open_slot_editor((track, slot));
         }
     }
 
@@ -366,5 +361,98 @@ mod tests {
         app.defer_open((track, 0), true, false);
         app.open_inserted();
         assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
+    }
+
+    /// A fake plugin editor that only records being open.
+    struct Editor(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl soundcraft_dsp::PluginEditor for Editor {
+        fn open(&mut self) -> Result<(), String> {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn is_open(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    /// An app whose track has the compressor in inserts A and B, each with a fake editor, and
+    /// whether each editor is open.
+    fn app_with_editors() -> (crate::SoundApp, u64, Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        for slot in 0..2 {
+            app.run("mix.insert", json!({"track": t, "slot": slot, "plugin": "compressor"})).unwrap();
+        }
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+        let open: Vec<_> = (0..2).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
+        for (slot, flag) in open.iter().enumerate() {
+            player.set_editor(track, slot, Box::new(Editor(flag.clone())));
+        }
+        app.player = Some(player);
+        (app, t, open)
+    }
+
+    #[test]
+    fn window_commands_right_after_inserts_open_the_editors_once_the_player_has_them() {
+        let (mut app, t, open) = app_with_editors();
+        let is_open = |slot: usize| open[slot].load(std::sync::atomic::Ordering::Relaxed);
+        // Both slots are given another plugin and their windows asked for in the same batch.
+        for slot in 0..2 {
+            app.run("mix.insert", json!({"track": t, "slot": slot, "plugin": "chorus"})).unwrap();
+            app.run("window.plugin", json!({"track": t, "slot": slot, "keep": true})).unwrap();
+            assert!(app.plugin_window_role((soundcraft_model::TrackId(t), slot)).is_some());
+        }
+        assert!(!is_open(0) && !is_open(1), "the player still holds the old instances");
+        app.open_inserted();
+        assert!(is_open(0) && is_open(1), "the editors open once the player has caught up");
+    }
+
+    #[test]
+    fn a_window_shown_after_a_width_change_opens_its_editor_once_the_player_has_caught_up() {
+        let (mut app, t, open) = app_with_editors();
+        // The player is up to date; a change that leaves every state generation as it is follows.
+        app.last_rev = app.engine.revision;
+        app.last_gen_count = app.engine.state_generation_count();
+        app.run("track.change_width", json!({"tracks": [t], "format": "mono"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        assert!(app.plugin_window_role((soundcraft_model::TrackId(t), 0)).is_some());
+        assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor of the instance the player is about to replace stays closed");
+        app.open_inserted();
+        assert!(open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor opens once the player has caught up");
+    }
+
+    #[test]
+    fn an_open_window_doesnt_reopen_a_closed_editor_for_a_change_elsewhere() {
+        let (mut app, t, open) = app_with_editors();
+        let is_open = |slot: usize| open[slot].load(std::sync::atomic::Ordering::Relaxed);
+        app.run("window.plugin", json!({"track": t, "slot": 0, "keep": true})).unwrap();
+        app.open_inserted();
+        assert!(is_open(0));
+        // The user closes the editor; the player is up to date, then a change unrelated to the slot is pending.
+        open[0].store(false, std::sync::atomic::Ordering::Relaxed);
+        app.last_rev = app.engine.revision;
+        app.last_gen_count = app.engine.state_generation_count();
+        app.run("track.rename", json!({"track": t, "name": "Lead"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        app.open_inserted();
+        assert!(!is_open(0), "the closed editor stays closed");
+    }
+
+    #[test]
+    fn an_editor_waiting_for_the_player_stays_closed_when_its_window_closes_first() {
+        let (mut app, t, open) = app_with_editors();
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "chorus"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        app.run("window.plugin_close", json!({"track": t, "slot": 0})).unwrap();
+        app.open_inserted();
+        assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "no editor opens without its window");
     }
 }
