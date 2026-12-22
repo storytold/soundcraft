@@ -19,7 +19,8 @@ use std::sync::{Arc, Weak};
 
 /// `edit.flags` key set while the Video track is offline (Options › Video Track Online).
 pub const OFFLINE_FLAG: &str = "video.offline";
-/// Most thumbnail textures kept, of all read scopes together; beyond that the cache is cleared and refilled on demand.
+/// Most thumbnail slots kept, of all read scopes together; beyond that the ready and failed ones are dropped and read
+/// again on demand.
 const MAX_THUMBS: usize = 600;
 /// Most read scopes that keep a queued playhead frame job, a frame request memo and a presented
 /// playhead picture at once.
