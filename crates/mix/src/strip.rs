@@ -1247,6 +1247,8 @@ mod apply_params_tests {
     }
 
     /// Many lanes for keys the insert does not store: every later block stays linear in the lanes.
+    /// No wall-clock bound (the test rules leave timings out): a quadratic search over this many
+    /// lanes would stall the test until the runner's timeout.
     #[test]
     fn many_unstored_lanes_apply_again_without_a_quadratic_search() {
         let n = 40_000;
@@ -1255,11 +1257,12 @@ mod apply_params_tests {
         let tr = s.track_mut(t).unwrap();
         tr.automation = (0..n).rev().map(|i| lane(0, &format!("p{i:06}"), Some(i as f32))).collect();
         let ins = Insert::new("gain");
-        let (mut slot, _sets) = recorder();
+        let (mut slot, sets) = recorder();
         apply_params(&mut slot, &ins, tr, 0, 0);
-        let start = std::time::Instant::now();
+        let first = sets.lock().unwrap().len();
+        assert_eq!(first, n, "every lane is played once");
         apply_params(&mut slot, &ins, tr, 0, 0);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(sets.lock().unwrap().len(), first, "an unchanged block sends nothing again");
     }
 
     #[test]
