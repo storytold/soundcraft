@@ -89,7 +89,7 @@ pub(super) fn follow(app: &mut SoundApp) {
     }
 }
 
-fn stop(app: &mut SoundApp) {
+pub(crate) fn stop(app: &mut SoundApp) {
     if app.workspace.previewing.is_some() {
         let _ = app.run("file.preview_stop", json!({}));
     }
@@ -207,7 +207,8 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
     let audio = app.workspace.selected.clone().filter(|p| is_audio(p));
     waveform(app, ui, audio.as_deref());
     bar(app, ui, audio.as_deref());
-    ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
+    let open = text("Double-click to import audio/MIDI at the insertion point or open a session.");
+    ui.label(egui::RichText::new(format!("{} {open}", text("Drag audio onto a track, or below the last one for a new track."))).small());
 }
 
 /// The list of files, once the folder was read, with room for `below` under it.

@@ -2607,6 +2607,24 @@ fn hover_decodes_are_bounded_and_a_drop_waits_for_the_one_under_way() {
     assert_eq!((app.file_drops.hover_starts, app.imports.spawned), (1, 0));
 }
 
+/// A file dragged from the Workspace window is read for its ghost, but one kept online isn't: that would download it.
+#[test]
+fn a_file_kept_online_is_not_downloaded_by_dragging_it_over_a_track() {
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("kept-online.wav");
+    let p = drop_lane_point(&app, audio);
+    let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    // Pressed somewhere else than in the Edit window, which would start a drag of its own.
+    let _ = ctx.run_ui(egui::RawInput { events: vec![button(true)], ..Default::default() }, |_| {});
+    for (online, reads) in [(true, 0), (false, 1)] {
+        crate::edit_window::file_drop::drag(&mut app, &wav, online);
+        for _ in 0..3 {
+            drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+        }
+        assert_eq!(app.file_drops.hover_starts, reads, "online: {online}");
+    }
+}
+
 /// A file lands where its ghost was last shown, whatever the pointer does around the release; and a pointer
 /// position from before the drag (a system that reports none while files are dragged) places nothing: no ghost,
 /// and the drop is left to the shell.

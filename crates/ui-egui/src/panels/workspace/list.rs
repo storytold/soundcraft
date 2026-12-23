@@ -315,7 +315,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()))
     });
     let stop_at = to.or(focused).or(current).unwrap_or(0);
-    let (mut chosen, mut opened) = (None, None);
+    let (mut chosen, mut opened, mut dragged) = (None, None, None);
     let mut seen = 0..0;
     egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_viewport(ui, |ui, view| {
         ui.set_height(row_height * order.len() as f32);
@@ -335,6 +335,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
             let rect = Rect::from_min_size(pos2(top.x, top.y + i as f32 * row_height), vec2(width, row_height));
             let on = Some(path) == app.workspace.selected.as_ref();
             let sense = if i == stop_at { Sense::click() } else { Sense::CLICK };
+            let sense = if *is_dir { sense } else { sense | Sense::DRAG };
             let r = ui.interact(rect, id(path), sense);
             let details = app.workspace.details.get(path).unwrap_or_default();
             let thumb = app.workspace.thumbs.get(path).unwrap_or_default();
@@ -350,6 +351,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
             let focused = ui.memory(|m| m.has_focus(r.id));
             if focused {
                 ui.data_mut(|d| d.insert_temp(focused_row_id(), r.id));
+            }
+            if r.drag_started_by(egui::PointerButton::Primary) {
+                dragged = Some(path);
             }
             if r.double_clicked() || (enter && focused) {
                 opened = Some((path, *is_dir));
@@ -367,6 +371,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
     let file = |i: usize| entry(i).filter(|e| !e.2).map(|e| e.0.as_path());
     app.workspace.thumbs.want(seen.clone().filter_map(file), ui.ctx());
     app.workspace.details.want(seen.filter_map(file), ui.ctx());
+    if let Some(path) = dragged {
+        // One not looked at yet may be too.
+        let online = app.workspace.details.get(path).is_none_or(|d| d.online());
+        crate::edit_window::file_drop::drag(app, path, online);
+    }
     if let Some(path) = chosen {
         choose(app, path);
     }

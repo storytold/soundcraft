@@ -345,3 +345,51 @@ fn a_folder_kept_as_a_favorite_is_one_click_away() {
     click(&mut h, Role::Button, "Favorite folder");
     assert!(h.state().ui.workspace_favorites.is_empty() && h.query_by_role_and_label(Role::Button, &name).is_none());
 }
+
+/// Drags the row of `name` to `to`, without letting go.
+fn drag_row(h: &mut Harness<'_, SoundApp>, name: &str, to: egui::Pos2) {
+    let from = h.get_by_role_and_label(Role::ListBoxOption, name).rect().center();
+    h.drag_at(from);
+    h.run_steps(1);
+    for part in [0.3, 0.7, 1.0] {
+        h.hover_at(from.lerp(to, part));
+        h.run_steps(1);
+    }
+}
+
+#[test]
+fn a_file_dragged_onto_a_track_lands_there_and_nowhere_else() {
+    let (mut h, _dir) = workspace(1);
+    let window = h.get_by_role_and_label(Role::ListBoxOption, "Bass.wav").rect();
+    // The lowest audio track in view, clear of the window.
+    let (track, lane) = {
+        let app = h.state();
+        let tl = app.edit_layout.timeline;
+        let audio = |id: &u64| app.engine.session().tracks.iter().any(|t| t.id.0 == *id && t.kind == soundcraft_model::TrackKind::Audio);
+        let mut rows = app.edit_layout.rows.iter().filter(|(id, r)| audio(id) && r[3] <= tl[3]);
+        let (id, r) = rows.next_back().unwrap();
+        (*id, egui::pos2(tl[2] - 60.0, f32::midpoint(r[1], r[3])))
+    };
+    assert!(lane.x > window.right() || lane.y > window.bottom() + 300.0, "{lane:?} is under the window {window:?}");
+    let clips = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().map(|t| (t.id.0, t.clips().len())).collect::<Vec<_>>();
+    let before = clips(&h);
+    let undo = h.state().engine.undo_history().len();
+
+    // Let go over the window, or after Escape, it goes nowhere.
+    drag_row(&mut h, "Bass.wav", window.center() + vec2(0.0, 40.0));
+    h.drop_at(window.center() + vec2(0.0, 40.0));
+    h.run_steps(3);
+    drag_row(&mut h, "Bass.wav", lane);
+    press(&mut h, Key::Escape);
+    h.drop_at(lane);
+    h.run_steps(3);
+    assert!(h.state().ui.show_workspace, "Escape only ends the drag");
+    assert_eq!((clips(&h), h.state().engine.undo_history().len()), (before.clone(), undo));
+
+    drag_row(&mut h, "Bass.wav", lane);
+    h.drop_at(lane);
+    until(&mut h, |h| clips(h) != before);
+    let grown: Vec<_> = clips(&h).iter().zip(&before).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
+    assert_eq!(grown, [track]);
+    assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+}
