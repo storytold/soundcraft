@@ -57,7 +57,9 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
     write_session(e.session(), path, false).map(|(_, n, _)| n)
 }
 
-/// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
+/// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal). A
+/// backup in `Backups/` opens as a session not saved yet: its audio is the original's, and Save asks
+/// where to put it instead of writing into `Backups/`.
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
     open_session_linked(e, path, path)
@@ -68,7 +70,9 @@ pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String
 pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> Result<Vec<String>> {
     let text = read_session_text(path)?;
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let original = backup_original(path, &s);
+    let links = original.as_deref().unwrap_or(links);
+    let dir = original.as_deref().unwrap_or(path).parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
     let mut reader = SourceReader::new(e, s.sample_rate.hz());
@@ -82,14 +86,35 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     }
     missing.extend(relink_videos(&mut s, links));
     s.folder = Some(dir);
+    // The name Save suggests, so the backup isn't put over the original without a thought.
+    if original.is_some()
+        && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+    {
+        s.name = stem.to_owned();
+    }
     e.replace_session(s);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
-    e.path = path.to_str().map(str::to_owned);
+    e.path = if original.is_some() { None } else { path.to_str().map(str::to_owned) };
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
     Ok(missing)
+}
+
+/// The session file that `s`, read from `path`, is a backup of (`Song.scraft` for
+/// `Backups/Song backup 3.scraft`): a backup is a copy of that file, so its paths mean that file's
+/// folder. A session saved in `Backups/` by hand has the name of its own file and is no backup.
+pub(crate) fn backup_original(path: &Path, s: &Session) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
+    // Windows and Mac open a file by its name in any case.
+    let (name, number) = stem.split_at_checked(stem.to_ascii_lowercase().rfind(" backup ")?)?;
+    let number = number.get(" backup ".len()..)?;
+    let folder = path.parent().filter(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Backups")))?;
+    // Only the numbers `back_up` gives count, written as it writes them.
+    let numbered = number.parse::<u32>().is_ok_and(|n| (1..=super::BACKUP_RUN_LIMIT).contains(&n) && n.to_string() == number);
+    (numbered && !s.name.eq_ignore_ascii_case(stem)).then(|| folder.with_file_name(format!("{name}.{ext}")))
 }
 
 /// Decode one source's audio file at the session rate.
@@ -922,6 +947,45 @@ mod save_tests {
         let backup = |n: usize| std::fs::read(dir.join(format!("Backups/Song backup {n}.scraft"))).ok();
         assert_eq!(std::fs::read_dir(dir.join("Backups")).unwrap().count(), 10);
         assert_eq!((backup(1), backup(2), backup(11)), (None, Some(versions[1].clone()), Some(versions[10].clone())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opened where it lies, a backup plays the session's audio. Saving it needs a place of its own:
+    /// nothing is written over it or beside it.
+    #[test]
+    fn a_backup_opens_with_the_sessions_audio_and_is_not_saved_over() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-open-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let backup = dir.join("Backups/Song backup 1.scraft");
+        let kept = std::fs::read(&backup).unwrap();
+        let level = |e: &Engine| e.session().pool.get(e.session().sources[0].id).unwrap().buffer.channels[0][0];
+
+        let mut b = Engine::default();
+        assert!(backup_original(&dir.join("backups/song BACKUP 1.scraft"), e.session()).is_some(), "opened by another case");
+        assert_eq!(open_session(&mut b, &backup).unwrap(), Vec::<String>::new());
+        assert_eq!(level(&b), 0.5);
+        assert!(!b.is_dirty());
+        assert!(b.execute("session.save", &json!({})).is_err(), "Save asks for a place");
+        let own = dir.join("Earlier/Earlier.scraft");
+        b.execute("session.save_as", &json!({"path": own})).unwrap();
+        assert_eq!(level(&reopen(&own.to_string_lossy())), 0.5);
+        assert_eq!(std::fs::read(&backup).unwrap(), kept);
+        assert_eq!(std::fs::read_dir(dir.join("Backups")).unwrap().count(), 1);
+
+        let mut other = Engine::default();
+        let imported = other.execute("file.import_session_data", &json!({"path": backup})).unwrap();
+        assert_eq!(imported["missing"], json!([]), "{imported}");
+
+        // Saved in `Backups/` on purpose, a session has its audio beside it and stays where it is.
+        b.execute("session.save_as", &json!({"path": backup, "replace": true})).unwrap();
+        let mut c = Engine::default();
+        assert_eq!(open_session(&mut c, &backup).unwrap(), Vec::<String>::new());
+        assert!(c.path.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

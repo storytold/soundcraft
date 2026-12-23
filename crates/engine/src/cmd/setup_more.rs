@@ -666,6 +666,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
+    let links = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
     let mut reader = crate::io::SourceReader::new(e, sr);
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
@@ -673,8 +674,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
-        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
-        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+        let read = reader.read(&mut ns, &links, samples.contains(&src.id));
+        if let Ok(abs) = crate::io::stored_path(&src.path, &links) {
             ns.path = abs.to_string_lossy().into_owned();
         }
         match read {
