@@ -1181,7 +1181,8 @@ mod tests {
     }
 
     /// The keys that a menu shows run the command they stand beside, and not one that shows the same keys, on macOS and
-    /// off it. Space and Cmd+= are shared on purpose: they switch between the commands that show them.
+    /// off it. Space and Cmd+= are shared on purpose: they switch between the commands that show them. A Mac-only Control
+    /// chord runs neither its command nor any that needs Control off macOS.
     #[test]
     fn the_keys_of_a_command_run_that_command() {
         // The texts that stand for several keys; those have code of their own.
@@ -1206,12 +1207,33 @@ mod tests {
         let held = |want: Modifiers, mac: bool| {
             if !mac && (want.command || want.ctrl) { Modifiers { ctrl: true, command: true, ..want } } else { want }
         };
+        // Whether the command with this id has a shortcut without Ctrl, the Mac Control key.
+        let without_ctrl = |id: &str| {
+            let shortcut = soundcraft_engine::command_specs()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.shortcut)
+                .or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3));
+            shortcut.and_then(parse).is_some_and(|(m, _)| !m.ctrl)
+        };
         for mac in [true, false] {
             let shown = |shortcut: &&str| !shortcut_label(shortcut, mac).is_empty();
             for command in soundcraft_engine::command_specs() {
-                let Some(shortcut) = command.shortcut.filter(shown) else { continue };
+                let Some(shortcut) = command.shortcut else { continue };
                 let Some((want, key)) = parse(shortcut).filter(|keys| *keys != (Modifiers::NONE, Key::Space)) else { continue };
                 let modifiers = held(want, mac);
+                if !shown(&shortcut) {
+                    // A Mac-only Control chord has no key off macOS: the same keys are the chord's Cmd, and run
+                    // what that is, never this command, and no command that needs Control either.
+                    let found = command_for(key, modifiers, mac);
+                    assert_ne!(found, Some(command.id), "{shortcut:?}, mac: {mac}");
+                    assert!(found.is_none_or(without_ctrl), "{shortcut:?} ran {found:?}, mac: {mac}");
+                    let mut app = app_with_selection();
+                    app.engine.journal.clear();
+                    super::fixed(&mut app, key, modifiers, mac);
+                    assert_ne!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
+                    continue;
+                }
                 // Off macOS a shortcut's Ctrl matches nothing in the list, so only code of its own can run these.
                 let not_from_list = !mac && PC_CTRL_CHORDS.contains(&shortcut);
                 if !not_from_list {
@@ -1224,18 +1246,42 @@ mod tests {
                 app.engine.journal.clear();
                 let taken = super::fixed(&mut app, key, modifiers, mac);
                 assert!(taken || !not_from_list, "{shortcut:?}, mac: {mac}");
-                if taken && app.dialogs.open.is_none() {
+                if let Some(opened) = &app.dialogs.open {
+                    // The dialog is the one the command's own menu item opens.
+                    let mut asked = app_with_selection();
+                    assert!(crate::menus::invoke_shortcut_dialog(&mut asked, command.id), "{shortcut:?}, mac: {mac}");
+                    let asked = asked.dialogs.open.as_ref().map(std::mem::discriminant);
+                    assert_eq!(Some(std::mem::discriminant(opened)), asked, "{shortcut:?} opened {opened:?}, mac: {mac}");
+                } else if taken {
                     assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
                 }
             }
             for (id, _, _, shortcut) in crate::menus::UI_COMMANDS {
-                let Some(shortcut) = shortcut.filter(|s| shown(s) && *s != "Cmd+=") else { continue };
+                let Some(shortcut) = shortcut.filter(|s| *s != "Cmd+=") else { continue };
                 let Some((want, key)) = parse(shortcut) else { continue };
                 let modifiers = held(want, mac);
-                assert_eq!(command_for(key, modifiers, mac).or_else(|| ui_command_for(key, modifiers, mac)), Some(*id), "{shortcut:?}, mac: {mac}");
+                let found = command_for(key, modifiers, mac).or_else(|| ui_command_for(key, modifiers, mac));
+                if !shown(&shortcut) {
+                    // As for the engine's commands: no key of its own off macOS, and none that needs Control.
+                    assert_ne!(found, Some(*id), "{shortcut:?}, mac: {mac}");
+                    assert!(found.is_none_or(without_ctrl), "{shortcut:?} ran {found:?}, mac: {mac}");
+                    if *id == "window.search" {
+                        let mut app = app_with_selection();
+                        super::fixed(&mut app, key, modifiers, mac);
+                        assert!(!app.ui.show_search, "{shortcut:?}, mac: {mac}");
+                    }
+                    continue;
+                }
+                assert_eq!(found, Some(*id), "{shortcut:?}, mac: {mac}");
                 assert!(mac || legacy_clipboard_command(key, modifiers, true).is_none(), "{shortcut:?}");
-                // Of the window's commands, only Search is run by code of its own.
-                assert!(*id == "window.search" || !super::fixed(&mut app_with_selection(), key, modifiers, mac), "{shortcut:?}, mac: {mac}");
+                let mut app = app_with_selection();
+                let taken = super::fixed(&mut app, key, modifiers, mac);
+                if *id == "window.search" {
+                    // Search is the one window command run by code of its own: it shows the Search window.
+                    assert!(taken && app.ui.show_search, "{shortcut:?}, mac: {mac}");
+                } else {
+                    assert!(!taken, "{shortcut:?}, mac: {mac}");
+                }
             }
         }
     }
