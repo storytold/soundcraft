@@ -543,7 +543,9 @@ impl Dialogs {
     /// now, so a host client's OK right after that command (freeing a number, say) is not held off by the last pass. An
     /// open Clear question words itself again, so the clips and plugins it names are the ones Remove takes now (a track
     /// duplicated meanwhile brings a plugin that plays the same file). Clips and files a command took away leave its
-    /// lists, so Remove sends only ids that are still there, and the question closes when none is left.
+    /// lists, so Remove sends only ids that are still there, and the question closes when none is left. The plugins the
+    /// question was asked about change only with its words, so a command that puts other plugins under the same words
+    /// still makes Remove ask again.
     pub(crate) fn session_changed(&mut self, s: &Session) {
         match &mut self.open {
             Some(Dialog::MemoryLocation(l)) => l.recheck(s),
@@ -551,7 +553,12 @@ impl Dialogs {
                 let (live_clips, live_sources) = clear_targets(s, clips, sources);
                 match clear_message(s, &live_clips, &live_sources) {
                     Some(now) => {
-                        *plugins = clear_plugins(s, &live_sources);
+                        // Words that stay the same keep the plugins they were asked about: other plugins under the
+                        // same words (the question names only the first few) are still a changed question, and
+                        // Remove refuses it.
+                        if now != *message {
+                            *plugins = clear_plugins(s, &live_sources);
+                        }
                         (*clips, *sources, *message) = (live_clips, live_sources, now);
                     }
                     None => {
@@ -3067,9 +3074,10 @@ mod tests {
         // The Sampler moves to another track with the same name: the words stay, the plugin is another one.
         app.engine.session_mut().track_mut(keys).unwrap().instrument = None;
         app.engine.session_mut().track_mut(keys).unwrap().name = "Old Keys".into();
-        let other = app.engine.session_mut().track_mut(verb).unwrap();
-        other.name = "Keys".into();
-        other.instrument = playing;
+        app.engine.session_mut().track_mut(verb).unwrap().instrument = playing;
+        // The last change goes through a command, which words the question again from the session as it is now.
+        app.run("track.rename", json!({"track": verb.0, "name": "Keys"})).unwrap();
+        dialog_frame(&ctx, &mut app, vec![]);
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert!(app.engine.session().source(kick).is_some(), "Remove must not detach plugins it did not ask about");
         assert_eq!(app.dialogs.open_name(), Some("clear_clips"));
