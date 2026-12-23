@@ -866,7 +866,7 @@ impl SoundApp {
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
-        let mut stopped = false;
+        let marker_shown = self.marker_shown.take();
         while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
             let moved_stopped = matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero) && !self.is_playing();
@@ -924,12 +924,10 @@ impl SoundApp {
                 }
                 TransportRequest::Stop | TransportRequest::Pause => {
                     self.stop_play();
-                    stopped = true;
                 }
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();
-                        stopped = true;
                     } else {
                         self.play_from_selection();
                     }
@@ -950,8 +948,8 @@ impl SoundApp {
                 }
                 TransportRequest::Locate(at) => {
                     self.locate_transport(at);
-                    // The stop may have scrolled back to where playback was.
-                    if stopped && !self.is_playing() {
+                    // A stop just before may have scrolled back to where playback was.
+                    if marker_shown == Some(at) && !self.is_playing() {
                         self.scroll_into_view(at, 0.25);
                     }
                 }

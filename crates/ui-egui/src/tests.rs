@@ -2397,6 +2397,28 @@ fn a_marker_step_right_after_stop_shows_the_marker() {
     }
 }
 
+/// Stop and a jump to anything but a marker, or a click on one, in one frame: the view stays where it is.
+#[test]
+fn only_a_marker_step_scrolls_right_after_stop() {
+    for jump in ["play_timeline", "click"] {
+        let (mut app, _, sec) = kick_ride("latch");
+        app.run("markers.add", json!({"at": 900 * sec, "name": "Far"})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 900 * sec, "end": 910 * sec})).unwrap();
+        app.engine.session_mut().edit.scrolling = "none".into();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 4);
+        app.run("view.scroll", json!({"to": 0})).unwrap();
+        app.run("transport.stop", json!({})).unwrap();
+        if jump == "click" {
+            app.recall_clicked_marker(json!({"name": "Far"})).unwrap();
+        } else {
+            app.run("edit.play_timeline", json!({})).unwrap();
+        }
+        play_frames(&mut app, 2);
+        assert_eq!(app.engine.session().edit.zoom.scroll, 0, "{jump}");
+    }
+}
+
 /// A looped Latch pass is one undo step, even when a round with nothing touched lets the pointer-up
 /// tick run in between.
 #[test]

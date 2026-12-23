@@ -283,6 +283,7 @@ impl SoundApp {
     pub(crate) fn recall_clicked_marker(&mut self, params: Value) -> Result<Value, String> {
         let scroll = self.engine.session().edit.zoom.scroll;
         let went = self.run("markers.recall", params);
+        self.marker_shown = None;
         if self.engine.session().edit.zoom.scroll != scroll {
             let _ = self.engine.execute("view.scroll", &serde_json::json!({ "to": scroll }));
         }
@@ -296,6 +297,7 @@ impl SoundApp {
             && let Some(at) = result["at"].as_i64()
         {
             self.scroll_into_view(at, 0.25);
+            self.marker_shown = Some(at);
         }
     }
 
