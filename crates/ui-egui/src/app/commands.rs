@@ -41,7 +41,7 @@ impl SoundApp {
     /// Say which record-enabled tracks can't be recorded.
     fn explain_refused_takes(&mut self, result: &Value) {
         if let Some(why) = result["warnings"].as_array() {
-            self.ui.say(why.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(". "));
+            self.ui.say(why.iter().filter_map(Value::as_str).map(crate::localization::error_text).collect::<Vec<_>>().join(". "));
         }
     }
 

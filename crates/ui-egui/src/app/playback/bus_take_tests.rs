@@ -137,7 +137,7 @@ fn a_track_that_records_the_audio_input_still_needs_one_beside_a_bus() {
     assert_eq!((t.record(), t.recorded()), ("Cannot record: no audio input device".to_string(), vec![]));
 }
 
-/// Nothing plays into the bus then.
+/// As the app is with `--no-audio`: nothing plays into the bus.
 #[test]
 fn a_bus_is_not_recorded_without_an_audio_output() {
     let mut t = Setup::new("bus-take-no-output");

@@ -159,7 +159,8 @@ impl SoundApp {
         // part (`plan_takes` leaves it out too), so it must not make the pass an audio one.
         let audio = |t: &&soundcraft_model::Track| t.mixer.record_arm && !t.inactive && !t.kind.is_midi();
         // One that would record its own output can't be recorded. It is named, and the others are.
-        let refused = soundcraft_engine::io::refused_takes(self.engine.session());
+        let refused: Vec<String> =
+            soundcraft_engine::io::refused_takes(self.engine.session()).iter().map(|why| crate::localization::error_text(why)).collect();
         let audio_tracks = self.engine.session().tracks.iter().filter(audio).count() > refused.len();
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
         let midi_ready = midi_tracks && self.midi_connected();

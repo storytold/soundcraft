@@ -15,7 +15,8 @@ fn can_play_bus(t: &Track) -> bool {
 }
 
 /// Whether what `t` plays leads back into the bus that is its input: over its output or a send, and the tracks that can
-/// play the busses on the way.
+/// play the busses on the way. Whether these are active and hear their input doesn't count: both can change while `t` is
+/// recorded.
 pub fn feeds_itself(s: &Session, t: &Track) -> bool {
     let Route::Bus(input) = &t.mixer.input else { return false };
     let mut seen = std::collections::HashSet::new();
