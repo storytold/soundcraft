@@ -22,7 +22,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools-class). Everything a user can do is a \
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
-(integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
+(integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". MIDI ticks are 960 per quarter \
+note (3840 per 4/4 bar). Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
 calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while SoundCraft lets agents in: without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's Settings › AI agents switch). `agent_folders` says where files may be opened and saved.";
 
@@ -137,6 +138,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 768000, "description": "Delivery rate in Hz; defaults to the session rate."},
                 "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
+                "replace": {"type": "boolean", "description": "Explicitly replace an existing mix file (default: false)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
             }),
             &["path"],

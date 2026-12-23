@@ -551,6 +551,11 @@ impl Player {
         self.side().generation((track, slot))
     }
 
+    /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
+    pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
+        self.side().refused.contains(&(track, slot))
+    }
+
     /// Whether the player keeps its instance in this slot when it takes a session that needs
     /// `spec` there: `(plugin id, channel count, state generation)` (see
     /// [`soundcraft_mix::instance_specs`]), or `None` for a slot with no instance of that kind.
@@ -613,6 +618,11 @@ impl Player {
     #[doc(hidden)]
     pub fn set_state_reader(&self, track: TrackId, slot: usize, reader: Box<dyn PluginStateReader>) {
         self.side().states.insert((track, slot), reader);
+    }
+
+    #[doc(hidden)]
+    pub fn set_state_refused(&self, track: TrackId, slot: usize) {
+        self.side().refused.insert((track, slot));
     }
 
     /// Opens the plugin's own editor window. Main thread only.

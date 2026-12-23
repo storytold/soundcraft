@@ -203,6 +203,21 @@ fn cancelling_by_button_or_escape_adds_nothing_to_undo() {
 }
 
 #[test]
+fn a_text_pasted_into_the_comments_of_a_new_location_ends_where_a_comment_does() {
+    let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+    add_marker_key(&mut h);
+    h.event(Event::Text("Bridge".into()));
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
+    h.run_steps(1);
+    h.event(Event::Paste("é\n".repeat(3_000)));
+    h.run_steps(1);
+    enter_on(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None, "{}", h.state().ui.status);
+    assert_eq!(named(&h, "Bridge").comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+}
+
+#[test]
 fn ok_adds_the_fields_set_through_the_widgets_as_one_undo_step() {
     let mut h = harness(SoundApp::new(engine(), None, Services::default()));
     add_marker_key(&mut h);
@@ -895,4 +910,21 @@ fn a_name_typed_back_in_memory_locations_does_not_undo_a_later_rename() {
     click(&mut h, at);
     click(&mut h, pos2(5.0, 995.0));
     assert_eq!(h.state().engine.session().markers[0].name, "Chorus");
+}
+
+/// Not the position that far from the start of the session, which counts from bar 1 and from its start time.
+#[test]
+fn memory_locations_show_how_long_a_selection_is() {
+    use soundcraft_time::TimeFormat;
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    // Two bars at 120 BPM, in a session that starts at one hour.
+    app.run("markers.add", json!({"name": "Chorus", "kind": "selection", "start": 96_000, "end": 288_000})).unwrap();
+    app.engine.session_mut().timecode_start = 3_600 * 48_000;
+    let mut h = harness(app);
+    for (format, length) in [(TimeFormat::BarsBeats, "2| 0| 000"), (TimeFormat::Timecode, "00:00:04:00")] {
+        h.state_mut().engine.session_mut().edit.main_counter = format;
+        h.run_steps(2);
+        assert_eq!(h.query_all_by_label(length).count(), 1, "{format:?}");
+    }
 }
