@@ -659,7 +659,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
-                None => err(format!("menu item `{path}` is not implemented yet")),
+                None => err(crate::menus::unavailable("", path).unwrap_or_else(|| format!("menu item `{path}` is not implemented yet"))),
             }
         }
         "ui.set" => match app.run("ui.set", p.clone()) {

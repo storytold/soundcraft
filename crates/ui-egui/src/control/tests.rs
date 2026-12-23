@@ -1013,6 +1013,21 @@ fn menu_invoke_refuses_the_object_command() {
     assert_eq!(flags(&app), before, "no track's object flag changed");
 }
 
+/// The Object view leaf has no command of its own, so a request that names only its menu path, or
+/// gives an empty `id` beside it, still gets the reason it is not available.
+#[test]
+fn menu_invoke_gives_the_reason_for_the_object_leaf_without_a_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let path = "View > Mix Window Views > Object";
+    for params in [json!({"path": path}), json!({"path": path, "id": ""})] {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("object routing isn't implemented")), "{params}: {v}");
+    }
+}
+
 /// Disk Allocation has no window, so `ui.menu.invoke` refuses it whether the caller names its
 /// command or its menu path, instead of answering that it was invoked.
 #[test]
