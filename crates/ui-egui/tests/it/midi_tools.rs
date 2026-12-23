@@ -2,7 +2,7 @@
 //! Draw adds notes whatever the Edit window's tool is; Erase deletes a clicked note, and a drag
 //! deletes every note it crosses as one undo step.
 use egui::accesskit::{Role, Toggled};
-use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use egui::{CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -57,14 +57,14 @@ fn the_palette_names_each_tool_and_the_keyboard_picks_one() {
     assert_eq!(h.get_by_role_and_label(Role::RadioButton, "Select").accesskit_node().toggled(), Some(Toggled::False));
 }
 
-fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
+fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) -> CursorIcon {
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
-    ctx.run_ui(raw, |ui| {
+    let mut out = ctx.run_ui(raw, |ui| {
         app.logic(ui.ctx());
         app.ui(ui);
-    })
-    .textures_delta
-    .clear();
+    });
+    out.textures_delta.clear();
+    out.platform_output.cursor_icon
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -273,6 +273,9 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
         app,
     );
     h.run_steps(4);
+    // The velocity steps change the selected notes, so they wait for a selection.
+    h.state_mut().midi.selected = vec![0, 1];
+    h.run_steps(2);
     let editor = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 320.0));
     let palette = h.get_by_role_and_label(Role::RadioButton, "Erase").rect();
     let grid = h
@@ -326,5 +329,62 @@ fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
     match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
         Some(ClipContent::Midi { sequence }) => serde_json::to_value(&sequence.notes).unwrap(),
         _ => panic!("MIDI clip required"),
+    }
+}
+
+/// #2879: Escape during a move or a trim of a note drops it, as it does an Erase drag: the note stays as it was,
+/// also once the button comes up, and Undo has nothing new. Without Escape the same drag edits the note.
+#[test]
+fn escape_drops_a_note_move_or_trim() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let at = pos2(body.left() + 300.0, body.top() + 60.0);
+    click(&ctx, &mut app, at);
+    app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
+    frame(&ctx, &mut app, vec![]);
+    // The note's trim zones, by their cursor: its end is the last of them, its middle halfway between the two.
+    let zones: Vec<Pos2> = (-200..200)
+        .map(|dx| at + vec2(dx as f32, 0.0))
+        .filter(|&p| frame(&ctx, &mut app, vec![Event::PointerMoved(p)]) == CursorIcon::ResizeHorizontal)
+        .collect();
+    let (first, end) = (zones[0], *zones.last().unwrap());
+    let note = |app: &SoundApp| match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => (sequence.notes[0].pitch, sequence.notes[0].start, sequence.notes[0].length),
+        _ => panic!("MIDI clip required"),
+    };
+    for (from, trim) in [(end, true), (first + (end - first) / 2.0, false)] {
+        for escape in [true, false] {
+            let (before, revision) = (note(&app), app.engine.revision);
+            frame(&ctx, &mut app, vec![Event::PointerMoved(from)]);
+            frame(&ctx, &mut app, vec![button(from, true)]);
+            for step in 1..=10 {
+                frame(&ctx, &mut app, vec![Event::PointerMoved(from + vec2(step as f32 * 10.0, 0.0))]);
+            }
+            assert_eq!(app.midi.drag.as_ref().map(|d| d.trim.is_some()), Some(trim), "the drag under test is held");
+            if escape {
+                for pressed in [true, false] {
+                    frame(
+                        &ctx,
+                        &mut app,
+                        vec![Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }],
+                    );
+                }
+            }
+            frame(&ctx, &mut app, vec![Event::PointerMoved(from + vec2(110.0, 0.0))]);
+            frame(&ctx, &mut app, vec![button(from + vec2(110.0, 0.0), false)]);
+            frame(&ctx, &mut app, vec![]);
+            assert_eq!(note(&app) == before, escape, "trim: {trim}, escape: {escape}: {before:?} became {:?}", note(&app));
+            assert_eq!(app.engine.revision == revision, escape, "trim: {trim}, escape: {escape}: the document");
+        }
     }
 }

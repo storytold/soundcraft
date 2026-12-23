@@ -1,5 +1,6 @@
-use super::plugin_menu::{MenuSearch, menu_row};
+use super::plugin_menu::{MenuSearch, styled_menu_row};
 use super::{Route, SoundApp, Track, TrackId, Ui, json};
+use std::collections::HashSet;
 
 pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
     match r {
@@ -94,6 +95,38 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
         .show(|ui| if midi { midi_input_menu(app, ui, id) } else { route_menu(app, ui, id, input) });
 }
 
+/// What other tracks than `id` have as their input (`input`) or as their output, by the names the commands take: the
+/// hardware paths, then the busses. A bus may have the name of a hardware input.
+fn used_by_others(s: &soundcraft_model::Session, id: TrackId, input: bool) -> (HashSet<String>, HashSet<String>) {
+    let (mut paths, mut busses) = (HashSet::new(), HashSet::new());
+    // A MIDI or instrument track's input is a MIDI device and channel. A track with no audio path has the default routes
+    // without using them, but the instrument of a MIDI track plays into the track's output.
+    let used = |t: &Track| if input { t.kind.is_audio_path() && !t.kind.is_midi() } else { t.kind.is_audio_path() || t.instrument.is_some() };
+    for t in s.tracks.iter().filter(|t| t.id != id && used(t)) {
+        match if input { &t.mixer.input } else { &t.mixer.output } {
+            Route::Bus(b) => busses.extend(s.bus(*b).map(|b| b.name.clone())),
+            Route::Hardware(h) if input => {
+                paths.extend(soundcraft_engine::no_input::numbered_inputs(h, t.format.channels()).map(|i| format!("In {i}")));
+            }
+            Route::Main if !input => paths.extend(["main".to_string()]),
+            Route::Hardware(h) if s.outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(h)) => paths.extend(["main".to_string()]),
+            Route::Main | Route::Hardware(_) | Route::Instrument { .. } | Route::None => {}
+        }
+    }
+    (paths, busses)
+}
+
+/// A path's row in the input or output menu, drawn by `draw`. One that another track uses is bold, and a screen reader
+/// says so.
+fn path_row(ui: &mut Ui, label: &str, used: bool, draw: impl FnOnce(&mut Ui, egui::RichText) -> egui::Response) -> bool {
+    let text = egui::RichText::new(label);
+    let row = draw(ui, if used { text.family(egui::FontFamily::Name("bold".into())) } else { text });
+    if used {
+        ui.ctx().accesskit_node_builder(row.id, |node| node.set_description(crate::localization::text("Used by another track")));
+    }
+    row.clicked()
+}
+
 /// Input or output menu: no route and buses on both, plus the main output (outputs) or inputs 1-8
 /// (inputs). Its search field takes typing at once and finds any of them, not just the buses.
 fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
@@ -110,30 +143,58 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     } else {
         fixed.push((main_name, "main".to_string()));
     }
+    let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
+    let row = |ui: &mut Ui, highlighted: bool, label: &str, used: bool| path_row(ui, label, used, |ui, text| styled_menu_row(ui, highlighted, text));
     if search.typing() {
-        let visible: Vec<(&String, &String)> =
-            fixed.iter().map(|(l, v)| (l, v)).chain(busses.iter().map(|b| (b, b))).filter(|(l, _)| search.matches(l)).collect();
-        let picked = search.rows(ui, visible.len(), 420.0, |ui, i, highlighted| visible.get(i).is_some_and(|(l, _)| menu_row(ui, highlighted, l)));
-        if let Some((_, value)) = picked.and_then(|i| visible.get(i)) {
+        let fixed = fixed.iter().map(|(label, value)| (label, value, used_paths.contains(value)));
+        let visible: Vec<(&String, &String, bool)> =
+            fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
+        let picked =
+            search.rows(ui, visible.len(), 420.0, |ui, i, highlighted| visible.get(i).is_some_and(|(l, _, used)| row(ui, highlighted, l, *used)));
+        if let Some((_, value, _)) = picked.and_then(|i| visible.get(i)) {
             let _ = app.run(cmd, json!({"track": id.0, key: value}));
             ui.close();
         }
         return;
     }
+    let mut picked = None;
     for (label, value) in &fixed {
-        if ui.button(label).clicked() {
-            let _ = app.run(cmd, json!({"track": id.0, key: value}));
-            ui.close();
+        if !input && value == "main" {
+            let output = ui.menu_button(crate::localization::text("Output"), |ui| {
+                if path_row(ui, label, used_paths.contains(value), |ui, text| ui.button(text)) {
+                    picked = Some(value);
+                }
+            });
+            ui.ctx().accesskit_node_builder(output.response.id, |node| {
+                node.set_expanded(output.inner.is_some());
+            });
+        } else if path_row(ui, label, used_paths.contains(value), |ui, text| ui.button(text)) {
+            picked = Some(value);
         }
     }
     ui.separator();
-    ui.strong(crate::localization::text("Bus"));
-    if let Some(bus) = search
-        .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
-        .and_then(|i| busses.get(i))
-    {
-        let _ = app.run(cmd, json!({"track": id.0, key: bus}));
+    let bus_label = crate::localization::text("Bus");
+    let mut bus_rows = |ui: &mut Ui| {
+        if let Some(bus) = search
+            .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| row(ui, highlighted, b, used_busses.contains(b))))
+            .and_then(|i| busses.get(i))
+        {
+            picked = Some(bus);
+        }
+    };
+    if input {
+        ui.strong(bus_label);
+        bus_rows(ui);
+    } else if !busses.is_empty() {
+        let bus = ui.menu_button(bus_label, bus_rows);
+        ui.ctx().accesskit_node_builder(bus.response.id, |node| {
+            node.set_expanded(bus.inner.is_some());
+        });
+    }
+    if let Some(value) = picked {
+        let _ = app.run(cmd, json!({"track": id.0, key: value}));
         ui.close();
+        return;
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;
