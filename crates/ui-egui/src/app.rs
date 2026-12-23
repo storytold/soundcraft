@@ -38,12 +38,12 @@ impl SoundApp {
             engine.defer_catalog = true;
             engine
         };
-        SoundApp {
+        let mut app = SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
             engine,
-            player,
+            player: None,
             recorder: None,
             record_start: 0,
             record_heard_lag: 0,
@@ -58,6 +58,7 @@ impl SoundApp {
             lost_shown: 0,
             take_plan: None,
             ui: UiState::default(),
+            document_command_status: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,
@@ -125,6 +126,7 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            pending_editors: Vec::new(),
             drag_origin: None,
             last_rev: 0,
             last_gen_count: 0,
@@ -144,6 +146,7 @@ impl SoundApp {
             touched: std::collections::HashSet::new(),
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
+            write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
@@ -155,6 +158,7 @@ impl SoundApp {
             editor_corrections: None,
             frame_ms: 0.0,
             last_frame: None,
+            menu_scans: Default::default(),
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
@@ -166,6 +170,53 @@ impl SoundApp {
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
             synthetic_applied_batches: 0,
+        };
+        // Loading a hosted plugin to read parameter text would stall the window: the app reads
+        // text only through the running instance.
+        app.engine.set_temporary_plugins(false);
+        app.set_player(player);
+        app
+    }
+
+    /// The open audio player.
+    pub fn player(&self) -> Option<&Player> {
+        self.player.as_ref()
+    }
+
+    /// The open audio player, to change its fields. Replacing it goes through
+    /// [`Self::set_player`], which keeps the engine's live plugins in step.
+    pub fn player_mut(&mut self) -> Option<&mut Player> {
+        self.player.as_mut()
+    }
+
+    /// Get the player ready to be dropped: the engine lets go of its live plugins, it stops, and its
+    /// plugin editor windows close. That must happen here, on the main thread: the instances may be
+    /// dropped on another one, which can't close a window and would leave it on screen.
+    ///
+    /// The old player's Stop silences a note the MIDI Editor holds, and its replacement never gets
+    /// that note-on: the editor treats it as cut by a Stop (its key goes dark, and is not struck
+    /// again until let go). A note-on still waiting in the transport requests goes to the new
+    /// player, so that note stays held.
+    pub(crate) fn retire_player(&mut self) {
+        self.engine.set_live_plugins(None);
+        if let Some(old) = &self.player {
+            old.stop();
+            old.close_editors();
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
+        }
+    }
+
+    /// Replace the audio player. The previous live source is cleared before the old player is
+    /// dropped, and the new source is installed before the new player is stored. `None` leaves
+    /// the engine with no live source.
+    pub fn set_player(&mut self, player: Option<Player>) {
+        self.retire_player();
+        self.player = None;
+        if let Some(player) = player {
+            audio::install_live_plugins(&mut self.engine, &player);
+            self.player = Some(player);
         }
     }
 
@@ -256,8 +307,13 @@ impl SoundApp {
         // Frame pacing and the transport simulation use a monotonic host clock instead.
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
+        // No UI pass comes while the window is hidden: a note the MIDI Editor sounds ends here then.
+        crate::midi_editor::tick_audition(self, hidden);
         crate::control::expire_gestures(self, ctx);
+        // A control request may audition a note before `handle_transport` runs.
+        self.sync_live_audio();
         crate::control::drain(self, ctx);
+        crate::menus::dynamic::follow_scans(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
@@ -273,16 +329,7 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard
-                && self.touched.is_empty()
-                && self.touched_sends.is_empty()
-                // A gesture in the separate Mix window has a pointer of its own; once that window
-                // is gone, nothing else will end its merge.
-                && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
-            {
-                self.engine.end_merge();
-            }
+            self.end_idle_merge();
         }
         self.watch_output();
         self.watch_input();
@@ -296,6 +343,8 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
+        // Auditions go after the session that has their track.
+        self.forward_auditions_in_frame();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();
@@ -468,6 +517,8 @@ impl SoundApp {
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
+        crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
         // injects (`ui.key`) can still change a field's selection, which egui reports for the system PRIMARY
         // selection. What automation selects or copies stays in the app.

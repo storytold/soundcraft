@@ -18,6 +18,7 @@ impl SoundApp {
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
         self.pending_open = None;
+        self.pending_editors.clear();
         self.dialogs.session_replaced(self.doc_epoch);
         self.ops.clear_beat_analysis_range();
         // A plan kept from a Stop that couldn't read a take is the old session's.
@@ -26,6 +27,10 @@ impl SoundApp {
         {
             self.media.search_after_load();
             self.imports.cancel_links();
+        }
+        // A newer status, including a device warning, may have replaced the old command error.
+        if self.document_command_status.take().is_some_and(|status| status == self.ui.status) {
+            self.ui.status.clear();
         }
     }
 
@@ -142,7 +147,7 @@ impl SoundApp {
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording;
         if recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {

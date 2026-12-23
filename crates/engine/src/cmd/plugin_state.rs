@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot (required, no default): 0..9 | \"a\"..\"j\" | \"instrument\", state: base64 | null, generation?: n, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
+        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
         enabled: has_tracks,
         run: insert_state,
         journal: false,
@@ -62,8 +62,10 @@ fn state_matches(ins: &soundcraft_model::Insert, state: Option<&[u8]>) -> bool {
     ins.state_bytes().as_deref() == state.filter(|b| !b.is_empty())
 }
 
-/// Optional `params` on `mix.insert_state`. Absent or empty stores nothing. Keys are parameter
-/// ids; values are finite numbers, clamped the same way as `mix.insert_params`.
+/// Optional `params` on `mix.insert_state`. Absent or empty stores nothing. Keys are exact
+/// parameter ids; values are finite numbers, clamped the same way as `mix.insert_params`. Names
+/// and text are deliberately not resolved here: the app's editor capture always has the id and
+/// the number, and a name match could store a different parameter than the editor moved.
 fn param_writes(e: &Engine, track: soundcraft_model::TrackId, slot: Option<usize>, p: &Value) -> Result<Vec<(String, f32)>> {
     let Some(raw) = p.get("params") else { return Ok(Vec::new()) };
     let obj = raw.as_object().ok_or_else(|| bad(CMD, "`params` must be an object"))?;
@@ -145,15 +147,24 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let Some(mut before) = undo {
-        // State is not undoable. The snapshot was taken before this command, so it still has the
-        // previous bytes; put the bytes just stored back, and let undo restore only the parameters.
-        if let Some(ins) = insert_mut(std::sync::Arc::make_mut(&mut before), t, slot) {
-            match &state {
-                Some(bytes) => ins.set_state_bytes(bytes),
-                None => ins.state = None,
+        // State is not undoable. Put the bytes just stored on the snapshot undo will restore, so
+        // undo keeps the captured state and only restores the parameters. A merge already holds
+        // an earlier snapshot; patch that one, because execute_merged would drop a newly pushed
+        // entry and leave the pre-capture bytes on the retained snapshot.
+        let apply_state = |s: &mut soundcraft_model::Session| {
+            if let Some(ins) = insert_mut(s, t, slot) {
+                match &state {
+                    Some(bytes) => ins.set_state_bytes(bytes),
+                    None => ins.state = None,
+                }
             }
+        };
+        if let Some(retained) = e.merge_snapshot_mut() {
+            apply_state(retained);
+        } else {
+            apply_state(std::sync::Arc::make_mut(&mut before));
+            e.push_undo("Set Plugin Parameters", before);
         }
-        e.push_undo("Set Plugin Parameters", before);
     }
     if echo.is_none() {
         e.replace_plugin_state(key.0, key.1);
@@ -259,6 +270,99 @@ mod tests {
     }
 
     #[test]
+    fn merged_insert_state_keeps_captured_bytes_on_the_retained_snapshot() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let inst = e.session().tracks[0].id;
+        e.execute("mix.instrument_param", &json!({"track": inst.0, "param": "cutoff", "value": 1000.0})).unwrap();
+        let old_state = b64::encode(b"old-state");
+        e.execute("mix.insert_state", &json!({"track": inst.0, "slot": "instrument", "state": old_state})).unwrap();
+        e.execute("track.new", &json!({})).unwrap();
+        let audio = e.session().tracks.last().unwrap().id;
+        e.execute("mix.insert", &json!({"track": audio.0, "plugin": "gain", "slot": 0})).unwrap();
+        let gain_before = e.session().track(audio).unwrap().mixer.inserts[0].as_ref().unwrap().params.get("gain").copied();
+        let undo = e.undo_history().len();
+
+        e.execute_merged("mix.insert_param", &json!({"track": audio.0, "slot": 0, "param": "gain", "value": -6.0}), "param").unwrap();
+        let new_state = b64::encode(b"new-state");
+        e.execute_merged(
+            "mix.insert_state",
+            &json!({"track": inst.0, "slot": "instrument", "state": new_state, "params": {"cutoff": 44.0}}),
+            "param",
+        )
+        .unwrap();
+
+        assert_eq!(e.undo_history().len(), undo + 1, "the insert and the captured state stay one undo step");
+        let ins = e.session().track(inst).unwrap().instrument.clone().unwrap();
+        assert_eq!(ins.params.get("cutoff").copied(), Some(44.0));
+        assert_eq!(ins.state_bytes().as_deref(), Some(&b"new-state"[..]));
+
+        assert!(e.undo());
+        let ins = e.session().track(inst).unwrap().instrument.clone().unwrap();
+        assert_eq!(ins.params.get("cutoff").copied(), Some(1000.0), "undo restores the pre-gesture parameter");
+        assert_eq!(ins.state_bytes().as_deref(), Some(&b"new-state"[..]), "undo keeps the captured state");
+        assert_eq!(e.session().track(audio).unwrap().mixer.inserts[0].as_ref().unwrap().params.get("gain").copied(), gain_before);
+    }
+
+    #[test]
+    fn insert_state_after_another_gesture_gets_its_own_undo_step() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let inst = e.session().tracks[0].id;
+        e.execute("mix.instrument_param", &json!({"track": inst.0, "param": "cutoff", "value": 1000.0})).unwrap();
+        e.execute("track.new", &json!({})).unwrap();
+        let audio = e.session().tracks.last().unwrap().id;
+        e.execute("mix.insert", &json!({"track": audio.0, "plugin": "gain", "slot": 0})).unwrap();
+        let gain = |e: &Engine| e.session().track(audio).unwrap().mixer.inserts[0].as_ref().unwrap().params.get("gain").copied();
+        let cutoff = |e: &Engine| e.session().track(inst).unwrap().instrument.as_ref().unwrap().params.get("cutoff").copied();
+        e.execute_merged("mix.insert_param", &json!({"track": audio.0, "slot": 0, "param": "gain", "value": -6.0}), "fader").unwrap();
+        let undo = e.undo_history().len();
+
+        // The fader gesture's key is still set; a plain command and a new gesture do not join it.
+        let state = b64::encode(b"plain");
+        e.execute("mix.insert_state", &json!({"track": inst.0, "slot": "instrument", "state": state, "params": {"cutoff": 44.0}})).unwrap();
+        assert_eq!(e.undo_history().len(), undo + 1, "a plain store is its own undo step");
+        let state = b64::encode(b"knob");
+        let p = json!({"track": inst.0, "slot": "instrument", "state": state, "params": {"cutoff": 55.0}});
+        e.execute_merged("mix.insert_state", &p, "knob").unwrap();
+        assert_eq!(e.undo_history().len(), undo + 2, "a new gesture is its own undo step");
+
+        assert!(e.undo());
+        assert_eq!(cutoff(&e), Some(44.0), "undo of the knob restores the plain store's value");
+        let ins = e.session().track(inst).unwrap().instrument.clone().unwrap();
+        assert_eq!(ins.state_bytes().as_deref(), Some(&b"knob"[..]), "undo keeps the captured state");
+        assert!(e.undo());
+        assert_eq!(cutoff(&e), Some(1000.0));
+        assert_eq!(gain(&e), Some(-6.0), "the fader move is not undone with the instrument");
+    }
+
+    /// A gesture whose first tick only captures state owns no undo step (state is not undoable).
+    /// Its later parameter ticks get their own step instead of patching the unrelated one before.
+    #[test]
+    fn a_gesture_that_starts_with_state_only_gets_its_own_undo_step() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let inst = e.session().tracks[0].id;
+        e.execute("mix.instrument_param", &json!({"track": inst.0, "param": "cutoff", "value": 1000.0})).unwrap();
+        e.execute("mix.mute", &json!({"tracks": [inst.0], "value": true})).unwrap();
+        let undo = e.undo_history().len();
+
+        let state = b64::encode(b"first");
+        e.execute_merged("mix.insert_state", &json!({"track": inst.0, "slot": "instrument", "state": state}), "knob").unwrap();
+        assert_eq!(e.undo_history().len(), undo, "captured state alone is not an undo step");
+        let state = b64::encode(b"second");
+        let p = json!({"track": inst.0, "slot": "instrument", "state": state, "params": {"cutoff": 55.0}});
+        e.execute_merged("mix.insert_state", &p, "knob").unwrap();
+        assert_eq!(e.undo_history().len(), undo + 1, "the parameter change is its own step");
+
+        assert!(e.undo());
+        let track = e.session().track(inst).unwrap();
+        assert_eq!(track.instrument.as_ref().unwrap().params.get("cutoff").copied(), Some(1000.0));
+        assert!(track.mixer.mute, "undoing the knob does not undo the mute");
+        assert_eq!(track.instrument.as_ref().unwrap().state_bytes().as_deref(), Some(&b"second"[..]), "undo keeps the captured state");
+    }
+
+    #[test]
     fn storing_the_same_state_again_changes_nothing() {
         let mut e = Engine::default();
         e.execute("track.new", &json!({})).unwrap();
@@ -290,6 +394,23 @@ mod tests {
         ] {
             assert!(e.execute("mix.insert_state", &p).is_err(), "{p}");
         }
+    }
+
+    #[test]
+    fn params_take_exact_ids_and_numbers_not_names_or_text() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        let t = e.session().tracks[0].id.0;
+        e.execute("mix.insert", &json!({"track": t, "plugin": "gain", "slot": 0})).unwrap();
+        let gain = |e: &Engine| e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params.get("gain").copied();
+        let before = gain(&e);
+        let err = e.execute("mix.insert_state", &json!({"track": t, "slot": 0, "state": null, "params": {"Gain": -6.0}})).unwrap_err();
+        assert!(err.to_string().contains("has no parameter(s): Gain"), "a name, or an id in another case, is not a key here: {err}");
+        let err = e.execute("mix.insert_state", &json!({"track": t, "slot": 0, "state": null, "params": {"gain": "-6 dB"}})).unwrap_err();
+        assert!(err.to_string().contains("need a numeric value: gain"), "text is not a value here: {err}");
+        assert_eq!(gain(&e), before, "a refused call stores nothing");
+        e.execute("mix.insert_state", &json!({"track": t, "slot": 0, "state": null, "params": {"gain": -6.0}})).unwrap();
+        assert_eq!(gain(&e), Some(-6.0));
     }
 
     /// `slot` has no default here: the instrument and insert 0 are both plausible targets for a
