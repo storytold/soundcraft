@@ -4,7 +4,7 @@ use super::sizer::{GuiSizer, sizing_rect};
 use clap_sys::ext::gui::clap_window_handle;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW,
@@ -309,7 +309,7 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
 /// thread. Plugins post themselves work there to finish on the main thread, through one window for
 /// all their instances. Call it before an instance goes: a message for it that arrives later finds
 /// it freed, and the plugin crashes. Messages of the app and of other plugins stay where they are, and
-/// so do those for windows a plugin gets from another library.
+/// so do those for windows a plugin gets from another library, unless they sit inside one of its own.
 pub fn deliver_waiting(code: *const c_void) {
     unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> i32 {
         // SAFETY: `out` is the vector passed to `EnumThreadWindows` below, which outlives the call.
@@ -327,9 +327,12 @@ pub fn deliver_waiting(code: *const c_void) {
     let mut windows: Vec<HWND> = Vec::new();
     // SAFETY: `collect` gets the vector's address, valid for the whole call.
     unsafe { EnumThreadWindows(thread, Some(collect), &raw mut windows as LPARAM) };
+    let top_level = windows.len();
     let mut h = std::ptr::null_mut();
     let mut restarts = 0;
     loop {
+        // SAFETY: only sets this thread's last error. The end of the list leaves an older one standing.
+        unsafe { SetLastError(0) };
         // SAFETY: walks the message-only windows, which `EnumThreadWindows` leaves out; no class or title given.
         h = unsafe { FindWindowExW(HWND_MESSAGE, h, std::ptr::null(), std::ptr::null()) };
         if h.is_null() {
@@ -337,6 +340,7 @@ pub fn deliver_waiting(code: *const c_void) {
             if restarts < 3 && unsafe { GetLastError() } == ERROR_INVALID_WINDOW_HANDLE {
                 // The window it had got to went away meanwhile: start over.
                 restarts += 1;
+                windows.truncate(top_level);
                 continue;
             }
             break;
