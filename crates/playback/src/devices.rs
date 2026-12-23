@@ -206,6 +206,9 @@ pub struct DeviceInfo {
     /// What tells it apart from its neighbours (`"2 ch · USB"`); may be empty.
     pub detail: String,
     pub is_default: bool,
+    /// Whether a picker offers it. The others do the same as an offered one, but Default or a name
+    /// saved before devices had ids opens them (ALSA's `default` and `sysdefault`).
+    pub offered: bool,
     /// Most channels any usable configuration offers.
     pub max_channels: u16,
     /// Standard rates the device accepts (in a format the streams convert).
@@ -283,6 +286,7 @@ fn describe(listed: crate::host::Listed, default_id: Option<&str>) -> DeviceInfo
     }
     DeviceInfo {
         is_default: default_id == Some(listed.id.as_str()),
+        offered: listed.offered,
         id: listed.id,
         name: listed.name,
         detail: listed.detail,
@@ -638,7 +642,10 @@ mod tests {
 
     /// A listed device with these configurations, described for the settings window.
     fn info(id: &str, name: &str, ranges: &[cpal::SupportedStreamConfigRange]) -> DeviceInfo {
-        describe(crate::host::Listed { id: id.into(), name: name.into(), detail: String::new(), ranges: ranges.to_vec() }, Some("default-id"))
+        describe(
+            crate::host::Listed { id: id.into(), name: name.into(), detail: String::new(), ranges: ranges.to_vec(), offered: true },
+            Some("default-id"),
+        )
     }
 
     /// An audio system with these devices; `default`: the one the automatic order opens.

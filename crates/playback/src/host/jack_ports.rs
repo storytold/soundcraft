@@ -72,6 +72,7 @@ pub(super) fn groups(direction: Direction) -> Vec<Listed> {
             name: tidy_group(group),
             detail: format!("{n} ch"),
             ranges: vec![server_config(n, rate, buffer)],
+            offered: true,
         })
         .collect()
 }

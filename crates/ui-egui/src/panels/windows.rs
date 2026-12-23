@@ -523,7 +523,7 @@ fn default_entry(systems: &[AudioSystem], draft: &AudioConfig, output: bool) -> 
     let mut cleared = draft.clone();
     *(if output { &mut cleared.output } else { &mut cleared.input }) = None;
     let sys = chosen_system(systems, &cleared, output);
-    let listed = sys.and_then(|s| if output { &s.outputs } else { &s.inputs }.iter().find(|d| d.is_default)).map(|d| d.name.clone());
+    let listed = sys.and_then(|s| if output { &s.outputs } else { &s.inputs }.iter().find(|d| d.is_default && d.offered)).map(|d| d.name.clone());
     listed.or_else(|| default_route(sys, output)).unwrap_or_else(|| crate::localization::text("none").to_string())
 }
 
@@ -547,9 +547,10 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
         Some(v) => soundcraft_playback::devices::listed_as(devices, v)
             .map_or_else(|| crate::localized_format!("{name} (unavailable)", name = v), |d| d.name.clone()),
     };
+    let current = value.clone();
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
-        for d in devices {
+        for d in devices.iter().filter(|d| d.offered || current.as_deref() == Some(d.id.as_str())) {
             // The name, then what tells it apart from its neighbours.
             let text = if d.detail.is_empty() { d.name.clone() } else { format!("{} ({})", d.name, d.detail) };
             ui.selectable_value(value, Some(d.id.clone()), text).on_hover_text(&d.id);
@@ -1276,6 +1277,7 @@ mod playback_engine_tests {
             name: name.into(),
             detail: String::new(),
             is_default,
+            offered: true,
             max_channels: 2,
             sample_rates: vec![48_000],
             buffer_min: None,
@@ -1326,6 +1328,11 @@ mod playback_engine_tests {
         let scarlett = DeviceInfo { buffer_min: Some(128), buffer_max: Some(128), ..device("jack-ports:Scarlett", "Scarlett", false) };
         let jack = system("jack", (true, true), (true, true), vec![scarlett.clone()]);
         assert_eq!(offering(&jack, None), Some(&scarlett));
+        // ALSA's default is not offered, and still tells what Default can do.
+        let default = DeviceInfo { offered: false, ..device("alsa:default", "Default Audio Device", true) };
+        let alsa = system("alsa", (true, true), (true, true), vec![default.clone(), device("alsa:hw:CARD=USB,DEV=0", "Scarlett", false)]);
+        assert_eq!(offering(&alsa, None), Some(&default));
+        assert_eq!(default_entry(&[alsa], &AudioConfig::default(), true), "system default");
         // Elsewhere devices differ: one that is not the default says nothing about it.
         let alsa = system("alsa", (true, true), (true, true), vec![device("alsa:hw:CARD=USB,DEV=0", "Scarlett", false)]);
         assert_eq!(offering(&alsa, None), None);

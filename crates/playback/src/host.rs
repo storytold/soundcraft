@@ -77,6 +77,8 @@ pub(crate) struct Listed {
     pub(crate) detail: String,
     /// Every configuration the device offers; for a JACK port group the one the server runs at.
     pub(crate) ranges: Vec<cpal::SupportedStreamConfigRange>,
+    /// See [`crate::devices::DeviceInfo::offered`].
+    pub(crate) offered: bool,
 }
 
 /// The hosts this build can open on this machine, in the automatic order.
@@ -281,8 +283,9 @@ fn pipewire_alias(id: &str) -> bool {
     matches!(id.strip_prefix("pipewire:").unwrap_or(id), "output_default" | "input_default" | "sink_default")
 }
 
-/// The devices of `host` worth offering for `direction`, tidied (see [`tidy`]). On JACK, which
-/// has no devices of its own, the interfaces its physical ports belong to.
+/// The devices of `host` for `direction`: the ones worth offering, tidied, and the ones only
+/// Default or an old name opens (see [`entry`]). On JACK, which has no devices of its own, the
+/// interfaces its physical ports belong to.
 pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
     use cpal::traits::{DeviceTrait, HostTrait};
     #[cfg(all(feature = "jack", not(target_arch = "wasm32")))]
@@ -290,6 +293,13 @@ pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
         return jack_ports::groups(direction);
     }
     let Ok(all) = host.devices() else { return Vec::new() };
+    let default = match direction {
+        Direction::Output => host.default_output_device(),
+        Direction::Input => host.default_input_device(),
+    }
+    .and_then(|d| d.id().ok())
+    .map(|id| id.to_string());
+    let mut names: Vec<String> = Vec::new();
     // (monitor of an output, entry): real inputs are listed before monitors.
     let mut out: Vec<(bool, Listed)> = Vec::new();
     for d in all {
@@ -313,8 +323,12 @@ pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
                 .filter(|_| desc.as_ref().is_some_and(|x| x.interface_type() != cpal::InterfaceType::Unknown)),
             input_only: desc.as_ref().is_some_and(|x| x.direction() == cpal::DeviceDirection::Input),
         };
-        let Some((name, mut detail, monitor)) = tidy(&raw, direction) else { continue };
-        // Only now, for the entries that are shown: asking for the configs opens the device.
+        let first = !names.iter().any(|name| name == raw.name);
+        if first {
+            names.push(raw.name.to_string());
+        }
+        let Some(((name, mut detail, monitor), offered)) = entry(&raw, direction, default.as_deref() == Some(id.as_str()), first) else { continue };
+        // Only now, for the entries that are kept: asking for the configs opens the device.
         let ranges: Vec<cpal::SupportedStreamConfigRange> = match direction {
             Direction::Output => d.supported_output_configs().map(Iterator::collect).unwrap_or_default(),
             Direction::Input => d.supported_input_configs().map(Iterator::collect).unwrap_or_default(),
@@ -323,7 +337,7 @@ pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
         if let Some(n) = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().filter(|n| *n < 64) {
             detail.insert(0, format!("{n} ch"));
         }
-        out.push((monitor, Listed { id, name, detail: detail.join(" · "), ranges }));
+        out.push((monitor, Listed { id, name, detail: detail.join(" · "), ranges, offered }));
     }
     out.sort_by_key(|(monitor, _)| *monitor);
     out.into_iter().map(|(_, entry)| entry).collect()
@@ -342,10 +356,27 @@ struct Raw<'a> {
     input_only: bool,
 }
 
+/// The entry for a device, and whether it is worth offering. One that is not stays, under its own
+/// name, when something still opens it: Default (`is_default`), or a name that was saved before
+/// devices had ids, which means the `first` device that has it. ALSA lists a card's `sysdefault`
+/// before its `hw`, both under the card's name.
+fn entry(raw: &Raw, direction: Direction, is_default: bool, first: bool) -> Option<(Tidied, bool)> {
+    if let Some(tidied) = tidy(raw, direction) {
+        return Some((tidied, true));
+    }
+    let name = raw.name.trim();
+    let named = first && !name.is_empty() && name != "unknown";
+    let device = raw.id.split_once(':').map_or(raw.id, |(_, device)| device);
+    (is_default || named).then(|| ((name.to_string(), vec![device.to_string()], false), false))
+}
+
+/// A device's name, its detail parts, and whether it is the monitor of an output.
+type Tidied = (String, Vec<String>, bool);
+
 /// The name and detail parts to show for a device, and whether it is the monitor of an output;
 /// `None` for entries that only clutter the list: duplicates of "Default", ALSA's channel-layout
 /// aliases of the same card, other applications' streams.
-fn tidy(raw: &Raw, direction: Direction) -> Option<(String, Vec<String>, bool)> {
+fn tidy(raw: &Raw, direction: Direction) -> Option<Tidied> {
     let (host, device) = raw.id.split_once(':').unwrap_or(("", raw.id));
     let mut name = raw.name.trim().to_string();
     let mut detail: Vec<String> = raw.interface.iter().cloned().collect();
@@ -594,7 +625,16 @@ mod tests {
             "alsa:surround51:CARD=USB,DEV=0",
             "alsa:iec958:CARD=USB,DEV=0",
         ] {
-            assert!(tidy(&raw(hidden, "Scarlett 2i2 USB, USB Audio", None, false), Output).is_none(), "{hidden}");
+            let device = raw(hidden, "Scarlett 2i2 USB, USB Audio", None, false);
+            assert!(tidy(&device, Output).is_none(), "{hidden}");
+            // Default opens it, or a saved name does: known, but not offered.
+            for (is_default, first) in [(true, false), (false, true)] {
+                assert_eq!(
+                    entry(&device, Output, is_default, first).map(|((name, ..), offered)| (name, offered)),
+                    Some((device.name.to_string(), false))
+                );
+            }
+            assert!(entry(&device, Output, false, false).is_none(), "{hidden}");
         }
         let hw = raw("alsa:hw:CARD=0,DEV=0", "Scarlett 2i2 USB, USB Audio", Some("Direct hardware device without any conversions"), false);
         assert_eq!(tidy(&hw, Output), Some(("Scarlett 2i2 USB, USB Audio".into(), vec!["direct".into(), "hw:CARD=0,DEV=0".into()], false)));
