@@ -600,23 +600,25 @@ pub fn chord_name(weights: &[f64; 12], bass: usize) -> Option<String> {
 const MAX_CHORD_BARS: usize = 100_000;
 const MAX_CHORD_NOTES: usize = 10_000_000;
 
-/// Absolute `(start, end, pitch)` tick notes from every MIDI clip on `tracks`, cut to their clip
-/// and sorted by start.
+/// Absolute `(start, end, pitch)` tick notes from every MIDI clip on `tracks`, as long as
+/// they sound, sorted by start.
 fn midi_tick_notes(s: &Session, tracks: &[TrackId]) -> Vec<(i64, i64, u8)> {
     let mut notes: Vec<(i64, i64, u8)> = Vec::new();
     for t in tracks {
+        let mut held = Vec::new();
         for c in s.track(*t).map(|tr| tr.clips()).unwrap_or(&[]) {
             let ClipContent::Midi { sequence } = &c.content else { continue };
             let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
             let end = s.tempo.samples_to_ticks(c.end(), s.sample_rate);
             for n in &sequence.notes {
-                let a = base.saturating_add(n.start);
-                let b = base.saturating_add(n.end()).min(end);
-                if b > a {
-                    notes.push((a, b, n.pitch));
+                let start = base.saturating_add(n.start);
+                if start < end && n.length > 0 {
+                    held.push((soundcraft_midi::Note { start, ..*n }, end));
                 }
             }
         }
+        crate::edit::end_overlong_notes(&mut held);
+        notes.extend(held.iter().map(|(n, _)| (n.start, n.start.saturating_add(n.length), n.pitch)));
     }
     notes.sort_unstable_by_key(|n| n.0);
     notes
@@ -853,7 +855,7 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let cid = s.new_clip_id();
     let name = s.track(t).map(|x| x.name.clone()).unwrap_or_default();
-    crate::edit::place_clip(s, t, Clip::midi(cid, name, start, (end - start).max(1), seq));
+    crate::edit::place_midi_take(s, t, Clip::midi(cid, name, start, (end - start).max(1), seq));
     s.midi_originals.insert(cid.0, performance);
     Ok(json!({"recorded": n, "clip": cid, "quantized": quantized}))
 }
@@ -942,7 +944,7 @@ mod tests {
         }
     }
 
-    /// Input Quantize can move the last note behind the end of what was played. A note behind the end of its clip is
+    /// Input Quantize can move the last note behind the end of what was played. A note that starts behind the end of its clip is
     /// neither heard nor exported.
     #[test]
     fn a_retrospective_clip_holds_its_notes_as_quantized_and_as_played() {

@@ -1360,7 +1360,8 @@ mod tests {
         let clips = e.session().track(t).unwrap().clips().to_vec();
         assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), vec![(0, at(2)), (at(2), at(10)), (at(10), at(12))]);
         let ClipContent::Midi { sequence } = &clips[1].content else { panic!("not MIDI") };
-        assert_eq!(sequence.notes, vec![note(1, 1, 62), note(7, 1, 65)]);
+        // The held note goes on past its clip, under the muted one.
+        assert_eq!(sequence.notes, vec![note(1, 2, 62), note(7, 1, 65)]);
         assert_eq!(sequence.ctrls, vec![soundcraft_midi::CtrlEvent { tick: 6 * soundcraft_time::TICKS_PER_QUARTER, ..cc }]);
     }
 

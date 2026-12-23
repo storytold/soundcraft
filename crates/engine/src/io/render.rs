@@ -149,6 +149,30 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     Ok(true)
 }
 
+/// How long after its clip a render, a score or an exported file lets a note go on, in seconds. A
+/// note whose end got lost (a file without its note-off) must not make them endless.
+const MOST_RING_SECS: f64 = 600.0;
+
+/// The last tick a note of `clip` can reach (see [`MOST_RING_SECS`]).
+pub(crate) fn last_ring_tick(s: &Session, clip: &Clip) -> i64 {
+    s.tempo.samples_to_ticks(clip.end().saturating_add(s.sample_rate.samples(MOST_RING_SECS)), s.sample_rate)
+}
+
+/// The end of the last clip of `t`, or of its last note if that is later. 0 without clips.
+fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
+    let end = t.clips().iter().map(Clip::end).max().unwrap_or(0);
+    end.max(soundcraft_mix::notes_end(s, t).min(end.saturating_add(s.sample_rate.samples(MOST_RING_SECS))))
+}
+
+/// Where the session stops sounding: the end of the last clip, or of the last note, which can be
+/// longer than its clip. What a bounce without a range covers, so a note alone never makes that
+/// longer than a bounce can be.
+pub fn sounding_end(s: &Session) -> Samples {
+    let end = s.content_end();
+    let notes = s.tracks.iter().filter(|t| t.instrument.is_some() && !t.inactive).map(|t| track_end(s, t)).max().unwrap_or(0);
+    end.max(notes.min(s.sample_rate.samples(super::MAX_BOUNCE_SECS)))
+}
+
 /// Commit a track's inserts into a new audio track (Track › Commit).
 pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let s = e.session();
@@ -158,7 +182,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     if !sounds || tr.kind == TrackKind::Master {
         return Ok(None);
     }
-    let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
+    let end = track_end(s, tr);
     if end <= 0 {
         return Ok(None);
     }

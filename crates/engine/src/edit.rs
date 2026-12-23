@@ -311,11 +311,33 @@ pub fn take_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     copy_range(s, track, range).into_iter().filter(|c| !locked(c)).collect()
 }
 
+/// End the notes that are longer than their clip where they stop sounding once clips are put together
+/// in one sequence: at the next note of the same pitch from another clip. `notes` holds each note
+/// with the tick its clip ends at, on one time line.
+pub(crate) fn end_overlong_notes(notes: &mut [(soundcraft_midi::Note, i64)]) {
+    notes.sort_by_key(|(n, _)| n.start);
+    // The start of the nearest later note of each pitch, going backwards. A note that starts before
+    // the clip end is from the same clip, and those overlap as they always did.
+    let mut starts: std::collections::HashMap<u8, Vec<i64>> = std::collections::HashMap::new();
+    for (n, clip_end) in notes.iter_mut().rev() {
+        let later = starts.entry(n.pitch).or_default();
+        if n.start.saturating_add(n.length) > *clip_end {
+            // `later` runs from the last start to the first.
+            let at = later.partition_point(|s| *s >= *clip_end);
+            if let Some(next) = at.checked_sub(1).and_then(|i| later.get(i)) {
+                n.length = n.length.min(next.saturating_sub(n.start)).max(1);
+            }
+        }
+        later.push(n.start);
+    }
+}
+
 /// Merge the MIDI inside `range` into one clip covering the whole range, gaps included, as it
-/// sounds (muted clips stay silent). Returns false for tracks that aren't MIDI or instrument tracks.
+/// sounds (muted clips stay silent, and a note longer than its clip rings on). Returns false for tracks that aren't MIDI or instrument tracks.
 pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     let Some(name) = s.track(track).filter(|t| t.kind.is_midi()).map(|t| t.name.clone()) else { return false };
     let mut merged = soundcraft_midi::Sequence::default();
+    let mut notes = Vec::new();
     {
         let t = TimeCtx::of(s);
         let base = t.ticks(range.start);
@@ -324,9 +346,8 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             let len = t.ticks(range.start.saturating_add(part.end())).saturating_sub(base).saturating_sub(at);
             let ClipContent::Midi { sequence } = part.content else { continue };
             for mut n in sequence.notes.into_iter().filter(|n| (0..len).contains(&n.start)) {
-                n.length = n.length.min(len - n.start);
                 n.start += at;
-                merged.notes.push(n);
+                notes.push((n, at + len));
             }
             for mut c in sequence.ctrls.into_iter().filter(|c| (0..len).contains(&c.tick)) {
                 c.tick += at;
@@ -338,6 +359,8 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             }
         }
     }
+    end_overlong_notes(&mut notes);
+    merged.notes = notes.into_iter().map(|(n, _)| n).collect();
     merged.sort();
     let id = s.new_clip_id();
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
@@ -373,6 +396,27 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
         pl.clips.push(clip);
         pl.sort();
     }
+}
+
+/// Place a recorded MIDI take. A note of the clip it cuts into that is still held where the take
+/// begins ends there, rather than ringing over what was just played.
+pub fn place_midi_take(s: &mut Session, track: TrackId, take: Clip) {
+    let at = take.start;
+    let ends: Vec<(ClipId, i64)> = {
+        let t = TimeCtx::of(s);
+        let clips = s.track(track).map(|x| x.clips()).unwrap_or_default();
+        clips.iter().filter(|c| !locked(c) && c.start < at && at < c.end()).map(|c| (c.id, t.ticks(at).saturating_sub(t.ticks(c.start)))).collect()
+    };
+    for (id, end) in ends {
+        let Some(ClipContent::Midi { mut sequence }) = s.find_clip(id).map(|(_, c)| c.content.clone()) else { continue };
+        if let Some(t) = s.track(track) {
+            sequence.notes.iter_mut().filter(|n| n.start < end).for_each(|n| soundcraft_mix::end_note_at(s, t, n, end));
+        }
+        if let Some(c) = s.find_clip_mut(id) {
+            c.content = ClipContent::Midi { sequence };
+        }
+    }
+    place_clip(s, track, take);
 }
 
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;

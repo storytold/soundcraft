@@ -2,7 +2,7 @@ use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{chase_controllers, schedule_notes};
+use super::midi::{ClipNotes, chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::routing::solo_muted;
 use super::send_automation::SignalAge;
@@ -109,7 +109,7 @@ pub(crate) struct Strip {
     /// The pool audio handed to the instrument with `set_sample` (sample-playing instruments).
     pub(crate) sample: Option<Arc<SourceAudio>>,
     /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek.
-    pub(crate) held: Vec<u8>,
+    pub(crate) held: ClipNotes,
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
@@ -236,7 +236,7 @@ impl Strip {
             plugins: Vec::new(),
             instrument: None,
             sample: None,
-            held: Vec::new(),
+            held: ClipNotes::new(),
             live: LiveNotes::default(),
             chase: true,
             restore_controllers: false,
@@ -515,11 +515,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
             // end left the clips' notes without their note-offs: end them here, except a pitch a
             // live key still holds.
-            for note in strip.held.drain(..) {
+            for &note in strip.held.pitches() {
                 if !strip.live.holds(note) {
                     inst.plugin.note_off(0, note);
                 }
             }
+            strip.held.clear();
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
             // instrument would hold those notes for good. Live input keeps its pedal in
             // `strip.live`, not on the instrument, so keys held live are not released by this.
@@ -529,7 +530,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 inst.plugin.midi(0, [0xB0, 64, 0]);
             }
         }
-        strip.live.set_clip_notes(&strip.held);
+        strip.live.set_clip_notes(strip.held.pitches());
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {

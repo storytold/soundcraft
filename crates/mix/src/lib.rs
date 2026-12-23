@@ -96,7 +96,7 @@ pub use live_midi::{
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{Loudness, StripMeter};
-pub use midi::{delayed_tick, rtp_delay};
+pub use midi::{delayed_tick, end_note_at, notes_end, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,

@@ -48,7 +48,14 @@ fn export_midi_leaves_out_what_a_trimmed_clip_no_longer_plays() {
     let notes = &smf.tracks[0].sequence.notes;
     assert_eq!(notes.len(), 2, "only notes starting inside the clip are exported");
     let late = notes.iter().find(|n| n.pitch == 62).unwrap();
-    assert_eq!(late.start + late.length, 960, "a note running past the clip end is cut at it");
+    assert_eq!((late.start, late.length), (800, 960), "a note running past the clip end keeps its length, as it plays");
+
+    // The same clip again right behind it: the note rings until its own pitch comes back.
+    e.execute("edit.duplicate", &json!({"tracks": [track], "start": 0, "end": 24_000})).unwrap();
+    let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+    let mut held: Vec<_> = smf.tracks[0].sequence.notes.iter().filter(|n| n.pitch == 62).map(|n| (n.start, n.length)).collect();
+    held.sort_unstable();
+    assert_eq!(held, [(800, 960), (1760, 960)]);
 }
 
 #[test]
@@ -93,8 +100,8 @@ fn export_midi_keeps_the_notes_of_a_clip_trimmed_at_both_ends_in_place() {
     let smf = soundcraft_midi::read_smf(&bytes).unwrap();
     let mut notes: Vec<_> = smf.tracks[0].sequence.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
     notes.sort_unstable();
-    // The note cut by the start trim is gone; the others keep their place and the last stops at the end.
-    assert_eq!(notes, vec![(62, 1000, 960), (64, 2000, 880)]);
+    // The note cut by the start trim is gone; the others keep their place and their length.
+    assert_eq!(notes, vec![(62, 1000, 960), (64, 2000, 960)]);
 }
 
 #[test]
@@ -127,4 +134,53 @@ fn midi_bounce_respects_tick_positions_at_different_tempos() {
         assert!(peak(sr * 6 + sr / 10, sr * 6 + sr * 4 / 10) > 0.001, "{bpm}: late note");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// An instrument track with one note of `length` ticks at the start of a clip that is then trimmed
+/// to one beat (24,000 samples). The track and the clip.
+fn note_past_its_clip(e: &mut Engine, length: i64) -> (u64, u64) {
+    let track = e.execute("track.new", &json!({"kind": "instrument", "instrument": "subtractive_synth"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": 384_000})).unwrap()["clip"].as_u64().unwrap();
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length, "velocity": 100})).unwrap();
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().trim_end_to(24_000);
+    (track, clip)
+}
+
+#[test]
+fn a_bounce_and_a_commit_last_until_the_last_note_ends() {
+    let mut e = Engine::default();
+    // Eight seconds.
+    let (track, _) = note_past_its_clip(&mut e, 15_360);
+    let path = std::env::temp_dir().join(format!("soundcraft-note-past-clip-{}.wav", std::process::id()));
+    let bounced = e.execute("file.bounce_mix", &json!({"path": path, "replace": true})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(bounced["frames"], 384_000);
+    e.execute("track.commit", &json!({"tracks": [track]})).unwrap();
+    let audio = e.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).expect("the committed clip");
+    assert!(audio.end() >= 384_000, "the note is committed to its end: {}", audio.end());
+}
+
+#[test]
+fn a_note_without_a_real_end_can_still_be_exported_and_committed() {
+    let mut e = Engine::default();
+    let (track, _) = note_past_its_clip(&mut e, i64::MAX);
+    assert_eq!(soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap().tracks[0].sequence.notes.len(), 1);
+    // Minutes at the most, not months: a bounce and a score.
+    let end = soundcraft_engine::io::sounding_end(e.session());
+    assert!(end < 48_000 * 3600);
+    assert!(soundcraft_engine::score::layout(e.session(), &[])[0].measures.len() < 1000);
+    // The committed track is inactive now, so its note adds nothing to the end again.
+    e.execute("track.commit", &json!({"tracks": [track]})).unwrap();
+    let clips = e.session().content_end();
+    assert!(clips >= end);
+    assert_eq!(soundcraft_engine::io::sounding_end(e.session()), clips);
+}
+
+#[test]
+fn a_score_writes_a_note_longer_than_its_clip_in_full() {
+    let mut e = Engine::default();
+    note_past_its_clip(&mut e, 3840);
+    let part = &soundcraft_engine::score::layout(e.session(), &[])[0];
+    let written: Vec<_> = part.measures.iter().flat_map(|m| &m.items).filter(|n| !n.pitches.is_empty()).map(|n| n.units).collect();
+    assert_eq!(written, [16], "a whole note, in sixteenths");
 }

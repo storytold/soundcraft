@@ -1,0 +1,220 @@
+//! A MIDI note sounds for its whole length, also when its clip ends first (#1848): what the
+//! instrument is told, and when.
+
+use soundcraft_dsp::{Plugin, PluginInfo};
+use soundcraft_midi::{Note, Sequence};
+use soundcraft_mix::{INSTRUMENT_SLOT, MixEngine, PreparedInstance, render_range};
+use soundcraft_model::{ChannelFormat, Clip, Insert, Session, TrackId, TrackKind};
+use soundcraft_time::Range;
+use std::sync::{Arc, Mutex};
+
+/// Samples in a quarter note (960 ticks) at 120 bpm and 48 kHz.
+const Q: i64 = 24_000;
+const BLOCK: usize = 512;
+
+/// `(samples since the start of the run, pitch, on)`.
+type Heard = Vec<(i64, u8, bool)>;
+
+/// An instrument that writes down the notes it gets.
+struct Log {
+    inner: Box<dyn Plugin>,
+    at: i64,
+    heard: Arc<Mutex<Heard>>,
+}
+
+impl Log {
+    fn push(&self, offset: usize, pitch: u8, on: bool) {
+        self.heard.lock().unwrap().push((self.at + offset as i64, pitch, on));
+    }
+}
+
+impl Plugin for Log {
+    fn info(&self) -> &'static PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _id: &str, _v: f32) -> bool {
+        false
+    }
+    fn param(&self, _id: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, _io: &mut [Vec<f32>], frames: usize) {
+        self.at += frames as i64;
+    }
+    fn note_on(&mut self, offset: usize, note: u8, _velocity: u8) {
+        self.push(offset, note, true);
+    }
+    fn note_off(&mut self, offset: usize, note: u8) {
+        self.push(offset, note, false);
+    }
+}
+
+struct Rig {
+    s: Session,
+    t: TrackId,
+    eng: MixEngine,
+    heard: Arc<Mutex<Heard>>,
+    ran: i64,
+}
+
+impl Rig {
+    /// A track with a MIDI clip for each `(start, end, notes)`: clip edges in samples, notes as
+    /// `(pitch, start, length)` in ticks from the clip's start.
+    fn new(clips: &[(i64, i64, &[(u8, i64, i64)])]) -> Self {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.log"));
+        for (start, end, notes) in clips {
+            let id = s.new_clip_id();
+            let clip = Clip::midi(id, "m", *start, end - start, sequence(notes));
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+        }
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = Log { inner: soundcraft_dsp::create("gain").unwrap(), at: 0, heard: Arc::clone(&heard) };
+        let mut eng = MixEngine::new(48_000.0, BLOCK);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.log".into(), ch: 2, plugin: Box::new(log) }]);
+        Self { s, t, eng, heard, ran: 0 }
+    }
+
+    /// Play from `from` to about `to`. The notes heard, at their positions in the session.
+    fn play(&mut self, from: i64, to: i64) -> Heard {
+        let mut out = vec![vec![0.0; BLOCK]; 2];
+        let shift = from - self.ran;
+        let mut pos = from;
+        while pos < to {
+            self.eng.render(&self.s, pos, BLOCK, &mut out);
+            pos += BLOCK as i64;
+        }
+        self.ran += pos - from;
+        std::mem::take(&mut *self.heard.lock().unwrap()).into_iter().map(|(at, p, on)| (at + shift, p, on)).collect()
+    }
+
+    fn clips(&mut self) -> &mut Vec<Clip> {
+        &mut self.s.track_mut(self.t).unwrap().playlist_mut().unwrap().clips
+    }
+}
+
+fn sequence(notes: &[(u8, i64, i64)]) -> Sequence {
+    let notes = notes.iter().map(|&(pitch, start, length)| Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length }).collect();
+    Sequence { notes, ..Default::default() }
+}
+
+#[test]
+fn a_note_ends_at_its_own_end_after_its_clip() {
+    // Alone, before a clip with other notes, and before a muted clip.
+    let mut alone = Rig::new(&[(0, Q, &[(60, 480, 2400)])]);
+    assert_eq!(alone.play(0, 4 * Q), [(Q / 2, 60, true), (3 * Q, 60, false)]);
+    let mut rig = Rig::new(&[(0, Q, &[(60, 480, 2400)]), (Q, 4 * Q, &[(64, 960, 480)])]);
+    assert_eq!(rig.play(0, 4 * Q), [(Q / 2, 60, true), (2 * Q, 64, true), (2 * Q + Q / 2, 64, false), (3 * Q, 60, false)]);
+    let mut rig = Rig::new(&[(0, Q, &[(60, 480, 2400)]), (Q, 4 * Q, &[(60, 960, 480)])]);
+    rig.clips()[1].muted = true;
+    assert_eq!(rig.play(0, 4 * Q), [(Q / 2, 60, true), (3 * Q, 60, false)]);
+}
+
+#[test]
+fn a_note_that_starts_after_its_clip_ends_stays_silent() {
+    let mut rig = Rig::new(&[(0, Q, &[(60, 960, 480), (62, 1200, 480)])]);
+    assert_eq!(rig.play(0, 3 * Q), []);
+    assert_eq!(rig.play(Q + Q / 4, 3 * Q), []);
+}
+
+#[test]
+fn the_same_pitch_in_the_next_clip_takes_over_from_a_ringing_note() {
+    // Two copies of a clip whose note is longer than the clip, then a rest.
+    let notes: &[(u8, i64, i64)] = &[(60, 240, 1440)];
+    let mut rig = Rig::new(&[(0, Q, notes), (Q, 2 * Q, notes)]);
+    let second = Q + Q / 4;
+    let want = [(Q / 4, 60, true), (second, 60, false), (second, 60, true), (second + Q * 3 / 2, 60, false)];
+    assert_eq!(rig.play(0, 4 * Q), want);
+    // From inside the second note there is one note to strike, not two.
+    assert_eq!(rig.play(2 * Q, 4 * Q), [(2 * Q, 60, true), (second + Q * 3 / 2, 60, false)]);
+    // A ringing note that is over just before the next one, inside the same block, keeps its end.
+    let mut rig = Rig::new(&[(0, Q, &[(60, 0, 1000)]), (Q, 2 * Q, &[(60, 43, 100)])]);
+    assert_eq!(rig.play(0, 2 * Q), [(0, 60, true), (25_000, 60, false), (25_075, 60, true), (27_575, 60, false)]);
+}
+
+#[test]
+fn notes_of_one_pitch_that_overlap_are_struck_as_before() {
+    // In one clip that ends before they do: both, with no end in between.
+    let mut rig = Rig::new(&[(0, Q, &[(60, 0, 1920), (60, 480, 1920)])]);
+    assert_eq!(rig.play(0, 3 * Q), [(0, 60, true), (Q / 2, 60, true), (2 * Q + Q / 2, 60, false)]);
+    // In a clip that lies over a longer one whose note ends inside it.
+    let mut rig = Rig::new(&[(0, 4 * Q, &[(60, 0, 2880)]), (Q, 2 * Q, &[(60, 0, 480)])]);
+    assert_eq!(rig.play(0, 4 * Q), [(0, 60, true), (Q, 60, true), (Q + Q / 2, 60, false), (3 * Q, 60, false)]);
+}
+
+#[test]
+fn playing_from_inside_a_ringing_note_strikes_it() {
+    let mut rig = Rig::new(&[(0, Q, &[(60, 480, 2400), (64, 0, 480)]), (Q, 2 * Q, &[(67, 0, 240)])]);
+    let after = 2 * Q + 100;
+    assert_eq!(rig.play(after, 4 * Q), [(after, 60, true), (3 * Q, 60, false)]);
+    // Right at the end of its clip, and once it is over.
+    assert_eq!(rig.play(2 * Q, 4 * Q), [(2 * Q, 60, true), (3 * Q, 60, false)]);
+    assert_eq!(rig.play(3 * Q, 4 * Q), []);
+    // Nor when a note of the same pitch, over by now, had taken its place.
+    let mut rig = Rig::new(&[(0, Q, &[(60, 0, 4800)]), (Q, 2 * Q, &[(60, 0, 480)])]);
+    assert_eq!(rig.play(3 * Q, 6 * Q), []);
+}
+
+#[test]
+fn stopping_while_a_note_rings_past_its_clip_ends_it() {
+    let mut rig = Rig::new(&[(0, Q, &[(60, 480, 9600)])]);
+    assert_eq!(rig.play(0, 2 * Q), [(Q / 2, 60, true)]);
+    rig.eng.monitor_only = true;
+    rig.s.track_mut(rig.t).unwrap().mixer.input_monitor = true;
+    assert_eq!(rig.play(2 * Q, 2 * Q + 1).iter().map(|h| (h.1, h.2)).collect::<Vec<_>>(), [(60, false)]);
+    assert_eq!(rig.play(2 * Q, 3 * Q), []);
+}
+
+#[test]
+fn a_clip_changed_while_its_note_sounds_leaves_nothing_hanging() {
+    // Trimmed to before the playhead, and the note made longer: both while the note sounds.
+    let mut rig = Rig::new(&[(0, 4 * Q, &[(60, 0, 1920)])]);
+    assert_eq!(rig.play(0, Q), [(0, 60, true)]);
+    rig.clips()[0].trim_end_to(Q / 2);
+    let heard = rig.play_on(4 * Q);
+    assert_eq!(heard, [(2 * Q, 60, false)]);
+    let mut rig = Rig::new(&[(0, 3 * Q, &[(60, 0, 1920)])]);
+    assert_eq!(rig.play(0, Q), [(0, 60, true)]);
+    if let soundcraft_model::ClipContent::Midi { sequence } = &mut rig.clips()[0].content {
+        sequence.notes[0].length = 3840;
+    }
+    assert_eq!(rig.play_on(5 * Q), [(4 * Q, 60, false)]);
+}
+
+impl Rig {
+    /// Go on from where the first [`Self::play`] from 0 stopped.
+    fn play_on(&mut self, to: i64) -> Heard {
+        self.play(self.ran, to)
+    }
+}
+
+#[test]
+fn a_clip_cut_inside_a_held_note_sounds_as_it_did() {
+    let session = |cut: bool| {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));
+        let (a, b) = (s.new_clip_id(), s.new_clip_id());
+        let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+        let held = (60, 0, 2880);
+        if cut {
+            clips.push(Clip::midi(a, "l", 0, Q, sequence(&[held])));
+            clips.push(Clip::midi(b, "r", Q, 3 * Q, sequence(&[(64, 480, 480)])));
+        } else {
+            clips.push(Clip::midi(a, "whole", 0, 4 * Q, sequence(&[held, (64, 1440, 480)])));
+        }
+        s
+    };
+    let range = Range::new(0, 4 * Q);
+    let (whole, cut) = (render_range(&session(false), range, BLOCK), render_range(&session(true), range, BLOCK));
+    let loud = whole[0].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    let apart = whole[0].iter().zip(&cut[0]).fold(0.0_f32, |p, (a, b)| p.max((a - b).abs()));
+    assert!(loud > 0.01, "the synth sounds: {loud}");
+    assert!(apart < loud * 1e-4, "{apart} of {loud}");
+}

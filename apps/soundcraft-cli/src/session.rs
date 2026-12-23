@@ -119,7 +119,7 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
         // No range given: bounce the whole session, not whatever edit selection the commands left.
         if p.get("start").is_none() && p.get("end").is_none() {
             p["start"] = json!(0);
-            p["end"] = json!(e.session().content_end().max(1));
+            p["end"] = json!(soundcraft_engine::io::sounding_end(e.session()).max(1));
         }
         let v = e.execute("file.bounce_mix", &p)?;
         outln!(out, "{v}");

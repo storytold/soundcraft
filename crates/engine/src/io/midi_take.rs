@@ -331,7 +331,7 @@ pub fn add_midi_recording_from(
     for (tid, name, seq) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
-        crate::edit::place_clip(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
+        crate::edit::place_midi_take(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
         out.clips.push(cid);
     }
     if !out.clips.is_empty() && !same_pass {
@@ -373,6 +373,59 @@ mod tests {
         assert_eq!(clip.range(), range);
         let ClipContent::Midi { sequence } = clip.content else { panic!("not a MIDI clip") };
         sequence
+    }
+
+    #[test]
+    fn a_take_ends_the_note_it_cuts_into_and_leaves_the_others_alone() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start, length) in [(60, 0, 5000), (64, 100, 200), (67, 3000, 4000)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": length})).unwrap();
+        }
+        let range = Range::new(48_000, 72_000);
+        add_midi_recording(&mut e, range, &[ev(50_000, 0, 0x90, 72, 100)], &["Keys".to_string()], false);
+        let s = e.session();
+        let mut notes = Vec::new();
+        for c in s.track(t).unwrap().clips() {
+            let ClipContent::Midi { sequence } = &c.content else { panic!("not a MIDI clip") };
+            let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+            notes.extend(sequence.notes.iter().map(|n| (n.pitch, base + n.start, n.length)));
+        }
+        notes.sort_unstable();
+        // The take starts at tick 1920.
+        assert_eq!(notes, [(60, 0, 1920), (64, 100, 200), (67, 3000, 4000), (72, 2000, 880)]);
+    }
+
+    #[test]
+    fn a_take_ends_a_held_note_that_real_time_properties_stretch() {
+        for (properties, length) in
+            [(json!({"duration": 200}), 3000), (json!({"duration": 200}), 1500), (json!({"duration": 50, "delay": 300}), 5000)]
+        {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length})).unwrap();
+            for (k, v) in properties.as_object().unwrap() {
+                e.session_mut().edit.values.insert(format!("rtp.{}.{k}", t.0), v.as_f64().unwrap());
+            }
+            assert!(soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap()) > 48_000);
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 24_000, Sequence::default()));
+            let end = soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap());
+            assert!((47_900..=48_000).contains(&end), "{properties}, {length} ticks: ends at {end}");
+        }
+        // With a negative delay a note after the take can play before it. It isn't the take's to change.
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 2500, "length_ticks": 2000})).unwrap();
+        e.session_mut().edit.values.insert(format!("rtp.{}.delay", t.0), -1000.0);
+        crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 2500, Sequence::default()));
+        let lengths = e.session().track(t).unwrap().clips().iter().filter_map(|c| match &c.content {
+            ClipContent::Midi { sequence } => sequence.notes.first().map(|n| n.length),
+            _ => None,
+        });
+        assert_eq!(lengths.collect::<Vec<_>>(), [2000]);
     }
 
     #[test]
