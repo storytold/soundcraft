@@ -344,6 +344,20 @@ fn play_timeline_plays_the_timeline_selection() {
     }
 }
 
+/// Play Timeline while playing moves the playhead and also takes the timeline selection's end or loop.
+#[test]
+fn play_timeline_while_playing_takes_the_timeline_selection_end() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("transport.play", json!({"from": 12_000})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((12_000, None, None)));
+    app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+    app.run("edit.play_timeline", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.sim, Some((48_000, Some(96_000), None)));
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
