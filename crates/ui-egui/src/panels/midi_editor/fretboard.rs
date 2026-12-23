@@ -584,6 +584,9 @@ mod tests {
             let track = app.engine.session().find_clip(clip).unwrap().0;
             let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
             player.silent = false;
+            // The player really plays: a transport that shows playing over a player that is not
+            // would count as playback that ended by itself, and that Stop cuts the note.
+            player.play(0, None, None);
             app.player = Some(player);
             app.engine.live_audio = true;
             app.engine.transport_requests.clear();
