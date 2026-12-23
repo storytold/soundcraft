@@ -212,6 +212,8 @@ impl Vst3Plugin {
             }
         }
         self.pending.clear();
+        // A controller point queued before the load would overwrite the loaded value.
+        self.controls.clear();
         // The loaded state is the latest write of every value.
         let order = self.next_call();
         self.written.fill(order);

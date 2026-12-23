@@ -362,6 +362,17 @@ fn state_saves_component_and_controller_and_restores_them() {
     assert_eq!(q.param("7"), Some(1.0));
 }
 
+/// A controller point queued before a state load is dropped with the other queued changes, so it
+/// cannot overwrite the loaded value in the next block.
+#[test]
+fn a_controller_point_queued_before_a_state_load_is_dropped() {
+    let mut p = prepared_gain();
+    p.midi(0, [0xB0, 5, 32]);
+    assert!(p.load_state(&0.5f64.to_le_bytes()));
+    let out = gain_block(&mut p);
+    assert!(out.iter().all(|&x| (x - 1.0).abs() < 1e-6), "the older controller point replaced the loaded value: {:?}", &out[..4]);
+}
+
 #[test]
 fn state_reader_reads_while_another_thread_processes() {
     let id = id_of("Fixture Gain");
