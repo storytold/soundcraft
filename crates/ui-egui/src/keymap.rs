@@ -359,7 +359,11 @@ pub fn label_of(id: &str) -> String {
 pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use crate::panels::keyboard_shortcuts::change;
     use serde_json::{Value, json};
-    let id = p.get("command").and_then(Value::as_str);
+    // Without a command `reset` is for them all, so one that cannot be read is refused, not left out.
+    let id = match p.get("command") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or("`command` must be a command id, as engine.commands lists them")?),
+    };
     let reset = match p.get("reset") {
         None => false,
         Some(v) => v.as_bool().ok_or("`reset` must be true or false")?,

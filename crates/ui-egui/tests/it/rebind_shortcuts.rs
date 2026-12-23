@@ -106,6 +106,8 @@ fn the_changes_are_part_of_the_saved_ui_state() {
 #[test]
 fn what_cannot_be_a_shortcut_is_refused_and_changes_nothing() {
     let mut app = demo();
+    app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Cmd+Alt+K"})).unwrap();
+    let changes = app.ui.shortcuts.clone();
     for bad in [
         json!({"command": "no.such_command", "shortcut": "F9"}),
         json!({"command": "session.save", "shortcut": "F1-F4"}),
@@ -113,10 +115,13 @@ fn what_cannot_be_a_shortcut_is_refused_and_changes_nothing() {
         json!({"shortcut": "F9"}),
         json!({"command": "session.save", "shortcut": "F9", "reset": true}),
         json!({"command": "session.save", "reset": "yes"}),
+        json!({"command": 7, "reset": true}),
+        json!({"command": null, "reset": true}),
+        json!({"command": ["session.save"], "reset": true}),
     ] {
         assert!(app.run("ui.shortcut", bad.clone()).is_err(), "{bad} accepted");
+        assert_eq!(app.ui.shortcuts, changes, "{bad}");
     }
-    assert_eq!(app.ui.shortcuts, keymap::Rebinds::default());
 }
 
 /// `app` with the Keyboard Shortcuts dialog open and its list narrowed to the command `id`.
