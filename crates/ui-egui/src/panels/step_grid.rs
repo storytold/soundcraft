@@ -379,23 +379,26 @@ fn velocity_at(y: f32, bars: Rect) -> u8 {
 }
 
 /// Sets the velocity of one note of `step` to `v`: the one this drag wrote there before, or else the step's first,
-/// which the lane shows. By index, so a second note in the step keeps its own.
+/// which the lane shows. By index, so a second note in the step keeps its own. A step the drag has written leaves
+/// that note alone once another edit has moved or removed it: the step's first note is not the drag's to change then.
 fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, (usize, Note)>) {
     let before = app.engine.session_arc();
     let Some(ClipContent::Midi { sequence }) = before.find_clip(ClipId(l.clip)).map(|(_, c)| &c.content) else { return };
     let window = step * STEP_TICKS..(step + 1) * STEP_TICKS;
-    let Some((index, note)) = written_index(&sequence.notes, written.get(&step)).or_else(|| {
-        // The same pick as `midi.step_grid`: the earliest, the first of those that start together.
-        sequence
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.pitch == l.pitch && window.contains(&n.start))
-            .min_by_key(|(_, n)| n.start)
-            .map(|(i, n)| (i, *n))
-    }) else {
-        return;
+    let target = match written.get(&step) {
+        Some(w) => written_index(&sequence.notes, Some(w)),
+        None => {
+            // The same pick as `midi.step_grid`: the earliest, the first of those that start together.
+            sequence
+                .notes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.pitch == l.pitch && window.contains(&n.start))
+                .min_by_key(|(_, n)| n.start)
+                .map(|(i, n)| (i, *n))
+        }
     };
+    let Some((index, note)) = target else { return };
     // Only a real change goes to the engine: a call that changes nothing would still add an undo step.
     if note.velocity == v {
         return;
@@ -453,32 +456,38 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
         if pressed && app.engine.merge_key() == Some("step_velocity") {
             app.engine.end_merge();
         }
-        // A new press, another row, page or clip starts fresh, so a stale position never reaches steps the pointer never crossed.
-        let mut drag = ui.ctx().data(|d| d.get_temp::<LaneDrag>(last_key)).filter(|d| !pressed && d.gesture == gesture).unwrap_or_else(|| LaneDrag {
-            gesture,
-            column: here,
-            y: pos.y,
-            written: HashMap::new(),
-        });
-        // A fast drag skips columns between two frames: fill them along the line from the last pointer position.
-        let span = (here - drag.column).abs();
-        for k in 0..=span {
-            let step = l.first_step + drag.column + k * (here - drag.column).signum();
-            // Within one column there is no line to follow: the height is the pointer's now.
-            let y = if span == 0 { pos.y } else { drag.y + (pos.y - drag.y) * k as f32 / span as f32 };
-            if shown.contains_key(&step) {
-                set_lane_velocity(app, l, step, velocity_at(y, bars), &mut drag.written);
+        let held = ui.ctx().data(|d| d.get_temp::<LaneDrag>(last_key));
+        // A drag belongs to the clip, row and page it was pressed on. When one of them changes under a held pointer
+        // (a key moves the row or page, a command picks another clip), the drag ends and the new target waits for a
+        // new press: nothing is written, and the old drag's undo step is closed. The old drag stays recorded until
+        // the pointer is released, so the held pointer does not start a new drag.
+        if !pressed && held.as_ref().is_some_and(|d| d.gesture != gesture) {
+            if app.engine.merge_key() == Some("step_velocity") {
+                app.engine.end_merge();
             }
+        } else {
+            // A new press starts fresh, so a stale position never reaches steps the pointer never crossed.
+            let mut drag = held.filter(|_| !pressed).unwrap_or_else(|| LaneDrag { gesture, column: here, y: pos.y, written: HashMap::new() });
+            // A fast drag skips columns between two frames: fill them along the line from the last pointer position.
+            let span = (here - drag.column).abs();
+            for k in 0..=span {
+                let step = l.first_step + drag.column + k * (here - drag.column).signum();
+                // Within one column there is no line to follow: the height is the pointer's now.
+                let y = if span == 0 { pos.y } else { drag.y + (pos.y - drag.y) * k as f32 / span as f32 };
+                if shown.contains_key(&step) {
+                    set_lane_velocity(app, l, step, velocity_at(y, bars), &mut drag.written);
+                }
+            }
+            // The bars follow the notes the drag writes, also where another note of the step now comes first.
+            if let Some((_, c)) = app.engine.session().find_clip(ClipId(l.clip))
+                && let ClipContent::Midi { sequence } = &c.content
+            {
+                shown.extend(drag.written.iter().filter_map(|(&step, w)| Some((step, written_index(&sequence.notes, Some(w))?.1.velocity))));
+            }
+            drag.column = here;
+            drag.y = pos.y;
+            ui.ctx().data_mut(|d| d.insert_temp(last_key, drag));
         }
-        // The bars follow the notes the drag writes, also where another note of the step now comes first.
-        if let Some((_, c)) = app.engine.session().find_clip(ClipId(l.clip))
-            && let ClipContent::Midi { sequence } = &c.content
-        {
-            shown.extend(drag.written.iter().filter_map(|(&step, w)| Some((step, written_index(&sequence.notes, Some(w))?.1.velocity))));
-        }
-        drag.column = here;
-        drag.y = pos.y;
-        ui.ctx().data_mut(|d| d.insert_temp(last_key, drag));
     } else {
         // The grid cell keeps keyboard focus, so app.rs does not end the merge: the lane ends its own gesture.
         let was = ui.ctx().data_mut(|d| d.remove_temp::<LaneDrag>(last_key)).is_some();

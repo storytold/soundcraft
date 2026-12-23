@@ -530,6 +530,26 @@ fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
     assert!(velocities(&h).iter().any(|(start, v)| *start == 0 && *v > 110), "the first one followed the pointer: {:?}", velocities(&h));
 }
 
+/// An edit from outside that moves the note a held drag wrote leaves the step's other notes alone.
+#[test]
+fn a_held_drag_does_not_change_another_note_once_its_own_has_moved() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    for velocity in [110, 120] {
+        let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": velocity});
+        h.state_mut().engine.execute("midi.note_add", &p).unwrap();
+    }
+    h.run_steps(2);
+    // The drag writes the step's first note (100) and it sorts behind the other two.
+    pointer_at(&mut h, 1, 1.0, Some(true));
+    assert_eq!(velocities(&h)[..3], [(0, 110), (0, 120), (0, 127)], "{:?}", velocities(&h));
+    // Another edit removes the first note, so the drag's index points elsewhere.
+    h.state_mut().engine.execute("midi.note_delete", &json!({"clip": clip.0, "indices": [0]})).unwrap();
+    pointer_at(&mut h, 1, 0.3, None);
+    assert_eq!(velocities(&h)[..2], [(0, 120), (0, 127)], "the held drag left the other notes alone: {:?}", velocities(&h));
+    pointer_at(&mut h, 1, 0.3, Some(false));
+}
+
 /// Pointer events that all arrive in one frame.
 fn one_frame(h: &mut Harness<'_, SoundApp>, button: egui::PointerButton, events: &[(egui::Pos2, Option<bool>)]) {
     for &(pos, pressed) in events {
