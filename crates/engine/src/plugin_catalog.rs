@@ -109,7 +109,8 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
 /// [`entries`], scanning only the formats `on` lets scan (a CLAP or VST3 format switched off is never scanned, and
 /// what an earlier scan found is still listed, for the caller to leave out). Audio Units are listed while `on` lets
 /// them, or with `every` (a list of switched-off formats too) even when it doesn't: listing them reads the system's
-/// list and loads no plugin.
+/// list and loads no plugin. With `scan`, and while `on` lets them, the system's list is read again, so an Audio Unit
+/// installed since the last list is found.
 pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
     let scan_clap = scan && on(Format::Clap);
     let scan_vst3 = scan && on(Format::Vst3);
@@ -154,7 +155,13 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
     }));
     // Listing Audio Units only reads the system's component list; no plugin code is loaded. Not read while the format
     // is switched off, unless the caller lists switched-off formats too.
-    let au = if every || on(Format::Au) { soundcraft_au_host::scan() } else { Vec::new() };
+    let au = if scan && on(Format::Au) {
+        soundcraft_au_host::rescan()
+    } else if every || on(Format::Au) {
+        soundcraft_au_host::scan()
+    } else {
+        Vec::new()
+    };
     out.extend(au.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,

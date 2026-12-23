@@ -181,6 +181,10 @@ pub struct UiState {
     pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
+    /// The status bar shows the UI frame time, a readout for debugging, at any value (idle gaps between frames count
+    /// too); Window › System Usage always shows it. A preference, not part of the layout: recalling a window
+    /// configuration keeps the current one.
+    pub show_frame_time: bool,
     pub show_task_manager: bool,
     pub show_metadata: bool,
     pub show_event_list: bool,
@@ -198,6 +202,8 @@ pub struct UiState {
     /// live in [`preferences::PreferencesState`] and are discarded when the window closes.
     pub show_preferences: bool,
     pub preferences_page: preferences::PreferencesPage,
+    /// Includes disabled controls in Preferences when explicitly enabled.
+    pub show_unavailable_preferences: bool,
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
     pub undo_levels: usize,
@@ -299,6 +305,7 @@ impl Default for UiState {
             color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
+            show_frame_time: false,
             show_task_manager: false,
             show_metadata: false,
             show_event_list: false,
@@ -310,6 +317,7 @@ impl Default for UiState {
             show_playback_engine: false,
             show_preferences: false,
             preferences_page: preferences::PreferencesPage::default(),
+            show_unavailable_preferences: false,
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
@@ -501,13 +509,18 @@ pub enum Gesture {
 /// first queued (`None` when the map did not hold it). [`SoundApp::logic`] drains control
 /// commands before it polls editor edits, so a command can change that stored value before the
 /// flush. The flush drops the entry when the stored value no longer matches: the command owns
-/// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot.
+/// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot,
+/// but only while the instrument has not been replaced.
+/// `generation` is the slot's state generation then: another one means the instrument the value
+/// came from has been replaced, and the entry is dropped too (a new edit of the parameter then
+/// starts a fresh snapshot).
 #[derive(Debug, Clone)]
 pub(crate) struct QueuedInstrumentParam {
     pub(crate) track: TrackId,
     pub(crate) param: String,
     pub(crate) value: f32,
     pub(crate) session_at_queue: Option<f32>,
+    pub(crate) generation: u64,
 }
 
 /// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
@@ -544,7 +557,8 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
-    /// Punch range to trim the take to (pre/post-roll recordings).
+    /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
+    /// start at when loop recording.
     punch: Option<Range>,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
@@ -617,6 +631,8 @@ pub struct SoundApp {
     synthetic_batch: Option<Vec<egui::Event>>,
     /// A scripted press was injected and its release has not been applied by a UI pass yet.
     synthetic_pointer_active: bool,
+    synthetic_modifiers: Option<egui::Modifiers>,
+    host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
     /// `ui.key` requests waiting for the framework's injected input to run.
@@ -751,6 +767,9 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests stand in for the player's live instances: the state generation they were made for.
+    #[cfg(test)]
+    live_generation_fixture: Option<u64>,
     /// Instrument parameters changed in their editors that the session also holds (set by
     /// command): stored with the instrument's state (see `store_plugin_states`), or by
     /// `mix.insert_params` when a due capture returns no state. Each entry remembers the
@@ -762,6 +781,8 @@ pub struct SoundApp {
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
+    /// Plugin scans started from the native menu bar that have not finished (#2632).
+    menu_scans: crate::menus::dynamic::MenuScans,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
     last_meter_block: f64,

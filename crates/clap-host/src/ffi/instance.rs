@@ -277,6 +277,17 @@ impl Instance {
         Ok(out)
     }
 
+    /// Whether the main ports are mono in and stereo out.
+    pub fn mono_to_stereo(&self) -> bool {
+        let main = |is_input| {
+            let ports = self.audio_ports(is_input).ok()?;
+            // The ports that processing uses (`pick_main`): one without channels is never the main one.
+            let mut used = ports.iter().filter(|p| p.channels > 0);
+            used.clone().find(|p| p.main).or_else(|| used.next()).map(|p| p.channels)
+        };
+        main(true) == Some(1) && main(false) == Some(2)
+    }
+
     pub fn note_port(&self) -> Option<NotePort> {
         // SAFETY: see `params`.
         let p = unsafe { self.notes.as_ref() }?;

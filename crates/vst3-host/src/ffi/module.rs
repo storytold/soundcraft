@@ -465,8 +465,8 @@ impl Bundle {
             processing: false,
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
-            in_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
-            out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
+            in_params: ComWrapper::new(ParamChanges::new(0, 0)),
+            out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP, 1)),
             in_events: ComWrapper::new(EventList::new(EVENT_CAP)),
             out_events: ComWrapper::new(EventList::new(EVENT_CAP)),
             // SAFETY: `ProcessContext` is plain data (numbers and small structs); all-zero is valid.

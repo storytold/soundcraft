@@ -24,6 +24,49 @@ fn clips_markers_trim_ignores_the_trimmed_clip() {
     assert_eq!(super::drag::trim_drag_snap(&s, clip_id, 2_000, false, false), 2_000);
 }
 
+/// The height at which the line of a lane whose value never changes is drawn.
+fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -> f32 {
+    let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
+    let h = Harness::builder()
+        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane));
+    let lines = h.output().shapes.iter().filter_map(|x| if let egui::Shape::Path(line) = &x.shape { Some(&line.points) } else { None });
+    let heights: Vec<f32> = lines.flatten().map(|p| p.y).collect();
+    assert!(heights.iter().all(|y| *y == heights[0]), "{param:?}: {heights:?}");
+    heights[0]
+}
+
+#[test]
+fn a_lane_without_automation_runs_at_the_value_of_its_control() {
+    let mut s = Session::default();
+    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let id = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let mixer = &mut s.track_mut(id).unwrap().mixer;
+    (mixer.volume_db, mixer.pan[0], mixer.mute) = (-6.0, 0.5, true);
+    let send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus));
+    mixer.sends[1] = Some(soundcraft_model::SendSlot { level_db: -24.0, pan: -0.5, mute: true, ..send });
+    let mut insert = soundcraft_model::Insert::new("compressor");
+    insert.params.insert("threshold".into(), -30.0);
+    mixer.inserts[2] = Some(insert);
+    let plugin = |param: &str| AutoParam::Plugin { slot: 2, param: param.into() };
+    let release = soundcraft_dsp::plugin_info("compressor").unwrap().param("release").unwrap().default;
+    for (param, value) in [
+        (AutoParam::Volume, -6.0),
+        (AutoParam::Pan(0), 0.5),
+        (AutoParam::Mute, 1.0),
+        (AutoParam::SendLevel(1), -24.0),
+        (AutoParam::SendPan(1), -0.5),
+        (AutoParam::SendMute(1), 1.0),
+        (plugin("threshold"), -30.0),
+        // Not stored with the insert, so the plugin runs at its default.
+        (plugin("release"), release),
+    ] {
+        let mut written = s.clone();
+        written.track_mut(id).unwrap().lane_mut(&param).set_point(0, value);
+        assert_eq!(lane_line(&s, id, &param), lane_line(&written, id, &param), "{param:?}");
+    }
+}
+
 /// The painted header selectors are interactive controls; their accessible name is the field
 /// they edit, not the short value text ("Read", "Waveform") painted inside them.
 #[test]
@@ -153,6 +196,25 @@ fn every_track_comments_field_is_named_for_its_track() {
     for name in &names {
         assert!(h.query_by_label(name).is_some(), "missing comments field {name}");
     }
+}
+
+#[test]
+fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let name = format!("Comments for {}", app.engine.session().tracks[0].name);
+    let mut h = Harness::new_ui_state(
+        |ui, app: &mut SoundApp| {
+            let track = app.engine.session().tracks[0].clone();
+            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)), Color32::BLACK);
+        },
+        app,
+    );
+    h.run();
+    h.get_by_label(&name).focus();
+    h.run();
+    h.event(egui::Event::Paste("é\n".repeat(3_000)));
+    h.run();
+    assert_eq!(h.state().engine.session().tracks[0].comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
 }
 
 #[test]
@@ -917,6 +979,130 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     quick_drag(&mut h, grab, grab + vec2(40.0, 0.0));
     let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
     assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
+}
+
+/// The Edit window, and from where to where to drag in it for `what`.
+fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    let with = |tool: &str, kind: &str| {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 3, "kind": kind})).unwrap();
+        engine.execute("edit.tool", &json!({"tool": tool})).unwrap();
+        harness_with(engine)
+    };
+    let from_lane = |h: Harness<'static, SoundApp>, by: egui::Vec2| {
+        let from = lane_point(&h, 0);
+        (h, from, from + by)
+    };
+    match what {
+        "a selection" => from_lane(with("selector", "audio"), vec2(180.0, 200.0)),
+        "a zoom" => from_lane(with("zoom", "audio"), vec2(180.0, 0.0)),
+        "a new MIDI clip" => from_lane(with("pencil", "midi"), vec2(180.0, 0.0)),
+        "a breakpoint" => {
+            let (h, _, [_, b], _) = breakpoints_over_a_clip("grabber");
+            (h, b, b + vec2(-40.0, -15.0))
+        }
+        "a pencil stroke" => {
+            let (h, _, [a, b], _) = breakpoints_over_a_clip("pencil");
+            (h, a + vec2(20.0, 0.0), b + vec2(20.0, -15.0))
+        }
+        _ => {
+            let h = smart_demo();
+            let tl = timeline(&h);
+            let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 200.0);
+            let s = h.state().engine.session();
+            let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
+            let low = lane.min.y + lane.height() * 0.75;
+            let (from, by) = match what {
+                "a clip's start" => (pos2(xs + 2.0, low), vec2(60.0, 0.0)),
+                "a clip's end" => (pos2(xe - 2.0, low), vec2(-60.0, 0.0)),
+                "a clip" => (pos2((xs + xe) / 2.0, low), vec2(60.0, 0.0)),
+                "a fade" => (pos2(xs + 6.0, lane.min.y + 4.0), vec2(60.0, 0.0)),
+                "a clip's gain" => (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0)),
+                _ => panic!("no such drag: {what}"),
+            };
+            (h, from, from + by)
+        }
+    }
+}
+
+/// A button pressed or let go, for the input of a frame that gets more than that.
+fn button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+fn release(pos: Pos2) -> egui::Event {
+    button(pos, egui::PointerButton::Primary, false)
+}
+
+/// What a drag for `what` makes of the session. Halfway, `rest` makes the rest of its input from where the pointer is and
+/// where the drag goes. A frame gets one event of it or, in a `slow` window, all of it.
+fn dragged(what: &str, rest: impl Fn(Pos2, Pos2) -> Vec<egui::Event>, slow: bool) -> std::sync::Arc<Session> {
+    let (mut h, from, to) = drag_for(what);
+    let (before, halfway) = (h.state().engine.session_arc(), from.lerp(to, 0.5));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(halfway);
+    h.step();
+    let events = rest(halfway, to);
+    // What follows a press in the input of one frame gets to the window in the next one.
+    let frames = events.len();
+    if slow {
+        h.input_mut().events.extend(events);
+    } else {
+        events.into_iter().for_each(|event| h.event(event));
+    }
+    h.run_steps(frames);
+    let after = h.state().engine.session_arc();
+    assert!(slow || after != before, "{what} does something");
+    after
+}
+
+/// The end of a drag that nothing comes between.
+fn straight(_: Pos2, to: Pos2) -> Vec<egui::Event> {
+    vec![egui::Event::PointerMoved(to), release(to)]
+}
+
+#[test]
+fn a_drag_ends_where_the_button_is_let_go_in_a_slow_frame_too() {
+    let and_on = |at, to| [straight(at, to), vec![egui::Event::PointerMoved(to + vec2(30.0, 30.0))]].concat();
+    let mut drags = vec!["a selection", "a zoom", "a new MIDI clip", "a breakpoint", "a pencil stroke"];
+    drags.extend(["a clip's start", "a clip's end", "a clip", "a fade", "a clip's gain"]);
+    drags.retain(|what| dragged(what, and_on, true) != dragged(what, straight, false));
+    assert_eq!(drags, [""; 0], "these end elsewhere");
+}
+
+#[test]
+fn a_drag_goes_on_while_any_button_is_down_in_a_slow_frame_too() {
+    let middle = |at, pressed| button(at, egui::PointerButton::Middle, pressed);
+    let clicked = |at, to| vec![middle(at, true), middle(at, false), egui::Event::PointerMoved(to), release(to)];
+    let let_go_last = |at, to| vec![middle(at, true), release(at), egui::Event::PointerMoved(to), middle(to, false)];
+    let expected = dragged("a clip", straight, false).tracks.clone();
+    for slow in [false, true] {
+        assert_eq!(dragged("a clip", clicked, slow).tracks, expected, "another button is clicked, in a slow frame: {slow}");
+        assert_eq!(dragged("a clip", let_go_last, slow).tracks, expected, "another button is let go last, in a slow frame: {slow}");
+    }
+}
+
+#[test]
+fn a_click_after_a_drag_does_not_move_its_end_in_a_slow_frame() {
+    let press = |at| button(at, egui::PointerButton::Primary, true);
+    let and_click = |at, to| [straight(at, to), vec![egui::Event::PointerMoved(at), press(at), release(at)]].concat();
+    assert_eq!(dragged("a clip", and_click, true).tracks, dragged("a clip", straight, false).tracks);
+}
+
+#[test]
+fn a_drag_from_a_press_in_the_frame_that_ends_another_is_an_undo_step_of_its_own() {
+    let (mut h, from, to) = drag_for("a clip's gain");
+    start_drag(&mut h, from);
+    h.input_mut().events.extend([release(to), button(from, egui::PointerButton::Primary, true)]);
+    h.step();
+    let first = h.state().engine.session().tracks.clone();
+    h.hover_at(to);
+    h.drop_at(to);
+    h.step();
+    assert_ne!(h.state().engine.session().tracks, first, "the second drag does something");
+    assert!(h.state_mut().engine.undo());
+    assert_eq!(h.state().engine.session().tracks, first);
 }
 
 /// Where a clip drag or trim gesture would put the edge it moves, and whether that lands on the grid.
@@ -1981,6 +2167,24 @@ fn dragging_past_the_right_edge_scrolls_the_timeline() {
     assert!(s.edit.selection.end > pointed, "the selection did not follow the scroll");
 }
 
+#[test]
+fn letting_go_past_the_edge_scrolls_the_timeline_no_further() {
+    let scroll = |h: &Harness<SoundApp>| (h.state().engine.session().edit.zoom.scroll, h.state().edit_layout.scroll_y);
+    for pressed_again in [false, true] {
+        let mut h = harness(20);
+        let (a, out) = (lane_point(&h, 0), timeline(&h).max + vec2(40.0, 40.0));
+        start_drag(&mut h, a);
+        h.hover_at(out);
+        h.step();
+        let before = scroll(&h);
+        assert!(before.0 > 0 && before.1 > 0.0, "it scrolls while the button is held: {before:?}");
+        let press = pressed_again.then(|| button(a, egui::PointerButton::Primary, true));
+        h.input_mut().events.extend([release(out)].into_iter().chain(press));
+        h.step();
+        assert_eq!(scroll(&h), before, "pressed again: {pressed_again}");
+    }
+}
+
 /// A pass redrawn by egui must still contribute one frame-time sample, measured from the host clock rather than
 /// UI input time.
 #[test]
@@ -2133,6 +2337,54 @@ fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
     let (at, value) = volume_points(&h, kick)[1];
     assert_eq!(at, MAX_POSITION, "it keeps its position");
     assert!(value > -40.0, "dragged up, its value rises: {value}");
+}
+
+/// Dragging the last breakpoint past the end of the timeline stops it at the end, and the rest of
+/// the drag still moves it: up and down, and back to the left.
+#[test]
+fn a_breakpoint_dragged_past_the_end_keeps_following_the_drag() {
+    use soundcraft_time::MAX_POSITION;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let spp = engine.session().edit.zoom.samples_per_px;
+    engine.execute("view.scroll", &json!({"to": MAX_POSITION - (400.0 * spp) as i64})).unwrap();
+    let (earlier, last) = (MAX_POSITION - (300.0 * spp) as i64, MAX_POSITION - (100.0 * spp) as i64);
+    for at in [earlier, last] {
+        engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let grab = pos2(x_of(&s, tl, last), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    let past_end = pos2(x_of(&s, tl, MAX_POSITION) + 60.0, grab.y);
+    assert!(tl.contains(grab) && tl.contains(past_end), "the last point and the space past the end are on screen");
+    h.hover_at(grab);
+    h.drag_at(grab);
+    h.hover_at(grab + vec2(10.0, 0.0));
+    h.step();
+    h.hover_at(past_end);
+    h.step();
+    let (at, crossed) = volume_points(&h, kick)[1];
+    assert!(at <= MAX_POSITION && at > last, "it stops at the end: {at}");
+    h.hover_at(past_end + vec2(0.0, -10.0));
+    h.step();
+    let (_, raised) = volume_points(&h, kick)[1];
+    assert!(raised > crossed, "past the end, its value still follows: {crossed} -> {raised}");
+    let back = pos2(x_of(&s, tl, last), past_end.y - 10.0);
+    h.hover_at(back);
+    h.step();
+    h.drop_at(back);
+    h.step();
+    let points = volume_points(&h, kick);
+    assert_eq!(points.len(), 2, "no point lost or added: {points:?}");
+    assert!(points[1].0 < MAX_POSITION - (50.0 * spp) as i64, "it comes back to the left: {points:?}");
 }
 
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
@@ -3200,6 +3452,21 @@ fn playhead_is_red_only_while_recording() {
     }
 }
 
+#[test]
+fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
+    for pass in [None, Some(1_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.record_start = 2_000;
+        app.take_plan = Some(soundcraft_engine::io::Recording { start: 2_000, pass, punch: None, rate: 48_000, takes: Vec::new() });
+        let before = super::clips::live_take_span(&app, 1_500);
+        assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
+        let edit = &mut app.engine.session_mut().edit;
+        edit.loop_record = true;
+        edit.selection = Range::new(9_000, 9_700);
+        assert_eq!(super::clips::live_take_span(&app, 1_500), before, "pass: {pass:?}");
+    }
+}
+
 /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
 fn contrast(a: Color32, b: Color32) -> f32 {
     let lum = |c: Color32| {
@@ -3708,13 +3975,15 @@ fn dragging_a_marker_on_its_ruler_moves_it() {
     let y = timeline(&h).min.y - 11.5;
     let before: Vec<_> = s.markers.iter().map(|m| m.start).collect();
 
-    // From empty ruler, well clear of every marker: nothing moves.
+    // From empty ruler, well clear of every marker and its name: nothing moves.
+    let on_a_name = |px: f32| s.markers.iter().any(|m| name_extent(&h, &m.name).is_some_and(|(text, _)| text.expand(8.0).x_range().contains(px)));
     let clear = (0..)
         .map(|k| x + 40.0 + 30.0 * k as f32)
         .find(|cx| {
-            s.markers
-                .iter()
-                .all(|m| (x_of(&s, timeline(&h), m.start) - cx).abs() > 20.0 && (x_of(&s, timeline(&h), m.start) - cx - 120.0).abs() > 20.0)
+            !on_a_name(*cx)
+                && s.markers
+                    .iter()
+                    .all(|m| (x_of(&s, timeline(&h), m.start) - cx).abs() > 20.0 && (x_of(&s, timeline(&h), m.start) - cx - 120.0).abs() > 20.0)
         })
         .unwrap();
     drag(&mut h, pos2(clear, y), pos2(clear + 120.0, y));
@@ -3749,6 +4018,35 @@ fn dragging_a_marker_on_its_ruler_moves_it() {
 
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(start_of(&h), Some(48_000), "one undo puts the marker back");
+}
+
+/// #3076: a name held at the view's left edge does not drag its marker while the flag is out of view.
+#[test]
+fn dragging_a_held_name_moves_its_marker_only_with_the_flag_in_view() {
+    let at = 480_000;
+    for flag_in_view in [false, true] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.session_mut().edit.rulers = vec!["markers".into()];
+        let spp = 400.0;
+        engine.session_mut().edit.zoom.samples_per_px = spp;
+        let scroll = if flag_in_view { at - (100.0 * spp) as i64 } else { at + (200.0 * spp) as i64 };
+        engine.session_mut().edit.zoom.scroll = scroll;
+        engine.execute("markers.add", &json!({"at": at, "name": "Held"})).unwrap();
+        // A later marker keeps the first one's band running into the view.
+        engine.execute("markers.add", &json!({"at": scroll + (600.0 * spp) as i64, "name": "Next"})).unwrap();
+        let mut h = harness_with(engine);
+        let start_of = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Held").map(|m| m.start);
+        let (text, _) = name_extent(&h, "Held").expect("the name shows");
+        let from = pos2(text.center().x, timeline(&h).min.y - 11.5);
+
+        drag(&mut h, from, from + vec2(120.0, 0.0));
+        let start = start_of(&h).unwrap();
+        if flag_in_view {
+            assert!(start > at, "dragging the name of a marker in view moves it: {start}");
+        } else {
+            assert_eq!(start, at, "a marker out of view stays put");
+        }
+    }
 }
 
 /// A press between two close markers drags the one nearest the pointer, not the first one in reach.
@@ -4956,6 +5254,36 @@ fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
     assert_eq!(&super::clips::visible_grid(&s, view, width as usize)[..2], [bar(0), bar(2)]);
 }
 
+/// A session file can number its first bar anything; the ruler and the bar lines must still draw.
+#[test]
+fn first_bar_numbers_at_the_ends_of_the_range_draw() {
+    for first_bar in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let mut v = serde_json::to_value(engine.session()).unwrap();
+        *v.pointer_mut("/tempo/first_bar").unwrap() = json!(first_bar);
+        let mut s = Session::from_json(&v.to_string()).unwrap();
+        s.pool = engine.session().pool.clone();
+        // Zoomed out, so the ruler labels every nth bar.
+        s.edit.zoom.samples_per_px = 20_000.0;
+        assert_eq!(s.tempo.first_bar(), first_bar);
+        engine = soundcraft_engine::Engine::new(s);
+        let mut h = harness_with(engine);
+        h.run();
+    }
+}
+
+/// The ruler's bars stay on one grid wherever the view starts, also at the lowest bar number.
+#[test]
+fn ruler_bars_stay_on_the_grid_at_the_lowest_bar_number() {
+    for every in [1i64, 2, 4, 16, 256] {
+        for first in [i64::MIN, i64::MIN + 1, i64::MIN + 2, -3, 0, 1, 5, i64::MAX - 1, i64::MAX] {
+            let bar = super::rulers::first_ruler_bar(first, every);
+            assert_eq!((i128::from(bar) - 1).rem_euclid(i128::from(every)), 0, "first {first}, every {every}: {bar}");
+            assert!((i128::from(first) - i128::from(bar)).abs() < i128::from(every), "first {first}, every {every}: {bar}");
+        }
+    }
+}
+
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {
     let id = s.add_marker(name, soundcraft_model::MarkerKind::Marker, at, at);
     let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
@@ -5068,7 +5396,7 @@ fn marker_harness() -> (Harness<'static, SoundApp>, [Samples; 3]) {
 
 fn marker_ruler(h: &Harness<SoundApp>) -> Rect {
     use egui_kittest::kittest::NodeT;
-    let b = h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().data().bounds().expect("the marker ruler has bounds");
+    let b = h.get_by_role_and_label(Role::Group, "Markers").accesskit_node().data().bounds().expect("the marker ruler has bounds");
     Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
 }
 
@@ -5087,7 +5415,7 @@ fn marker_ruler_draws_each_marker_as_a_band_to_the_next() {
 fn marker_ruler_describes_the_markers_in_view() {
     use egui_kittest::kittest::NodeT;
     let (h, _) = marker_harness();
-    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let node = h.get_by_role_and_label(Role::Group, "Markers");
     let description = node.accesskit_node().description().unwrap_or_default().to_owned();
     let (verse, chorus) = (description.find("Verse starts at"), description.find("Chorus starts at"));
     assert!(verse.is_some() && chorus.is_some() && verse < chorus, "{description}");
@@ -5186,7 +5514,7 @@ fn markers_at_one_sample_both_show_and_each_answers_a_double_click() {
     for (what, stripes) in [("band", bands), ("pin", pins)] {
         assert_eq!(stripes.len(), 2, "{what}: one stripe per marker: {stripes:?}");
         assert_eq!(stripes.iter().map(|(_, c)| *c).collect::<Vec<_>>(), colours, "{what}: number order, top to bottom");
-        let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
+        let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
         assert!((stripes[0].0.min.y - top).abs() < 0.01 && (stripes[1].0.max.y - bottom).abs() < 0.01, "{what}: the stripes fill the band's height");
         assert!((stripes[0].0.max.y - stripes[1].0.min.y).abs() < 0.01, "{what}: they meet without overlapping");
         assert!((stripes[0].0.height() - stripes[1].0.height()).abs() < 0.01, "{what}: equal shares");
@@ -5227,57 +5555,76 @@ fn a_stored_selection_shows_over_a_band_in_either_order() {
     }
 }
 
-#[test]
-fn a_marker_at_the_session_end_keeps_its_band_at_any_zoom() {
-    let mut h = harness(3);
-    let tl = timeline(&h);
-    let end = h.state().engine.session().content_end();
-    point_marker(h.state_mut().engine.session_mut(), "End", end, 1, [200, 40, 40]);
-    let mut widths = Vec::new();
-    for spp in [200.0, 800.0] {
-        let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
-        zoom.samples_per_px = spp;
-        zoom.scroll = (end - (200.0 * spp) as Samples).max(0);
-        h.run_steps(2);
-        let band = rects_in(&h, rgb([200, 40, 40]), marker_ruler(&h));
-        assert_eq!(band.len(), 1);
-        assert!(band[0].1.max.x < tl.max.x - 100.0, "the band does not run on to the end of the view");
-        assert!((band[0].1.width() - rulers::MIN_BAND_W).abs() < 0.01, "a band past the session's end draws at the minimum width");
-        widths.push(band[0].1.width());
+/// Where `name` is painted: the extent of its glyphs, and what its clip leaves of it.
+fn name_extent(h: &Harness<SoundApp>, name: &str) -> Option<(Rect, Rect)> {
+    h.output().shapes.iter().find_map(|c| match &c.shape {
+        Shape::Text(t) if t.galley.text() == name => {
+            let r = Rect::from_min_size(t.pos, t.galley.size());
+            Some((r, r.intersect(c.clip_rect)))
+        }
+        _ => None,
+    })
+}
+
+/// Asserts that everything from a marker's start to the end of its name shows `colour` over the
+/// full height of its band: one shape, with no gap and no box of another height.
+fn assert_one_shape(h: &Harness<SoundApp>, name: &str, at: Samples, colour: Color32) {
+    let row = marker_ruler(h);
+    let x = x_of(h.state().engine.session(), timeline(h), at);
+    let (text, _) = name_extent(h, name).unwrap_or_else(|| panic!("{name} is painted"));
+    let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
+    let all = h.output().shapes.len();
+    let mut px = x + 0.5;
+    while px < text.max.x {
+        for y in [top + 0.5, row.center().y, bottom - 0.5] {
+            assert_eq!(opaque_under(h, pos2(px, y), all).map(|(_, c)| c), Some(colour), "{name}: at {} px from its start, y {y}", px - x);
+        }
+        for y in [row.min.y + 0.2, row.max.y - 0.2] {
+            assert_ne!(opaque_under(h, pos2(px, y), all).map(|(_, c)| c), Some(colour), "{name}: nothing sticks out of the band at y {y}");
+        }
+        px += 1.0;
     }
-    assert_eq!(widths[0], widths[1], "zooming does not change it");
 }
 
 #[test]
-fn the_last_band_name_is_cut_off_at_the_session_end() {
+fn a_marker_is_one_shape_with_its_name_whether_or_not_a_band_follows() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (first, last) = (at(100.0), at(300.0));
+    assert!(last >= h.state().engine.session().content_end(), "the last marker is past the session end");
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", first, 1, [200, 40, 40]);
+    point_marker(s, "Chorus", last, 1, [40, 40, 200]);
+    h.run_steps(2);
+    assert_one_shape(&h, "Verse", first, rgb([200, 40, 40]));
+    assert_one_shape(&h, "Chorus", last, rgb([40, 40, 200]));
+}
+
+#[test]
+fn a_last_marker_at_or_near_the_session_end_holds_its_whole_name_at_any_zoom() {
+    let name = "A long last marker name";
     let mut h = harness_with(soundcraft_engine::demo::demo_engine());
     h.state_mut().engine.session_mut().markers.clear();
-    let tl = timeline(&h);
     let end = h.state().engine.session().content_end();
-    let spp = h.state().engine.session().edit.zoom.samples_per_px;
-    h.state_mut().engine.session_mut().edit.zoom.scroll = (end - (300.0 * spp) as Samples).max(0);
-    let last = end - (40.0 * spp) as Samples;
-    point_marker(h.state_mut().engine.session_mut(), "A long last marker name that runs on", last, 1, [200, 40, 40]);
-    h.run_steps(2);
-    let end_x = x_of(h.state().engine.session(), tl, end);
-    assert!(end_x < tl.max.x - 100.0, "the session end is in view, with empty ruler after it");
-    let shown = texts(&h, "A long last marker name that runs on");
-    assert!(
-        !shown.is_empty() && shown.iter().all(|(_, _, clip, _)| clip.max.x <= end_x + 0.5),
-        "the name stops at the session end at {end_x}: {shown:?}"
-    );
-    let row = marker_ruler(&h);
-    let red: Vec<Rect> = h
-        .output()
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            Shape::Rect(r) if r.fill == rgb([200, 40, 40]) && row.contains(r.rect.center()) => Some(r.rect.intersect(c.clip_rect)),
-            _ => None,
-        })
-        .filter(|shown| shown.is_positive())
-        .collect();
-    assert!(red.iter().all(|r| r.max.x <= end_x + 0.5), "so do its band and chip, as shown: {red:?}");
+    for before in [0, 4_000] {
+        let s = h.state_mut().engine.session_mut();
+        s.markers.clear();
+        point_marker(s, name, end - before, 1, [200, 40, 40]);
+        for spp in [200.0, 800.0] {
+            let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+            zoom.samples_per_px = spp;
+            zoom.scroll = (end - (200.0 * spp) as Samples).max(0);
+            h.run_steps(2);
+            let tl = timeline(&h);
+            let band = rects_in(&h, rgb([200, 40, 40]), marker_ruler(&h));
+            assert_eq!(band.len(), 1);
+            let (text, shown) = name_extent(&h, name).expect("the name is painted");
+            assert_eq!(text, shown, "{before} before the end at {spp}: none of the name is cut off");
+            assert!(band[0].1.min.x < text.min.x && text.max.x < band[0].1.max.x, "the band holds the whole name");
+            assert!(band[0].1.max.x < tl.max.x - 100.0, "the band does not run on to the end of the view");
+        }
+    }
 }
 
 #[test]
@@ -5378,17 +5725,18 @@ fn a_press_on_the_band_beside_a_shared_pin_reaches_the_colour_painted_there() {
         h.run_steps(2);
         let row = marker_ruler(&h);
         let x = x_of(h.state().engine.session(), tl, at);
-        // Past the pin's edge but within a press's reach of its start, only the band shows.
-        for y in [row.min.y + 4.0, row.max.y - 4.0] {
+        // Past the pin's edge but within a press's reach of its start, the stop's name shows, in the
+        // colour of its band; it holds a stripe for each location of the stop, as the pin does.
+        for (i, y) in [row.min.y + 4.0, row.max.y - 4.0].into_iter().enumerate() {
             let p = pos2(x + 6.5, y);
             let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
-            assert_eq!(painted, Some(rgb([200, 40, 40])), "{kind:?}: the band shows beside the pin");
+            assert_eq!(painted, Some(rgb([200, 40, 40])), "{kind:?}: the name shows beside the pin");
             h.state_mut().dialogs.open = None;
             h.run_steps(30);
             double_click(&mut h, p);
             let s = h.state().engine.session();
             let reached = renaming(&h).and_then(|id| s.markers.iter().find(|m| m.id == id)).expect("a press beside the pin reaches its stop");
-            assert_eq!(reached.name, "Verse", "{kind:?} at y {y}: the press reaches the location whose colour is painted there");
+            assert_eq!(reached.name, ["Verse", "Other"][i], "{kind:?} at y {y}: the press reaches the stripe of the name it is on");
         }
     }
 }
@@ -5475,30 +5823,322 @@ fn a_last_band_scrolled_past_leaves_no_name_and_no_description() {
     h.run_steps(2);
     assert!(texts(&h, "Last").is_empty(), "the name does not follow the view past the band");
     use egui_kittest::kittest::NodeT;
-    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let node = h.get_by_role_and_label(Role::Group, "Markers");
     let description = node.accesskit_node().description().unwrap_or_default().to_owned();
     assert!(!description.contains("Last"), "a marker wholly left of the view is not described: {description}");
 }
 
 #[test]
-fn a_last_marker_name_runs_past_its_stub_only_while_the_stub_shows() {
+fn a_last_marker_past_the_session_end_leaves_the_view_with_its_name() {
     let mut h = harness(3);
     let tl = timeline(&h);
     let at = sample_at(h.state().engine.session(), tl, tl.min.x + 100.0);
     let name = "A last marker with a long name";
     point_marker(h.state_mut().engine.session_mut(), name, at, 1, [200, 40, 40]);
     h.run_steps(2);
-    assert!(at >= h.state().engine.session().content_end(), "the marker sits past the session end, so it has only a stub");
-    scroll_by(&mut h, 103.0);
-    let x = x_of(h.state().engine.session(), tl, at);
-    assert!(x < tl.min.x && x + rulers::MIN_BAND_W > tl.min.x, "the stub still shows at the view's edge");
-    assert!(texts(&h, name).iter().any(|(_, _, clip, _)| clip.is_positive()), "the name runs on past the stub while it shows");
+    let width = rects_in(&h, rgb([200, 40, 40]), marker_ruler(&h))[0].1.width();
+    scroll_by(&mut h, 110.0);
+    assert!(name_extent(&h, name).is_some_and(|(_, shown)| shown.is_positive()), "its name stays while its band shows");
     assert!(description(&h).contains(name));
-    scroll_by(&mut h, 30.0);
-    let x = x_of(h.state().engine.session(), tl, at);
-    assert!(x + rulers::MIN_BAND_W < tl.min.x, "the stub and its pin are out of view");
+    scroll_by(&mut h, width);
     assert!(texts(&h, name).iter().all(|(_, _, clip, _)| !clip.is_positive()), "no tail of the name is left behind");
     assert!(!description(&h).contains(name), "nor is it described: {}", description(&h));
+}
+
+#[test]
+fn a_name_that_fits_its_band_is_shown_whole() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |h: &Harness<SoundApp>, x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, far) = (at(&h, 200.0), at(&h, 500.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    point_marker(s, "Next", far, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let width = name_extent(&h, "Verse").unwrap().0.width();
+    // Next's flag reaches 5 px left of its start, so this leaves Verse's name 4 px in all to spare.
+    let near = at(&h, 200.0 + width + 9.0);
+    h.state_mut().engine.session_mut().markers.iter_mut().find(|m| m.name == "Next").unwrap().start = near;
+    h.run_steps(2);
+    let (text, clipped) = name_extent(&h, "Verse").expect("the name is painted");
+    assert!((text.width() - width).abs() < 0.01, "no letter is dropped for space around the name: {} of {width}", text.width());
+    assert_eq!(text, clipped, "and none is cut off");
+    assert!(text.max.x < x_of(h.state().engine.session(), tl, near) - 5.0, "it ends before the next marker's flag");
+    assert_one_shape(&h, "Verse", verse, rgb([200, 40, 40]));
+}
+
+/// 60 px is room for part of a long name, 24 px for a couple of letters, 12 px for none.
+#[test]
+fn a_name_is_shortened_to_its_band_and_left_out_of_one_too_short() {
+    for (gap, shown) in [(60.0, true), (24.0, true), (12.0, false)] {
+        let mut h = harness(3);
+        let tl = timeline(&h);
+        let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+        let (verse, next) = (at(200.0), at(200.0 + gap));
+        let s = h.state_mut().engine.session_mut();
+        point_marker(s, "Verse with a long name", verse, 1, [200, 40, 40]);
+        point_marker(s, "Next", next, 1, [40, 40, 200]);
+        h.run_steps(2);
+        let next_x = x_of(h.state().engine.session(), tl, next);
+        match name_extent(&h, "Verse with a long name") {
+            Some((text, clipped)) => {
+                assert!(shown, "{gap} px is too short for a name");
+                assert!(text.max.x < next_x, "the name ends before the next marker: {text:?} {next_x}");
+                assert_eq!(text, clipped, "it is shortened, not cut through a letter");
+            }
+            None => assert!(!shown, "{gap} px has room for part of the name"),
+        }
+        assert!(description(&h).contains("Verse with a long name"), "the full name is still described");
+        // Hovering the marker tells the whole name.
+        h.hover_at(pos2(x_of(h.state().engine.session(), tl, verse) + 2.0, marker_ruler(&h).center().y));
+        h.run_steps(60);
+        assert!(h.query_all_by_label_contains("Verse with a long name at").count() > 1, "the hover text shows beside the marker's own node");
+    }
+}
+
+fn right_click(h: &mut Harness<SoundApp>, at: Pos2) {
+    h.hover_at(at);
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+/// The marker control of `name` on the ruler.
+fn marker_control<'a>(h: &'a Harness<'static, SoundApp>, name: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by(move |n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(&format!("{name} at "))))
+}
+
+#[test]
+fn a_press_on_a_markers_name_reaches_it_and_the_band_past_the_name_still_adds() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let id = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().id;
+    let (text, _) = name_extent(&h, "Verse").unwrap();
+    double_click(&mut h, text.right_center() - vec2(1.0, 0.0));
+    assert_eq!(renaming(&h), Some(id), "a double-click on the name edits that marker");
+    h.state_mut().dialogs.open = None;
+    h.run_steps(30);
+    click(&mut h, text.center());
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(verse), "a click on the name recalls it");
+    h.run_steps(30);
+    double_click(&mut h, text.right_center() + vec2(60.0, 0.0));
+    assert_eq!(renaming(&h), None);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "further along the band a double-click adds a marker");
+}
+
+#[test]
+fn right_clicking_anywhere_on_a_marker_offers_to_delete_it_in_one_undo_step() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let has_verse = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().any(|m| m.name == "Verse");
+    let (tl, y) = (timeline(&h), marker_ruler(&h).center().y);
+    let (a, b) = (x_of(h.state().engine.session(), tl, verse), x_of(h.state().engine.session(), tl, chorus));
+    let name = name_extent(&h, "Verse").unwrap().0.center().x;
+    for x in [a, name, b - 20.0] {
+        right_click(&mut h, pos2(x, y));
+        assert!(has_verse(&h), "the right-click itself changes nothing");
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        assert!(!has_verse(&h), "Delete at {x} deletes the marker under the right-click");
+        assert_eq!(h.state().engine.session().markers.len(), 3, "and only that one");
+        assert!(!crate::framework::widget_has_keyboard(&h.ctx), "a mouse user keeps the keyboard for the transport");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(has_verse(&h), "one undo brings it back");
+    }
+}
+
+#[test]
+fn a_name_shared_by_markers_at_one_position_acts_on_the_one_under_the_pointer() {
+    let (mut h, [verse, ..]) = marker_harness();
+    point_marker(h.state_mut().engine.session_mut(), "Solo", verse, 1, [40, 200, 200]);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
+    let x = name_extent(&h, "Verse / Solo").expect("the stop's names read as one label").0.center().x;
+    for (y, name) in [(top + (bottom - top) * 0.25, "Verse"), (top + (bottom - top) * 0.75, "Solo")] {
+        right_click(&mut h, pos2(x, y));
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        assert!(!h.state().engine.session().markers.iter().any(|m| m.name == name), "at {y}: {name}'s stripe of the name is under the pointer");
+        assert_eq!(h.state().engine.session().markers.len(), 4, "only {name} went");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+    }
+}
+
+#[test]
+fn going_to_a_marker_by_keyboard_says_where_it_was_recalled_to_not_where_it_was_painted() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let painted = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().clone();
+    // The marker is dropped elsewhere after the ruler read it, in the same pass.
+    let moved = verse + 48_000;
+    h.state_mut().run("markers.edit", json!({"id": painted.id.0, "at": moved})).unwrap();
+    let session = h.state().engine.session_arc();
+    rulers::go_to_and_say(h.state_mut(), &session, &painted);
+    let app = h.state();
+    assert_eq!(app.engine.session().edit.selection, Range::point(moved), "the marker is recalled where it now is");
+    let at = session.format_position(moved, session.edit.main_counter);
+    assert_eq!(app.ui.announcement, format!("Verse at {at}."), "and that is the position said");
+}
+
+#[test]
+fn a_name_shared_with_view_only_locations_reaches_each_by_its_stripe() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let s = h.state_mut().engine.session_mut();
+    s.add_marker("Look", soundcraft_model::MarkerKind::None, verse, verse);
+    s.add_marker("Glance", soundcraft_model::MarkerKind::None, verse, verse);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
+    let x = name_extent(&h, "Verse / Look / Glance").expect("the stop's names read as one label").0.center().x;
+    for (k, name) in ["Verse", "Look", "Glance"].into_iter().enumerate() {
+        let y = top + (bottom - top) * (k as f32 + 0.5) / 3.0;
+        right_click(&mut h, pos2(x, y));
+        assert!(h.query_by_role_and_label(Role::Button, "Delete").is_some(), "the menu opens at {y}");
+        assert!(h.query_by_label(name).is_some(), "the menu of {name} opens at {y}");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+    }
+}
+
+#[test]
+fn a_marker_drags_by_its_name_and_a_right_click_that_slips_opens_its_menu_in_place() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let start = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().start;
+    let at = name_extent(&h, "Verse").unwrap().0.center();
+    h.hover_at(at);
+    h.step();
+    for (pos, pressed) in [(at, true), (at + vec2(4.0, 0.0), false)] {
+        h.hover_at(pos);
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Delete").is_some(), "the menu opens");
+    assert_eq!(start(&h), verse, "and the marker stays where it was");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    drag(&mut h, at, at + vec2(80.0, 0.0));
+    let moved = x_of(h.state().engine.session(), timeline(&h), start(&h)) - x_of(h.state().engine.session(), timeline(&h), verse);
+    assert!((moved - 80.0).abs() <= 1.0, "the marker follows the pointer from where its name was grabbed: {moved}");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(start(&h), verse, "one undo puts it back");
+}
+
+#[test]
+fn right_clicking_the_empty_marker_ruler_opens_no_menu() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let at = pos2(x_of(h.state().engine.session(), timeline(&h), verse) - 60.0, marker_ruler(&h).center().y);
+    right_click(&mut h, at);
+    assert!(h.query_by_role_and_label(Role::Button, "Go To").is_none());
+}
+
+#[test]
+fn a_right_click_on_the_band_above_a_stored_selection_reaches_the_band() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let (from, to) = (verse + (chorus - verse) / 2, verse + (chorus - verse) * 3 / 4);
+    h.state_mut().engine.session_mut().add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    // Near the selection's end, clear of its name, which covers the band's full height.
+    let x = x_of(h.state().engine.session(), timeline(&h), to) - 8.0;
+    for (y, name) in [(row.min.y + rulers::BAND_INSET + 0.5, "Verse"), (row.center().y, "Take")] {
+        right_click(&mut h, pos2(x, y));
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        assert!(!h.state().engine.session().markers.iter().any(|m| m.name == name), "at {y}: {name}'s colour is under the pointer");
+        assert_eq!(h.state().engine.session().markers.len(), 4, "only {name} went");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+    }
+}
+
+#[test]
+fn view_only_markers_at_one_sample_each_stay_reachable_while_only_their_name_shows() {
+    let mut h = harness(3);
+    scroll_by(&mut h, 2_000.0);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x - 12.0);
+    let s = h.state_mut().engine.session_mut();
+    s.add_marker("First look", soundcraft_model::MarkerKind::None, at, at);
+    s.add_marker("Second look", soundcraft_model::MarkerKind::None, at, at);
+    h.run_steps(2);
+    for name in ["First look", "Second look"] {
+        assert!(description(&h).contains(name));
+        marker_control(&h, name).focus();
+        h.run_steps(2);
+        assert!(marker_control(&h, name).is_focused(), "{name} takes the keyboard focus");
+    }
+}
+
+#[test]
+fn the_keyboard_reaches_each_marker_and_its_menu() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let selection = |h: &Harness<SoundApp>| h.state().engine.session().edit.selection;
+    let menu_key = |h: &mut Harness<SoundApp>| {
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+        h.run_steps(4);
+    };
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert!(marker_control(&h, "Chorus").is_focused(), "Tab goes on to the next marker in time order");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(selection(&h), Range::point(chorus), "Enter goes to the focused marker");
+    assert_eq!(h.state().dialogs.open_name(), None, "and does not also run the add-marker shortcut");
+
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    menu_key(&mut h);
+    assert!(h.get_by_role_and_label(Role::Button, "Go To").is_focused(), "the menu takes the focus at its first item");
+    assert_eq!(selection(&h), Range::point(chorus), "opening it recalls nothing");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Go To").is_none() && marker_control(&h, "Verse").is_focused(), "Escape goes back to the marker");
+    menu_key(&mut h);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(selection(&h), Range::point(verse), "Go To goes there");
+    assert!(h.state().ui.announcement.starts_with("Verse at "), "and says so: {}", h.state().ui.announcement);
+
+    menu_key(&mut h);
+    h.get_by_role_and_label(Role::Button, "Edit…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(marker_control(&h, "Verse").is_focused(), "the dialog gives the focus back to the marker");
+
+    // Moved out of view in its dialog, it hands the focus to the nearest marker still there.
+    menu_key(&mut h);
+    h.get_by_role_and_label(Role::Button, "Edit…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    h.state_mut().run("markers.edit", json!({"name": "Verse", "at": verse * 1_000})).unwrap();
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(marker_control(&h, "Chorus").is_focused(), "the focus is not lost with the marker");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+
+    menu_key(&mut h);
+    h.get_by_role_and_label(Role::Button, "Delete").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Verse"));
+    assert!(marker_control(&h, "Chorus").is_focused(), "the focus moves on to the marker beside the deleted one");
+    assert_eq!(h.state().ui.announcement, "Deleted Verse.", "a screen reader hears what went");
+    assert_eq!(selection(&h), Range::point(verse), "the Enter that deleted it does not also go to the next marker");
 }
 
 #[test]
@@ -5563,7 +6203,7 @@ fn close_pins_split_where_a_press_switches_between_them() {
 
 fn description(h: &Harness<SoundApp>) -> String {
     use egui_kittest::kittest::NodeT;
-    h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().description().unwrap_or_default().to_owned()
+    h.get_by_role_and_label(Role::Group, "Markers").accesskit_node().description().unwrap_or_default().to_owned()
 }
 
 /// Scroll the Edit window right by `px` at the current zoom.
@@ -5957,6 +6597,32 @@ fn a_clip_dragged_to_another_track_is_painted_on_that_track() {
     for (clip, want) in [a, b].into_iter().zip(landings) {
         let (t, c) = s.find_clip(clip).unwrap();
         assert_eq!((t, c.start), want, "{clip:?} lands where it was drawn");
+    }
+}
+
+/// #1623: Shift keeps a clip drag vertical, off the grid or not, and letting go of it frees the drag.
+#[test]
+fn shift_keeps_a_clip_drag_at_its_time() {
+    for mode in ["slip", "grid"] {
+        let (mut h, a, _) = move_harness(mode);
+        // Off the grid, so a snap would show as a move.
+        h.state_mut().engine.session_mut().find_clip_mut(a).unwrap().start = 48_321;
+        h.run_steps(2);
+        let second = h.state().engine.session().tracks[1].id;
+        let from = pos2(clip_x(&h, 48_321) + 40.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 57.0, row(&h, 1).center().y);
+        hold_drag(&mut h, from, to);
+        assert_ne!(move_landing(&h, a).1, 48_321, "{mode}: free without Shift");
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        h.step();
+        assert_eq!(move_landing(&h, a), (second, 48_321), "{mode}: the ghost shows the clip straight below");
+        h.drop_at(to);
+        h.step();
+        let (t, c) = h.state().engine.session().find_clip(a).unwrap();
+        assert_eq!((t, c.start), (second, 48_321), "{mode}: the drop keeps the time");
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_ne!(h.state().engine.session().find_clip(a).unwrap().0, second, "{mode}: one undo step");
     }
 }
 
@@ -6925,6 +7591,17 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     h.run_steps(2);
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
+}
+
+/// The frame-time option shows the readout at any frame time, slow frames included, and nothing while it is off.
+#[test]
+fn the_frame_time_readout_shows_slow_frames_when_asked() {
+    let undo = || "Undo Move".to_string();
+    for ms in [4.2, 49.9, 50.0, 120.0, 250.0] {
+        let shown = status_right(undo(), true, ms);
+        assert!(shown.starts_with("Undo Move") && shown.contains("ms/frame"), "{ms} ms is shown: {shown}");
+        assert_eq!(status_right(undo(), false, ms), "Undo Move", "off shows only the undo label");
+    }
 }
 
 /// Middle dragging over a clip pans both axes without taking its edit gesture.
