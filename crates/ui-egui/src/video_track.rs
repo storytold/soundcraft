@@ -25,6 +25,9 @@ const MAX_THUMBS: usize = 600;
 /// Most read scopes that keep a queued playhead frame job, a frame request memo and a presented
 /// playhead picture at once.
 const MAX_FRAME_SCOPES: usize = 8;
+/// Seconds before a movie that couldn't be opened is tried again, while it is asked for: its drive
+/// can have come back.
+const REOPEN_SECS: f64 = 2.0;
 
 /// Identity of a movie: session source id plus a hash of its path (ids repeat across sessions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +81,8 @@ enum Job {
         key: MovieKey,
         path: String,
         secs: f64,
+        /// Read the file again when this scope's last open of it failed.
+        reopen: bool,
         roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>,
     },
     Thumb {
@@ -87,6 +92,8 @@ enum Job {
         h: u32,
         tk: ThumbKey,
         request_id: u64,
+        /// As for `Frame`.
+        reopen: bool,
         roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>,
     },
 }
@@ -95,6 +102,18 @@ impl Job {
     fn roots(&self) -> Option<&Arc<soundcraft_engine::file_access::AutomationRoots>> {
         match self {
             Job::Frame { roots, .. } | Job::Thumb { roots, .. } => roots.as_ref(),
+        }
+    }
+
+    fn movie(&self) -> MovieKey {
+        match self {
+            Job::Frame { key, .. } | Job::Thumb { key, .. } => *key,
+        }
+    }
+
+    fn reopen(&self) -> bool {
+        match self {
+            Job::Frame { reopen, .. } | Job::Thumb { reopen, .. } => *reopen,
         }
     }
 
@@ -172,6 +191,10 @@ impl Worker {
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             if let Err(error) = soundcraft_engine::file_access::check_read(job.path()) {
                 return vec![Done::AccessDenied(job.access_denial(scope, error))];
+            }
+            // A failed open is kept, so that the jobs already waiting don't each read the file again.
+            if job.reopen() {
+                self.movies.retain(|(key, opened_by), movie| movie.is_ok() || *key != job.movie() || *opened_by != scope);
             }
             self.run_confined(job, scope)
         })
@@ -375,6 +398,7 @@ mod backend {
                     h: queued.0.2,
                     tk: queued.0,
                     request_id: queued.1,
+                    reopen: false,
                     roots: None,
                 }]),
                 running_thumb: Some(running),
@@ -483,7 +507,10 @@ pub struct VideoPool {
     thumb_denials: HashSet<(ThumbKey, ReadScope)>,
     /// Presented playhead picture of each read scope (at most `MAX_FRAME_SCOPES`).
     current: HashMap<ReadScope, PresentedFrame>,
-    current_err: Option<(MovieKey, String)>,
+    /// Why each read scope's last playhead picture failed (at most `MAX_FRAME_SCOPES`).
+    frame_errors: HashMap<ReadScope, (MovieKey, String)>,
+    /// When each open that failed was last tried.
+    failed_opens: HashMap<(MovieKey, ReadScope), f64>,
     /// Last frame request of each read scope (to avoid re-sending identical requests; at most
     /// `MAX_FRAME_SCOPES`).
     last_req: HashMap<ReadScope, FrameRequest>,
@@ -513,9 +540,7 @@ impl VideoPool {
         let done = b.poll();
         for d in done {
             match d {
-                Done::Info(k, scope, info) => {
-                    self.infos.insert((k, scope), info);
-                }
+                Done::Info(k, scope, info) => self.complete_open(k, scope, info, now),
                 Done::Frame(k, secs, scope, r) => self.complete_requested_frame(ctx, k, &scope, secs, r),
                 Done::Thumb(tk, scope, request_id, result) => self.complete_thumb(ctx, tk, &scope, request_id, result),
                 Done::AccessDenied(denial) => self.record_access_denial(denial),
@@ -527,6 +552,39 @@ impl VideoPool {
             self.thumbs.retain(|(k, _), slot| {
                 !matches!(slot, ThumbSlot::Pending { since, request_id } if pending_thumb_expired(*k, *request_id, *since, now, &queued))
             });
+        }
+    }
+
+    fn complete_open(&mut self, movie: MovieKey, scope: ReadScope, info: Result<MovieInfo, String>, now: f64) {
+        let opened = (movie, scope);
+        if info.is_err() {
+            self.failed_opens.insert(opened.clone(), now);
+        } else if self.failed_opens.remove(&opened).is_some() {
+            // What failed while the movie couldn't be opened is asked for again.
+            let scope = &opened.1;
+            self.thumbs.retain(|(thumb, of), slot| !matches!(slot, ThumbSlot::Failed) || thumb.0 != movie || of != scope);
+            if self.last_req.get(scope).is_some_and(|request| request.movie == movie) {
+                self.last_req.remove(scope);
+            }
+            self.clear_frame_error(movie, scope);
+        }
+        self.infos.insert(opened, info);
+    }
+
+    /// Whether to try again to open a movie that failed for `scope`, which counts as the try.
+    fn reopen_due(&mut self, key: MovieKey, scope: &ReadScope, now: f64) -> bool {
+        self.failed_opens.get_mut(&(key, scope.clone())).is_some_and(|tried| {
+            let due = now - *tried >= REOPEN_SECS;
+            if due {
+                *tried = now;
+            }
+            due
+        })
+    }
+
+    fn clear_frame_error(&mut self, movie: MovieKey, scope: &ReadScope) {
+        if self.frame_errors.get(scope).is_some_and(|(key, _)| *key == movie) {
+            self.frame_errors.remove(scope);
         }
     }
 
@@ -555,9 +613,7 @@ impl VideoPool {
                 if self.current.get(scope).is_some_and(|frame| frame.movie == movie) {
                     self.current.remove(scope);
                 }
-                if self.current_err.as_ref().is_some_and(|(key, _)| *key == movie) {
-                    self.current_err = None;
-                }
+                self.clear_frame_error(movie, scope);
             }
             // Playback can advance while a decode is running. Continue displaying those frames
             // during playback, but discard an earlier completion while the playhead is in a gap.
@@ -572,11 +628,19 @@ impl VideoPool {
         let frame = match result {
             Ok(frame) => frame,
             Err(error) => {
-                self.current_err = Some((movie, error));
+                if !self.frame_errors.contains_key(scope)
+                    && self.frame_errors.len() >= MAX_FRAME_SCOPES
+                    && let Some(evicted) = self.frame_errors.keys().next().cloned()
+                {
+                    self.frame_errors.remove(&evicted);
+                    // As for a picture: its next request must try again.
+                    self.last_req.remove(&evicted);
+                }
+                self.frame_errors.insert(scope.clone(), (movie, error));
                 return;
             }
         };
-        self.current_err = None;
+        self.frame_errors.remove(scope);
         self.frames_shown += 1;
 
         // Each read scope keeps its own presented picture (and texture), so a decode under
@@ -648,13 +712,14 @@ impl VideoPool {
         let scope = read_scope(roots.as_ref());
         let in_leading_gap = self.leading_gap(key, &scope, secs);
         let request = FrameRequest { movie: key, bucket, secs, in_leading_gap };
-        if self.frame_request_is_cached(&scope, &request) {
+        let reopen = self.reopen_due(key, &scope, ctx.input(|i| i.time));
+        if !reopen && self.frame_request_is_cached(&scope, &request) {
             return;
         }
         self.remember_frame_request(scope, request);
         let path = path.to_string();
         if let Some(b) = self.backend(ctx) {
-            b.submit(Job::Frame { key, path, secs, roots });
+            b.submit(Job::Frame { key, path, secs, reopen, roots });
         }
     }
 
@@ -665,7 +730,8 @@ impl VideoPool {
     }
 
     pub fn current_error(&self, key: MovieKey) -> Option<&str> {
-        self.access_denial_error(key).or_else(|| self.current_err.as_ref().filter(|c| c.0 == key).map(|c| c.1.as_str()))
+        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        self.access_denial_error_for(key, &scope).or_else(|| self.frame_errors.get(&scope).filter(|c| c.0 == key).map(|c| c.1.as_str()))
     }
 
     fn access_denial_error(&self, key: MovieKey) -> Option<&str> {
@@ -776,8 +842,24 @@ impl VideoPool {
         ThumbAdmission::Submit(request_id)
     }
 
+    /// Try again, now and then, to open a movie that couldn't be opened for the current read scope.
+    pub fn retry_open(&mut self, ctx: &egui::Context, key: MovieKey, path: &str) {
+        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        if self.reopen_due(key, &scope, ctx.input(|i| i.time)) {
+            // Any picture opens the movie. A thumbnail doesn't displace the playhead's request.
+            let (secs, h) = (0.0, 16);
+            self.thumbs.remove(&((key, 0, h), scope));
+            self.request_thumb(ctx, key, path, secs, h, true);
+        }
+    }
+
     /// A thumbnail at `secs`, `h` pixels high; requested in the background when missing.
     pub fn thumb(&mut self, ctx: &egui::Context, key: MovieKey, path: &str, secs: f64, h: u32) -> Option<egui::TextureHandle> {
+        self.retry_open(ctx, key, path);
+        self.request_thumb(ctx, key, path, secs, h, false)
+    }
+
+    fn request_thumb(&mut self, ctx: &egui::Context, key: MovieKey, path: &str, secs: f64, h: u32, reopen: bool) -> Option<egui::TextureHandle> {
         let tk = (key, (secs * 1000.0).round() as i64, h);
         let roots = soundcraft_engine::file_access::current();
         let scope = read_scope(roots.as_ref());
@@ -788,7 +870,7 @@ impl VideoPool {
         };
         let path = path.to_string();
         if let Some(b) = self.backend(ctx) {
-            b.submit(Job::Thumb { key, path, secs, h, tk, request_id, roots });
+            b.submit(Job::Thumb { key, path, secs, h, tk, request_id, reopen, roots });
         }
         None
     }
@@ -909,6 +991,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
                     regular(10.0),
                     Color32::from_rgb(220, 120, 120),
                 );
+                app.video.retry_open(&ctx, key, &v.path);
                 break 'thumbs;
             }
             let aspect = app.video.info(key).and_then(|i| i.as_ref().ok()).map_or(v.aspect(), MovieInfo::display_aspect) as f32;
@@ -948,8 +1031,8 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
-        AccessDenial, Arc, Color32, Done, Frame, FrameRequest, Job, MAX_THUMBS, MovieKey, PlayheadFrame, ReadScope, SourceId, ThumbAdmission,
-        ThumbSlot, VideoPool, Worker, open_movie, read_scope, submit_frame, thumb_cleanup_due,
+        AccessDenial, Arc, Color32, Done, Frame, FrameRequest, Job, MAX_THUMBS, MovieKey, PlayheadFrame, REOPEN_SECS, ReadScope, SourceId,
+        ThumbAdmission, ThumbSlot, VideoPool, Worker, open_movie, read_scope, submit_frame, thumb_cleanup_due,
     };
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
@@ -1174,6 +1257,7 @@ mod tests {
                 key,
                 path: path.to_string_lossy().into_owned(),
                 secs: 0.0,
+                reopen: false,
                 roots: soundcraft_engine::file_access::current(),
             })
         };
@@ -1214,7 +1298,7 @@ mod tests {
         });
         video.remember_frame_request(denied_scope.clone(), frame_request(key, 0));
         assert!(!video.infos.contains_key(&(key, ReadScope(None))), "access denial is not a cached media failure");
-        assert!(video.current_err.is_none(), "access denial is not a decode failure");
+        assert!(video.frame_errors.is_empty(), "access denial is not a decode failure");
         assert!(video.frame_request_is_cached(&denied_scope, &frame_request(key, 0)));
         assert!(!video.frame_request_is_cached(&allowed_scope, &frame_request(key, 0)), "a later local request may retry the same frame");
         assert_eq!(video.access_denial_error_for(key, &denied_scope), Some("read authority is absent"));
@@ -1224,10 +1308,10 @@ mod tests {
             assert_eq!(video.status_error(other_key), Some("other movie read authority is absent"));
         });
 
-        video.current_err = Some((key, "ordinary frame decode failure".into()));
+        video.frame_errors.insert(allowed_scope.clone(), (key, "ordinary frame decode failure".into()));
         assert!(video.status_error(key).is_none(), "playhead decode failures do not mark the timeline source offline");
         assert_eq!(video.current_error(key), Some("ordinary frame decode failure"));
-        video.current_err = None;
+        video.frame_errors.clear();
         let ctx = egui::Context::default();
         video.complete_frame(&ctx, key, &allowed_scope, Ok(picture(0, Color32::WHITE)));
         assert!(video.access_denial_error_for(key, &denied_scope).is_some(), "an older completion from another scope must not clear the denial");
@@ -1462,6 +1546,7 @@ mod tests {
             key,
             path: "movie.mp4".into(),
             secs,
+            reopen: false,
             roots,
         };
 
@@ -1507,7 +1592,7 @@ mod tests {
         let mut worker = Worker::default();
         let mut video = VideoPool::default();
         let mut run = |video: &mut VideoPool, roots: &Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| {
-            for done in worker.run(Job::Frame { key, path: path_str.clone(), secs: 0.0, roots: roots.clone() }) {
+            for done in worker.run(Job::Frame { key, path: path_str.clone(), secs: 0.0, reopen: false, roots: roots.clone() }) {
                 if let Done::Info(k, scope, info) = done {
                     video.infos.insert((k, scope), info);
                 }
@@ -1529,6 +1614,87 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_open_in_one_read_scope_is_not_the_error_of_another_scope() {
+        let ctx = egui::Context::default();
+        let key = MovieKey::new(SourceId(1), "movie.mp4");
+        let person = ReadScope(None);
+        let agent = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let error = |video: &VideoPool, scope: &ReadScope| {
+            soundcraft_engine::file_access::confine(scope.0.as_ref(), || video.current_error(key).map(str::to_owned))
+        };
+        let mut video = VideoPool::default();
+        video.complete_frame(&ctx, key, &agent, Err("movie offline".into()));
+        assert_eq!(error(&video, &person), None, "the person's window stays as it is");
+        assert!(error(&video, &agent).is_some());
+        // A picture of one scope doesn't take back what another was told.
+        video.complete_frame(&ctx, key, &person, Ok(picture(0, Color32::WHITE)));
+        assert!(error(&video, &agent).is_some());
+    }
+
+    /// A drive that wasn't connected when the movie was first asked for comes back.
+    #[test]
+    fn a_movie_that_could_not_be_opened_is_tried_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-video-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("movie.mp4");
+        let path = file.to_string_lossy().into_owned();
+        let key = MovieKey::new(SourceId(1), &path);
+        // What the Video window, a lane that says the movie is offline, and Video Universe ask for.
+        type Ask = fn(&mut VideoPool, &egui::Context, MovieKey, &str);
+        let window: Ask = |video, ctx, key, path| video.request_frame(ctx, key, path, 0.0, 30.0);
+        let lane: Ask = |video, ctx, key, path| video.retry_open(ctx, key, path);
+        let universe: Ask = |video, ctx, key, path| {
+            video.thumb(ctx, key, path, 0.0, 32);
+        };
+        for (name, ask) in [("window", window), ("lane", lane), ("universe", universe)] {
+            let _ = std::fs::remove_file(&file);
+            let ctx = egui::Context::default();
+            let mut video = VideoPool::default();
+            let frame = |video: &mut VideoPool, time: f64, ask: Option<Ask>| {
+                let input = egui::RawInput { time: Some(time), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    video.poll(ui.ctx());
+                    if let Some(ask) = ask {
+                        ask(video, ui.ctx(), key, &path);
+                    }
+                });
+                output.textures_delta.clear();
+            };
+            // Both the playhead's picture and a thumbnail are asked for, and fail.
+            frame(&mut video, 0.0, Some(window));
+            frame(&mut video, 0.0, Some(universe));
+            let slot = ((key, 0, 32), ReadScope(None));
+            let waiting = |video: &VideoPool| matches!(video.thumbs.get(&slot), Some(ThumbSlot::Pending { .. }));
+            let started = std::time::Instant::now();
+            while video.current_error(key).is_none() || waiting(&video) {
+                assert!(started.elapsed().as_secs() < 30, "{name}: no answer");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                frame(&mut video, 0.0, None);
+            }
+            assert!(video.status_error(key).is_some(), "{name}");
+
+            std::fs::write(&file, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+            let started = std::time::Instant::now();
+            while video.status_error(key).is_some() {
+                assert!(started.elapsed().as_secs() < 30, "{name}: the movie is not tried again");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                frame(&mut video, REOPEN_SECS, Some(ask));
+            }
+            // The playhead's picture and the thumbnail that failed come too, with nothing moved.
+            let started = std::time::Instant::now();
+            while video.current(key).is_none() || !matches!(video.thumbs.get(&slot), Some(ThumbSlot::Ready(_))) {
+                assert!(started.elapsed().as_secs() < 30, "{name}: a picture is missing");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                frame(&mut video, REOPEN_SECS, Some(window));
+                frame(&mut video, REOPEN_SECS, Some(universe));
+            }
+            assert!(video.current_error(key).is_none(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_worker_opens_a_movie_once_for_each_read_scope() {
         let dir = std::env::temp_dir().join(format!("soundcraft-video-scopes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1539,7 +1705,7 @@ mod tests {
         let agent = soundcraft_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
         let mut worker = Worker::default();
         let mut opened = |roots: &Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| {
-            let done = worker.run(Job::Frame { key, path: path.to_string_lossy().into_owned(), secs: 0.0, roots: roots.clone() });
+            let done = worker.run(Job::Frame { key, path: path.to_string_lossy().into_owned(), secs: 0.0, reopen: false, roots: roots.clone() });
             done.iter().filter(|done| matches!(done, Done::Info(_, _, Ok(_)))).count()
         };
         // Each scope opens the file under its own authority, and then keeps it.
