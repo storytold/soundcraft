@@ -110,20 +110,29 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             .checked_sub(frames.saturating_mul(channels))
             .ok_or_else(|| bad("audiosuite.process", "too much audio to process in one command"))?;
     }
+    // Invert and Duplicate are phase/copy operations. The clip's gain stays a clip gain, the same
+    // way its fades stay editable. Other processes bake it into a new file at unity gain.
+    let keeps_gain = matches!(name.as_str(), "invert" | "duplicate");
     let mut done = 0;
     for id in ids {
         let Some((track, clip)) = e.session().find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
         if !clip.is_audio() {
             continue;
         }
-        // Render a copy without the clip's fades so they stay editable.
+        // Render a copy without the clip's fades so they stay editable, and not muted: a muted
+        // clip stays muted, but its audio must not become silence.
         let mut tmp = e.session().clone();
         if let Some(c) = tmp.find_clip_mut(id) {
+            c.muted = false;
             c.fade_in = Default::default();
             c.fade_out = Default::default();
-            c.gain_db = 0.0;
-            c.gain_env.clear();
+            if keeps_gain {
+                c.gain_db = 0.0;
+                c.gain_env.clear();
+            }
         }
+        // The clip keeps its effects as well, so they must not be in its new audio too.
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
         let render_session = if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
             pl.clips.retain(|c| c.id == id);
             &tmp
@@ -174,9 +183,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.clamp_fades();
         // The render already has the clip's stretch applied; keeping it would stretch the new file again.
         nc.stretch = 1.0;
-        // Invert and Duplicate are phase/copy operations. The clip's gain stays a clip gain,
-        // the same way its fades stay editable. Other processes bake a new file at unity gain.
-        if !matches!(name.as_str(), "invert" | "duplicate") {
+        if !keeps_gain {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
@@ -261,6 +268,7 @@ mod tests {
 
     #[test]
     fn hosted_plugin_ids_are_refused_with_the_reason() {
+        crate::cmd::clap::leave_out_system_plugin_folders();
         let (mut e, id) = gained_clip();
         for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:dely:appl"] {
             let err = e.execute("audiosuite.process", &json!({"process": plugin, "clips": [id.0]})).unwrap_err().to_string();
@@ -287,6 +295,24 @@ mod tests {
         assert_eq!(c.gain_env, vec![(0, 0.0), (32, -12.0)]);
         let sample = e.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0];
         assert!((sample - 0.5).abs() < 1e-3, "duplicate keeps the file level and the clip gain, got {sample}");
+    }
+
+    /// Each of these leaves a constant signal as it is, so the clip must sound as before.
+    #[test]
+    fn other_processes_put_the_clip_gain_into_the_audio() {
+        for (process, params) in
+            [("gain", json!({"db": 0.0})), ("time_stretch", json!({"ratio": 1.0})), ("varispeed", json!({"speed": 1.0})), ("eq_7band", json!({}))]
+        {
+            let (mut e, id) = gained_clip();
+            let heard = |e: &crate::Engine| soundcraft_mix::render_clips(e.session(), e.session().tracks[0].id, Range::new(0, 64)).remove(0);
+            let before = heard(&e);
+            assert!(before[0] < 0.3 && before[40] < 0.1, "the gain and its envelope are heard: {} {}", before[0], before[40]);
+            e.execute("audiosuite.process", &json!({"process": process, "params": params, "clips": [id.0]})).unwrap();
+            let c = &e.session().tracks[0].clips()[0];
+            assert_eq!((c.gain_db, c.gain_env.len()), (0.0, 0), "{process}: it is in the audio, not in the clip too");
+            let diff = heard(&e).iter().zip(&before).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(diff < 1e-3, "{process} changed the level by {diff}");
+        }
     }
 
     #[test]

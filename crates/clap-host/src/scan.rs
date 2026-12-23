@@ -13,12 +13,23 @@ const MAX_ENTRIES: usize = 100_000;
 /// The standard CLAP search locations for this OS (existing or not), followed by every entry
 /// of the `CLAP_PATH` environment variable.
 pub fn default_search_paths() -> Vec<PathBuf> {
-    let mut v = os_search_paths(
-        std::env::var_os("HOME").map(PathBuf::from),
-        std::env::var_os("COMMONPROGRAMFILES").map(PathBuf::from),
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-    );
-    if let Some(cp) = std::env::var_os("CLAP_PATH") {
+    search_paths(|k| std::env::var_os(k), true)
+}
+
+/// Only the entries of `CLAP_PATH`: what the registry scans once a test harness has turned the
+/// system folders off (`set_system_folders(false)`).
+pub fn env_search_paths() -> Vec<PathBuf> {
+    search_paths(|k| std::env::var_os(k), false)
+}
+
+/// The search list with the environment given; the standard locations only if `system_folders`.
+fn search_paths(env: impl Fn(&str) -> Option<std::ffi::OsString>, system_folders: bool) -> Vec<PathBuf> {
+    let mut v = if system_folders {
+        os_search_paths(env("HOME").map(PathBuf::from), env("COMMONPROGRAMFILES").map(PathBuf::from), env("LOCALAPPDATA").map(PathBuf::from))
+    } else {
+        Vec::new()
+    };
+    if let Some(cp) = env("CLAP_PATH") {
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }
     v
@@ -57,13 +68,19 @@ pub fn is_clap_path(p: &Path) -> bool {
 /// Recursively collects `.clap` files and bundles under `dirs` (missing directories are skipped).
 /// A `.clap` directory is a bundle and is not descended into. The result is sorted and deduplicated.
 pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    find_bundles_within(dirs, |_| true)
+}
+
+/// [`find_bundles`], not following a link to a folder that `keep` refuses (one outside an agent's roots): nothing
+/// there is walked, so it neither reaches the caller nor uses up the walk's budget.
+pub fn find_bundles_within(dirs: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut budget = MAX_ENTRIES;
     for d in dirs {
         if is_clap_path(d) && d.exists() {
             out.push(d.clone());
         } else {
-            walk(d, 0, &mut out, &mut budget);
+            walk(d, 0, &mut out, &mut budget, &keep);
         }
     }
     out.sort();
@@ -72,7 +89,7 @@ pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
     if depth > MAX_DEPTH || out.len() >= MAX_BUNDLES {
         return;
     }
@@ -87,8 +104,8 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
         let Ok(md) = std::fs::metadata(&p) else { continue };
         if is_clap_path(&p) {
             out.push(p);
-        } else if md.is_dir() {
-            walk(&p, depth + 1, out, budget);
+        } else if md.is_dir() && !(entry.file_type().is_ok_and(|t| t.is_symlink()) && !keep(&p)) {
+            walk(&p, depth + 1, out, budget, keep);
         }
     }
 }
@@ -145,6 +162,30 @@ pub fn is_instrument<S: AsRef<str>>(features: &[S]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A link in a folder to a folder `keep` refuses (outside an agent's roots) isn't walked; a link it accepts is.
+    #[test]
+    fn a_linked_folder_refused_by_the_check_is_not_walked() {
+        let dir = std::env::temp_dir().join(format!("sc-clap-walk-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep").join("Far.clap"), b"x").unwrap();
+        let link = inside.join("linked");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        // A junction needs no privilege on Windows, and std reads it as a link too.
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&outside).output().is_ok_and(|o| o.status.success());
+        if made {
+            let far = std::fs::canonicalize(&outside).unwrap();
+            let found = find_bundles_within(std::slice::from_ref(&inside), |p| std::fs::canonicalize(p).map_or(true, |c| !c.starts_with(&far)));
+            assert!(found.is_empty(), "the link out isn't followed: {found:?}");
+            assert_eq!(find_bundles(std::slice::from_ref(&inside)).len(), 1, "without a check it is (plugins are often linked in)");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
@@ -197,7 +238,34 @@ mod tests {
         } else {
             assert_eq!(v, vec![PathBuf::from("/home/u/.clap"), PathBuf::from("/usr/lib/clap"), PathBuf::from("/usr/local/lib/clap")]);
         }
-        assert!(default_search_paths().len() >= v.len().saturating_sub(1));
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/u".into()),
+            "COMMONPROGRAMFILES" => Some("C:/CPF".into()),
+            "LOCALAPPDATA" => Some("C:/LAD".into()),
+            _ => None,
+        };
+        assert_eq!(search_paths(env, true), v);
+    }
+
+    /// The roots a scan reads: the system folders unless a test harness turned them off, and
+    /// `CLAP_PATH` either way. No environment variable turns them off, so a debug app started from
+    /// a shell that exported the old test switch still finds its plugins.
+    #[test]
+    fn only_the_harness_switch_leaves_out_the_system_folders() {
+        let extra = std::env::join_paths(["/opt/clap-a", "/opt/clap-b"]).unwrap();
+        let env = |k: &str| match k {
+            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
+            "HOME" => Some("/home/u".into()),
+            "COMMONPROGRAMFILES" => Some("C:/CPF".into()),
+            "LOCALAPPDATA" => Some("C:/LAD".into()),
+            "CLAP_PATH" => Some(extra.clone()),
+            _ => None,
+        };
+        let only_path = vec![PathBuf::from("/opt/clap-a"), PathBuf::from("/opt/clap-b")];
+        let system = os_search_paths(Some("/home/u".into()), Some("C:/CPF".into()), Some("C:/LAD".into()));
+        assert!(!system.is_empty());
+        assert_eq!(search_paths(env, true), [system, only_path.clone()].concat());
+        assert_eq!(search_paths(env, false), only_path);
     }
 
     #[test]
