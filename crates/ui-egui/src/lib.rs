@@ -28,6 +28,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+mod knob;
 pub mod localization;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;

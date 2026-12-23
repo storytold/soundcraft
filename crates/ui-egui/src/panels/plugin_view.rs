@@ -12,10 +12,11 @@ use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotKind, PlotN
 use craft_behavior::{CancelReason, EditEvent, Mixed};
 use craft_ui::contract::{Bind, Show as _, Validity};
 use serde_json::{Map, Value, json};
-use soundcraft_dsp::{EqBand, EqView, PluginInfo};
+use soundcraft_dsp::{EqBand, EqView, PluginInfo, Unit};
 use soundcraft_model::{Insert, TrackId};
 
-use super::{SoundApp, Ui};
+use super::eq_graph::{Graph, Rim};
+use super::{SoundApp, Tokens, Ui};
 
 /// The gain axis of the response, in dB: the bands' gain range.
 const GAIN_RANGE: f64 = 24.0;
@@ -38,36 +39,67 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
     let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let sample_rate = app.engine.session().sample_rate.as_f64() as f32;
     let value = |id: &str| params.iter().find(|(k, _)| *k == id).map(|(_, v)| *v).or_else(|| info.param(id).map(|p| p.default)).unwrap_or(0.0);
+    // Several bands are told apart by colour, on the graph as on their knobs, and by their short names.
+    let several = view.bands.len() > 1;
     let nodes = view
         .bands
         .iter()
-        .enumerate()
-        .map(|(n, band)| {
+        .map(|band| {
             let has_gain = band.has_gain(info, &params);
             let gain = band.gain.filter(|_| has_gain).map_or(0.0, |g| f64::from(value(g)));
             let at: NodeValue = [Mixed::Same(f64::from(value(band.freq))), Mixed::Same(gain)];
-            // The band's number leads its name, so a band is told apart by more than its colour or place,
-            // and a switched-off band says so, so its state is more than the ring's shade.
-            let label = crate::localization::text(band.label);
-            let label = if view.bands.len() > 1 { format!("{} {label}", n + 1) } else { label.to_string() };
+            let name = crate::localization::text(band.label);
             let on = band.is_on(info, &params);
-            let label = if on { label } else { format!("{label}, {}", crate::localization::text("Off")) };
+            let label = if on || several { name.to_string() } else { off(name) };
             let node = PlotNode::new(band.freq, label, Bind::given(at).check_with(limits(info, band), keep_inside)).on(on).step(1.0, 0.1);
             if has_gain { node } else { node.fixed_y() }
         })
         .collect();
     let revision = revision(&params, sample_rate);
-    let table = curve_table(ui, (tid, slot), revision, || {
+    let respond = |params: &[(&str, f32)]| {
         let freqs: Vec<f32> = (0..CURVE_POINTS).map(|i| curve_hz(i as f32 / (CURVE_POINTS - 1) as f32)).collect();
-        (view.response)(&params, &freqs, sample_rate)
-    });
-    let curve = PlotCurve::new(move |f| curve_at(&table, f), revision);
-    let shown = ResponsePlot::new(crate::localization::text("Frequency response"), PlotAxis::LogFrequency, -GAIN_RANGE..=GAIN_RANGE)
+        (view.response)(params, &freqs, sample_rate)
+    };
+    let table = curve_table(ui, (tid, slot, None), revision, || respond(&params));
+    let plot = ResponsePlot::new(crate::localization::text("Frequency response"), PlotAxis::LogFrequency, -GAIN_RANGE..=GAIN_RANGE)
         .y_step(GAIN_STEP)
         .kind(PlotKind::Editor)
-        .curve(curve)
-        .nodes(nodes)
-        .show(ui);
+        .nodes(nodes);
+    // With its controls in panels below, the graph takes the height the window has left.
+    let shown = if several {
+        let size = egui::vec2(ui.available_width(), super::eq_panel::graph_height(ui, ui.available_height()));
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let rims: Vec<Rim> = view.bands.iter().map(|band| Rim::under(ui, egui::Id::unique(("eq_rim", tid.0, slot, band.freq)))).collect();
+        let mut shown = plot.show_at(ui, rect);
+        let colors = Tokens::current().eq_bands;
+        let painter = ui.painter_at(rect);
+        if let Some(graph) = Graph::new(rect, &shown.nodes, CURVE_HZ, GAIN_RANGE as f32) {
+            // What each band does by itself, under the curve of them all.
+            for (n, color) in colors.into_iter().enumerate().filter(|(n, _)| view.bands.get(*n).is_some_and(|band| band.is_on(info, &params))) {
+                let alone = alone(info, view, n, &params);
+                let table = curve_table(ui, (tid, slot, Some(n)), self::revision(&alone, sample_rate), || respond(&alone));
+                graph.band(&painter, color, |share| level_at(&table, share));
+            }
+            graph.curve(&painter, |share| level_at(&table, share));
+            for (((band, node), rim), color) in view.bands.iter().zip(&mut shown.nodes).zip(&rims).zip(colors) {
+                let has_gain = band.has_gain(info, &params);
+                let now = [f64::from(value(band.freq)), band.gain.filter(|_| has_gain).map_or(0.0, |gain| f64::from(value(gain)))];
+                rim.hand_on(ui, &graph, node, now, |[freq, gain]| inside(&limits(info, band), [freq, if has_gain { gain } else { 0.0 }]));
+                let name = crate::localization::text(band.label);
+                let on = band.is_on(info, &params);
+                // Only where it shows: past the graph's edge it would lie over the buttons above.
+                rim.drawn(ui, graph.node(&painter, node, name, on.then_some(color)).intersect(rect));
+                // The disc has room for the short name alone; the hint and screen readers also say when the band is off.
+                let says = if on { name.to_string() } else { off(name) };
+                ui.ctx().accesskit_node_builder(node.edit.response.id, |node| node.set_label(says.as_str()));
+                node.edit.response.clone().on_hover_text(says);
+            }
+        }
+        shown
+    } else {
+        let curve = PlotCurve::new(move |f| curve_at(&table, f), revision);
+        plot.curve(curve).show(ui)
+    };
     let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
     for (band, out) in view.bands.iter().zip(&shown.nodes) {
         if out.edit.events.began() {
@@ -166,10 +198,12 @@ fn change(info: &PluginInfo, band: &EqBand, params: &[(&str, f32)], out: &NodeOu
         return Some(Change { params: set, what: "move", ends });
     }
     if out.wheel != 0
-        && let Some(q) = band.q
-        && let Some(now) = value(q)
+        && let Some(q) = band.width(info, params)
+        && let Some(now) = value(q.id)
     {
-        put(&mut set, info, q, now * Q_PER_NOTCH.powi(out.wheel), Some(now));
+        // From the width that counts: a shelf's is limited lower than the bell's it may still hold.
+        let to = q.clamp(q.clamp(now) * Q_PER_NOTCH.powi(out.wheel));
+        put(&mut set, info, q.id, to, Some(now));
         return (!set.is_empty()).then_some(Change { params: set, what: "q", ends: false });
     }
     if out.toggled
@@ -210,6 +244,30 @@ fn keep_inside(limits: &[f64; 4], value: &NodeValue) -> Validity<NodeValue> {
     if kept == *value { Validity::Ok } else { Validity::Fix(kept) }
 }
 
+/// A frequency and a gain kept inside `limits`.
+fn inside(limits: &[f64; 4], [freq, gain]: [f64; 2]) -> [f64; 2] {
+    [freq.clamp(limits[0], limits[1]), gain.clamp(limits[2], limits[3])]
+}
+
+/// What the band `name` is called while it is off.
+fn off(name: &str) -> String {
+    format!("{name}, {}", crate::localization::text("Off"))
+}
+
+/// The equalizer's values with every band but `n` doing nothing, and its levels in and out at 0 dB.
+fn alone<'a>(info: &'a PluginInfo, view: &EqView, n: usize, params: &[(&'a str, f32)]) -> Vec<(&'a str, f32)> {
+    let own = view.bands.get(n).map_or([None, None], |band| [band.gain, band.on]);
+    let switches: Vec<&str> = view.bands.iter().filter_map(|band| band.on).collect();
+    info.params
+        .iter()
+        .map(|p| {
+            let quiet = (p.unit == Unit::Db || switches.contains(&p.id)) && !own.contains(&Some(p.id));
+            let held = params.iter().find(|(id, _)| *id == p.id).map_or(p.default, |(_, v)| *v);
+            (p.id, if quiet { 0.0 } else { held })
+        })
+        .collect()
+}
+
 /// The frequency a share `t` (0 to 1) of the way along the curve's range, in octaves.
 fn curve_hz(t: f32) -> f32 {
     CURVE_HZ.0 * (CURVE_HZ.1 / CURVE_HZ.0).powf(t)
@@ -217,8 +275,8 @@ fn curve_hz(t: f32) -> f32 {
 
 /// The response sampled over the curve's range, kept while `revision` stays the same, so a plot
 /// drawn at every pixel column computes the equalizer once per change, not once per column.
-fn curve_table(ui: &Ui, key: (TrackId, usize), revision: u64, sample: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>> {
-    let id = egui::Id::unique(("eq_curve", key.0.0, key.1));
+fn curve_table(ui: &Ui, key: (TrackId, usize, Option<usize>), revision: u64, sample: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>> {
+    let id = egui::Id::unique(("eq_curve", key.0.0, key.1, key.2));
     if let Some((kept, table)) = ui.data(|d| d.get_temp::<(u64, Arc<Vec<f32>>)>(id))
         && kept == revision
     {
@@ -229,17 +287,20 @@ fn curve_table(ui: &Ui, key: (TrackId, usize), revision: u64, sample: impl FnOnc
     table
 }
 
-/// The curve at `hz`, between the two samples around it (the plot asks only inside the sampled range;
-/// a frequency a rounding past an end takes that end's sample).
+/// The curve at `hz` (the plot asks only inside the sampled range; a frequency a rounding past an end takes that end's
+/// sample).
 fn curve_at(table: &[f32], hz: f64) -> Option<f64> {
     let (lo, hi) = (f64::from(CURVE_HZ.0), f64::from(CURVE_HZ.1));
-    if table.len() < 2 || !hz.is_finite() {
-        return None;
-    }
-    let at = ((hz.clamp(lo, hi) / lo).ln() / (hi / lo).ln() * (table.len() - 1) as f64).clamp(0.0, (table.len() - 1) as f64);
-    let i = (at.floor() as usize).min(table.len() - 2);
-    let t = at - i as f64;
-    Some(f64::from(table[i]) * (1.0 - t) + f64::from(table[i + 1]) * t)
+    (table.len() >= 2 && hz.is_finite()).then(|| f64::from(level_at(table, ((hz.clamp(lo, hi) / lo).ln() / (hi / lo).ln()) as f32)))
+}
+
+/// The curve at a share `t` (0 to 1) of the way along its range, between the two samples around it.
+fn level_at(table: &[f32], t: f32) -> f32 {
+    let at = t.clamp(0.0, 1.0) * table.len().saturating_sub(1) as f32;
+    let i = at as usize;
+    let from = table.get(i).copied().unwrap_or(0.0);
+    let to = table.get(i + 1).copied().unwrap_or(from);
+    from + (to - from) * at.fract()
 }
 
 /// The curve's revision: it changes whenever a value the curve is drawn from does.

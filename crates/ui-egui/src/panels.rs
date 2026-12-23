@@ -9,6 +9,8 @@ use soundcraft_model::{ClipId, SourceId};
 mod about;
 mod clips;
 mod color_palette;
+mod eq_graph;
+mod eq_panel;
 pub(crate) mod escape;
 mod history;
 mod memory;
