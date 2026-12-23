@@ -117,7 +117,8 @@ const PASTE_WAIT: f64 = 3.0;
 /// other than the session view has the keyboard a chord becomes the event again (a paste asks the
 /// window for the clipboard's text, which arrives in the next pass). With nothing focused, or the
 /// session view focused, the chord stays a key for [`handle`], and a copy is also offered to
-/// selected label text. The browser sends its own clipboard events, so the web build does nothing.
+/// selected label text, unless the person gave its keys to another command: they run only that
+/// then. The browser sends its own clipboard events, so the web build does nothing.
 ///
 /// The text a paste asks for is meant for the widget that had the keyboard when the chord came:
 /// if the keyboard has moved elsewhere by the time the text arrives (a click in the same pass, or
@@ -157,6 +158,7 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
     // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
     let editing = crate::framework::widget_has_keyboard(ctx);
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let injected = craft_ui::runtime::windows::WindowHost::of(ctx).injected_pass();
     let paste = ctx.input_mut(|i| {
         let mut paste = false;
@@ -172,7 +174,7 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
                 Some(Clip::Cut) if editing => *e = egui::Event::Cut,
                 Some(Clip::Copy) if editing => *e = egui::Event::Copy,
                 Some(Clip::Paste) if editing => paste = true,
-                Some(Clip::Copy) => copy = true,
+                Some(Clip::Copy) if rebound_for(*key, *modifiers, mac).is_none_or(|id| id == "edit.copy") => copy = true,
                 _ => {}
             }
         }

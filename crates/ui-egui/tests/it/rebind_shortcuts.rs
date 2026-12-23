@@ -712,3 +712,47 @@ fn tooltips_name_the_keys_a_command_has_now() {
     h.run_steps(3);
     assert!(has(&h, "New Tracks… (Ctrl+G)"), "with the keys as this system calls them");
 }
+
+/// Cmd+C copies selected text of the window as well as clips. Given to another command, the keys that copy run that
+/// command only.
+#[test]
+fn keys_that_copy_given_to_another_command_do_not_copy_selected_text() {
+    let mac = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+    let pc = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    for (os, keys, key, mods) in [
+        (OperatingSystem::Mac, "Cmd+C", Key::C, mac),
+        (OperatingSystem::Windows, "Cmd+C", Key::C, pc),
+        (OperatingSystem::Windows, "Cmd+Insert", Key::Insert, pc),
+    ] {
+        for (given_to, copies) in [(None, true), (Some("edit.copy"), true), (Some("window.shortcuts"), false)] {
+            let ctx = egui::Context::default();
+            ctx.set_os(os);
+            let mut app = demo();
+            if let Some(id) = given_to {
+                app.run("ui.shortcut", json!({"command": id, "shortcut": keys})).unwrap();
+            }
+            keymap::sync(&app.ui.shortcuts);
+            // One pass over a label; whether it sent text to the clipboard.
+            let copied = |events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    soundcraft_ui_egui::shortcuts::clipboard_keys(ui.ctx(), &[]);
+                    ui.label("selected label text");
+                });
+                out.textures_delta.clear();
+                out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+            };
+            let button = |x: f32, pressed: bool| egui::Event::PointerButton {
+                pos: egui::pos2(x, 6.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let moved = |x: f32| egui::Event::PointerMoved(egui::pos2(x, 6.0));
+            for events in [vec![], vec![moved(1.0), button(1.0, true)], vec![moved(400.0)], vec![button(400.0, false)]] {
+                copied(events);
+            }
+            let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods };
+            assert_eq!(copied(vec![press]), copies, "{os:?}: {keys} given to {given_to:?}");
+        }
+    }
+}
