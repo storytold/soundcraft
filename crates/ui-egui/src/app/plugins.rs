@@ -270,13 +270,15 @@ impl SoundApp {
     pub(crate) fn tell_plugin_trouble(&mut self) {
         let trouble = self.player.as_ref().map(soundcraft_playback::Player::take_plugin_trouble).unwrap_or_default();
         if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
-            let new = !self.ui.status.is_empty() && self.ui.status != self.status_seen;
+            let (line, announcements) = &self.status_seen;
+            let new = !self.ui.status.is_empty() && (self.ui.status != *line || self.ui.announcements != *announcements);
             self.document_command_status = Some(message.clone());
             self.ui.say(if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message });
         }
-        if self.status_seen != self.ui.status {
-            self.status_seen.clone_from(&self.ui.status);
+        if self.status_seen.0 != self.ui.status {
+            self.status_seen.0.clone_from(&self.ui.status);
         }
+        self.status_seen.1 = self.ui.announcements;
     }
 
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).

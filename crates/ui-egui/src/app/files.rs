@@ -33,6 +33,7 @@ impl SoundApp {
             && let Some(newer) = self.ui.status.strip_suffix(old.as_str())
         {
             self.ui.status = newer.trim_end().to_owned();
+            self.status_seen.0.clone_from(&self.ui.status);
         }
     }
 

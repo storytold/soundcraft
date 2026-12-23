@@ -50,7 +50,7 @@ fn opened(name: &str, inserts: &[(&str, Insert)]) -> Harness<'static, SoundApp> 
     h
 }
 
-/// Opens such a session, called `name`, in `h`. Before the next frame, the status line is given `status`, if any.
+/// Opens such a session, called `name`, in `h`. Before the next frame, `status`, if any, is said on the status line.
 fn open(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], status: &str) {
     crate::track_preset_state::install_clap_fixture();
     let _hosts = crate::plugin_manager::scanning_hosts();
@@ -60,7 +60,9 @@ fn open(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], s
     let path = dir.join(format!("{name}.scraft"));
     with_plugins(inserts).execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
     h.state_mut().run("session.open", json!({"path": path.to_string_lossy()})).unwrap();
-    h.state_mut().ui.status.push_str(status);
+    if !status.is_empty() {
+        h.state_mut().ui.say(status.into());
+    }
     h.run_steps(2);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -116,11 +118,23 @@ fn the_plugins_are_named_behind_what_else_the_status_line_was_just_given() {
     assert_said(&h, &format!("Audio input: it is gone. {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
 }
 
+/// A session that needs the audio input tries it again, which can fail as it did for the last one.
+#[test]
+fn the_plugins_are_named_behind_a_warning_given_again_in_the_same_words() {
+    let mut h = app();
+    open(&mut h, "before", &[], "Audio input: it is gone.");
+    open(&mut h, "again", &[("Vox", Insert::new(NOT_INSTALLED))], "Audio input: it is gone.");
+    assert_said(&h, &format!("Audio input: it is gone. {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
+}
+
 #[test]
 fn the_plugins_of_the_next_session_are_named_in_place_of_the_last_ones() {
-    let mut h = opened("first", &[("Vox", Insert::new(NOT_INSTALLED))]);
-    open(&mut h, "second", &[("Bass", Insert::new("clap:org.soundcraft.test.not-here"))], "");
-    assert_said(&h, "clap:org.soundcraft.test.not-here on Bass isn't installed or didn't load, so the session plays without it.");
+    for said_with_the_last_ones in ["", "Audio input: it is gone."] {
+        let mut h = app();
+        open(&mut h, "first", &[("Vox", Insert::new(NOT_INSTALLED))], said_with_the_last_ones);
+        open(&mut h, "second", &[("Bass", Insert::new("clap:org.soundcraft.test.not-here"))], "");
+        assert_said(&h, "clap:org.soundcraft.test.not-here on Bass isn't installed or didn't load, so the session plays without it.");
+    }
 }
 
 /// The next session may have nothing to say, so nothing would take the message's place.

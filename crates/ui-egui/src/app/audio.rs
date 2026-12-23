@@ -48,7 +48,7 @@ impl SoundApp {
             }
             Err(e) => {
                 self.recorder_failed = true;
-                self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
+                self.ui.say(crate::localized_format!("No audio input: {e}", e = e));
             }
         }
     }

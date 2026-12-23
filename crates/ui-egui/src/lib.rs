@@ -568,8 +568,9 @@ pub struct SoundApp {
     /// the session's plugins, which a session replacement should clear. A later command error, an
     /// explicit status or a replacement resets it.
     document_command_status: Option<String>,
-    /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer.
-    status_seen: String,
+    /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
+    /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
+    status_seen: (String, u64),
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
