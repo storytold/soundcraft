@@ -824,6 +824,12 @@ pub(crate) fn midi_instrument_insert(track: &Track) -> Option<usize> {
     if track.kind == TrackKind::Midi && track.instrument.is_none() { instrument_insert(track) } else { None }
 }
 
+/// The name of the instrument that [`midi_instrument_insert`] finds in `track`, as the plugin list names it.
+pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
+    let held = track.mixer.inserts[midi_instrument_insert(track)?].as_ref()?;
+    Some(plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name).to_string())
+}
+
 /// The insert and send sections.
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;

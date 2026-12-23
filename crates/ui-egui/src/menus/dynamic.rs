@@ -192,10 +192,8 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
     let Some(track) = super::instrument_track(app.engine.session()) else {
         return (false, Vec::new());
     };
-    let held = app.engine.session().track(track).and_then(|t| crate::mix_window::midi_instrument_insert(t).and_then(|k| t.mixer.inserts[k].as_ref()));
-    if let Some(held) = held {
-        let name = crate::mix_window::plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name);
-        return (true, vec![Entry::disabled(name)]);
+    if let Some(name) = app.engine.session().track(track).and_then(crate::mix_window::midi_instrument_insert_name) {
+        return (true, vec![Entry::disabled(&name)]);
     }
     let document = app.doc_epoch;
     let current = app.engine.session().track(track).and_then(|t| t.instrument.as_ref()).map(|i| i.plugin.clone());
