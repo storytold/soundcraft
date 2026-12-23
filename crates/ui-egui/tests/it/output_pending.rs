@@ -151,3 +151,15 @@ fn the_late_player_has_the_engines_plugin_state_generations() {
     assert_ne!(generation, 0);
     assert_eq!(app.player().unwrap().state_generation(vox, 0), Some(generation));
 }
+
+/// A note played in the MIDI Editor (`midi.audition`) is not heard while the silent clock runs, and
+/// is told so; from the frame that takes the device up, it can be.
+#[test]
+fn notes_can_be_heard_from_the_frame_that_takes_the_device_up() {
+    let (mut app, answer) = app_waiting_for_its_output();
+    assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")));
+    assert!(!app.engine.live_audio, "nothing is heard on the silent clock");
+    answer.send(true).unwrap();
+    assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)), "the device that answered is not in use");
+    assert!(app.engine.live_audio, "a note asked for right after is refused as unheard");
+}
