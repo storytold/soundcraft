@@ -4079,7 +4079,8 @@ mod loudness_tests {
         let target = LoudnessTarget { lufs: -16.0, true_peak_ceiling_db: -1.0 };
         let run = |louder: Option<f32>| {
             let quiet = Arc::new(tone_session(0.05));
-            let mut b = Bounce::new(quiet, &dir.join("Mix.wav"), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
+            let name = if louder.is_some() { "Louder.wav" } else { "Mix.wav" };
+            let mut b = Bounce::new(quiet, &dir.join(name), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
             while b.measuring {
                 assert!(b.step(|| false).unwrap().is_none());
             }
