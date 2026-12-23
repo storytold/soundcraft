@@ -23,11 +23,17 @@ fn note(pitch: u8, start: i64) -> Note {
 
 /// One clip of two bars from [`START`], showing the played notes on the 1/4 grid.
 fn quantized_take(played: &[(u8, i64)]) -> (Engine, TrackId, ClipId) {
+    let shown: Vec<_> = played.iter().map(|&(p, tick)| (p, (tick + 480) / 960 * 960)).collect();
+    take(played, &shown)
+}
+
+/// The same clip, played as `played` and showing `shown`.
+fn take(played: &[(u8, i64)], shown: &[(u8, i64)]) -> (Engine, TrackId, ClipId) {
     let mut s = Session::new("MIDI", SampleRate::new(48_000).unwrap());
     let track = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
     let id = s.new_clip_id();
-    let shown = Sequence { notes: played.iter().map(|&(p, tick)| note(p, (tick + 480) / 960 * 960)).collect(), ..Default::default() };
-    let performance = Sequence { notes: played.iter().map(|&(p, tick)| note(p, tick)).collect(), ..Default::default() };
+    let sequence = |notes: &[(u8, i64)]| Sequence { notes: notes.iter().map(|&(p, tick)| note(p, tick)).collect(), ..Default::default() };
+    let (shown, performance) = (sequence(shown), sequence(played));
     s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "take", at(0), 7680 * TICK, shown));
     s.midi_originals.insert(id.0, performance);
     s.edit.edit_mode = EditMode::Slip;
@@ -212,12 +218,70 @@ fn a_note_in_the_last_tick_of_a_copied_piece_is_not_moved() {
 }
 
 #[test]
-fn clearing_the_middle_of_a_clip_leaves_no_performance_behind() {
-    let (mut e, track, _) = quantized_take(&[(60, 20), (62, 1900), (64, 2900)]);
-    e.execute("edit.clear", &json!({"tracks": [track], "start": at(960), "end": at(2400)})).unwrap();
-    let mut clips: Vec<u64> = clip_ids(&e, track).iter().map(|c| c.0).collect();
-    clips.sort_unstable();
-    assert_eq!(e.session().midi_originals.keys().copied().collect::<Vec<_>>(), clips);
+fn repeats_of_a_pitch_pair_up_in_order_when_quantized_halfway() {
+    // At 50% strength on the 1/4 grid the second note is shown nearer to where the first was played.
+    let (mut e, track, _) = take(&[(60, 240), (60, 460)], &[(60, 120), (60, 230)]);
+    e.execute("edit.separate", &json!({"tracks": [track], "at": at(200)})).unwrap();
+    let right = clip_ids(&e, track)[1];
+    restore(&mut e, &[right]);
+    assert_eq!(heard(&e, track), [(60, 120), (60, 460)], "the right piece brings back its own note only");
+}
+
+#[test]
+fn a_note_quantized_to_a_far_bar_line_stays_with_the_piece_that_shows_it() {
+    // On a one bar grid both notes are shown well over a beat from where they were played.
+    let (mut e, track, id) = take(&[(60, 1500), (62, 2500)], &[(60, 0), (62, 3840)]);
+    e.execute("edit.trim_clip", &json!({"clip": id, "start": at(3000)})).unwrap();
+    restore(&mut e, &[id]);
+    assert_eq!(heard(&e, track), [(62, 3000)]);
+    // Full swing moves a note further still.
+    let (mut e, track, _) = take(&[(60, 2500)], &[(60, 0)]);
+    e.execute("edit.separate", &json!({"tracks": [track], "at": at(1000)})).unwrap();
+    let left = clip_ids(&e, track)[0];
+    restore(&mut e, &[left]);
+    assert_eq!(heard(&e, track).len(), 1, "the piece that shows the note keeps it");
+}
+
+#[test]
+fn clearing_selected_clips_leaves_no_performance_behind() {
+    for mode in [EditMode::Slip, EditMode::Shuffle] {
+        let (mut e, track, id) = quantized_take(&[(60, 20)]);
+        e.session_mut().edit.edit_mode = mode;
+        e.execute("edit.clear", &json!({"tracks": [track], "clips": [id], "start": 0, "end": 0})).unwrap();
+        assert!(clip_ids(&e, track).is_empty());
+        assert!(e.session().midi_originals.is_empty(), "{mode:?}");
+    }
+}
+
+#[test]
+fn clearing_part_of_a_clip_or_all_of_it_leaves_no_performance_behind() {
+    for (start, end, left) in [(960, 2400, 2), (0, 2400, 1), (0, 7680, 0)] {
+        let (mut e, track, _) = quantized_take(&[(60, 20), (62, 1900), (64, 2900)]);
+        e.execute("edit.clear", &json!({"tracks": [track], "start": at(start), "end": at(end)})).unwrap();
+        let mut clips: Vec<u64> = clip_ids(&e, track).iter().map(|c| c.0).collect();
+        clips.sort_unstable();
+        assert_eq!(clips.len(), left);
+        assert_eq!(e.session().midi_originals.keys().copied().collect::<Vec<_>>(), clips, "{start} to {end}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        let clips = clip_ids(&e, track);
+        restore(&mut e, &clips);
+        assert_eq!(heard(&e, track), [(60, 20), (62, 1900), (64, 2900)], "undo brings the whole performance back");
+    }
+}
+
+#[test]
+fn a_clip_moved_over_another_keeps_its_own_performance() {
+    let (mut e, track, id) = quantized_take(&[(60, 20), (62, 1900)]);
+    let s = e.session_mut();
+    let under = s.new_clip_id();
+    let covered = Clip::midi(under, "covered", at(9600), 960 * TICK, Sequence::default());
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(covered);
+    s.midi_originals.insert(under.0, Sequence::default());
+    e.execute("edit.move_clips", &json!({"clips": [id], "to": at(9600)})).unwrap();
+    assert_eq!(clip_ids(&e, track), [id]);
+    assert_eq!(e.session().midi_originals.keys().copied().collect::<Vec<_>>(), [id.0]);
+    restore(&mut e, &[id]);
+    assert_eq!(heard(&e, track), [(60, 9620), (62, 11_500)]);
 }
 
 #[test]

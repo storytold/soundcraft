@@ -224,8 +224,9 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
 
 /// The part of `c` inside `range`, placed at `start`. Source offset, stretch and gain follow
 /// the trim; a fade at a cut edge is dropped. MIDI is assigned in the source before rebasing.
-/// The same part of the clip's saved performance goes into `plan`.
-fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, plan: &mut Plan) -> Result<Clip> {
+/// The same part of the clip's saved performance goes into `plan`, with what the end of the clip hides, after the
+/// track's real-time `delay`, still hidden (see [`keep_hidden`]).
+fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: i64, plan: &mut Plan) -> Result<Clip> {
     if range.is_empty() || range.start < c.start || range.end > c.end() {
         return Err(unsupported("fragment lies outside its clip"));
     }
@@ -275,7 +276,21 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, plan: &
             let cut = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(source_base);
             let end = (!open).then(|| cut.saturating_sub(base));
             let shown = crate::edit::shown_starts(played, sequence, &[base, cut]);
-            let piece = crate::edit::performance_piece(played, &shown, keep, base, end);
+            let mut piece = crate::edit::performance_piece(played, &shown, keep, base, end);
+            if open {
+                keep_hidden(s, &mut piece, range, start, delay);
+            } else {
+                // Likewise a note that belongs to the piece stays inside it.
+                let (to, stop) = (s.tempo.samples_to_ticks(start, s.sample_rate), start.saturating_add(range.len()));
+                let mut last = s.tempo.samples_to_ticks(stop, s.sample_rate).saturating_sub(to);
+                for _ in 0..4 {
+                    if s.tempo.tick_to_samples(to.saturating_add(last), s.sample_rate) < stop {
+                        break;
+                    }
+                    last = last.saturating_sub(1);
+                }
+                piece.notes.iter_mut().for_each(|n| n.start = n.start.min(last.max(0)));
+            }
             plan.performances.push((id.0, piece));
         }
         sequence.notes.retain_mut(|n| {
@@ -298,16 +313,16 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, plan: &
     Ok(out)
 }
 
-/// A whole copy of `c` placed at `start` keeps the events hidden past `c`'s end hidden: the copy's
-/// origin can round to another tick, which would move such an event inside the copy. Hidden and
-/// shown are judged where playback puts an event, after the track's real-time `delay`.
-fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, start: i64, delay: i64) {
+/// A copy placed at `start` of the material in `source`, which reaches its clip's end, keeps the events
+/// hidden past that end hidden: the copy's origin can round to another tick, which would move such an event
+/// inside the copy. Hidden and shown are judged where playback puts an event, after the track's real-time `delay`.
+fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, source: Range, start: i64, delay: i64) {
     let (sr, tempo) = (s.sample_rate, &s.tempo);
-    let (from, to) = (tempo.samples_to_ticks(c.start, sr), tempo.samples_to_ticks(start, sr));
-    let end = start.saturating_add(c.length);
+    let (from, to) = (tempo.samples_to_ticks(source.start, sr), tempo.samples_to_ticks(start, sr));
+    let end = start.saturating_add(source.len());
     // Playback delays notes and controllers by the track's real-time delay; SysEx is not
     // scheduled by playback, and export judges it on its plain tick, so it takes no delay.
-    let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= c.end();
+    let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= source.end;
     // The first tick at or past the copy's end, as playback places it.
     let mut first = tempo.samples_to_ticks(end, sr).saturating_sub(to);
     for _ in 0..4 {
@@ -682,9 +697,9 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
             check_clip(s, &moved)?;
             clips.push(moved);
         } else {
-            clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, plan)?);
+            clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, span.delay, plan)?);
             let fresh = ids.take()?;
-            clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh, plan)?);
+            clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh, span.delay, plan)?);
             plan.mappings.push((c.id, fresh));
         }
         return Ok(());
@@ -696,11 +711,11 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
     let left = c.start < destination.start;
     let right = c.end() > destination.end;
     if left {
-        clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, plan)?);
+        clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, span.delay, plan)?);
     }
     if right {
         let retained = if left { ids.take()? } else { c.id };
-        clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained, plan)?);
+        clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained, span.delay, plan)?);
         if retained != c.id {
             plan.mappings.push((c.id, retained));
         }
@@ -719,11 +734,16 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
         let fresh = ids.take()?;
         let start = add(*at, piece.start - span.range.start)?;
         add(start, piece.len())?;
-        let mut copied = fragment(s, c, piece, start, fresh, plan)?;
+        let mut copied = fragment(s, c, piece, start, fresh, span.delay, plan)?;
         if piece == c.range()
             && let ClipContent::Midi { sequence } = &mut copied.content
         {
-            keep_hidden(s, sequence, c, start, span.delay);
+            keep_hidden(s, sequence, piece, start, span.delay);
+            if let Some(played) = s.midi_originals.get(&c.id.0) {
+                let mut played = played.clone();
+                keep_hidden(s, &mut played, piece, start, span.delay);
+                plan.performances.push((fresh.0, played));
+            }
         }
         check_clip(s, &copied)?;
         clips.push(copied);
@@ -735,7 +755,7 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
 }
 
 /// Give every new clip identity the per-clip settings and saved performance of the clip it came from.
-/// A piece of a clip already has its part of the performance (see [`fragment`]).
+/// A copy or a piece of a clip already has its part of the performance (see [`fragment`]).
 fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
     let pieces: BTreeSet<u64> = plan.performances.iter().map(|(id, _)| *id).collect();
     for (old, new) in &plan.mappings {

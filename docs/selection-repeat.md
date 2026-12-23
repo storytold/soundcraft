@@ -1,6 +1,6 @@
 # Selection Duplicate and Repeat
 
-Last reviewed: 2026-12-18. Last updated: 2026-12-18.
+Last reviewed: 2026-12-18. Last updated: 2026-12-23.
 
 `edit.duplicate`, `edit.repeat` and `edit.duplicate_extend` capture an arrangement selection
 once and prepare a bounded immutable plan before changing the document. Each repetition uses

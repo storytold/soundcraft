@@ -91,38 +91,94 @@ pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<
 /// Kept performances (`Session::midi_originals`), by clip id.
 type Performances = BTreeMap<u64, Sequence>;
 
+/// The furthest a played note is looked for from the note it is shown as: two thirds of a 4/4 bar, which is as
+/// far as the coarsest named grid, a bar with full swing, moves one.
+const MAX_QUANTIZE: i64 = TICKS_PER_QUARTER * 8 / 3;
+
 /// Where each note of `played`, the kept performance of a clip that now shows `shown`, is shown: the start
-/// of the note it was quantized to. Each played note claims the shown place of its pitch and channel nearest
-/// to it, and a place takes as many claims as it has notes, the nearest first. A note left without one,
-/// because the clip was edited since, counts as shown when it was played. So does one too far from every
-/// tick in `cuts` for the difference to put it on the other side, which keeps many cuts of a long clip cheap.
+/// of the note it was quantized to. Notes of one pitch and channel pair up one to one and in order, as
+/// quantizing leaves them (see [`pair_in_order`]). A note left without a partner, because the clip was edited
+/// since, counts as shown when it was played. So does one too far from every tick in `cuts` for the
+/// difference to put it on the other side, which keeps many cuts of a long clip cheap.
 pub(crate) fn shown_starts(played: &Sequence, shown: &Sequence, cuts: &[i64]) -> Vec<i64> {
-    // A place is at most a quarter note away from the notes that claim it.
-    let by_cut = |at: i64, quarters: i64| cuts.iter().any(|cut| cut.abs_diff(at) <= (TICKS_PER_QUARTER * quarters).unsigned_abs());
-    let mut places: HashMap<(u8, u8), BTreeMap<i64, usize>> = HashMap::new();
-    for n in shown.notes.iter().filter(|n| by_cut(n.start, 3)) {
-        *places.entry((n.pitch, n.channel)).or_default().entry(n.start).or_default() += 1;
-    }
-    let mut claims: HashMap<(u8, u8, i64), Vec<(u64, usize)>> = HashMap::new();
+    // Notes a little further out than matters also pair up, so the ones that matter find their own partners.
+    let by_cut = |at: i64, reach: i64| cuts.iter().any(|cut| cut.abs_diff(at) <= (MAX_QUANTIZE * reach).unsigned_abs());
+    type Side = Vec<(i64, usize)>;
+    let mut keys: HashMap<(u8, u8), (Side, Side)> = HashMap::new();
     for (i, n) in played.notes.iter().enumerate().filter(|(_, n)| by_cut(n.start, 2)) {
-        let Some(places) = places.get(&(n.pitch, n.channel)) else { continue };
-        let near = [places.range(..n.start).next_back(), places.range(n.start..).next()];
-        let nearest = near.into_iter().flatten().map(|(&at, _)| (at.abs_diff(n.start), at)).min_by_key(|&(away, _)| away);
-        if let Some((away, at)) = nearest.filter(|&(away, _)| away <= TICKS_PER_QUARTER.unsigned_abs()) {
-            claims.entry((n.pitch, n.channel, at)).or_default().push((away, i));
+        keys.entry((n.pitch, n.channel)).or_default().0.push((n.start, i));
+    }
+    for (i, n) in shown.notes.iter().enumerate().filter(|(_, n)| by_cut(n.start, 3)) {
+        if let Some((_, places)) = keys.get_mut(&(n.pitch, n.channel)) {
+            places.push((n.start, i));
         }
     }
     let mut starts: Vec<i64> = played.notes.iter().map(|n| n.start).collect();
-    for ((pitch, channel, at), mut claims) in claims {
-        claims.sort_unstable();
-        let room = places.get(&(pitch, channel)).and_then(|p| p.get(&at)).copied().unwrap_or(0);
-        for (_, i) in claims.into_iter().take(room) {
-            if let Some(start) = starts.get_mut(i).filter(|start| by_cut(**start, 1)) {
-                *start = at;
+    for (mut notes, mut places) in keys.into_values() {
+        notes.sort_unstable();
+        places.sort_unstable();
+        for (note, place) in pair_in_order(&notes, &places) {
+            if let Some(start) = starts.get_mut(note).filter(|start| by_cut(**start, 1)) {
+                *start = place;
             }
         }
     }
     starts
+}
+
+/// Pair played `notes` with the `places` they are shown at, both as sorted (start, index), without crossing any
+/// pairs. Of all such pairings this is the one with the least distance in total, where a pair further apart than
+/// [`MAX_QUANTIZE`] is worse than leaving both sides alone. Returns (note index, place) pairs. None pair up when
+/// one key has more notes around a cut than anyone plays, which would take too long.
+fn pair_in_order(notes: &[(i64, usize)], places: &[(i64, usize)]) -> Vec<(usize, i64)> {
+    const MOST_CELLS: usize = 1 << 18;
+    const ALONE: u64 = MAX_QUANTIZE.unsigned_abs() / 2;
+    #[derive(Clone, Copy)]
+    enum Step {
+        Pair,
+        SkipNote,
+        SkipPlace,
+    }
+    let width = places.len();
+    if notes.is_empty() || width == 0 || notes.len().saturating_mul(width) > MOST_CELLS {
+        return Vec::new();
+    }
+    // `above[j]` is the least cost of pairing the notes so far with the first `j` places.
+    let mut above: Vec<u64> = (0..=width as u64).map(|j| j * ALONE).collect();
+    let mut steps = Vec::with_capacity(notes.len() * width);
+    for &(note, _) in notes {
+        let mut left = above.first().copied().unwrap_or(0).saturating_add(ALONE);
+        let mut row = Vec::with_capacity(width + 1);
+        row.push(left);
+        for (&(place, _), up) in places.iter().zip(above.windows(2)) {
+            let &[diagonal, up] = up else { continue };
+            let pair = (diagonal.saturating_add(note.abs_diff(place)), Step::Pair);
+            let skip_note = (up.saturating_add(ALONE), Step::SkipNote);
+            let skip_place = (left.saturating_add(ALONE), Step::SkipPlace);
+            let (cost, step) = [skip_note, skip_place].into_iter().fold(pair, |best, next| if next.0 < best.0 { next } else { best });
+            steps.push(step);
+            row.push(cost);
+            left = cost;
+        }
+        above = row;
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (notes.len(), width);
+    while i > 0 && j > 0 {
+        match steps.get((i - 1) * width + j - 1) {
+            Some(Step::Pair) => {
+                if let (Some(&(_, note)), Some(&(place, _))) = (notes.get(i - 1), places.get(j - 1)) {
+                    pairs.push((note, place));
+                }
+                i -= 1;
+                j -= 1;
+            }
+            Some(Step::SkipNote) => i -= 1,
+            Some(Step::SkipPlace) => j -= 1,
+            None => break,
+        }
+    }
+    pairs
 }
 
 /// The part of the kept performance `played` that belongs to a piece of its clip: the events `keep`
@@ -332,7 +388,6 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
         return Vec::new();
     }
     let separate = if keep_locked { separate_at } else { separate_all_at };
-    let fresh = s.next_id;
     separate(s, track, range.start);
     separate(s, track, range.end);
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return Vec::new() };
@@ -347,8 +402,8 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
             true
         }
     });
-    // A piece cut off only to be removed takes its part of the kept performance with it.
-    for c in removed.iter().filter(|c| c.id.0 >= fresh) {
+    // A clip or piece that goes takes its part of the kept performance with it.
+    for c in &removed {
         s.midi_originals.remove(&c.id.0);
     }
     // Like Shuffle's ripple, a locked clip still in the range keeps the clips after it where they are.
@@ -364,19 +419,20 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
 /// how many clips went.
 pub fn remove_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
-    let mut n = 0;
+    let mut gone = Vec::new();
     for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
         if shuffle {
-            n += lift_all(s, track, &ids).len();
+            gone.extend(lift_all(s, track, &ids).iter().map(|(c, _)| c.id));
         }
         // Locked clips don't lift; they go without closing up, as everything does outside Shuffle.
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
-            let before = pl.clips.len();
-            pl.clips.retain(|c| !ids.contains(&c.id));
-            n += before - pl.clips.len();
+            gone.extend(pl.clips.extract_if(.., |c| ids.contains(&c.id)).map(|c| c.id));
         }
     }
-    n
+    for id in &gone {
+        s.midi_originals.remove(&id.0);
+    }
+    gone.len()
 }
 
 /// Copy the material inside `range` (clips trimmed to the range), relative to `range.start`.
