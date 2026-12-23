@@ -594,34 +594,39 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut seq = seq_mut_copy(e, id, CMD)?;
     let mut kept = Vec::new();
     let mut pieces = Vec::new();
+    // The pieces cuts made: a note no cut crosses is not one.
+    let mut made = 0;
     let mut split = 0;
     for (i, n) in seq.notes.iter().enumerate() {
         if !idx.contains(&i) {
             kept.push(*n);
             continue;
         }
-        let end = n.start.saturating_add(n.length);
+        // In `i128`: a note near the last tick can end past the largest `i64`.
+        let end = i128::from(n.start) + i128::from(n.length);
         let mut from = n.start;
         // The next cut strictly after `from`: the given tick, or the next grid line.
         while let Some(cut) = match grid {
             Some(g) => from.div_euclid(g).checked_add(1).and_then(|line| line.checked_mul(g)),
             None => at.filter(|t| *t > from),
         }
-        .filter(|cut| *cut < end)
+        .filter(|cut| i128::from(*cut) < end)
         {
-            if pieces.len() >= MAX_SPLIT_PIECES {
+            if made >= MAX_SPLIT_PIECES {
                 return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
             }
+            made += 1;
             pieces.push(Note { start: from, length: cut.saturating_sub(from), ..*n });
             from = cut;
         }
         if from != n.start {
             split += 1;
+            if made >= MAX_SPLIT_PIECES {
+                return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
+            }
+            made += 1;
         }
-        if pieces.len() >= MAX_SPLIT_PIECES {
-            return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
-        }
-        // What the cuts left of its length, not `end`: near the last tick that saturates and would shorten the note.
+        // What the cuts left of its length.
         pieces.push(Note { start: from, length: n.length.saturating_sub(from.saturating_sub(n.start)), ..*n });
     }
     let indices = if split > 0 {
@@ -1272,6 +1277,9 @@ mod tests {
         assert_eq!(lengths(&mut e), [50, 430]);
         e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0, 1]})).unwrap();
         assert_eq!(lengths(&mut e), [480]);
+        // The last tick is inside the note too.
+        e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "at_ticks": i64::MAX})).unwrap();
+        assert_eq!(lengths(&mut e), [100, 380]);
         // A joined length that no note can hold is refused, and nothing changes.
         let (mut e, clip) = clip_with(&[(60, 0, i64::MAX)]);
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 10, "length_ticks": i64::MAX})).unwrap();
@@ -1404,5 +1412,16 @@ mod tests {
         let length = MAX_SPLIT_PIECES + 1;
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length})).unwrap();
         assert!(e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "grid_ticks": 1})).is_err());
+    }
+
+    #[test]
+    fn notes_no_cut_crosses_do_not_count_as_pieces() {
+        let (mut e, clip) = clip_with(&[(60, 0, 100)]);
+        let count = MAX_SPLIT_PIECES + 1;
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes = vec![seq.notes[0]; count];
+        let indices: Vec<_> = (0..count).collect();
+        let r = e.execute("midi.notes_split", &json!({"clip": clip, "indices": indices, "at_ticks": 500})).unwrap();
+        assert_eq!(r["split"], 0);
     }
 }
