@@ -2,7 +2,7 @@
 //! shortcuts, MIDI setup) and File › Import › Session Data.
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
-use super::more_util::{set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
+use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
@@ -702,8 +702,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
+    let rate = s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0);
     for mut tr in picked {
-        tr.id = TrackId(s.alloc());
+        let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
+        s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
