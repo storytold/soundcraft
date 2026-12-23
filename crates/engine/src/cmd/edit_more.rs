@@ -880,12 +880,15 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
         let mut times: Vec<Samples> = lane.as_ref().map(|l| l.points.iter().map(|pt| pt.at).collect()).unwrap_or_default();
         for c in &audio {
             times.push(c.start);
-            times.push(c.end() - 1);
+            // In a crossfade the level goes from this clip's to the next one's by the end of the overlap.
+            let crossfaded = audio.iter().any(|o| (c.muted || !o.muted) && o.start < c.end() && o.end() > c.end());
+            times.push(if crossfaded { c.end() } else { c.end() - 1 });
             times.extend(c.gain_env.iter().map(|x| c.start + x.0));
         }
         times.sort_unstable();
         times.dedup();
-        let gain_at = |at: Samples| audio.iter().find(|c| c.range().contains(at)).map_or(0.0, |c| clip_db(c, at - c.start));
+        // Where clips overlap, the one that sounds counts, not a muted one.
+        let gain_at = |at: Samples| audio.iter().filter(|c| c.range().contains(at)).min_by_key(|c| c.muted).map_or(0.0, |c| clip_db(c, at - c.start));
         let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, volume_at(lane.as_ref(), fader, at) + gain_at(at))).collect();
         let l = tr.lane_mut(&AutoParam::Volume);
         l.points.clear();
@@ -1194,6 +1197,39 @@ mod tests {
             assert!((v - fader).abs() < 1e-3, "unity clip at {at} changed level: {v} (fader {fader})");
         }
         assert!((volume_at(lane, fader, 10_000) - fader - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn coalesce_clip_gain_keeps_each_clips_level_around_a_crossfade() {
+        // The clips overlap from 3000 to 4096. A muted one on top of the second must not count.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096), (20_000, 1000)]);
+        let pl = e.session_mut().track_mut(t).and_then(|tr| tr.playlist_mut()).expect("playlist");
+        for c in &mut pl.clips {
+            c.gain_db = if c.id == ids[1] { 6.0 } else { 0.0 };
+            c.muted = c.id == ids[2];
+            // Placing a clip over another one cuts it, so they are moved together here.
+            c.start = [0, 3000, 5000][ids.iter().position(|id| *id == c.id).unwrap()];
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
+        for (at, want) in [(0, 0.0), (2999, 0.0), (4096, 6.0), (5500, 6.0), (7095, 6.0)] {
+            assert!((level(at) - want).abs() < 1e-3, "at {at}: {} instead of {want}", level(at));
+        }
+    }
+
+    #[test]
+    fn coalesce_clip_gain_keeps_a_muted_clips_level_for_when_it_is_unmuted() {
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (8192, 4096)]);
+        let pl = e.session_mut().track_mut(t).and_then(|tr| tr.playlist_mut()).expect("playlist");
+        for c in &mut pl.clips {
+            c.gain_db = if c.id == ids[0] { 6.0 } else { 0.0 };
+            c.muted = c.id == ids[1];
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, 10_000);
+        assert!((level - tr.mixer.volume_db).abs() < 1e-3, "{level}");
     }
 
     #[test]
