@@ -478,10 +478,12 @@ fn workspace_entries(
             repaint.request_repaint();
         };
         // Without a thread to spare (the browser has none) it is read on this one.
-        if std::thread::Builder::new().name("workspace-folder".into()).spawn(work.clone()).is_err() {
+        if std::thread::Builder::new().name("workspace-folder".into()).spawn(work.clone()).is_ok() {
+            folder.reading.push((folder.dir.clone(), slot));
+        } else {
             work();
+            folder.read = slot.get().map(|entries| (Arc::clone(entries), now));
         }
-        folder.reading.push((folder.dir.clone(), slot));
     }
     let entries = folder.read.as_ref().map(|(entries, _)| Arc::clone(entries));
     ctx.data_mut(|d| d.insert_temp(id, folder));
