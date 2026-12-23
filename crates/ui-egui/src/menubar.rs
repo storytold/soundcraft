@@ -56,7 +56,7 @@ fn leaf(app: &SoundApp, n: &MenuNode, extra: &[(&str, &str)], mac: bool) -> Node
     if let Some(c) = id.as_deref().and_then(|id| chord(id, mac)) {
         item = item.shortcut(c);
     }
-    if menus::says_not_available_yet(&n.path) {
+    if menus::says_not_available_yet(&n.path, id.as_deref()) {
         item = item.disabled_reason(text("Not available yet."));
     }
     Node::Item(item)
