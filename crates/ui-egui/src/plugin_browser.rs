@@ -337,7 +337,12 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         app.plugin_browser.note = note;
         return;
     }
-    if let DropTarget::Insert(t, slot) = target
+    let held = match target {
+        DropTarget::Insert(t, slot) => Some((t, slot)),
+        DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        DropTarget::Track(t) => drag.instrument.then_some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+    };
+    if let Some((t, slot)) = held
         && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &drag.plugin)
     {
         let note = kept_note(&kept, &drag.name, &name(app, t), slot);
@@ -381,8 +386,26 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     app.plugin_browser.stale = true;
 }
 
-fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
+pub(crate) fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
     use crate::mix_window::Kept;
+    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+        return match kept {
+            Kept::Running => {
+                crate::localized_format!("{plugin} is already the instrument on {track}: its settings are kept", plugin = plugin, track = track)
+            }
+            Kept::Reloading => crate::localized_format!(
+                "{plugin}, the instrument on {track}, wasn't running: loading it again from its saved settings",
+                plugin = plugin,
+                track = track
+            ),
+            Kept::Failed(e) => crate::localized_format!(
+                "{plugin}, the instrument on {track}, couldn't be loaded again: {e}",
+                plugin = plugin,
+                track = track,
+                e = crate::localization::error_text(e)
+            ),
+        };
+    }
     let slot = slot_letter(slot);
     match kept {
         Kept::Running => crate::localized_format!(
@@ -581,7 +604,14 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         }
     }
     // With a preset the pick asks for other settings, so that one goes on.
-    if let (Some(Target::Insert(t, slot)), false, None) = (app.plugin_browser.target, instrument, preset)
+    let held = match (app.plugin_browser.target, instrument) {
+        (Some(Target::Insert(t, slot)), false) if preset.is_none() => Some((t, slot)),
+        (Some(Target::Instrument(t)), true) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        // `mix.instrument` without a track takes the first of these.
+        (None, true) => app.engine.target_tracks().first().map(|&t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+        _ => None,
+    };
+    if let Some((t, slot)) = held
         && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &plugin.id)
     {
         let track = app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
@@ -1650,23 +1680,32 @@ mod tests {
     fn a_held_plugin_that_cant_be_loaded_again_keeps_the_browsers_target() {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
-        let track = engine.session().tracks[0].id;
-        engine.execute("mix.insert", &serde_json::json!({"track": track.0, "slot": 2, "plugin": "gain"})).unwrap();
+        engine.execute("track.new", &serde_json::json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let [voice, keys] = [0, 1].map(|i| engine.session().tracks[i].id);
+        engine.execute("mix.insert", &serde_json::json!({"track": voice.0, "slot": 2, "plugin": "gain"})).unwrap();
+        engine.execute("mix.instrument", &serde_json::json!({"track": keys.0, "plugin": "sampler"})).unwrap();
         let missing = "au:no.such.plugin";
-        let ins = engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap();
-        (ins.plugin, ins.state) = (missing.into(), Some("not base64!".into()));
+        let set_state = |engine: &mut soundcraft_engine::Engine, state: &str| {
+            let s = engine.session_mut();
+            let insert = s.track_mut(voice).unwrap().mixer.inserts[2].as_mut().unwrap();
+            (insert.plugin, insert.state) = (missing.into(), Some(state.into()));
+            let instrument = s.track_mut(keys).unwrap().instrument.as_mut().unwrap();
+            (instrument.plugin, instrument.state) = (missing.into(), Some(state.into()));
+        };
+        set_state(&mut engine, "not base64!");
         let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
         let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
         app.plugin_browser.stale = true;
         super::refresh(&mut app);
-        let effect = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
-        let held = super::Plugin { id: missing.into(), ..effect };
-        let aimed = Some(super::Target::Insert(track, 2));
-        for (state, inserted, target) in [("not base64!", false, aimed), ("c3RhdGU=", true, None)] {
-            app.engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap().state = Some(state.into());
-            app.plugin_browser.target = aimed;
-            assert_eq!(super::insert(&mut app, &held, None), inserted, "{state}: {}", app.plugin_browser.note);
-            assert_eq!(app.plugin_browser.target, target, "{state}");
+        for (instrument, aimed) in [(false, super::Target::Insert(voice, 2)), (true, super::Target::Instrument(keys))] {
+            let like = app.plugin_browser.plugins.iter().find(|p| p.instrument() == instrument).unwrap().clone();
+            let held = super::Plugin { id: missing.into(), ..like };
+            for (state, inserted, target) in [("not base64!", false, Some(aimed)), ("c3RhdGU=", true, None)] {
+                set_state(&mut app.engine, state);
+                app.plugin_browser.target = Some(aimed);
+                assert_eq!(super::insert(&mut app, &held, None), inserted, "{state}: {}", app.plugin_browser.note);
+                assert_eq!(app.plugin_browser.target, target, "{aimed:?}, {state}");
+            }
         }
     }
 

@@ -37,8 +37,9 @@ pub struct Vst3Plugin {
     units: Vec<String>,
     maps: Vec<Mapping>,
     values: Vec<f32>,
-    /// Normalized values waiting for the next block (coalesced per id; bounded).
-    pending: Vec<(u32, f64)>,
+    /// Values waiting for the next block: (param id, normalized value, call order). Coalesced per
+    /// id; bounded.
+    pending: Vec<(u32, f64, u64)>,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
@@ -54,12 +55,19 @@ pub struct Vst3Plugin {
     /// `pending` holds a change to a controller stand-in: the next block plays it as a controller
     /// message.
     stand_in_waiting: bool,
+    /// The call order of each parameter's last host write (same order as `ids`; 0 before any), so
+    /// a resend of the values keeps its place among the controller points queued meanwhile.
+    written: Vec<u64>,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
-    /// Controller points for the next block: (time, param id, normalized value). Bounded.
-    controls: Vec<(u32, u32, f64)>,
+    /// Controller points for the next block: (time, param id, normalized value, call order).
+    /// Bounded.
+    controls: Vec<(u32, u32, f64, u64)>,
+    /// How many host values and controller messages came in: their call order, so the later of the
+    /// two wins at one sample.
+    calls: u64,
     inputs: BusBuffers,
     outputs: BusBuffers,
     has_input: bool,
@@ -109,9 +117,11 @@ impl Vst3Plugin {
             host_set: vec![false; ids.len()],
             controller_played: false,
             stand_in_waiting: false,
+            written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
             controls: Vec::with_capacity(EVENT_CAP),
+            calls: 0,
             inputs: BusBuffers::new(&[], 0),
             outputs: BusBuffers::new(&[], 0),
             has_input: false,
@@ -136,6 +146,7 @@ impl Vst3Plugin {
             })
             .collect();
         p.values = values;
+        p.inst.size_param_queues(p.ids.len());
         p
     }
 
@@ -219,13 +230,20 @@ impl Vst3Plugin {
         self.pending.clear();
         self.stand_in_waiting = false;
         self.host_set.fill(false);
+        // A controller point queued before the load would overwrite the loaded value.
+        self.controls.clear();
+        // The loaded state is the latest write of every value.
+        let order = self.next_call();
+        self.written.fill(order);
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
         }
     }
 
     /// Queues every parameter value for the next block, so a re-activated plugin matches the
-    /// session even when it reset its parameters while activating.
+    /// session even when it reset its parameters while activating. Each keeps the call order of
+    /// its last write, so a controller point that came in after that write still wins at a shared
+    /// sample.
     ///
     /// Not the controller stand-ins the host never set. JUCE has a stand-in parameter for every
     /// controller of every channel and plays each change to one as that message, so re-sending the
@@ -238,7 +256,8 @@ impl Vst3Plugin {
                 continue;
             }
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
-                self.pending.push((id, n));
+                let order = self.written.get(i).copied().unwrap_or(0);
+                self.pending.push((id, n, order));
             }
         }
     }
@@ -260,6 +279,12 @@ impl Vst3Plugin {
             && !flag(&self.host_set, i)
             && !self.controller_played
             && self.values.get(i).is_some_and(|&now| now.to_bits() == v.to_bits())
+    }
+
+    /// The order of a host value or controller message that comes in now.
+    fn next_call(&mut self) -> u64 {
+        self.calls = self.calls.wrapping_add(1);
+        self.calls
     }
 
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -438,10 +463,14 @@ impl Plugin for Vst3Plugin {
         if let Some(u) = self.unsynced.get(i) {
             u.store(n.to_bits(), Ordering::Relaxed);
         }
-        if let Some(e) = self.pending.iter_mut().find(|(pid, _)| *pid == vid) {
-            e.1 = n;
+        let order = self.next_call();
+        if let Some(w) = self.written.get_mut(i) {
+            *w = order;
+        }
+        if let Some(e) = self.pending.iter_mut().find(|(pid, ..)| *pid == vid) {
+            (e.1, e.2) = (n, order);
         } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n));
+            self.pending.push((vid, n, order));
         }
         true
     }
@@ -599,7 +628,8 @@ impl Plugin for Vst3Plugin {
         if let Some(&Some(id)) = self.midi_map.get(ctrl)
             && self.controls.len() < self.controls.capacity()
         {
-            self.controls.push((time, id, value));
+            let order = self.next_call();
+            self.controls.push((time, id, value, order));
             self.controller_played = true;
         }
     }
