@@ -156,9 +156,7 @@ impl Writer {
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => {
                     // Noted for every change handed over, as only the newest of them is written.
-                    if recording.is_none() {
-                        self.take_folders.clear();
-                    } else {
+                    if recording.is_some() {
                         let folder = take_folder(&self.root, &session.name, origin.as_deref());
                         if !self.take_folders.contains(&folder) {
                             self.take_folders.push(folder);
@@ -228,10 +226,17 @@ impl Writer {
             let Some(a) = &mut self.folder else { return Ok(()) };
             // Before the plan, so a crash in between never leaves a plan without its folders.
             if recording.is_some() {
-                let folders = serde_json::to_string(&self.take_folders).map_err(|err| EngineError::Io(err.to_string()))?;
+                // (JSON holds no name that isn't UTF-8: a folder left out costs its takes, not the autosave)
+                let folders: Vec<&PathBuf> = self.take_folders.iter().filter(|d| d.to_str().is_some()).collect();
+                let folders = serde_json::to_string(&folders).map_err(|err| EngineError::Io(err.to_string()))?;
                 write_atomically(&a.dir.join(TAKE_FOLDERS), folders.as_bytes())?;
             }
-            a.write(&session, origin.as_deref(), recording.as_ref())
+            a.write(&session, origin.as_deref(), recording.as_ref())?;
+            // Only now: until this write is there, the last one's plan still needs them.
+            if recording.is_none() {
+                self.take_folders.clear();
+            }
+            Ok(())
         }));
         self.written = match written {
             Ok(written) => written.map_err(|e| e.to_string()),
@@ -847,7 +852,14 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     write_synced(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);
         io_error(path, err)
-    })
+    })?;
+    // The renames of files that belong together reach the disk in the order they were made, also
+    // when the power goes. (Not every filesystem can do it, and Windows has no such call.)
+    #[cfg(unix)]
+    if let Some(Err(err)) = path.parent().map(|dir| std::fs::File::open(dir).and_then(|d| d.sync_all())) {
+        log::debug!("{}: {err}", path.display());
+    }
+    Ok(())
 }
 
 fn io_error(path: &Path, err: std::io::Error) -> EngineError {
@@ -1622,6 +1634,57 @@ mod tests {
         assert!(session.contains("With the clips"), "the second pass replaced the first before its clips were saved");
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change that couldn't be written leaves the last autosave whole: its plan still finds its
+    /// take, though that recording has stopped and another one started somewhere else since.
+    #[test]
+    fn a_failed_write_after_stop_keeps_the_folders_of_the_plan_before_it() {
+        use crate::io::Take;
+        let dir = Gone(folder("autosave-take-failed-write"));
+        let root = dir.0.join("Autosave");
+        let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let plan = |folder: &str| {
+            let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
+            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] }
+        };
+        let first = plan("First");
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), Some(file("First")), Some(first.clone()));
+        w.write(e.session_arc(), Some(file("Second")), Some(first));
+        w.flush().unwrap();
+        let folder = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        std::fs::create_dir(folder.join(SESSION).with_extension("tmp")).unwrap();
+        w.write(e.session_arc(), Some(file("Second")), None);
+        w.write(e.session_arc(), Some(file("Second")), Some(plan("Second")));
+        assert!(w.flush().is_err());
+        drop(w);
+        let mut r = Engine::default();
+        let skipped = recover(&mut r, &leftovers(&root)[0]).unwrap();
+        assert_eq!(r.session().track(track).unwrap().clips().len(), 1, "{skipped:?}");
+    }
+
+    /// A folder whose name isn't UTF-8 can't be listed, but the work itself is still autosaved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_isnt_utf8_doesnt_stop_the_autosave_of_a_recording() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = Gone(folder("autosave-not-utf8"));
+        let root = dir.0.join(std::ffi::OsStr::from_bytes(b"Auto\xffsave"));
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() }));
+        w.flush().unwrap();
+        drop(w);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        assert!(r.session().track_by_name("Vox").is_some());
     }
 
     /// A take that went on in more files before the crash is placed whole: the full files as they
