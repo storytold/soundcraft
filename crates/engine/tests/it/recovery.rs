@@ -209,6 +209,36 @@ fn an_autosave_that_failed_is_written_when_the_session_ends() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Edits to recovered work that only waited for the next try are in what stays when another session
+/// takes its place.
+#[test]
+fn edits_waiting_after_a_failed_autosave_stay_when_the_session_is_replaced() {
+    let dir = folder("waiting-edit");
+    let root = dir.join("Autosave");
+    let mut e = session(&root);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    drop(e);
+    let mut e = session(&root);
+    let left = found(&mut e).remove(0);
+    run(&mut e, "session.recovery.open", json!({"dir": left["dir"]}));
+
+    // A folder in the session's place can't be replaced by a file.
+    let file = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path().join("session.scraft");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    run(&mut e, "track.new", json!({"name": "Bass"}));
+    assert!(run(&mut e, "session.recovery.list", json!({}))["autosave_error"].is_string());
+    run(&mut e, "track.new", json!({"name": "Drums"}));
+    std::fs::remove_dir(&file).unwrap();
+    run(&mut e, "session.new", json!({}));
+
+    let left = found(&mut e).remove(0);
+    run(&mut e, "session.recovery.open", json!({"dir": left["dir"]}));
+    assert!(e.session().track_by_name("Drums").is_some(), "the edit that waited");
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Looking for leftovers takes each folder's lock for a moment, also a new session's.
 #[test]
 fn another_process_looking_for_leftovers_does_not_stop_an_autosave() {

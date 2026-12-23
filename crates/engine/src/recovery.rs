@@ -76,7 +76,7 @@ impl Recovery {
 
     /// The open session is replaced, but its autosave stays for `session.recovery.open`.
     fn leave(&mut self) {
-        self.settle();
+        self.write_last();
         if let Some((_, saver)) = &self.saver {
             saver.close(true);
         }
@@ -111,12 +111,10 @@ impl Recovery {
             self.error = Some(e.to_string());
         }
     }
-}
 
-impl Drop for Recovery {
-    /// Unsaved changes are written, tried once more if that fails, and stay for
-    /// `session.recovery.open`.
-    fn drop(&mut self) {
+    /// The newest changes, written before nobody can ask again: tried once more if that fails, or
+    /// if they only waited for the next try.
+    fn write_last(&mut self) {
         self.check();
         if self.error.is_none() {
             self.settle();
@@ -125,6 +123,14 @@ impl Drop for Recovery {
             self.write();
             self.settle();
         }
+    }
+}
+
+impl Drop for Recovery {
+    /// Unsaved changes are written, tried once more if that fails, and stay for
+    /// `session.recovery.open`.
+    fn drop(&mut self) {
+        self.write_last();
         if self.error.is_none() {
             self.release_before();
         }
