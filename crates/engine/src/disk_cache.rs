@@ -21,14 +21,25 @@ pub(crate) fn load(dir: &Path) {
             return;
         }
         let saved = crate::io::read_file_capped(&file, 4096).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        match saved.and_then(|v| v.get("limit_mb")?.as_u64()) {
-            Some(mb) => set_stream_cache_limit(mb.saturating_mul(MB)),
-            None => log::warn!("the saved memory limit for files played from disk can't be read; using {} MB", stream_cache_limit() / MB),
+        match saved.as_ref().and_then(|v| v.get("limit_mb")) {
+            // The default was chosen, whatever it is in this version.
+            Some(Value::Null) => {}
+            v => match v.and_then(in_range) {
+                Some(mb) => set_stream_cache_limit(mb * MB),
+                None => log::warn!("the saved memory limit for files played from disk can't be read; using {} MB", stream_cache_limit() / MB),
+            },
         }
     });
 }
 
-fn save(dir: &Path, mb: u64) -> Result<()> {
+/// The limit `v` asks for, in MB, when it is one that can be set.
+fn in_range(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|mb| (MIN_MB..=MAX_MB).contains(mb))
+}
+
+/// Saves the limit, or with `None` that the default was chosen: not as a number, so a later
+/// version's default applies.
+fn save(dir: &Path, mb: Option<u64>) -> Result<()> {
     crate::io::make_dir(dir)?;
     let tmp = dir.join(format!("{FILE}.{}.tmp", std::process::id()));
     crate::io::replace_file(&tmp, &dir.join(FILE), json!({"limit_mb": mb}).to_string().as_bytes())
@@ -42,13 +53,13 @@ pub(crate) fn command(e: &mut Engine, p: &Value) -> Result<Value> {
             return Err(bad(id, "nothing plays from disk in the browser"));
         }
         let mb = match v {
-            Value::Null => STREAM_CACHE_DEFAULT / MB,
-            v => v
-                .as_u64()
-                .filter(|mb| (MIN_MB..=MAX_MB).contains(mb))
-                .ok_or_else(|| bad(id, format!("`limit_mb` must be a whole number from {MIN_MB} to {MAX_MB}, or null for the default")))?,
+            Value::Null => None,
+            v => Some(
+                in_range(v)
+                    .ok_or_else(|| bad(id, format!("`limit_mb` must be a whole number from {MIN_MB} to {MAX_MB}, or null for the default")))?,
+            ),
         };
-        set_stream_cache_limit(mb * MB);
+        set_stream_cache_limit(mb.map_or(STREAM_CACHE_DEFAULT, |mb| mb * MB));
         let saved = match &e.settings_dir {
             Some(dir) => save(dir, mb),
             None => Err(EngineError::Io("there is no settings folder".into())),
@@ -102,12 +113,18 @@ mod tests {
         let r = crate::file_access::confine(roots.as_ref(), || next.execute(id, &json!({"limit_mb": 4096})).unwrap());
         assert_eq!((&r["limit_mb"], &r["saved"]), (&json!(4096), &json!(false)), "{r}");
 
-        for broken in ["{", r#"{"limit_mb": "lots"}"#] {
+        for broken in ["{", r#"{"limit_mb": "lots"}"#, r#"{"limit_mb": 1}"#, r#"{"limit_mb": 99999999}"#] {
             std::fs::write(settings.join(FILE), broken).unwrap();
             next.set_settings_dir(&settings);
             assert_eq!(stream_cache_limit(), 4096 * MB);
         }
-        assert_eq!(next.execute(id, &json!({"limit_mb": null})).unwrap()["limit_mb"], STREAM_CACHE_DEFAULT / MB);
+        let r = next.execute(id, &json!({"limit_mb": null})).unwrap();
+        assert_eq!((&r["limit_mb"], &r["saved"]), (&json!(STREAM_CACHE_DEFAULT / MB), &json!(true)), "{r}");
+        // Not saved as today's number, which would keep a later version's default out.
+        set_stream_cache_limit(STREAM_CACHE_MIN);
+        next.set_settings_dir(&settings);
+        assert_eq!(stream_cache_limit(), STREAM_CACHE_MIN, "the default is not a saved number");
+        set_stream_cache_limit(STREAM_CACHE_DEFAULT);
         std::fs::remove_dir_all(&settings).unwrap();
         std::fs::remove_dir_all(&work).unwrap();
     }
