@@ -919,6 +919,84 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
 }
 
+/// The Edit window, and from where to where to drag in it for `what`.
+fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    let with = |tool: &str, kind: &str| {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 3, "kind": kind})).unwrap();
+        engine.execute("edit.tool", &json!({"tool": tool})).unwrap();
+        harness_with(engine)
+    };
+    let from_lane = |h: Harness<'static, SoundApp>, by: egui::Vec2| {
+        let from = lane_point(&h, 0);
+        (h, from, from + by)
+    };
+    match what {
+        "a selection" => from_lane(with("selector", "audio"), vec2(180.0, 200.0)),
+        "a zoom" => from_lane(with("zoom", "audio"), vec2(180.0, 0.0)),
+        "a new MIDI clip" => from_lane(with("pencil", "midi"), vec2(180.0, 0.0)),
+        "a breakpoint" => {
+            let (h, _, [_, b], _) = breakpoints_over_a_clip("grabber");
+            (h, b, b + vec2(-40.0, -15.0))
+        }
+        "a pencil stroke" => {
+            let (h, _, [a, b], _) = breakpoints_over_a_clip("pencil");
+            (h, a + vec2(20.0, 0.0), b + vec2(20.0, -15.0))
+        }
+        _ => {
+            let h = smart_demo();
+            let tl = timeline(&h);
+            let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 200.0);
+            let s = h.state().engine.session();
+            let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
+            let low = lane.min.y + lane.height() * 0.75;
+            let (from, by) = match what {
+                "a clip's start" => (pos2(xs + 2.0, low), vec2(60.0, 0.0)),
+                "a clip's end" => (pos2(xe - 2.0, low), vec2(-60.0, 0.0)),
+                "a clip" => (pos2((xs + xe) / 2.0, low), vec2(60.0, 0.0)),
+                "a fade" => (pos2(xs + 6.0, lane.min.y + 4.0), vec2(60.0, 0.0)),
+                "a clip's gain" => (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0)),
+                _ => panic!("no such drag: {what}"),
+            };
+            (h, from, from + by)
+        }
+    }
+}
+
+/// The button let go, for the input of a frame that gets more than that.
+fn release(pos: Pos2) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// What a drag for `what` makes of the session. A slow frame gets the last movement, the release and what the pointer does
+/// afterwards at once.
+fn dragged(what: &str, slow: bool) -> std::sync::Arc<Session> {
+    let (mut h, from, to) = drag_for(what);
+    let before = h.state().engine.session_arc();
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(from.lerp(to, 0.5));
+    if slow {
+        h.step();
+        h.input_mut().events.extend([egui::Event::PointerMoved(to), release(to), egui::Event::PointerMoved(to + vec2(30.0, 30.0))]);
+    } else {
+        h.hover_at(to);
+        h.drop_at(to);
+    }
+    h.step();
+    let after = h.state().engine.session_arc();
+    assert!(slow || after != before, "{what} does something");
+    after
+}
+
+#[test]
+fn a_drag_ends_where_the_button_is_let_go_in_a_slow_frame_too() {
+    let mut drags = vec!["a selection", "a zoom", "a new MIDI clip", "a breakpoint", "a pencil stroke"];
+    drags.extend(["a clip's start", "a clip's end", "a clip", "a fade", "a clip's gain"]);
+    drags.retain(|what| dragged(what, true) != dragged(what, false));
+    assert_eq!(drags, [""; 0], "these end elsewhere");
+}
+
 /// Where a clip drag or trim gesture would put the edge it moves, and whether that lands on the grid.
 fn gesture_edge(h: &Harness<SoundApp>, clip: &Clip) -> (Samples, bool) {
     let s = h.state().engine.session();
@@ -1979,6 +2057,21 @@ fn dragging_past_the_right_edge_scrolls_the_timeline() {
     let s = h.state().engine.session();
     assert!(s.edit.zoom.scroll > before, "the timeline did not scroll");
     assert!(s.edit.selection.end > pointed, "the selection did not follow the scroll");
+}
+
+#[test]
+fn letting_go_past_the_edge_scrolls_the_timeline_no_further() {
+    let mut h = harness(20);
+    let scroll = |h: &Harness<SoundApp>| (h.state().engine.session().edit.zoom.scroll, h.state().edit_layout.scroll_y);
+    let (a, out) = (lane_point(&h, 0), timeline(&h).max + vec2(40.0, 40.0));
+    start_drag(&mut h, a);
+    h.hover_at(out);
+    h.step();
+    let before = scroll(&h);
+    assert!(before.0 > 0 && before.1 > 0.0, "it scrolls while the button is held: {before:?}");
+    h.input_mut().events.push(release(out));
+    h.step();
+    assert_eq!(scroll(&h), before);
 }
 
 /// A pass redrawn by egui must still contribute one frame-time sample, measured from the host clock rather than

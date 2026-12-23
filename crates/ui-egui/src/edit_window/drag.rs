@@ -108,10 +108,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
     if !ctx.input(|i| i.pointer.any_down()) {
-        // A gain-line drag applies where the pointer was released, in the same undo step, before it ends.
-        if let Some(p) = p {
-            super::gain_line::drive(app, &s, tl, p, sample_at(&s, tl, p.x).max(0));
-        }
+        // The pointer may have moved in the same input as the release: before it, and on after it.
+        let released = released_at(ctx);
+        let p = released.or(p);
         // A move, or an Alt press or let-go, in the same input as the release still decides the
         // drop: where it lands, on which track, and whether it copies. If the document changed
         // since the last frame, the painted plan stands, so the drop commits what was shown or
@@ -121,13 +120,30 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(Gesture::MoveClips(drag)) = &mut app.gesture {
             let to_track = p.and_then(|p| track_under(&app.edit_layout.rows, tl, p));
             steer_released_clips(drag, ctx, &s, app.engine.revision, to_track, tl, p);
+        } else if let Some(p) = released {
+            // Every other drag ends where the button was let go too, in the same undo step.
+            follow_pointer(app, ctx, p);
         }
         finish_drag(app, &s, tl, p);
         return;
     }
-    let Some(p) = p else { return };
+    if let Some(p) = p {
+        follow_pointer(app, ctx, p);
+    }
+}
+
+/// Where the button was let go, if that is in this input.
+fn released_at(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|i| {
+        i.events.iter().find_map(|event| if let egui::Event::PointerButton { pos, pressed: false, .. } = event { Some(*pos) } else { None })
+    })
+}
+
+/// Take the gesture to where the pointer is, or was let go: `p`.
+fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2) {
+    let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let at = sample_at(&s, tl, p.x).max(0);
-    if super::gain_line::drive(app, &s, tl, p, at) {
+    if super::gain_line::drive(app, &s, tl, p, at) || super::input::drive_clip_gain(app, ctx, &s, p) {
         return;
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
@@ -239,7 +255,8 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     let out = p - inside;
-    if out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_))) {
+    let held = ctx.input(|i| i.pointer.any_down());
+    if held && out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_))) {
         let k = 12.0 * ctx.input(|i| i.stable_dt).min(0.1);
         if out.x != 0.0 {
             let _ = app.engine.execute("view.scroll", &json!({"by_px": out.x * k}));
