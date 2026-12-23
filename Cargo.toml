@@ -93,6 +93,7 @@ craft-behavior = { version = "0.1.0", git = "https://github.com/storytold/craft-
 # the framework's components draw in (craft-libs).
 craft-host = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-keymap = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
+craft-menu = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-theme = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-window = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 egui = { version = "0.37" }

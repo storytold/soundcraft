@@ -50,6 +50,7 @@ mod loudness_window;
 mod marker_dialog;
 mod master_and_vca_strips;
 mod media_catalog;
+mod menu_bar_keys;
 mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
