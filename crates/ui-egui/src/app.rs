@@ -155,6 +155,8 @@ impl SoundApp {
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            live_generation_fixture: None,
             editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
@@ -517,6 +519,8 @@ impl SoundApp {
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
+        // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
+        panels::floating_end(&ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.

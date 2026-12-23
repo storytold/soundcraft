@@ -6,7 +6,7 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
-use crate::shortcuts::{Clip, clipboard_chord, mods_match};
+use crate::shortcuts::{Clip, mods_match, note_clipboard_chord};
 use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::ClipId;
@@ -153,7 +153,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         let clipboard = |clip| {
             i.events.iter().any(|e| {
                 matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                    if clipboard_chord(*key, *modifiers, windows) == Some(clip))
+                    if note_clipboard_chord(*key, *modifiers, windows, mac) == Some(clip))
             })
         };
         (

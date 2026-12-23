@@ -73,7 +73,10 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
                     ui.end_row();
                 };
                 field(ui, crate::localization::text("Start (ticks)"), egui::DragValue::new(&mut v.start).range(0..=i64::MAX));
-                let pitch = egui::DragValue::new(&mut v.pitch).range(0..=127).custom_formatter(|p, _| soundcraft_midi::note_name(p as u8));
+                let pitch = egui::DragValue::new(&mut v.pitch)
+                    .range(0..=127)
+                    .custom_formatter(|p, _| soundcraft_midi::note_name(p as u8))
+                    .custom_parser(pitch_of);
                 field(ui, crate::localization::text("Pitch"), pitch);
                 field(ui, crate::localization::text("Velocity"), egui::DragValue::new(&mut v.velocity).range(1..=127));
                 field(ui, crate::localization::text("Release Velocity"), egui::DragValue::new(&mut v.release_velocity).range(0..=127));
@@ -139,6 +142,12 @@ fn apply_values(app: &mut SoundApp, cid: ClipId, state: &NoteProperties) {
     app.midi.selected = selected;
 }
 
+/// The pitch a typed note name (as the field shows it) or MIDI number means.
+fn pitch_of(text: &str) -> Option<f64> {
+    let text = text.trim();
+    text.parse().ok().or_else(|| (0..=127u8).find(|p| soundcraft_midi::note_name(*p).eq_ignore_ascii_case(text)).map(f64::from))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +162,14 @@ mod tests {
             apply_values(&mut app, ClipId(u64::MAX), &state);
             assert!(!app.ui.status.is_empty(), "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_pitch_is_typed_by_the_name_it_is_shown_with_or_by_its_number() {
+        for p in 0..=127u8 {
+            assert_eq!(super::pitch_of(&soundcraft_midi::note_name(p).to_lowercase()), Some(f64::from(p)));
+            assert_eq!(super::pitch_of(&p.to_string()), Some(f64::from(p)));
+        }
+        assert_eq!(super::pitch_of("nothing"), None);
     }
 }
