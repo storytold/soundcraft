@@ -102,6 +102,9 @@ files are never overwritten by this fallback.
 `--in-place`, an output that is a symbolic link to the input replaces the file it links to; the
 link stays. An existing file that is not an input is replaced without asking.
 
+`--save a.scraft` first writes `a.scraft.tmp` beside it, removing a leftover of that name. A script,
+`--in` session or `--bounce` output with that name is refused, with or without `--in-place`.
+
 ## Environment variables
 
 | Variable | Flag | Notes |
