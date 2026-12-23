@@ -2376,6 +2376,27 @@ fn a_ride_behind_a_plugin_that_is_late_ends_with_the_sound_heard_last() {
     }
 }
 
+/// Stop so soon after the start that the late plugin still holds all that was played: a fader let go of before it leaves
+/// what one held up to it leaves.
+#[test]
+fn a_ride_that_ends_before_its_sound_is_heard_leaves_the_same_let_go_or_held() {
+    let left = [true, false].map(|held| {
+        let (mut app, kick, sec) = kick_ride("touch");
+        app.meter_snapshot.tracks.entry(kick).or_default().late.fader = sec;
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 2);
+        if !held {
+            let_go(&mut app);
+        }
+        play_frames(&mut app, 2);
+        stop_pass(&mut app);
+        [sec - 1, sec, sec + 1].map(|at| kick_volume(&app, at))
+    });
+    assert_eq!(left, [[-10.0, -30.0, -10.0]; 2]);
+}
+
 /// What is on its way to a fader behind a late plugin when a loop comes round is heard after that: the round is written
 /// up to the loop's end.
 #[test]

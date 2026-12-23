@@ -631,10 +631,10 @@ impl SoundApp {
         }
     }
 
-    /// Stop, a locate while playing or the loop end at `step` cuts the Touch glides still running
+    /// A locate while playing or the loop end at `step` cuts the Touch glides still running
     /// there: each holds the value it reached on the sample before `step` and steps back to the
     /// curve from before the pass at `step`, with that curve's points restored up to where the
-    /// glide would have ended.
+    /// glide would have ended. Stop does so in [`Self::finish_pass`].
     fn cut_glides(&mut self, step: Samples) {
         for ((t, param), lane, back) in std::mem::take(&mut self.write_pass.returning) {
             self.cut_glide(t, &param, &lane, back, self.heard(t, &param, step));
@@ -756,7 +756,12 @@ impl SoundApp {
     fn finish_pass(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
         use soundcraft_model::AutomationMode as M;
         self.release_at_stop(points, pos, from);
-        self.cut_glides(pos.saturating_add(1));
+        // The sample after the one heard last, as for the lanes still written: soon after a start, `heard(pos + 1)`
+        // can be that one still.
+        for ((t, param), lane, back) in std::mem::take(&mut self.write_pass.returning) {
+            let step = self.heard(t, &param, pos).saturating_add(1);
+            self.cut_glide(t, &param, &lane, back, step);
+        }
         let mut written = Vec::new();
         for (t, param, _, m) in points {
             let after = self.heard(*t, param, pos).saturating_add(1);
