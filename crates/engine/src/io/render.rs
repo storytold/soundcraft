@@ -159,6 +159,13 @@ pub fn sanitize_name(n: &str) -> String {
     if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("_{s}") } else { s }
 }
 
+/// The name, without its extension, of the file for `track`'s stem of `song`. Only a whole name a device has gets a `_`:
+/// `AUX - Vocal` is an ordinary one, `Aux.L - Vocal` isn't.
+pub(crate) fn stem_name(song: &str, track: &str) -> String {
+    let s = format!("{} - {}", name_part(song), name_part(track));
+    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("_{s}") } else { s }
+}
+
 /// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
 pub(crate) fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
@@ -169,6 +176,16 @@ pub(crate) fn name_part(n: &str) -> String {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    /// Songs named `AUX` and `_AUX` bounced into one folder don't take each other's stems.
+    #[test]
+    fn stems_of_a_song_named_like_a_device_have_names_of_their_own() {
+        assert_ne!(stem_name("AUX", "Vocal"), stem_name("_AUX", "Vocal"));
+        for song in ["AUX", "Aux.L", "Song"] {
+            let file = format!("{}.wav", stem_name(song, "NUL"));
+            assert_ne!(craft_docpath::classify(&file), craft_docpath::PathKind::Device, "{file}");
+        }
+    }
 
     /// A track named for what it is, an aux, keeps its bounced audio when the session is opened again.
     #[test]

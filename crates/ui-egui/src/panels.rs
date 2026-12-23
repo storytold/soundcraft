@@ -13,7 +13,7 @@ mod history;
 mod memory;
 mod plugin_view;
 mod plugins;
-pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset};
+pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset_as};
 mod step_grid;
 pub(crate) use step_grid::has_keyboard as step_grid_has_keyboard;
 mod tracks;
