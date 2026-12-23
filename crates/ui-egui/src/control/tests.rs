@@ -1019,7 +1019,12 @@ fn menu_invoke_refuses_the_object_command() {
 fn menu_invoke_refuses_disk_allocation_by_id_or_path() {
     let mut app = app();
     let ctx = egui::Context::default();
-    for params in [json!({"id": "setup.disk_allocation"}), json!({"path": "Setup > Disk Allocation..."})] {
+    let params = [
+        json!({"id": "setup.disk_allocation"}),
+        json!({"path": "Setup > Disk Allocation..."}),
+        json!({"path": "Setup > Disk Allocation...", "id": ""}),
+    ];
+    for params in params {
         let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
         let v = handle(&mut app, &ctx, &req).expect("answered at once");
         assert_eq!(v["ok"], false, "{params}: {v}");

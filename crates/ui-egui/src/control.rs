@@ -644,6 +644,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             let id = p
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
