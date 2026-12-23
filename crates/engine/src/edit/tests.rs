@@ -39,13 +39,19 @@ fn converted_files(frames: usize) -> impl Iterator<Item = (Session, SourceId, u3
     })
 }
 
+/// The place in its file that the mixer reads for the sample `at` of the clip.
+fn read_at(c: &Clip, at: Samples) -> f64 {
+    let stretch = if (c.stretch - 1.0).abs() < 1e-9 { 1.0 } else { c.stretch };
+    c.source_offset() as f64 + at as f64 / stretch
+}
+
 /// Clips that played their file to its end, at another sample rate now: each with the length of the file there, and with
-/// the end that its times alone would give it.
+/// the end that its times alone would give it. The last two have a stretch that counts as none, and only the last sample.
 fn clips_to_the_end_of_their_files() -> Vec<(Clip, f64, Samples)> {
     let mut clips = Vec::new();
     for (all, (s, file, from)) in (30..50).flat_map(|all| converted_files(all).map(move |f| (all as Samples, f))) {
         let frames = s.source(file).unwrap().frames as f64;
-        for (offset, stretch) in [(0, 1.0), (7, 1.0), (0, 0.5), (7, 1.5), (0, 1.1), (18, 2.2)] {
+        for (offset, stretch) in [(0, 1.0), (7, 1.0), (0, 0.5), (7, 1.5), (0, 1.1), (18, 2.2), (7, 1.0 + 5e-10), (all - 1, 20.0)] {
             for start in 0..100 {
                 let mut c = Clip::audio(ClipId(1), "a", file, offset, start, ((all - offset) as f64 * stretch) as Samples);
                 c.stretch = stretch;
@@ -62,7 +68,7 @@ fn clips_to_the_end_of_their_files() -> Vec<(Clip, f64, Samples)> {
 #[test]
 fn a_clip_at_another_sample_rate_plays_no_further_than_its_file() {
     for (c, frames, _) in clips_to_the_end_of_their_files() {
-        let last = c.source_offset() as f64 + (c.length - 1) as f64 / c.stretch;
+        let last = read_at(&c, c.length - 1);
         assert!(last < frames, "{last} of {frames}: {c:?}");
     }
 }
@@ -70,8 +76,18 @@ fn a_clip_at_another_sample_rate_plays_no_further_than_its_file() {
 #[test]
 fn a_clip_at_another_sample_rate_gives_up_no_sample_that_its_file_has() {
     for (c, frames, end) in clips_to_the_end_of_their_files() {
-        let next = c.source_offset() as f64 + c.length as f64 / c.stretch;
+        let next = read_at(&c, c.length);
         assert!(c.end() == end || next >= frames, "its next sample would be {next} of {frames}: {c:?}");
+    }
+}
+
+/// In its own session, what it has past the end of the file is silence.
+#[test]
+fn a_clip_longer_than_its_file_keeps_its_length_at_another_sample_rate() {
+    for (s, file, from) in converted_files(40) {
+        let mut c = Clip::audio(ClipId(1), "a", file, 0, 0, 100);
+        clip_at_rate(&mut c, from, &s);
+        assert_eq!(c.length, at_rate(100, from, s.sample_rate.hz()));
     }
 }
 

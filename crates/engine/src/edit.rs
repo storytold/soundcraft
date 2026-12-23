@@ -61,26 +61,29 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) {
     if from == to {
         return;
     }
-    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    // The mixer plays a stretch this near to 1 as 1.
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 && (c.stretch - 1.0).abs() >= 1e-9 { c.stretch } else { 1.0 };
     // How far into its file the clip plays, as the mixer reads it.
     let plays_to = |c: &Clip| ((c.source_offset() as f64 + c.length.saturating_sub(1) as f64 / stretch) as Samples).saturating_add(1);
     let played_to = at_rate(plays_to(c), from, to);
+    // The length of its file, which it keeps to unless it ran past the end before.
+    let file = c.source().and_then(|id| s.source(id));
+    let frames = file.map(|file| at_rate(Samples::try_from(file.frames).unwrap_or(MAX_POSITION), file.sample_rate, to));
+    let frames = frames.filter(|frames| played_to <= *frames).unwrap_or(MAX_POSITION);
     let end = at_rate(c.end(), from, to);
     c.start = at_rate(c.start, from, to);
     c.length = end.saturating_sub(c.start).max(1);
+    // Rounding can put the place where the clip begins in its file at the file's end and, as both ends of the clip are
+    // rounded, make the clip a sample too long for the file.
     if let ClipContent::Audio { offset, .. } | ClipContent::Video { offset, .. } = &mut c.content {
-        *offset = at_rate(*offset, from, to);
+        *offset = at_rate(*offset, from, to).min(frames.saturating_sub(1).max(0));
     }
-    // Both ends are rounded, so a clip that plays its file to the end can come out a sample longer than the file.
-    if let Some(file) = c.source().and_then(|id| s.source(id)) {
-        let frames = at_rate(Samples::try_from(file.frames).unwrap_or(MAX_POSITION), file.sample_rate, to);
-        if played_to <= frames && plays_to(c) > frames {
-            // The longest that fits: a clip that is stretched can still have a part of a sample left.
-            let whole = (frames.saturating_sub(c.source_offset()) as f64 * stretch) as Samples;
-            c.length = whole.saturating_add(1);
-            if plays_to(c) > frames {
-                c.length = whole.max(1);
-            }
+    if plays_to(c) > frames {
+        // The longest that fits: a clip that is stretched can still have a part of a sample left.
+        let whole = (frames.saturating_sub(c.source_offset()) as f64 * stretch) as Samples;
+        c.length = whole.saturating_add(1);
+        if plays_to(c) > frames {
+            c.length = whole.max(1);
         }
     }
     for at in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {
