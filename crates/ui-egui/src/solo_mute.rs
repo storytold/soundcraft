@@ -63,7 +63,7 @@ pub(crate) fn mute_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
 /// track, where Alt and Alt-Shift act as a plain click.
 pub(crate) fn record_input_hint(video: bool) -> String {
     let source = if video {
-        "Alt-click and Alt-Shift-click: this track only"
+        "Alt-click and Alt-Shift-click: same as a plain click, mix groups still apply"
     } else {
         "Alt-click: all tracks · Alt-Shift-click: selected tracks · Video tracks are not switched on"
     };
