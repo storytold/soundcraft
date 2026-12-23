@@ -856,7 +856,7 @@ mod tests {
         for slot in [0, 1, 2] {
             engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": "gain", "params": {"gain": -14.0}})).unwrap();
         }
-        let missing = "clap:no.such.plugin";
+        let missing = "au:no.such.plugin";
         for (slot, state) in [(1, "c3RhdGU="), (2, "not base64!")] {
             let ins = engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap();
             (ins.plugin, ins.state) = (missing.into(), Some(state.into()));

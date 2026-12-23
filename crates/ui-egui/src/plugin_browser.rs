@@ -1652,7 +1652,7 @@ mod tests {
         engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
         let track = engine.session().tracks[0].id;
         engine.execute("mix.insert", &serde_json::json!({"track": track.0, "slot": 2, "plugin": "gain"})).unwrap();
-        let missing = "clap:no.such.plugin";
+        let missing = "au:no.such.plugin";
         let ins = engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap();
         (ins.plugin, ins.state) = (missing.into(), Some("not base64!".into()));
         let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());

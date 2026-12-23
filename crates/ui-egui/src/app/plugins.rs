@@ -548,7 +548,7 @@ mod tests {
             engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
             let track = engine.session().tracks[0].id;
             engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
-            engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().plugin = "clap:no.such.plugin".into();
+            engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().plugin = "au:no.such.plugin".into();
             let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
             player.set_editor(track, 0, Box::new(Editor(Default::default())));
             if refused {
