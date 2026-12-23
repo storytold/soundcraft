@@ -58,11 +58,28 @@ fn make_audio(wave: Wave, rate: u32, channels: u16) -> AudioBuffer {
     buf
 }
 
-fn scratch(tag: &str) -> PathBuf {
+/// A scratch folder that is removed when it goes out of scope, also when a test panics. Declare it
+/// before the engines, so they are dropped (and their audio files closed) first.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(tag: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("sc-typical-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 /// Runs one engine command; the project is built from commands only.
@@ -206,7 +223,6 @@ fn step1_build_save_and_reopen_keeps_every_edit() {
     assert_eq!(inspect(&mut reopened), saved);
     // Long audio is streamed from its file; on Windows the folder cannot go while it is open.
     drop((e, reopened));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Step 2: the float bounce has audio, keeps headroom, has the length set, and repeats bit for bit.
@@ -223,7 +239,6 @@ fn step2_float_bounce_is_audible_within_headroom_and_repeatable() {
     assert!(mix.peak() > 0.01, "silent bounce, peak {}", mix.peak());
     assert!(mix.peak() <= 1.0, "peak {} is above 0 dBFS", mix.peak());
     assert!(bytes == std::fs::read(&second).unwrap(), "a second bounce of the same session differs");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Replaces `path` with `bytes`, runs `f`, and puts the original bytes back.
@@ -253,14 +268,19 @@ fn step3_damaged_session_and_audio_file_report_an_error() {
         assert!(is_refused(&result), "session {name}: expected an error, got {result:?}");
     }
     // Inside the header, so the decoder cannot read the cut file as a shorter one.
-    let audio_name = audio.file_name().unwrap().to_str().unwrap();
+    // An entry is the file's path alone, or the path then `: ` and the reason. A bare substring could
+    // also match a parent folder with the same name.
+    let reported = audio.display().to_string();
     for (name, damaged) in [("cut short", wav[..20].to_vec()), ("flipped", flipped(&wav))] {
         let (_, result) = with_bytes(&audio, &damaged, || open(&file));
         let missing = &result.unwrap()["missing"];
-        let named = missing.as_array().unwrap().iter().any(|m| m.as_str().is_some_and(|m| m.contains(audio_name)));
-        assert!(named, "audio {name}: {audio_name} not reported as missing: {missing}");
+        let named = missing
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().is_some_and(|m| m == reported || m.strip_prefix(&reported).is_some_and(|rest| rest.starts_with(": "))));
+        assert!(named, "audio {name}: {reported} not reported as missing: {missing}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Runs `f` with `path` read-only, and makes it writable again.
@@ -290,7 +310,6 @@ fn step4_failed_save_over_a_read_only_file_keeps_the_old_file() {
     let result = read_only(&file, || e.execute("session.save", &json!({"path": file, "replace": true})));
     assert!(is_refused(&result), "saving over a read-only session file: expected an error, got {result:?}");
     assert!(std::fs::read(&file).unwrap() == before, "the read-only session file changed");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Step 4, export: a bounce that cannot write fails and leaves the old file as it was.
@@ -306,5 +325,4 @@ fn step4_failed_export_over_a_read_only_file_keeps_the_old_file() {
     let result = read_only(&wav, || bounce(&mut e, &wav, 2));
     assert!(is_refused(&result), "bouncing over a read-only file: expected an error, got {result:?}");
     assert!(std::fs::read(&wav).unwrap() == before, "the read-only bounce file changed");
-    let _ = std::fs::remove_dir_all(&dir);
 }
