@@ -135,6 +135,12 @@ works across the suite) keep the agent to the folders you give it:
   the record folder `setup.disk_allocation` sets and the Media Folder `file.import_audio` copies to, together with what a session save writes beside the session file
   (`Audio Files/`, `Backups/`) and its temporary file. A score command given no `path` writes to
   the temp folder, which is outside the write roots unless you made it one, so it is refused.
+- `file.export_midi`, `file.export_session_text`, `file.export_sibelius`, `file.send_to_sibelius`,
+  `file.print_score`, `file.export_clip_groups` and `track.save_preset` won't write over an existing
+  file unless `replace` is true, just as the commands that save a session don't. A clip group's audio
+  never replaces other audio: it gets a new name. In a write root that is no read root, the audio
+  already there isn't compared, so each export of the same group adds another numbered WAV.
+  A score command given no `path` writes over its last file.
 - Each flag may be given more than once (#874): a path inside any of the read roots may be read,
   one inside any of the write roots written, so one session can read a project folder and a shared
   samples folder, or write to an output folder and a scratch folder, without widening a root to
@@ -216,6 +222,9 @@ Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 - Programmatic calls never open dialogs; empty params act on the current selection.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
 - Tracks by name or id; clips by id.
+- Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.
+- `mix.insert`, `mix.insert_param`, `mix.insert_params`, `mix.instrument` and `mix.instrument_param` accept a parameter value as a number or as text. A number is the stored value (`value` in `mix.plugin_params`). Text is read in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. `"29"` for 29 ms on a plugin that stores 0.028), or a built-in's display (e.g. `"-3 dB"`, `"1.2 kHz"`). Text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works).
+- A parameter key on those commands, and on `automation.set_point`, `automation.write_range`, `automation.clear`, `automation.write_to_current` and `edit.paste_to_current_automation`, may be an id, a number, or a name (case-insensitive; ids win), at most 200 characters. In a `params` object a numeric id is a string key, e.g. `"1575"`; JSON keys are strings. The session stores the id. An automation slot that is empty, or holds a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). `automation.clear` also removes a lane left behind by a replaced plugin when the key is its exact stored id.
 - Every command is undoable through `edit.undo` unless it is a query or a view setting.
 
 The acceptance test `crates/automation/tests/it/agent_tasks.rs` drives a realistic session end to end
