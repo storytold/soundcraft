@@ -196,6 +196,74 @@ fn an_existing_mix_is_only_replaced_after_confirmation() {
 }
 
 #[test]
+fn the_bounce_replace_warning_is_announced_once_per_destination_change() {
+    use egui::accesskit::{Live, Role};
+    let dir = scratch("bounce-accessible-replace");
+    let file = dir.join("Mix.wav");
+    let other = dir.join("Other.wav");
+    let fresh = dir.join("Fresh.wav");
+    std::fs::write(&file, b"old mix").unwrap();
+    std::fs::write(&other, b"other mix").unwrap();
+
+    let mut h = harness();
+    let set_destination = |app: &mut SoundApp, destination: &Path| {
+        if let Some(Dialog::Bounce { path, .. }) = &mut app.dialogs.open {
+            *path = destination.to_string_lossy().into_owned();
+        } else {
+            panic!("Bounce dialog not open");
+        }
+    };
+    let announcements = |h: &Harness<'_, SoundApp>| {
+        craft_ui::runtime::frame::take_output(&h.ctx)
+            .announcements
+            .into_iter()
+            .filter(|s| s.contains("already exists") || s.contains("Bounce is available"))
+            .collect::<Vec<_>>()
+    };
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    set_destination(app, &fresh);
+    h.run_steps(2);
+    assert!(announcements(&h).is_empty());
+    h.get_by_role_and_label(Role::TextInput, "File").focus();
+    h.run_steps(2);
+
+    set_destination(h.state_mut(), &file);
+    h.step();
+    let warning = "“Mix.wav” already exists. Do you want to replace it?";
+    assert_eq!(announcements(&h), [warning]);
+    let status = h.get_by_role_and_label(Role::Status, warning);
+    assert_eq!(status.accesskit_node().data().live(), Some(Live::Polite));
+    assert!(h.get_by_role_and_label(Role::TextInput, "File").is_focused());
+    h.get_by_role_and_label(Role::Button, "Replace");
+    h.run_steps(3);
+    assert!(announcements(&h).is_empty(), "idle frames must not repeat the warning");
+
+    set_destination(h.state_mut(), &other);
+    h.step();
+    assert_eq!(announcements(&h), ["“Other.wav” already exists. Do you want to replace it?"]);
+    h.run_steps(2);
+    assert!(announcements(&h).is_empty());
+    set_destination(h.state_mut(), &fresh);
+    h.step();
+    assert_eq!(announcements(&h), ["Bounce is available."]);
+    h.get_by_role_and_label(Role::Button, "Bounce");
+    h.run_steps(2);
+    assert!(announcements(&h).is_empty());
+
+    set_destination(h.state_mut(), &file);
+    h.step();
+    assert_eq!(announcements(&h), [warning]);
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert!(h.state().bounce.is_none());
+    assert_eq!(std::fs::read(&file).unwrap(), b"old mix");
+    assert_eq!(std::fs::read(&other).unwrap(), b"other mix");
+    assert!(!fresh.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cancel_or_escape_stops_a_bounce_and_leaves_no_file() {
     let dir = scratch("bounce-cancel");
     let mut h = harness();

@@ -272,6 +272,8 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// Existing Bounce destination announced on the previous frame, if any.
+    bounce_replace_announced: Option<std::path::PathBuf>,
     /// The control that opened the dialog, which takes the keyboard focus back when it closes.
     return_focus: Option<egui::Id>,
     /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
@@ -1076,6 +1078,7 @@ fn show_clip_gain(
 /// With no dialog open, forget the last one and give the keyboard focus back to the control that opened it.
 fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.shown = false;
+    app.dialogs.bounce_replace_announced = None;
     app.dialogs.duplicate_of = None;
     if let Some(opener) = app.dialogs.return_focus.take() {
         ctx.memory_mut(|m| m.request_focus(opener));
@@ -1167,6 +1170,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
+    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
+        app.dialogs.bounce_replace_announced = None;
+    }
     if first_frame {
         ctx.memory_mut(|m| {
             m.stop_text_input();
@@ -1274,8 +1280,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     );
                     let p = bounce_path(path, *format);
                     let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
+                    // A change away from focus (including editing the path) must be heard, not just painted.
+                    let previous = &mut app.dialogs.bounce_replace_announced;
                     if replace {
-                        ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy()));
+                        let warning = crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy());
+                        if previous.as_ref() != Some(&p) {
+                            announce(ctx, warning.clone(), Politeness::Polite);
+                            *previous = Some(p.clone());
+                        }
+                        ui.label(warning);
+                    } else if previous.take().is_some() {
+                        announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
                     }
                     if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
                         let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
