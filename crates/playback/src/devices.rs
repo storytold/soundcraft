@@ -138,8 +138,8 @@ impl AudioConfig {
     /// The device of the other direction stays as it was. By id it still opens on its own system
     /// ([`Self::system_for`]). If it is a name, the next run looks it up on `forced`, as this run
     /// does already; clearing it would lose the choice without a word. When `forced` does not
-    /// serve both directions and what was chosen are ids, the saved system stays: the ids need no
-    /// other, and the direction `forced` does not serve does.
+    /// serve both directions, or the other one holds a name, and what was chosen are ids, the saved
+    /// system stays: the ids need no other, and that direction does.
     fn kept_with(mut self, before: &AudioConfig, forced: &str, serves: impl Fn(crate::host::Direction) -> bool) -> AudioConfig {
         use crate::host::Direction;
         let key = |cfg: &AudioConfig| cfg.system.as_deref().and_then(crate::host::host_key);
@@ -154,7 +154,10 @@ impl AudioConfig {
                 None => (same_system && serves(direction)).then_some(false),
             })
             .collect();
-        let ids_do = key(&self).is_some() && chosen.iter().all(|by_id| *by_id) && !(serves(Direction::Output) && serves(Direction::Input));
+        // An id is all that was chosen, so a direction with a name is one nobody changed.
+        let named = |direction| self.device_for(direction).is_some_and(|device| crate::host::system_of(device).is_none());
+        let needs_saved = |direction| named(direction) || !serves(direction);
+        let ids_do = key(&self).is_some() && chosen.iter().all(|by_id| *by_id) && (needs_saved(Direction::Output) || needs_saved(Direction::Input));
         if !chosen.is_empty() && !ids_do {
             self.system = Some(forced.to_string());
         }
@@ -237,8 +240,12 @@ pub struct AudioSystem {
     /// sink, and a JACK server without system playback ports, have a default output that plays
     /// to nothing: chosen, such a system still opens it; the automatic order passes it over.
     pub output_route: bool,
-    /// Whether "Default" opens an input here.
+    /// Whether there is an input to open here, by "Default" or, on JACK, only by choosing one of
+    /// `inputs`.
     pub has_input: bool,
+    /// Whether "Default" opens an input here: a JACK server can have other interfaces and no
+    /// system capture ports. The automatic order passes such a system over.
+    pub input_route: bool,
     pub outputs: Vec<DeviceInfo>,
     pub inputs: Vec<DeviceInfo>,
 }
@@ -308,7 +315,8 @@ pub fn audio_systems() -> Vec<AudioSystem> {
                 is_default_input: false,
                 has_output: crate::host::has_default(&host, Direction::Output, false),
                 output_route: crate::host::has_default(&host, Direction::Output, true),
-                has_input: crate::host::has_default(&host, Direction::Input, true),
+                has_input: crate::host::has_default(&host, Direction::Input, false),
+                input_route: crate::host::has_default(&host, Direction::Input, true),
                 outputs,
                 inputs,
             })
@@ -318,7 +326,7 @@ pub fn audio_systems() -> Vec<AudioSystem> {
     if let Some(system) = systems.iter_mut().find(|s| s.output_route) {
         system.is_default = true;
     }
-    if let Some(system) = systems.iter_mut().find(|s| s.has_input) {
+    if let Some(system) = systems.iter_mut().find(|s| s.input_route) {
         system.is_default_input = true;
     }
     systems
@@ -643,6 +651,7 @@ mod tests {
             has_output: !outputs.is_empty(),
             output_route: !outputs.is_empty(),
             has_input: !inputs.is_empty(),
+            input_route: !inputs.is_empty(),
             outputs,
             inputs,
         }
@@ -723,6 +732,8 @@ mod tests {
         let by_name = AudioConfig { output: some("Speakers"), ..alsa.clone() };
         let picked_input = AudioConfig { input: some("jack-ports:Scarlett"), ..by_name.clone() };
         assert_eq!(picked_input.clone().kept_with(&by_name, "jack", |direction| direction == crate::host::Direction::Input), picked_input);
+        // With both on JACK the name is still ALSA's: another device's id does not change that.
+        assert_eq!(picked_input.clone().kept_with(&by_name, "jack", |_| true), picked_input);
         // The same for a system whose devices have ids of its own, with nothing saved before.
         let other = cpal::ALL_HOSTS.iter().map(ToString::to_string).find(|host| host != "jack").unwrap();
         let picked_input = AudioConfig { input: Some(format!("{other}:mic")), ..Default::default() };
@@ -934,9 +945,10 @@ mod tests {
         assert!(systems.iter().all(|s| !s.name.is_empty() && !s.id.is_empty()));
         assert!(systems.iter().filter(|s| s.is_default).count() <= 1 && systems.iter().filter(|s| s.is_default_input).count() <= 1);
         // The default system is one "Default" opens something on.
-        assert!(
-            systems.iter().all(|s| (!s.is_default || s.output_route) && (!s.is_default_input || s.has_input) && (!s.output_route || s.has_output))
-        );
+        assert!(systems.iter().all(|s| (!s.is_default || s.output_route)
+            && (!s.is_default_input || s.input_route)
+            && (!s.output_route || s.has_output)
+            && (!s.input_route || s.has_input)));
         // Device ids are what the config holds: unique within a list.
         for list in systems.iter().flat_map(|s| [&s.outputs, &s.inputs]) {
             let mut ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();

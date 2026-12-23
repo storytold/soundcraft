@@ -272,9 +272,6 @@ impl Recorder {
                 "the chosen input ({chosen}) is not on {host_name}, the audio system in use. Choose an input in Setup › Playback Engine"
             ));
         }
-        if input.is_none() && crate::host::default_ports(crate::host::Direction::Input, &host) == Some(0) {
-            return Err(format!("{host_name} has no default input, so this would record silence. Choose an input in Setup › Playback Engine"));
-        }
         let device = crate::devices::device(&host, input.as_deref(), false).ok_or("no audio input device")?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // At the chosen rate when the device offers it, so input and output run together: the
@@ -335,7 +332,11 @@ impl Recorder {
         // the system ports first.
         crate::host::wire_stream(crate::host::Direction::Input, &host, input.as_deref())?;
         // Named only now: an interface that was plugged in meanwhile is wired too.
-        let name = crate::host::stream_name(name, input.as_deref(), crate::host::default_ports(crate::host::Direction::Input, &host));
+        let default_ports = crate::host::default_ports(crate::host::Direction::Input, &host);
+        if input.is_none() && default_ports == Some(0) {
+            return Err(format!("{host_name} has no default input, so this would record silence. Choose an input in Setup › Playback Engine"));
+        }
+        let name = crate::host::stream_name(name, input.as_deref(), default_ports);
         stream.play().map_err(|e| e.to_string())?;
         log::info!("audio input: {name} ({host_name}) @ {} Hz, {channels} ch, {format}", config.sample_rate);
         let seen = (0, Instant::now());

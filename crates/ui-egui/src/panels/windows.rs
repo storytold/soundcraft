@@ -513,7 +513,7 @@ fn refreshed_draft(draft: AudioConfig, old: &AudioConfig, new: AudioConfig) -> A
 /// What "Default" opens on `sys` when that is none of the devices it lists: PipeWire follows the
 /// desktop's default and JACK connects to the system ports. `None` when it opens nothing.
 fn default_route(sys: Option<&AudioSystem>, output: bool) -> Option<String> {
-    let sys = sys.filter(|s| if output { s.output_route } else { s.has_input })?;
+    let sys = sys.filter(|s| if output { s.output_route } else { s.input_route })?;
     Some(crate::localization::text(if sys.id == "jack" { "system ports" } else { "system default" }).to_string())
 }
 
@@ -1293,6 +1293,7 @@ mod playback_engine_tests {
             has_output: has.0,
             output_route: has.0,
             has_input: has.1,
+            input_route: has.1,
             outputs,
             inputs: Vec::new(),
         }
@@ -1311,6 +1312,8 @@ mod playback_engine_tests {
         assert_eq!(default_route(Some(&pipewire), false), None);
         assert_eq!(default_route(Some(&system("jack", (false, false), (false, false), Vec::new())), true), None);
         assert_eq!(default_route(None, true), None);
+        // JACK has inputs to choose, but no system capture ports.
+        assert_eq!(default_route(Some(&AudioSystem { input_route: false, ..jack }), false), None);
         // A JACK output with ALSA saved: Default goes back to ALSA, though JACK's outputs are listed.
         let systems = [system("jack", (true, true), (true, true), Vec::new()), system("alsa", (true, true), (true, true), Vec::new())];
         let split = AudioConfig { system: Some("alsa".into()), output: Some("jack-ports:Scarlett".into()), ..Default::default() };
