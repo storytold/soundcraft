@@ -213,6 +213,7 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
             Err(e) => {

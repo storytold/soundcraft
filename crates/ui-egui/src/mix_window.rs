@@ -23,7 +23,7 @@ mod send_drag;
 mod sends;
 mod slots;
 
-pub(crate) use find::{MixFind, spillable};
+pub(crate) use find::{MixFind, command as find_command};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{SCAN_REFRESH, in_process_scan_note, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
@@ -1379,7 +1379,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
     }
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
+        // Shift adds only strips on screen, not ones Find or Spill left out between them.
+        let shown = find::shown(app.engine.session(), &app.mix_find);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| shown.contains(&t.id));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);

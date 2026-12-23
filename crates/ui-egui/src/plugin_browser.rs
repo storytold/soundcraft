@@ -154,7 +154,7 @@ pub struct PluginBrowser {
     selected_preset: Option<String>,
     focus: SearchFocus,
     /// A list line had egui's focus last frame: egui lets go of it on Escape before the list sees the key.
-    line_focused: bool,
+    pub(crate) line_focused: bool,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
     /// The slot the browser was opened for: what is picked goes there rather than to the selected track's first free

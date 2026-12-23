@@ -9,6 +9,10 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 /// Kick and Snare in the folder Drums; Bass on the VCA Low; Snare and Keys send to Verb's bus; and a master.
 fn mix() -> Harness<'static, SoundApp> {
+    mix_sized(1500.0)
+}
+
+fn mix_sized(width: f32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Snare", "Bass", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
@@ -25,7 +29,7 @@ fn mix() -> Harness<'static, SoundApp> {
     }
     app.run("window.mix", json!({})).unwrap();
     app.engine.session_mut().edit.selected_tracks.clear();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1500.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -143,4 +147,74 @@ fn a_deleted_spill_a_strip_asked_for_and_another_session_show_every_strip() {
     run(&mut h, "session.new", json!({}));
     run(&mut h, "track.new", json!({"name": "Guitar"}));
     assert_eq!(strips(&h), ["Guitar"]);
+}
+
+#[test]
+fn shift_click_takes_only_the_strips_shown_between() {
+    let mut h = mix();
+    run(&mut h, "track.folder_toggle", json!({"track": "Drums", "open": false}));
+    run(&mut h, "view.mix_find", json!({"text": "kick, keys"}));
+    h.get_by_role_and_label(Role::Button, "Kick track name").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Keys track name").click_modifiers(Modifiers::SHIFT);
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    let mut selected: Vec<&str> = s.edit.selected_tracks.iter().map(|id| s.track(*id).unwrap().name.as_str()).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, ["Keys", "Kick"], "not Snare or Bass, which lie between them");
+}
+
+#[test]
+fn a_track_just_made_is_shown() {
+    let mut h = mix();
+    run(&mut h, "view.mix_find", json!({"text": "gui"}));
+    run(&mut h, "track.new", json!({"name": "Guitar"}));
+    assert_eq!(strips(&h), ["Guitar"], "it is one of those looked for");
+    run(&mut h, "track.new", json!({"name": "Organ"}));
+    assert_eq!(strips(&h).len(), ALL.len() + 2, "it isn't, so every strip is shown");
+}
+
+/// Undo hands a removed track's id to the next one made.
+#[test]
+fn a_spill_ends_with_its_track_even_while_the_edit_window_shows() {
+    let mut h = mix();
+    run(&mut h, "track.new", json!({"kind": "aux", "name": "Delay"}));
+    run(&mut h, "view.mix_spill", json!({"track": "Delay"}));
+    assert_eq!(strips(&h), ["Delay", "Main"]);
+    run(&mut h, "window.edit", json!({}));
+    run(&mut h, "edit.undo", json!({}));
+    run(&mut h, "track.new", json!({"kind": "aux", "name": "Echo"}));
+    run(&mut h, "window.mix", json!({}));
+    assert_eq!(strips(&h).len(), ALL.len() + 1);
+}
+
+#[test]
+fn a_folder_spill_leaves_out_what_a_vca_inside_it_controls_elsewhere() {
+    let mut h = mix();
+    run(&mut h, "track.move_to_folder", json!({"tracks": ["Low"], "folder": "Drums"}));
+    run(&mut h, "view.mix_spill", json!({"track": "Drums"}));
+    assert_eq!(strips(&h), ["Drums", "Kick", "Low", "Main", "Snare"], "Bass is on Low, but not in Drums");
+}
+
+#[test]
+fn a_narrow_window_keeps_both_ways_out_in_reach() {
+    let mut h = mix_sized(520.0);
+    run(&mut h, "track.rename", json!({"track": "Verb", "name": "A very long name for a reverb return"}));
+    run(&mut h, "view.mix_spill", json!({"track": "A very long name for a reverb return"}));
+    let spill = h.get_by_role_and_label(Role::Button, "Feeding A very long name for a reverb return, stop spilling").rect();
+    let all = h.get_by_role_and_label(Role::Button, "Show All").rect();
+    assert!(spill.max.x < all.min.x && all.max.x <= 520.0, "{spill:?} {all:?}");
+    h.get_by_role_and_label(Role::Button, "Show All").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Show All").is_none());
+}
+
+#[test]
+fn asked_for_without_words_the_field_takes_the_keyboard() {
+    let mut h = mix();
+    run(&mut h, "window.edit", json!({}));
+    run(&mut h, "view.mix_find", json!({}));
+    h.event(Event::Text("bass".into()));
+    h.run_steps(3);
+    assert_eq!(strips(&h), ["Bass"]);
 }
