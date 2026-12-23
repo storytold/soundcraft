@@ -120,6 +120,28 @@ fn listing_keeps_work_older_than_its_session_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Automation folders can change during a session. The autosave in the old one goes once the new one has the work.
+#[test]
+fn the_autosave_in_the_old_folder_stays_until_the_new_one_has_the_work() {
+    let dir = folder("moved");
+    let (old, new) = (dir.join("Old"), dir.join("New"));
+    let kept = |root: &Path| std::fs::read_dir(root).map_or(0, |d| d.flatten().filter(|d| d.path().join("session.scraft").is_file()).count());
+    let mut e = session(&old);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    run(&mut e, "session.recovery.list", json!({}));
+    assert_eq!(kept(&old), 1);
+    std::fs::write(&new, "a file where the folder should go").unwrap();
+    e.recovery.folder = Some(new.clone());
+    run(&mut e, "track.new", json!({"name": "Drums"}));
+    run(&mut e, "session.recovery.list", json!({}));
+    assert_eq!(kept(&old), 1, "nothing else holds the work");
+    std::fs::remove_file(&new).unwrap();
+    // The end of the session tries once more.
+    drop(e);
+    assert_eq!((kept(&old), kept(&new)), (0, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_failing_autosave_is_reported_until_it_works() {
     let dir = folder("failing");

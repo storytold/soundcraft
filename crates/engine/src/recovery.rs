@@ -36,6 +36,8 @@ pub struct Recovery {
     pub keeper: Keeper,
     /// The running autosaver and the folder it writes under.
     saver: Option<(PathBuf, Autosaver)>,
+    /// The ones for the folders before it: what they wrote stays until `saver` has written the session too.
+    before: Vec<Autosaver>,
     /// The session and revision last looked at.
     seen: Option<(u64, u64)>,
     /// The unsaved changes last handed over, to try again when writing them failed.
@@ -63,8 +65,16 @@ impl Recovery {
         if let Some((_, saver)) = &self.saver {
             saver.close(false);
         }
+        self.release_before();
         self.newest = None;
         self.error = None;
+    }
+
+    /// The autosaves in the folders used before aren't needed any more.
+    fn release_before(&mut self) {
+        for saver in self.before.drain(..) {
+            saver.close(false);
+        }
     }
 
     /// Hand over the newest changes.
@@ -92,8 +102,12 @@ impl Drop for Recovery {
         if self.error.is_none() {
             self.settle();
         }
-        if self.error.is_some() {
+        if self.error.take().is_some() {
             self.write();
+            self.settle();
+        }
+        if self.error.is_none() {
+            self.release_before();
         }
         if let Some((folder, saver)) = self.saver.take() {
             // (waits for the write)
@@ -167,16 +181,19 @@ pub fn keep_changes(e: &mut Engine) {
     let newest = newest(e);
     let r = &mut e.recovery;
     if r.saver.as_ref().is_some_and(|(at, _)| *at != folder) {
-        r.release();
-        r.saver = None;
+        r.before.extend(r.saver.take().map(|(_, saver)| saver));
     }
     r.newest = Some(newest);
     r.saver.get_or_insert_with(|| (folder.clone(), Autosaver::new(folder)));
     r.write();
-    // After a failure, wait: only the write itself tells whether autosaving works again.
-    if failed {
+    // After a failure, wait: only the write itself tells whether autosaving works again, or
+    // whether another folder has the session now.
+    if failed || !r.before.is_empty() {
         r.error = None;
         r.settle();
+        if r.error.is_none() {
+            r.release_before();
+        }
     }
 }
 
