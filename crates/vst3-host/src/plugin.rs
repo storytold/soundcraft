@@ -259,6 +259,7 @@ impl Vst3Plugin {
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
                 let order = self.written.get(i).copied().unwrap_or(0);
                 self.pending.push((id, n, order));
+                self.driven_waiting |= flag(&self.midi_driven, i);
             }
         }
     }

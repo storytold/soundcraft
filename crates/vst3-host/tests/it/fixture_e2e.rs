@@ -296,6 +296,10 @@ fn a_stand_in_restored_away_from_its_default_is_sent() {
         let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
         p.process(&mut io, 64);
         assert!((io[0][63] - value).abs() < 1e-6, "CC 5 plays {}, restored at {value} (stored: {stored})", io[0][63]);
+        // It played as a controller message, so a reset at its default is a change now.
+        assert!(p.set_param(&cc_param(121), 0.0));
+        p.process(&mut io, 64);
+        assert!(io[0][63].abs() < 1e-6, "CC 121 set after the restored CC 5 was not sent (stored: {stored})");
     }
 }
 
@@ -314,6 +318,14 @@ fn only_what_a_block_took_makes_a_stored_default_a_change() {
     assert!(p.set_param(&cc_param(121), 0.0));
     p.process(&mut io, 64);
     assert!(io[1][63].abs() < 1e-6, "CC 121 set after CC 11 was not sent");
+    // Also when CC 11 was only sent again by preparing.
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.process(&mut io, 64);
+    assert!((io[1][63] - 0.75).abs() < 1e-6);
+    assert!(p.set_param(&cc_param(121), 0.0));
+    p.process(&mut io, 64);
+    assert!(io[1][63].abs() < 1e-6, "CC 121 set after a re-sent CC 11 was not sent");
 
     let mut p = soundcraft_vst3_host::create(&id).unwrap();
     p.prepare(48_000.0, 64, 2);
