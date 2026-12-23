@@ -475,20 +475,45 @@ fn take_automation(s: &mut Session, track: TrackId, start: Samples, end: Samples
 }
 
 /// [`move_clips`] to other tracks at the same time; with Automation Follows Edit the clips' automation
-/// goes with them and replaces what the destination had there.
+/// goes with them and replaces what the destination had there, except under a locked clip: that clip
+/// stays, so its automation does too.
 pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> usize {
     let moving: Vec<(TrackId, Samples, Samples)> =
         ids.iter().filter_map(|id| s.find_clip(*id)).filter(|(_, c)| !locked(c)).map(|(t, c)| (t, c.start, c.end())).collect();
     // All of it is taken before any is put down: a track can be left by one clip and reached by another.
     let points: Vec<_> = moving.iter().map(|(t, start, end)| (lands(dest, *t), *start, *end, take_automation(s, *t, *start, *end, *start))).collect();
-    for (to, start, end, _) in &points {
-        take_automation(s, *to, *start, *end, *start);
+    let free: Vec<_> = points.iter().map(|(to, start, end, _)| spans_off_locked_clips(s, *to, *start, *end)).collect();
+    for ((to, ..), free) in points.iter().zip(&free) {
+        for (a, b) in free {
+            take_automation(s, *to, *a, *b, *a);
+        }
     }
     let n = move_clips(s, ids, 0, dest);
-    for (to, start, _, points) in &points {
-        put_automation(s, *to, *start, points);
+    for ((to, start, _, points), free) in points.into_iter().zip(&free) {
+        let lands: Vec<_> = points.into_iter().filter(|(_, p)| free.iter().any(|(a, b)| (*a..*b).contains(&start.saturating_add(p.at)))).collect();
+        put_automation(s, to, start, &lands);
     }
     n
+}
+
+/// The parts of `[start, end)` on a track that no locked clip covers, in order.
+fn spans_off_locked_clips(s: &Session, track: TrackId, start: Samples, end: Samples) -> Vec<(Samples, Samples)> {
+    let mut held: Vec<_> = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| locked(c)).map(|c| (c.start, c.end())).collect();
+    held.sort_unstable();
+    let mut out = Vec::new();
+    let mut from = start;
+    for (a, b) in held {
+        if a > from {
+            out.push((from, a.min(end)));
+        }
+        from = from.max(b);
+        if from >= end {
+            return out;
+        }
+    }
+    out.push((from, end));
+    out.retain(|(a, b)| a < b);
+    out
 }
 
 fn put_automation(s: &mut Session, track: TrackId, origin: Samples, points: &[(AutoParam, AutomationPoint)]) {

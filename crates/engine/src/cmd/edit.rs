@@ -1046,6 +1046,10 @@ fn move_to_track(e: &mut Engine, p: &Value, cmd: &str, down: bool) -> Result<Val
     } else {
         let mut ed = s.edit.clone();
         select_clip_ids(s, &mut ed, ids);
+        // A locked clip left out shortens the selection; a linked timeline selection follows it.
+        if ed.link_timeline_edit && ed.timeline_selection == range {
+            ed.timeline_selection = ed.selection;
+        }
         s.edit = ed;
     }
     Ok(json!({"moved": n, "tracks": dest.iter().map(|(_, to)| to.0).collect::<Vec<_>>()}))

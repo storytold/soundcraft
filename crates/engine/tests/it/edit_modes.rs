@@ -1725,3 +1725,38 @@ fn moving_to_the_next_track_takes_the_automation_only_with_automation_follows_ed
         assert_eq!((points(&e, first), points(&e, second)), expected, "follow: {follow}");
     }
 }
+
+/// #1623: a locked clip on the destination stays there, and so does its automation.
+#[test]
+fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
+    let (mut e, first, ids) = long("slip", &[(0, 1000, 0)]);
+    let second = new_track(&mut e);
+    let s = e.session_mut();
+    let lock = s.new_clip_id();
+    let mut clip = Clip::audio(lock, "locked", SourceId(7), 500, 0, 1000);
+    clip.edit_locked = true;
+    s.track_mut(second).and_then(|t| t.playlist_mut()).unwrap().clips = vec![clip];
+    s.edit.automation_follows_edit = true;
+    set_points(&mut e, first, &[300, 700]);
+    set_points(&mut e, second, &[200, 600, 1200]);
+    run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
+    assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
+    assert_eq!(points(&e, second), [300, 600, 1200]);
+}
+
+/// #1623: with a locked clip left behind, a linked timeline selection follows the edit selection; a separate one stays.
+#[test]
+fn moving_to_the_next_track_keeps_a_linked_timeline_selection_in_step() {
+    for linked in [true, false] {
+        let (mut e, _, [a, b]) = engine("slip");
+        new_track(&mut e);
+        e.session_mut().edit.link_timeline_edit = linked;
+        e.session_mut().find_clip_mut(a).unwrap().edit_locked = true;
+        run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+        let before = e.session().edit.timeline_selection;
+        run(&mut e, "edit.move_clips_down", json!({}));
+        let edit = &e.session().edit;
+        assert_eq!(edit.selection, e.session().find_clip(b).unwrap().1.range());
+        assert_eq!(edit.timeline_selection, if linked { edit.selection } else { before }, "linked: {linked}");
+    }
+}
