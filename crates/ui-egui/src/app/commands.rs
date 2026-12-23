@@ -75,7 +75,7 @@ impl SoundApp {
     }
 
     /// Puts a command's error on the status line, and keeps its text when a session replacement should clear it.
-    fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
+    pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
         self.ui.status = crate::localization::error_text(&e.to_string());
         // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
         let document_error =

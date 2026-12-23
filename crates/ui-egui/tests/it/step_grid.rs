@@ -1,4 +1,5 @@
-//! The Step Sequencer view of the MIDI Editor (#2394): it edits a MIDI clip only through `midi.step_set`, and works by keyboard.
+//! The Step Sequencer view of the MIDI Editor (#2394): it edits a MIDI clip through `midi.step_set` and, from the velocity lane,
+//! `midi.notes_velocity`, and works by keyboard.
 use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::{
@@ -516,10 +517,63 @@ fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
     let other = (0..2).find(|i| of(&h, *i) == 110).unwrap();
     h.state_mut().midi.selected = vec![other];
     h.run_steps(2);
+    // Up past the other note's velocity, down again and up, all in one drag on the step.
     pointer_at(&mut h, 1, 1.0, Some(true));
+    pointer_at(&mut h, 1, 0.3, None);
+    // Level with the other note, where the two differ in nothing.
+    pointer_at(&mut h, 1, 110.0 / 127.0, None);
+    pointer_at(&mut h, 1, 1.0, None);
     pointer_at(&mut h, 1, 1.0, Some(false));
     let selected = h.state().midi.selected.clone();
-    assert!(selected.iter().all(|i| of(&h, *i) == 110), "{selected:?} of {:?}", velocities(&h));
+    assert_eq!(selected.len(), 1, "{selected:?} of {:?}", velocities(&h));
+    assert_eq!(of(&h, selected[0]), 110, "the other note keeps its velocity: {:?}", velocities(&h));
+    assert!(velocities(&h).iter().any(|(start, v)| *start == 0 && *v > 110), "the first one followed the pointer: {:?}", velocities(&h));
+}
+
+/// Pointer events that all arrive in one frame.
+fn one_frame(h: &mut Harness<'_, SoundApp>, button: egui::PointerButton, events: &[(egui::Pos2, Option<bool>)]) {
+    for &(pos, pressed) in events {
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        if let Some(pressed) = pressed {
+            h.input_mut().events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+        }
+    }
+    h.step();
+}
+
+#[test]
+fn the_last_movement_before_the_release_counts() {
+    let mut h = lane_harness();
+    let (low, high) = (lane_point(&h, 1, 0.2), lane_point(&h, 1, 0.8));
+    pointer(&mut h, low, Some(true));
+    one_frame(&mut h, egui::PointerButton::Primary, &[(high, Some(false))]);
+    h.run_steps(2);
+    let v = bar_value(&h, 1).unwrap();
+    assert!(v > 127.0 * 2.0 / 3.0, "the release height, got {v}");
+}
+
+#[test]
+fn the_secondary_and_middle_buttons_leave_the_lane_alone() {
+    let mut h = lane_harness();
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let (from, to) = (lane_point(&h, 1, 0.5), lane_point(&h, 9, 0.2));
+        one_frame(&mut h, button, &[(from, Some(true))]);
+        h.run_steps(2);
+        one_frame(&mut h, button, &[(to, None)]);
+        h.run_steps(2);
+        one_frame(&mut h, button, &[(to, Some(false))]);
+        h.run_steps(2);
+        assert!(velocities(&h).iter().all(|(_, v)| *v == 100), "{button:?}: {:?}", velocities(&h));
+    }
+}
+
+#[test]
+fn tab_from_the_grid_does_not_stop_on_the_lane() {
+    let mut h = lane_harness();
+    press(&mut h, Key::Tab);
+    assert_eq!(focused_label(&h), None, "Tab left the grid");
+    let label = format!("Velocity, {KICK}");
+    assert!(!h.get_by_role_and_label(Role::Group, &label).is_focused());
 }
 
 #[test]
