@@ -17,6 +17,8 @@ const SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
 /// The length of the session file `ORIGIN` names, as it was when the folder was written.
 const ORIGIN_LEN: &str = "origin-length";
+/// The [`Anchor`]s of the snapshot in the folder and the one written before it.
+const LINKS: &str = "links";
 const LOCK: &str = "lock";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
@@ -167,6 +169,69 @@ fn report(failure: &Mutex<Option<String>>, e: String) {
     *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
 }
 
+/// The session file the relative media paths of a snapshot are taken from (`None`: the snapshot
+/// holds none), with the length and hash of the snapshot it was written for. The snapshot and the
+/// origin are replaced one after the other, and a crash between them leaves one beside the other's
+/// generation: the folder keeps the anchor of the snapshot before the newest too, and recovery
+/// takes the one that matches the snapshot it finds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Anchor {
+    len: u64,
+    hash: u64,
+    from: Option<String>,
+}
+
+/// The length and FNV-1a hash of bytes given in pieces: what tells one snapshot from another.
+struct Stamp {
+    len: u64,
+    hash: u64,
+}
+
+impl Stamp {
+    fn new() -> Self {
+        Stamp { len: 0, hash: 0xcbf2_9ce4_8422_2325 }
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.len = self.len.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    }
+
+    /// The stamp of the session file `file`, read a block at a time up to the size limit; `None`
+    /// when it can't be read.
+    fn of_file(file: &Path) -> Option<Stamp> {
+        use std::io::Read as _;
+        let mut read = std::fs::File::open(file).ok()?.take(crate::io::session_limit());
+        let (mut stamp, mut block) = (Stamp::new(), vec![0; 1 << 16]);
+        loop {
+            match read.read(&mut block) {
+                Ok(0) => return Some(stamp),
+                Ok(n) => stamp.add(block.get(..n)?),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn anchor(self, from: Option<String>) -> Anchor {
+        Anchor { len: self.len, hash: self.hash, from }
+    }
+}
+
+/// The session file the relative paths of the snapshot in `dir` are taken from: the one its
+/// [`Anchor`] names, or none for a snapshot holding none (or one whose anchor is missing or
+/// unreadable, so its paths are never taken from another snapshot's folder). A folder written
+/// before anchors had a file of their own names the session it came from.
+fn snapshot_links(dir: &Path, origin: Option<&str>) -> Option<PathBuf> {
+    let Ok(anchors) = std::fs::read_to_string(dir.join(LINKS)) else { return origin.map(PathBuf::from) };
+    let stamp = Stamp::of_file(&dir.join(SESSION))?;
+    let anchors: Vec<Anchor> = serde_json::from_str(&anchors).ok()?;
+    let anchor = anchors.into_iter().find(|a| (a.len, a.hash) == (stamp.len, stamp.hash))?;
+    anchor.from.map(PathBuf::from)
+}
+
 /// An open session's autosave folder, locked while the session is open so a later launch can tell
 /// it from one a crash left behind.
 struct Autosave {
@@ -176,6 +241,8 @@ struct Autosave {
     next: u64,
     /// A recording's plan is in the folder.
     recording: bool,
+    /// The anchor of the snapshot in the folder.
+    anchor: Option<Anchor>,
 }
 
 impl Autosave {
@@ -204,18 +271,21 @@ impl Autosave {
         }
         let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false })
+        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
     /// running in it. Audio saved with it is referenced where it is; audio that exists only in
     /// memory is copied, once per recording or render.
     fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<&Recording>) -> Result<()> {
-        let base = origin.and_then(|p| Path::new(p).parent()).and_then(|p| std::path::absolute(p).ok());
+        // Relative paths are taken from the session file the session came from: `origin`, or with
+        // none (a recovery that got no file) the folder the session still holds.
+        let links = origin.map(PathBuf::from).or_else(|| session.folder.as_ref().and_then(|f| std::path::absolute(f.join(SESSION)).ok()));
+        let base = links.as_deref().and_then(Path::parent).and_then(|p| std::path::absolute(p).ok());
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
         // Recovery opens the stored paths from the session file the autosave came from.
-        let home = origin.map_or_else(|| self.dir.join(SESSION), PathBuf::from);
+        let home = links.clone().unwrap_or_else(|| self.dir.join(SESSION));
         let opens = |path: &str| crate::io::stored_path(path, &home).is_ok();
         let mut copies = BTreeMap::new();
         // Copies made in this write, by the audio they hold: sources sharing one decoded buffer
@@ -278,9 +348,18 @@ impl Autosave {
         }
         self.next = next;
         let origin_len = origin.and_then(|o| std::fs::metadata(o).ok()).map(|m| m.len().to_string()).unwrap_or_default();
+        // The anchor of this snapshot goes down before it, beside that of the one it replaces: a
+        // crash from here on leaves a snapshot with an anchor either way.
+        let mut stamp = Stamp::new();
+        stamp.add(text.as_bytes());
+        let anchor = stamp.anchor(links.and_then(|l| l.into_os_string().into_string().ok()));
+        let anchors: Vec<_> = self.anchor.iter().filter(|a| (a.len, a.hash) != (anchor.len, anchor.hash)).chain([&anchor]).collect();
+        let anchors = serde_json::to_string(&anchors).map_err(|err| EngineError::Io(err.to_string()))?;
+        write_atomically(&self.dir.join(LINKS), anchors.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN_LEN), origin_len.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
+        self.anchor = Some(anchor);
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
             if !self.copies.values().any(|(_, kept)| *kept == name) {
                 let _ = std::fs::remove_file(audio_dir.join(name));
@@ -393,8 +472,10 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
         r.defer_catalog = e.defer_catalog;
     }
     let session = left.dir.join(SESSION);
-    let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
-    let mut missing = open_session_linked(&mut r, &session, links)?;
+    // The snapshot's own anchor, not the origin: a crash between replacing the two can leave the
+    // origin of a later write beside this snapshot.
+    let links = snapshot_links(&left.dir, left.origin.as_deref());
+    let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session))?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
     let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
@@ -409,9 +490,9 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
             }
         }
     }
-    // The paths still relative now are from the folder of the session file it came from: saving
-    // takes them from there, not from the autosave's folder.
-    if let Some(home) = left.origin.as_deref().and_then(|o| Path::new(o).parent()) {
+    // The paths still relative now are from the folder of the session file they were stored for:
+    // saving takes them from there, not from the autosave's folder.
+    if let Some(home) = links.as_deref().and_then(Path::parent) {
         s.folder = Some(home.to_path_buf());
     }
     e.replace_session(Session::default());
@@ -1125,7 +1206,8 @@ mod tests {
     }
 
     /// A link in such a folder is autosaved as it was stored, relative to the session: saving the
-    /// recovered session must not take it from the autosave's folder.
+    /// recovered session must not take it from the autosave's folder. Nor must a second autosave
+    /// of a recovery that got no file, or one whose origin was replaced and snapshot not.
     #[cfg(not(windows))]
     #[test]
     fn a_link_beside_a_session_in_a_folder_named_like_a_device_survives_recovery_and_save() {
@@ -1154,6 +1236,48 @@ mod tests {
         let mut opened = Engine::default();
         assert_eq!(opened.execute("session.open", &json!({"path": song})).unwrap()["missing"], json!([]));
         assert_eq!(opened.session().sources[0].path, "Audio Files/Take.wav");
+
+        // When the session file was saved again before Recover, the recovery has no file; the
+        // autosave written right after it must still find the link from the folder it came from.
+        backdate(Path::new(&song));
+        let mut a = Autosave::create(&dir.0.join("First"), "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("First")).remove(0);
+        std::fs::File::options().write(true).open(&song).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
+        let mut first = Engine::default();
+        assert!(recover(&mut first, &left).unwrap().is_empty());
+        assert_eq!(first.path, None);
+        let mut a = Autosave::create(&dir.0.join("Second"), "Song").unwrap();
+        a.write(first.session(), first.path.as_deref(), None).unwrap();
+        drop(a);
+        let mut second = Engine::default();
+        assert!(recover(&mut second, &leftovers(&dir.0.join("Second")).remove(0)).unwrap().is_empty());
+        assert!(second.session().pool.get(second.session().sources[0].id).is_some());
+
+        // Replacing the origin and the snapshot are two writes: a crash between them leaves the
+        // new origin beside the old snapshot, whose relative paths are from the old one.
+        backdate(Path::new(&song));
+        let mut a = Autosave::create(&dir.0.join("Interrupted"), "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        let snapshot = std::fs::read(a.dir.join(SESSION)).unwrap();
+        let elsewhere = dir.0.join("Elsewhere/Song.scraft").to_string_lossy().into_owned();
+        a.write(e.session(), Some(&elsewhere), None).unwrap();
+        assert_ne!(std::fs::read(a.dir.join(SESSION)).unwrap(), snapshot);
+        std::fs::write(a.dir.join(SESSION), &snapshot).unwrap();
+        drop(a);
+        let mut third = Engine::default();
+        assert!(recover(&mut third, &leftovers(&dir.0.join("Interrupted")).remove(0)).unwrap().is_empty());
+        assert!(third.session().pool.get(third.session().sources[0].id).is_some());
+
+        // A folder written before anchors had a file of their own names its session as the origin.
+        let mut a = Autosave::create(&dir.0.join("Older"), "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        std::fs::remove_file(a.dir.join(LINKS)).unwrap();
+        drop(a);
+        let mut older = Engine::default();
+        assert!(recover(&mut older, &leftovers(&dir.0.join("Older")).remove(0)).unwrap().is_empty());
+        assert!(older.session().pool.get(older.session().sources[0].id).is_some());
     }
 
     #[test]
