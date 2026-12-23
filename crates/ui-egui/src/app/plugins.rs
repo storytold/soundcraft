@@ -541,6 +541,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pick_leaves_the_editor_of_a_plugin_that_refused_its_state_closed() {
+        for refused in [false, true] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
+            let track = engine.session().tracks[0].id;
+            engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+            engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().plugin = "au:no.such.plugin".into();
+            let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+            player.set_editor(track, 0, Box::new(Editor(Default::default())));
+            if refused {
+                player.set_state_refused(track, 0);
+            }
+            let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+            (app.last_rev, app.last_gen_count) = (app.engine.revision, app.engine.state_generation_count());
+            app.defer_open((track, 0), true, false);
+            app.open_inserted();
+            assert!(app.ui.plugin_windows.contains(&(track, 0)), "refused: {refused}");
+            let player = app.player.as_ref().unwrap();
+            assert_eq!(player.editor_open(track, 0), !refused, "refused: {refused}");
+            assert_eq!(player.state_refused(track, 0), refused, "the stored state stays protected");
+        }
+    }
+
     /// An app whose track has the compressor in inserts A and B, each with a fake editor, and
     /// whether each editor is open.
     fn app_with_editors() -> (crate::SoundApp, u64, Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
