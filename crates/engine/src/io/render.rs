@@ -231,7 +231,7 @@ pub(crate) fn stem_name(song: &str, track: &str) -> String {
 const MAX_NAME_PART: usize = 100;
 
 /// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
-pub(crate) fn name_part(n: &str) -> String {
+pub fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
     let s: String = s.trim().trim_start_matches('.').chars().take(MAX_NAME_PART).collect();
     if s.is_empty() { "untitled".into() } else { s }

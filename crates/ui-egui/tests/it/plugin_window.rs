@@ -107,7 +107,9 @@ fn saving_a_preset_again_updates_it_when_its_name_had_to_be_changed() {
             app,
         );
     h.run_steps(4);
-    for first in [true, false] {
+    for (first, input_gain) in [(true, 3.0), (false, 5.0)] {
+        h.state_mut().run("mix.insert_params", serde_json::json!({"track": kick.0, "slot": 0, "params": {"input_gain": input_gain}})).unwrap();
+        h.state_mut().ui.status.clear();
         if h.query_by_role_and_label(Role::TextInput, "Preset name").is_none() {
             h.get_by_label("Presets v").click();
             h.run_steps(3);
@@ -124,6 +126,9 @@ fn saving_a_preset_again_updates_it_when_its_name_had_to_be_changed() {
         beside.expect("Save beside the name").click();
         h.run_steps(3);
         assert_eq!(h.state().ui.status, "Saved preset _AUX");
+        let folder = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let saved = std::fs::read_to_string(folder.join("_AUX.json")).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["params"]["input_gain"], input_gain, "{saved}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

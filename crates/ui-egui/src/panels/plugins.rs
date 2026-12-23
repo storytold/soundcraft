@@ -613,10 +613,10 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
 }
 
 /// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
-/// name. Saving again under the name shown updates the preset; a name that had to be changed never replaces another's.
+/// name. Saving again under the same name updates the preset; one that got a `_` in front never replaces another's.
 pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
     let name = soundcraft_engine::io::sanitize_name(typed);
-    if name != typed.trim() && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
+    if name != soundcraft_engine::io::name_part(typed) && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
         return Err(crate::localized_format!("{preset} already exists", preset = name));
     }
     save_preset(dir, &name, body).map_err(|e| e.to_string())?;
@@ -737,6 +737,10 @@ mod tests {
         assert_eq!(level("_AUX"), 1);
         assert_eq!(save(" _AUX ", 3), Ok("_AUX".into()), "saved again under its own name");
         assert_eq!(level("_AUX"), 3);
+        for level in [5, 6] {
+            assert_eq!(save("Vox (bright)/lead", level), Ok("Vox _bright__lead".into()), "only characters replaced");
+        }
+        assert_eq!(level("Vox _bright__lead"), 6);
         assert_eq!(save("NUL", 4), Ok("_NUL".into()), "nothing is in the way");
         let _ = std::fs::remove_dir_all(&dir);
     }
