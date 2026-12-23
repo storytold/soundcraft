@@ -45,7 +45,10 @@ pub use record::{
     take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub(crate) use render::{add_rendered, begin_rendered, end_rendered, render_track_checked};
+pub(crate) use render::{
+    RENDER_BLOCK, Render, RenderOut, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, render_audio, render_clips_to,
+    render_track_checked,
+};
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;

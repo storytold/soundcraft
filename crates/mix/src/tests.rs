@@ -2908,6 +2908,42 @@ fn consolidate_clip_effects_keep_the_reference_chunk_grid() {
     }
 }
 
+/// Fades, gain points, stretched and overlapping clips, and effects with a lookahead and a tail: none
+/// of them may start again, or drop anything, where one block ends and the next begins.
+#[test]
+fn clips_rendered_in_blocks_are_the_same_to_the_bit() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let tone = |k: f32| (0..20_000).map(|i| (i as f32 * k).sin() * 0.7).collect::<Vec<f32>>();
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone(0.03), tone(0.071)] })));
+    let fx: [&[(&str, f64)]; 5] =
+        [&[], &[("comp.lookahead", 5.0), ("comp.threshold", -20.0)], &[("eq.low_shelf_gain", 12.0)], &[], &[("gain", -3.0)]];
+    for (k, params) in fx.into_iter().enumerate() {
+        let id = s.new_clip_id();
+        let mut c = Clip::audio(id, "c", SourceId(900), 11 * k as i64, 37 + 2_900 * k as i64, 9_001);
+        c.gain_db = -1.7;
+        c.fade_in.len = 777;
+        c.fade_out.len = 1_003;
+        c.gain_env = vec![(100, 0.0), (4_321, -9.0), (8_000, 2.0)];
+        c.stretch = if k == 3 { 1.37 } else { 1.0 };
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c);
+        for (param, value) in params {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", id.0), *value);
+        }
+    }
+    let range = Range::new(5, 40_000);
+    let whole = render_clips(&s, t, range);
+    for most in [7, 1_000, 4_096, 9_999] {
+        let mut render = ClipsRender::new(&s, t, range);
+        let mut got = vec![Vec::new(); 2];
+        while let Some((block, n)) = render.next_block(most) {
+            assert!(n <= most);
+            got.iter_mut().zip(block).for_each(|(g, b)| g.extend_from_slice(&b[..n]));
+        }
+        assert!(got == whole, "in blocks of {most}");
+    }
+}
+
 #[test]
 fn consolidate_many_tiny_effect_clips_stays_fast() {
     // Thousands of one-sample clips with effects across a long selection: each one is processed

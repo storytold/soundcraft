@@ -433,7 +433,7 @@ impl StreamedAudio {
         let mut dec = self.open_decoder()?;
         let mut left = self.frames;
         while left > 0 {
-            let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
+            let Some(b) = dec.next_block().map_err(|e| format!("{}: could not be read: {e}", self.path.display()))? else { break };
             if b.channels.len() != self.channels {
                 return Err(format!("{}: could not be read", self.path.display()));
             }

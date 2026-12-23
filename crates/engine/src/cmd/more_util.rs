@@ -151,7 +151,7 @@ fn max_render(s: &Session) -> Samples {
 }
 
 /// Render the audio a clip plays, time-stretched (pitch preserved) to `out_len` samples, into a new
-/// source, played from `folder` when it is long ([`crate::io::add_rendered`]). Returns `Ok(None)`
+/// source, played from `folder` when it is long ([`crate::io::add_whole`]). Returns `Ok(None)`
 /// for MIDI clips or missing audio.
 pub(crate) fn render_stretched(
     s: &mut Session,
@@ -192,7 +192,7 @@ pub(crate) fn render_stretched(
         o.resize(want, 0.0);
     }
     let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
-    Ok(Some(crate::io::add_rendered(s, folder, &format!("{}-TCE", c.name), buf)))
+    Ok(Some(crate::io::add_whole(s, folder, &format!("{}-TCE", c.name), buf)))
 }
 
 /// Replace clip `old` on track `t` with `new`, overwriting whatever `new` covers, except a clip that

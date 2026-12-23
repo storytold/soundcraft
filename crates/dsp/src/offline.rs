@@ -972,37 +972,76 @@ pub fn apply_plugin_with_tail(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_r
 }
 
 fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize) -> Vec<Vec<f32>> {
+    let mut run = PluginRun::new(plugin, ch.len(), sample_rate, out_len);
+    let mut out: Vec<Vec<f32>> = (0..ch.len()).map(|_| Vec::with_capacity(out_len)).collect();
+    run.push(ch, max_len(ch), &mut out);
+    run.finish(&mut out);
+    out
+}
+
+/// [`apply_plugin`] on audio given a piece at a time, the same to the bit whatever the pieces'
+/// lengths.
+pub struct PluginRun<'a> {
+    plugin: &'a mut dyn Plugin,
+    /// The block the plugin gets next, its first `held` frames filled.
+    scratch: Vec<Vec<f32>>,
+    held: usize,
+    latency: usize,
+    done: usize,
+    total: usize,
+}
+
+impl<'a> PluginRun<'a> {
     const BLOCK: usize = 1024;
-    let sr = sane_sr(sample_rate);
-    let channels = ch.len();
-    plugin.prepare(sr, BLOCK, channels);
-    plugin.reset();
-    let lat = plugin.latency().min(MAX_OFFLINE_SAMPLES);
-    let mut out: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0; out_len]).collect();
-    let mut scratch: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0; BLOCK]).collect();
-    let total = out_len + lat;
-    let mut done = 0usize;
-    while done < total {
-        let n = BLOCK.min(total - done);
-        for (s, c) in scratch.iter_mut().zip(ch) {
-            for (i, v) in s.iter_mut().enumerate() {
-                *v = if i < n { c.get(done + i).copied().unwrap_or(0.0) } else { 0.0 };
-            }
-        }
-        plugin.process(&mut scratch, n);
-        for (s, o) in scratch.iter().zip(out.iter_mut()) {
-            for (i, v) in s.iter().take(n).enumerate() {
-                let idx = done + i;
-                if idx >= lat
-                    && let Some(d) = o.get_mut(idx - lat)
-                {
-                    *d = if v.is_finite() { *v } else { 0.0 };
+
+    /// Prepares `plugin` for `channels` channels, `len` frames in all.
+    pub fn new(plugin: &'a mut dyn Plugin, channels: usize, sample_rate: f32, len: usize) -> Self {
+        plugin.prepare(sane_sr(sample_rate), Self::BLOCK, channels);
+        plugin.reset();
+        let latency = plugin.latency().min(MAX_OFFLINE_SAMPLES);
+        let scratch = vec![vec![0.0; Self::BLOCK]; channels];
+        PluginRun { plugin, scratch, held: 0, latency, done: 0, total: len + latency }
+    }
+
+    /// Adds `frames` frames of input (silence where a channel is shorter), and adds the output
+    /// they complete to the end of `out`.
+    pub fn push(&mut self, input: &[Vec<f32>], frames: usize, out: &mut [Vec<f32>]) {
+        let mut at = 0;
+        while at < frames && self.done < self.total {
+            let block = Self::BLOCK.min(self.total - self.done);
+            let n = (block - self.held).min(frames - at);
+            for (s, c) in self.scratch.iter_mut().zip(input) {
+                for (i, v) in s.iter_mut().skip(self.held).take(n).enumerate() {
+                    *v = c.get(at + i).copied().unwrap_or(0.0);
                 }
             }
+            at += n;
+            self.held += n;
+            if self.held == block {
+                self.process(out);
+            }
         }
-        done += n;
     }
-    out
+
+    /// Ends the input, and adds the rest of the output to the end of `out`.
+    pub fn finish(mut self, out: &mut [Vec<f32>]) {
+        while self.done < self.total {
+            self.held = Self::BLOCK.min(self.total - self.done);
+            self.process(out);
+        }
+    }
+
+    fn process(&mut self, out: &mut [Vec<f32>]) {
+        let n = std::mem::take(&mut self.held);
+        self.plugin.process(&mut self.scratch, n);
+        let skip = self.latency.saturating_sub(self.done).min(n);
+        for (s, o) in self.scratch.iter_mut().zip(out) {
+            o.extend(s.iter().take(n).skip(skip).map(|v| if v.is_finite() { *v } else { 0.0 }));
+            // Whatever isn't filled before the next block is silence.
+            s.fill(0.0);
+        }
+        self.done += n;
+    }
 }
 
 /// Peak level of the buffers in dBFS (-144 for silence).

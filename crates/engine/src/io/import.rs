@@ -21,6 +21,12 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// How many more blocks a [`WavSink`] on this thread writes before its disk is full.
+    pub(crate) static BLOCKS_UNTIL_FULL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     static TEST_RESAMPLE_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -218,15 +224,54 @@ pub(crate) fn end_rendered(mark: usize, failed: bool) {
     files.iter().for_each(|f| super::remove_written(f));
 }
 
-/// Registers audio just rendered for the session, at its rate, as a new source. Audio long enough
-/// for a saved session to play from disk is written into the session's `Audio Files` folder at
-/// once (`folder`, from [`RenderFolder::for_session`]) and plays from there, as a long take does, so
-/// neither the session nor Undo holds it in memory. Shorter audio, a session never saved, and
-/// audio that can't be written there keep it in memory, for the next save to write.
-pub(crate) fn add_rendered(s: &mut Session, folder: Option<&RenderFolder>, name: &str, buf: AudioBuffer) -> SourceId {
+/// Audio a command renders for the session, at the session's rate.
+pub(crate) struct Render<'a> {
+    pub name: &'a str,
+    pub channels: usize,
+    pub frames: usize,
+    /// Renders it from the start, handing it over a block at a time.
+    pub run: &'a dyn Fn(&mut RenderOut) -> Result<()>,
+}
+
+/// Where a render's blocks go: the first frames, as many as the number says, of each channel.
+pub(crate) type RenderOut<'a> = dyn FnMut(&[Vec<f32>], usize) -> Result<()> + 'a;
+
+/// What a [`Render`] became, for [`add_rendered`].
+pub(crate) enum RenderedAudio {
+    /// Played from the file at this path, stored as the session names it.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(String, Arc<SourceAudio>),
+    Memory(AudioBuffer),
+}
+
+/// Renders audio for `s`. Audio long enough for a saved session to play from disk is written into
+/// the session's `Audio Files` folder as it is made (`folder`, from [`RenderFolder::for_session`])
+/// and plays from there, as a long take does, so it is never in memory as a whole. Shorter audio, a
+/// session never saved, and audio that can't be written there are kept in memory, for the next save
+/// to write. A render that fails leaves no file.
+pub(crate) fn render_audio(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<RenderedAudio> {
+    if let Some(audio) = render_to_file(s, folder, r)? {
+        return Ok(audio);
+    }
+    let mut channels: Vec<Vec<f32>> = (0..r.channels).map(|_| Vec::with_capacity(r.frames)).collect();
+    (r.run)(&mut |block, n| {
+        for (c, b) in channels.iter_mut().zip(block) {
+            c.extend_from_slice(b.get(..n).unwrap_or(b));
+        }
+        Ok(())
+    })?;
+    if channels.iter().any(|c| c.len() != r.frames) {
+        return Err(wrong_length(r));
+    }
+    Ok(RenderedAudio::Memory(AudioBuffer { sample_rate: s.sample_rate.hz(), channels }))
+}
+
+/// [`render_audio`] when the result belongs in a file. `None` when it doesn't, or when the file
+/// can't be written.
+fn render_to_file(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<Option<RenderedAudio>> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(folder) = folder
-        && (buf.frames() as u64).saturating_mul(buf.num_channels() as u64) >= super::session::stream_min_samples()
+        && (r.frames as u64).saturating_mul(r.channels as u64) >= super::session::stream_min_samples()
     {
         // A name the session already uses is not taken even when its file is missing: that clip
         // would come back playing this audio.
@@ -238,30 +283,26 @@ pub(crate) fn add_rendered(s: &mut Session, folder: Option<&RenderFolder>, name:
             let file = file.to_lowercase();
             used.contains(&file) || kept.contains(&file)
         };
-        match store_rendered(&folder.files, name, &buf, &taken) {
+        match store_rendered(&folder.files, s.sample_rate.hz(), r, &taken) {
             Ok((path, audio)) => {
-                drop(buf);
                 RENDERED.with_borrow_mut(|r| {
                     if r.running > 0 {
                         r.files.push(PathBuf::from(&path));
                     }
                 });
-                let id = add_source_audio(s, name, audio, Some(&path), FileFormat::Wav);
-                if let Some(src) = s.sources.last_mut() {
-                    src.unsaved = false;
-                }
-                return id;
+                return Ok(Some(RenderedAudio::File(path, audio)));
             }
-            Err(err) => log::warn!("{name} stays in memory until the session is saved: {err}"),
+            Err(NotStored::Render(err)) => return Err(err),
+            Err(NotStored::File(err)) => log::warn!("{} stays in memory until the session is saved: {err}", r.name),
         }
     }
     #[cfg(target_arch = "wasm32")]
     // (there are no files there)
-    let _ = folder.map(|f| (&f.files, &f.kept));
-    add_source(s, name, buf, None, FileFormat::Wav)
+    let _ = (s, r, folder.map(|f| (&f.files, &f.kept)));
+    Ok(None)
 }
 
-/// Where a render of the session goes ([`add_rendered`]).
+/// Where a render of the session goes ([`render_audio`]).
 pub(crate) struct RenderFolder {
     files: LargeImport,
     /// The documents that Undo, Redo or opening the saved session again bring back.
@@ -281,7 +322,90 @@ fn file_names<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
     paths.into_iter().filter_map(|p| Path::new(p).file_name()?.to_str().map(str::to_lowercase)).collect()
 }
 
-/// Removes the file when dropped, unless it was taken out: also when writing it panics.
+fn wrong_length(r: &Render) -> EngineError {
+    EngineError::Io(format!("{}: the render did not give all of its audio", r.name))
+}
+
+/// Registers rendered audio as a new source of the session ([`render_audio`]).
+pub(crate) fn add_rendered(s: &mut Session, name: &str, audio: RenderedAudio) -> SourceId {
+    match audio {
+        RenderedAudio::Memory(buf) => add_source(s, name, buf, None, FileFormat::Wav),
+        #[cfg(not(target_arch = "wasm32"))]
+        RenderedAudio::File(path, audio) => {
+            let id = add_source_audio(s, name, audio, Some(&path), FileFormat::Wav);
+            if let Some(src) = s.sources.last_mut() {
+                src.unsaved = false;
+            }
+            id
+        }
+    }
+}
+
+/// [`render_audio`] and [`add_rendered`] for audio that had to be made in memory as a whole.
+pub(crate) fn add_whole(s: &mut Session, folder: Option<&RenderFolder>, name: &str, buf: AudioBuffer) -> SourceId {
+    let run = |out: &mut RenderOut| copy_blocks(&buf.channels, out);
+    let stored = render_to_file(s, folder, &Render { name, channels: buf.channels.len(), frames: buf.frames(), run: &run });
+    let audio = stored.ok().flatten().unwrap_or(RenderedAudio::Memory(buf));
+    add_rendered(s, name, audio)
+}
+
+/// Why a render is not in a file.
+#[cfg(not(target_arch = "wasm32"))]
+enum NotStored {
+    /// There was no audio to write.
+    Render(EngineError),
+    /// The file couldn't be written, or not played again.
+    File(EngineError),
+}
+
+/// Writes `r` to a new file in `folder` as it is rendered, under a name that is not `taken`, and
+/// opens it to play from disk. Returns the path a session stores for it. A failure leaves no file.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_rendered(
+    folder: &LargeImport,
+    rate: u32,
+    r: &Render,
+    taken: &dyn Fn(&str) -> bool,
+) -> std::result::Result<(String, Arc<SourceAudio>), NotStored> {
+    let io = |why: String| NotStored::File(EngineError::Io(format!("{}: {why}", r.name)));
+    // Stored absolute, as a take's path is (see [`place_decoded`]).
+    let dir = std::path::absolute(&folder.dir).map_err(|err| io(err.to_string()))?;
+    // Where the automation roots allow writing but not reading, it could not be played again.
+    crate::file_access::check_read(&dir).map_err(|err| NotStored::File(EngineError::Io(err)))?;
+    // Removes the file however this ends, a panic in the render included, unless it is kept.
+    // (declared before the sink, which has the file open and so must be dropped first)
+    let mut unfinished = Unfinished(None);
+    let mut sink = WavSink::create(&LargeImport { dir, ..folder.clone() }, r.name, rate, rate, r.channels, taken).map_err(NotStored::File)?;
+    let path = sink.path.clone();
+    unfinished.0 = Some(path.clone());
+    let (mut full, mut frames) = (None, 0usize);
+    let rendered = (r.run)(&mut |block, n| {
+        frames = frames.saturating_add(n);
+        sink.write(block, n).map_err(|why| {
+            full = Some(why.clone());
+            EngineError::Io(why)
+        })
+    });
+    if let Some(why) = full {
+        return Err(io(why));
+    }
+    rendered.map_err(NotStored::Render)?;
+    if frames != r.frames {
+        return Err(NotStored::Render(wrong_length(r)));
+    }
+    sink.finish().map_err(io)?;
+    let stored = path.to_str().map(str::to_owned).ok_or_else(|| io("its folder's name isn't valid Unicode".into()))?;
+    let audio = match soundcraft_mix::open_streamed(&path, rate, 0).map_err(io)? {
+        Some(audio) if soundcraft_mix::source_frames(&audio) == r.frames => audio,
+        _ => return Err(io("the file written can't be played from disk".into())),
+    };
+    unfinished.0 = None;
+    // The next save finds the file written already, and syncs only the folders it writes to.
+    super::sync_dir(&folder.dir);
+    Ok((stored, audio))
+}
+
+/// A file not finished yet: removed when this is dropped.
 #[cfg(not(target_arch = "wasm32"))]
 struct Unfinished(Option<PathBuf>);
 
@@ -294,34 +418,23 @@ impl Drop for Unfinished {
     }
 }
 
-/// Writes `buf` to a new file in `folder`, under a name that is not `taken`, and opens it to play
-/// from disk. Returns the path a session stores for it. A failure leaves no file.
-#[cfg(not(target_arch = "wasm32"))]
-fn store_rendered(folder: &LargeImport, name: &str, buf: &AudioBuffer, taken: &dyn Fn(&str) -> bool) -> Result<(String, Arc<SourceAudio>)> {
-    let io = |why: String| EngineError::Io(format!("{name}: {why}"));
-    // Stored absolute, as a take's path is (see [`place_decoded`]).
-    let dir = std::path::absolute(&folder.dir).map_err(|err| io(err.to_string()))?;
-    // Where the automation roots allow writing but not reading, it could not be played again.
-    crate::file_access::check_read(&dir).map_err(EngineError::Io)?;
-    // Declared before the writer, which closes the file first.
-    let mut unfinished = Unfinished(None);
-    let mut sink = WavSink::create(&LargeImport { dir, ..folder.clone() }, name, buf.sample_rate, buf.sample_rate, buf.channels.len(), taken)?;
-    let path = sink.path.clone();
-    unfinished.0 = Some(path.clone());
-    let stored = sink
-        .push_chunked(&buf.channels, &folder.cancel)
-        .and_then(|()| sink.finish())
-        .and_then(|()| path.to_str().map(str::to_owned).ok_or_else(|| "its folder's name isn't valid Unicode".to_string()))
-        .and_then(|stored| match soundcraft_mix::open_streamed(&path, buf.sample_rate, 0)? {
-            Some(audio) if soundcraft_mix::source_frames(&audio) == buf.frames() => Ok((stored, audio)),
-            _ => Err("the file written can't be played from disk".to_string()),
-        });
-    let stored = stored.map_err(io)?;
-    unfinished.0 = None;
-    // The next save finds the file written already, and syncs only the folders it writes to.
-    super::sync_dir(&folder.dir);
-    Ok(stored)
+/// Hands `audio` to `out` a block at a time.
+pub(crate) fn copy_blocks(audio: &[Vec<f32>], out: &mut RenderOut) -> Result<()> {
+    let frames = audio.iter().map(Vec::len).min().unwrap_or(0);
+    let mut block = vec![Vec::new(); audio.len()];
+    for at in (0..frames).step_by(RENDER_BLOCK) {
+        let n = RENDER_BLOCK.min(frames - at);
+        for (b, c) in block.iter_mut().zip(audio) {
+            b.clear();
+            b.extend_from_slice(c.get(at..at + n).unwrap_or_default());
+        }
+        out(&block, n)?;
+    }
+    Ok(())
 }
+
+/// The most frames a render hands over at once (fewer in tests, so a short one takes several).
+pub(crate) const RENDER_BLOCK: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
 
 /// A BWF time stamp (samples at the file's rate) at the session's rate, as the audio is resampled.
 pub(crate) fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u64 {
@@ -761,8 +874,7 @@ impl WavSink {
     /// [`WavSink::push`] for audio of any length, a bounded chunk at a time, so the resampler
     /// never copies (or makes) more than a chunk of it. Stops between chunks once `cancel` is set.
     fn push_chunked(&mut self, audio: &[Vec<f32>], cancel: &std::sync::atomic::AtomicBool) -> std::result::Result<(), String> {
-        // (smaller in tests, so a short file spills in several)
-        const CHUNK: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
+        const CHUNK: usize = RENDER_BLOCK;
         let frames = audio.iter().map(Vec::len).min().unwrap_or(0);
         for at in (0..frames).step_by(CHUNK) {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -777,11 +889,15 @@ impl WavSink {
 
     fn push(&mut self, block: &[Vec<f32>]) -> std::result::Result<(), String> {
         let out = self.rs.push(block);
-        self.write(&out)
+        self.write(&out, out.first().map_or(0, Vec::len))
     }
 
-    fn write(&mut self, block: &[Vec<f32>]) -> std::result::Result<(), String> {
-        let n = block.first().map_or(0, Vec::len);
+    /// Writes the first `n` frames of `block`, which is at the file's rate.
+    fn write(&mut self, block: &[Vec<f32>], n: usize) -> std::result::Result<(), String> {
+        #[cfg(test)]
+        if let Some(left) = BLOCKS_UNTIL_FULL.get() {
+            BLOCKS_UNTIL_FULL.set(Some(left.checked_sub(1).ok_or("no space left on device")?));
+        }
         if n > 0 {
             self.enc.write(block, n).map_err(|e| e.to_string())?;
         }
@@ -792,7 +908,7 @@ impl WavSink {
     fn finish(mut self) -> std::result::Result<(), String> {
         use std::io::Write;
         let tail = self.rs.finish();
-        self.write(&tail)?;
+        self.write(&tail, tail.first().map_or(0, Vec::len))?;
         let mut w = self.enc.finish().map_err(|e| e.to_string())?;
         w.flush().map_err(|e| e.to_string())?;
         w.get_ref().sync_all().map_err(|e| e.to_string())
