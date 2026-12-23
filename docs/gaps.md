@@ -148,8 +148,9 @@ block, and ramps reach their last-sample value. Regression tests cover nonzero r
 one-sample callbacks and several block sizes. Since #1354, track and master volume automation is read at
 every sample, so its interior breakpoints no longer depend on the block. Built-in plugins follow their
 parameter lanes in steps of at most 64 samples of the timeline (reverb size, some EQ gains and the
-de-esser also smooth themselves call by call, so they still differ a little with the block); send levels
-and the parameters of hosted plugins are still read once per block.
+de-esser also smooth themselves call by call, so they still differ a little with the block). A parameter
+that moves the plugin's delay, such as the compressor's lookahead, is still read once per block, and so
+are send levels and the parameters of hosted plugins.
 
 disabled for producing NaN or infinity. Subsequent blocks compensate only for healthy inserts;
 regression tests verify rendered impulse timing, retained healthy latency and reset/retry at
