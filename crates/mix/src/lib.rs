@@ -73,6 +73,7 @@ mod lfe;
 mod live_midi;
 mod meter;
 mod midi;
+pub use midi::{GLOBAL_MIDI_OFFSET, GLOBAL_MIDI_OFFSET_LIMIT};
 mod offline;
 mod pan;
 mod routing;
