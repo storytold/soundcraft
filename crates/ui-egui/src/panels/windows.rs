@@ -6,7 +6,7 @@ use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
-use soundcraft_playback::devices::{AudioSystem, DeviceInfo};
+use soundcraft_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use std::sync::Arc;
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -740,7 +740,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                         (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
                         (None, None) => crate::localization::text("default buffer").to_string(),
                     };
-                    crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
+                    let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
+                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.device_channels, buf)
                 }
             }));
             ui.end_row();
@@ -751,7 +752,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             }
             ui.label(crate::localization::text("Input"));
             ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
-                crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
+                let name = open_name(&r.device_name, &r.device_id, app.ui.audio.input.as_deref());
+                crate::localized_format!("{} · {} Hz · {} ch", name, r.sample_rate, r.channels)
             }));
             ui.end_row();
             ui.label(crate::localization::text("Latency"));
@@ -851,9 +853,12 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
         json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
     });
+    let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
         "config": app.ui.audio,
         "device": device,
+        // The open input: null until the first record or monitor opens it.
+        "input_device": input,
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
     });

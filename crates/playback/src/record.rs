@@ -150,6 +150,8 @@ pub struct Recorder {
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
     pub device_name: String,
+    /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
+    pub device_id: String,
     pub sample_rate: u32,
     pub channels: usize,
     /// The take writer, and what each track's take holds so far.
@@ -289,8 +291,18 @@ impl Recorder {
             Err(e) => return Err(e.to_string()),
         };
         stream.play().map_err(|e| e.to_string())?;
-        let seen = (0, Instant::now());
-        Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
+        let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
+        Ok(Recorder {
+            monitor,
+            shared,
+            _stream: Some(stream),
+            device_name: name,
+            device_id,
+            sample_rate: config.sample_rate,
+            channels,
+            writer: None,
+            seen,
+        })
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
@@ -635,6 +647,7 @@ mod tests {
             monitor: InputRing::new(1, 48_000),
             _stream: None,
             device_name: "Mic In".into(),
+            device_id: "mic".into(),
             sample_rate: 48_000,
             channels: 1,
             writer: None,

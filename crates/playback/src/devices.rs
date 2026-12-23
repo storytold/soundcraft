@@ -147,6 +147,12 @@ pub fn saved_device<'a>(devices: &'a [DeviceInfo], saved: &str) -> Option<&'a De
     devices.iter().find(|d| d.name == saved).or_else(|| devices.iter().find(|d| saved_with_id(saved, &d.name, &d.id)))
 }
 
+/// The name to show for the open device of this name and id: the saved choice, with its id, only if
+/// that is the device it means. A default of the same name that opened instead shows its own name.
+pub fn open_name<'a>(name: &'a str, id: &str, saved: Option<&'a str>) -> &'a str {
+    saved.filter(|saved| saved_with_id(saved, name, id)).unwrap_or(name)
+}
+
 /// The default output (or input) device of `host`.
 fn default_device(host: &cpal::Host, output: bool) -> Option<cpal::Device> {
     if output { host.default_output_device() } else { host.default_input_device() }
@@ -570,6 +576,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two devices of one name: the window says which one is open, not which one was chosen.
+    #[test]
+    fn the_open_device_is_told_from_another_of_its_name() {
+        let saved = names(None, &[("USB Audio", "a"), ("USB Audio", "b")]).pop().unwrap();
+        assert_eq!(open_name("USB Audio", "b", Some(&saved)), saved);
+        assert_ne!(open_name("USB Audio", "a", Some(&saved)), saved, "the default opened instead");
     }
 
     /// A listed device with no more than a name and an id.
