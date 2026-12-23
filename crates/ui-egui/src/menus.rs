@@ -95,6 +95,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.mix_find", "Find Mix Strips", "", None),
+    ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
@@ -1078,6 +1080,40 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.edit_scroll_into_view = Some(track);
             app.mix_scroll_into_view = Some(track);
             json!({"track": track.0})
+        }
+        "view.mix_find" => {
+            match p.get("text") {
+                // The palette passes no params: go to the field.
+                None => {
+                    if let Err(e) = app.run("window.mix", json!({"value": true})) {
+                        return Some(Err(e));
+                    }
+                    app.mix_find.focus_field();
+                }
+                Some(Value::String(find)) => app.mix_find.set_text(find),
+                Some(Value::Null) => app.mix_find.set_text(""),
+                Some(_) => return Some(Err("view.mix_find: `text` must be text, or null to stop finding".into())),
+            }
+            json!({"text": app.mix_find.text()})
+        }
+        "view.mix_spill" => {
+            let into = if p.get("track").is_some_and(Value::is_null) {
+                None
+            } else {
+                match soundcraft_engine::cmd::track_param(&app.engine, id, p, "track") {
+                    Ok(Some(t)) => Some(t),
+                    Ok(None) => match app.engine.session().edit.selected_tracks.first() {
+                        Some(t) => Some(*t),
+                        None => return Some(Err("view.mix_spill: pass `track`, or select a folder, VCA or aux track".into())),
+                    },
+                    Err(e) => return Some(Err(e.to_string())),
+                }
+            };
+            if into.and_then(|t| app.engine.session().track(t)).is_some_and(|t| !crate::mix_window::spillable(t)) {
+                return Some(Err("view.mix_spill: only a folder, VCA or aux track has tracks going into it".into()));
+            }
+            app.mix_find.set_spill(into);
+            json!({"track": app.mix_find.spilled().map(|t| t.0)})
         }
         "ui.new_tracks_dialog" => {
             return Some(Err("ui.new_tracks_dialog opens a dialog from the menu only; call track.new with parameters".into()));

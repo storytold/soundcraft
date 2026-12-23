@@ -90,6 +90,7 @@ impl SoundApp {
             pending_send_pre_fader: HashMap::new(),
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
+            mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
             synthetic_batch: None,
             synthetic_pointer_active: false,
