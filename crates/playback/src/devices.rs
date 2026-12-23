@@ -70,6 +70,25 @@ impl AudioConfig {
             buffer_size: self.buffer_size,
         }
     }
+
+    /// This choice as it is to be kept, when it replaces `before` in a run whose audio system the
+    /// command line named (`forced`). The devices offered then are that system's. Kept with the
+    /// system saved earlier, an id of theirs would name nothing in the next run, so a newly chosen
+    /// one brings its own system along, and the other device goes if it is of the old one.
+    #[must_use]
+    pub fn kept_with_its_system(mut self, before: &AudioConfig, forced: Option<&str>) -> AudioConfig {
+        let Some(forced) = forced else { return self };
+        let own = format!("{forced}:");
+        let theirs = |id: &str| id.starts_with(&own) || (forced == "jack" && id.starts_with(crate::host::JACK_PORTS));
+        let chosen = |new: &Option<String>, old: &Option<String>| new != old && new.as_deref().is_some_and(theirs);
+        let edited = chosen(&self.output, &before.output) || chosen(&self.input, &before.input);
+        if edited && self.system.as_deref().and_then(crate::host::host_key).as_deref() != Some(forced) {
+            self.system = Some(forced.to_string());
+            self.output = self.output.filter(|id| theirs(id));
+            self.input = self.input.filter(|id| theirs(id));
+        }
+        self
+    }
 }
 
 /// The listed system a host id or name (in any case) means.
@@ -607,6 +626,24 @@ mod tests {
         let systems = [system("jack", "JACK", true, vec![d], Vec::new())];
         let chosen = AudioConfig { system: Some("jack".into()), output: Some(id.clone()), ..Default::default() };
         assert_eq!(chosen.with_ids(&systems), chosen);
+    }
+
+    /// With ALSA saved and `--audio-host jack`, a JACK interface applied in the window was kept
+    /// with ALSA: the next run opened the ALSA default and the choice was lost.
+    #[test]
+    fn a_device_chosen_under_a_forced_host_is_kept_with_that_host() {
+        let some = |s: &str| Some(s.to_string());
+        let alsa = AudioConfig { system: some("alsa"), output: some("alsa:hw:0"), input: some("alsa:hw:1"), ..Default::default() };
+        let picked = AudioConfig { output: some("jack-ports:Scarlett"), ..alsa.clone() };
+        let kept = picked.clone().kept_with_its_system(&alsa, Some("jack"));
+        assert_eq!(kept, AudioConfig { system: some("jack"), output: some("jack-ports:Scarlett"), ..Default::default() }, "no ALSA input on JACK");
+        // The same for a system whose devices have ids of its own, with nothing saved before.
+        let picked_input = AudioConfig { input: some("pipewire:mic"), ..Default::default() };
+        assert_eq!(picked_input.kept_with_its_system(&AudioConfig::default(), Some("pipewire")).system, some("pipewire"));
+        // Another setting changed, or no host forced: the saved system and devices stay.
+        let rate = AudioConfig { sample_rate: Some(48_000), ..alsa.clone() };
+        assert_eq!(rate.clone().kept_with_its_system(&alsa, Some("jack")), rate);
+        assert_eq!(picked.clone().kept_with_its_system(&alsa, None), picked);
     }
 
     /// Preferences written before devices had ids hold the system's and the devices' names.

@@ -829,8 +829,12 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         // saved choice to it, so it does not read as an unapplied change to a missing device.
         draft = refreshed_draft(draft, &baseline, app.ui.audio.with_ids(&systems));
     }
-    if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.status = e;
+    if apply {
+        match app.apply_audio_config(draft.clone()) {
+            // As it was kept: a device chosen under `--audio-host` brings its system along.
+            Ok(()) => draft = app.ui.audio.with_ids(&systems),
+            Err(e) => app.ui.status = e,
+        }
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));

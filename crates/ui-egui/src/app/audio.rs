@@ -23,7 +23,7 @@ impl SoundApp {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
-        self.ui.audio = cfg;
+        self.ui.audio = cfg.kept_with_its_system(&self.ui.audio, soundcraft_playback::host::forced_host().as_deref());
         let at = self.position();
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
