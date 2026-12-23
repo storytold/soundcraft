@@ -184,7 +184,9 @@ fn pieces(from: (i64, f64), to: (i64, f64), work: &mut usize) -> impl Iterator<I
         if new {
             last = at;
         }
-        new.then_some((at, gain))
+        // The line's own level there: near silence, a sample's rounding is many decibels.
+        let level = from.1 + (to.1 - from.1) * ((at - from.0) as f64 / (to.0 - from.0) as f64);
+        new.then_some((at, level.clamp(edge(MIN_DB), edge(MAX_DB))))
     })
 }
 
@@ -332,6 +334,15 @@ mod tests {
             assert!(near(plays(&l, rel), want), "at {rel}: {}", plays(&l, rel));
         }
         assert!(l.limited);
+    }
+
+    #[test]
+    fn a_short_ramp_from_silence_is_on_the_line_at_every_sample() {
+        let l = level(1.0, 0, true, &[(0, 0.0), (4, 1.0)], 10);
+        for (rel, want) in [(1, 0.25), (2, 0.5), (3, 0.75), (4, 1.0)] {
+            assert!(near(plays(&l, rel), want), "at {rel}: {}", plays(&l, rel));
+        }
+        assert!(!l.limited);
     }
 
     #[test]
