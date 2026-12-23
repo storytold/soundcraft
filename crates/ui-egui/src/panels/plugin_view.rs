@@ -21,6 +21,8 @@ use super::{SoundApp, Ui};
 const GAIN_RANGE: f64 = 24.0;
 /// The distance between the gain axis's labelled lines, in dB.
 const GAIN_STEP: f64 = 6.0;
+/// The grid a dragged node lands on: whole Hz and tenths of a dB.
+const NODE_STEP: [f64; 2] = [1.0, 0.1];
 /// The frequency range the curve is sampled over, in Hz: the plot's frequency axis.
 const CURVE_HZ: (f32, f32) = (20.0, 20_000.0);
 /// How many points the curve is sampled at, evenly spaced in octaves: about fifty an octave, close
@@ -52,7 +54,8 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
             let label = if view.bands.len() > 1 { format!("{} {label}", n + 1) } else { label.to_string() };
             let on = band.is_on(info, &params);
             let label = if on { label } else { format!("{label}, {}", crate::localization::text("Off")) };
-            let node = PlotNode::new(band.freq, label, Bind::given(at).check_with(limits(info, band), keep_inside)).on(on).step(1.0, 0.1);
+            let node =
+                PlotNode::new(band.freq, label, Bind::given(at).check_with(limits(info, band), keep_inside)).on(on).step(NODE_STEP[0], NODE_STEP[1]);
             if has_gain { node } else { node.fixed_y() }
         })
         .collect();
@@ -166,8 +169,13 @@ impl Change {
     fn lands_at(&self, band: &EqBand, stored: [f32; 2], start: [f32; 2]) -> bool {
         let set = |id: Option<&str>| id.and_then(|id| self.params.get(id)).and_then(Value::as_f64).map(|v| v as f32);
         let to = [set(Some(band.freq)).unwrap_or(stored[0]), set(band.gain).unwrap_or(stored[1])];
+        // A drag lands on the node's grid, so a start between two grid points is compared where it would land.
         // Reading a frequency back off the plot can round its last digit.
-        to.iter().zip(start).all(|(to, start)| (to - start).abs() <= (start.abs() * 1e-6).max(f32::EPSILON))
+        let near = |a: f32, b: f32| (a - b).abs() <= (b.abs() * 1e-6).max(f32::EPSILON);
+        to.into_iter().zip(start).zip(NODE_STEP).all(|((to, start), step)| {
+            let landed = ((f64::from(start) / step).round() * step) as f32;
+            near(to, start) || near(to, landed)
+        })
     }
 }
 

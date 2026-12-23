@@ -256,6 +256,21 @@ fn a_drag_let_go_where_it_began_leaves_the_history_alone() {
     assert!(changed(&before, &params(&h, track)).is_empty());
 }
 
+/// A band stored between two points of the drag's grid goes back to exactly where it was, with no undo step.
+#[test]
+fn a_drag_let_go_where_it_began_restores_a_band_off_the_drag_grid() {
+    let (mut h, track) = harness();
+    let off_grid = json!({"low_mid_freq": 250.25, "low_mid_gain": 3.27});
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": off_grid})).unwrap();
+    h.run_steps(2);
+    let (before, history) = (params(&h, track), h.state().engine.undo_history());
+    let at = hold_drag(&mut h, "3 LMF", &[vec2(30.0, -25.0), vec2(0.0, 0.0)]);
+    pointer(&mut h, at, false);
+    h.run_steps(2);
+    assert!(changed(&before, &params(&h, track)).is_empty(), "{:?}", params(&h, track));
+    assert_eq!(h.state().engine.undo_history(), history);
+}
+
 /// An edit from elsewhere in the middle of a drag keeps its own undo step when the drag is let go where it began.
 #[test]
 fn a_drag_let_go_where_it_began_keeps_an_edit_made_during_it() {
