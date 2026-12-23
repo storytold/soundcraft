@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move or Copy Insert",
             [],
             None,
-            "{track?, slot, to_track?, to_slot, copy?: false}: moves (or copies) an insert with its settings, plugin state and automation, replacing whatever `to_slot` holds",
+            "{track?, slot, to_track?, to_slot, copy?: false}: moves (or copies) an insert with its settings, plugin state and automation, replacing whatever `to_slot` holds → {track, slot, widened: a mono aux became stereo}",
             has_selection,
             insert_transfer
         ),
@@ -1217,10 +1217,19 @@ fn slots_widened(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let (plugin, tracks) = match id {
         "mix.insert" => {
             let Some(info) = str_param(p, "plugin").and_then(super::clap::plugin_info) else { return Vec::new() };
-            let tracks = match insert_targets(e, p) {
-                Ok(InsertTargets::One(t)) => vec![t],
-                Ok(InsertTargets::Many(ids)) => ids,
-                Err(_) => Vec::new(),
+            let (Ok(targets), Ok(explicit)) = (insert_targets(e, p), optional_slot(p, "mix.insert", INSERT_SLOTS)) else { return Vec::new() };
+            let s = e.session();
+            // Only the tracks that take the plugin: one the insert skips or refuses keeps its instances.
+            let tracks = match targets {
+                InsertTargets::One(t) => {
+                    let takes = |tr: &soundcraft_model::Track| {
+                        insert_unsuitable(tr, info).is_none() && (explicit.is_some() || tr.mixer.inserts.iter().any(Option::is_none))
+                    };
+                    s.track(t).filter(|tr| takes(tr)).map(|tr| tr.id).into_iter().collect()
+                }
+                InsertTargets::Many(ids) => {
+                    plan_many(s, &ids, info, explicit).1.into_iter().filter(|(_, why)| why.is_none()).map(|(tr, _)| tr.id).collect()
+                }
             };
             (info.id.to_string(), tracks)
         }
@@ -1290,6 +1299,27 @@ fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate
     Ok(ins)
 }
 
+/// For an insert on many tracks: the slot it uses, and each track with why it is skipped (`None`: it takes the plugin).
+/// With no slot, every track has a reason (none of them has a free slot).
+fn plan_many<'a>(
+    s: &'a Session,
+    ids: &[TrackId],
+    info: &soundcraft_dsp::PluginInfo,
+    explicit: Option<usize>,
+) -> (Option<usize>, Vec<(&'a soundcraft_model::Track, Option<&'static str>)>) {
+    let tracks: Vec<&soundcraft_model::Track> = ids.iter().filter_map(|t| s.track(*t)).collect();
+    let slot = explicit.or_else(|| shared_free_slot(tracks.iter().copied().filter(|tr| insert_unsuitable(tr, info).is_none())));
+    let skipped = |tr: &soundcraft_model::Track| {
+        let full = tr.mixer.inserts.iter().all(Option::is_some);
+        insert_unsuitable(tr, info).or(match slot {
+            Some(k) if tr.mixer.inserts.get(k).is_some_and(Option::is_none) => None,
+            _ if full => Some("no free insert slot"),
+            _ => Some("slot in use"),
+        })
+    };
+    (slot, tracks.into_iter().map(|tr| (tr, skipped(tr))).collect())
+}
+
 /// Inserts a plugin on one track, or on many at once (`tracks`: ids/names, `"selected"` or `"all"`).
 /// Many tracks get the same slot: `slot`, or else the slot free on the most of those that can take
 /// the plugin (the lowest of equals); the reply's `slot` is null when none has a free slot.
@@ -1328,19 +1358,11 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let ins = new_insert(e, p, info, rate, None)?;
     let s = e.session();
-    let tracks: Vec<&soundcraft_model::Track> = ids.iter().filter_map(|t| s.track(*t)).collect();
-    let slot = explicit.or_else(|| shared_free_slot(tracks.iter().copied().filter(|tr| insert_unsuitable(tr, info).is_none())));
+    let (slot, tracks) = plan_many(s, &ids, info, explicit);
     // Decide every track first, so a call that skips them all leaves the document (and undo) alone.
     let main = soundcraft_mix::main_channels(s);
     let (mut fill, mut inserted, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
-    for tr in tracks {
-        let full = tr.mixer.inserts.iter().all(Option::is_some);
-        let reason = insert_unsuitable(tr, info).or(match slot {
-            Some(k) if tr.mixer.inserts.get(k).is_some_and(Option::is_none) => None,
-            _ if full => Some("no free insert slot"),
-            _ => Some("slot in use"),
-        });
-        // With no slot, every track has a reason (none of them has a free slot).
+    for (tr, reason) in tracks {
         match reason {
             Some(reason) => skipped.push(json!({"track": tr.id, "name": tr.name, "reason": reason})),
             None => {
@@ -1736,7 +1758,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(sl) = tr.mixer.inserts.get_mut(to) {
         *sl = Some(ins);
     }
-    widen_mono_aux(tr, wide);
+    let widened = widen_mono_aux(tr, wide);
     tr.automation.retain(|l| !is_slot(l, to8));
     for mut l in lanes {
         if let AutoParam::Plugin { slot, .. } = &mut l.param {
@@ -1754,7 +1776,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.view = "volume".into();
     }
     e.replace_plugin_state(to_t, to);
-    Ok(json!({"track": to_t, "slot": to}))
+    Ok(json!({"track": to_t, "slot": to, "widened": widened}))
 }
 
 /// Resolve the track and optional explicit slot used by `mix.send`. No slot means first free.

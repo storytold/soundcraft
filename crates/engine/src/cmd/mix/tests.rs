@@ -2894,11 +2894,14 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
 
     let r = e.execute("mix.insert", &json!({"track": aux, "plugin": "compressor"})).unwrap();
     assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Mono, &json!(false)), "a compressor keeps the width");
+    let pan = e.session().track(aux).unwrap().mixer.pan.clone();
     let r = e.execute("mix.insert", &json!({"track": aux, "plugin": "room_reverb"})).unwrap();
     assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Stereo, &json!(true)));
     assert_eq!(e.session().track(aux).unwrap().mixer.pan, soundcraft_model::Mixer::new(ChannelFormat::Stereo).pan);
     assert!(e.undo());
-    assert_eq!(format(&e, aux), ChannelFormat::Mono, "one undo takes back the insert and the width");
+    let tr = e.session().track(aux).unwrap();
+    assert_eq!((tr.format, &tr.mixer.pan), (ChannelFormat::Mono, &pan), "one undo takes back the width and the pan");
+    assert!(tr.mixer.inserts[1].is_none(), "and the insert");
 
     let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 4, "plugin": "plate_reverb"})).unwrap();
     assert_eq!(format(&e, aux), ChannelFormat::Stereo);
@@ -2906,8 +2909,8 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
     assert_eq!((format(&e, audio), format(&e, lcr)), (ChannelFormat::Mono, ChannelFormat::Lcr), "only a mono aux changes");
 
     let other = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb 2"));
-    e.execute("mix.insert_transfer", &json!({"track": aux, "slot": 4, "to_track": other, "to_slot": 0})).unwrap();
-    assert_eq!(format(&e, other), ChannelFormat::Stereo, "one dragged onto a mono aux too");
+    let r = e.execute("mix.insert_transfer", &json!({"track": aux, "slot": 4, "to_track": other, "to_slot": 0})).unwrap();
+    assert_eq!((format(&e, other), &r["widened"]), (ChannelFormat::Stereo, &json!(true)), "one dragged onto a mono aux too");
 }
 
 /// Making a mono aux stereo makes its other plugins again from their stored state, so a host must hear of them first.
@@ -2920,6 +2923,11 @@ fn widening_a_mono_aux_names_the_plugins_made_again() {
     let insert = |plugin: &str| json!({"track": aux, "slot": 5, "plugin": plugin});
     assert_eq!(e.plugin_slots_moved("mix.insert", &insert("plate_reverb")), [(aux, 2)]);
     assert!(e.plugin_slots_moved("mix.insert", &insert("gain")).is_empty(), "this one keeps the width");
+
+    // An insert on many tracks skips one whose slot is in use, so its plugins stay as they are.
+    let many = |slot: usize| json!({"tracks": [aux, other], "slot": slot, "plugin": "plate_reverb"});
+    assert!(e.plugin_slots_moved("mix.insert", &many(2)).is_empty(), "only the empty track takes it");
+    assert_eq!(e.plugin_slots_moved("mix.insert", &many(5)), [(aux, 2)]);
 
     e.execute("mix.insert", &json!({"track": other, "slot": 0, "plugin": "plate_reverb"})).unwrap();
     let drag = json!({"track": other, "slot": 0, "to_track": aux, "to_slot": 5});
