@@ -240,6 +240,20 @@ fn shift_with_nothing_selected_takes_the_focused_note_along() {
     assert_eq!(pitches, [64]);
 }
 
+/// Home and End go past notes, and Shift takes those along too.
+#[test]
+fn shift_with_home_and_end_selects_every_note_on_the_way() {
+    let selected = |h: &Harness<'_, SoundApp>| -> Vec<bool> { published(h).iter().map(|(_, s)| *s).collect() };
+    let (mut h, _) = harness(&[60, 62, 64, 65]);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+    press_with(&mut h, Key::End, Modifiers::SHIFT);
+    assert_eq!(selected(&h), [false, true, true, true]);
+    press_with(&mut h, Key::ArrowLeft, Modifiers::COMMAND);
+    press_with(&mut h, Key::Home, Modifiers::SHIFT);
+    assert_eq!(selected(&h), [true, true, true, false]);
+}
+
 /// Notes can trade places when they are moved together: at one start and pitch the shorter is first.
 #[test]
 fn the_focus_keeps_its_note_when_the_ones_changed_with_it_trade_places() {

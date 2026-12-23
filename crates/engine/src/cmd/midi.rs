@@ -499,17 +499,27 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx = indices(p);
     let dt = i64_or(p, "ticks", 0);
     let ds = i64_or(p, "semitones", 0);
-    let seq = seq_mut(e, id, "midi.notes_move")?;
+    let notes = match e.session().find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => &sequence.notes,
+        Some(_) => return Err(bad("midi.notes_move", "not a MIDI clip")),
+        None => return Err(bad("midi.notes_move", "no such clip")),
+    };
     // Clamp the shared delta so the earliest selected note stops at tick 0 and the selection keeps its spacing.
-    let earliest = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| n.start).min();
+    let earliest = notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| n.start).min();
     let dt = match earliest {
         Some(m) => dt.max(0i64.saturating_sub(m).min(0)),
         None => dt,
     };
+    let place = |n: &Note| (n.start.saturating_add(dt).max(0), i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8);
+    // Notes already as far as they go: nothing to undo, so no step for it.
+    let stays: Vec<usize> = (0..notes.len()).filter(|i| idx.contains(i) && place(&notes[*i]) == (notes[*i].start, notes[*i].pitch)).collect();
+    if stays.len() == (0..notes.len()).filter(|i| idx.contains(i)).count() {
+        return Ok(json!({"moved": idx.len(), "indices": stays}));
+    }
+    let seq = seq_mut(e, id, "midi.notes_move")?;
     for (i, n) in seq.notes.iter_mut().enumerate() {
         if idx.contains(&i) {
-            n.start = n.start.saturating_add(dt).max(0);
-            n.pitch = i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8;
+            (n.start, n.pitch) = place(n);
         }
     }
     let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| *n).collect();
@@ -1023,6 +1033,20 @@ mod tests {
         let n = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
         let starts: Vec<i64> = n["notes"].as_array().unwrap().iter().map(|x| x["start"].as_i64().unwrap()).collect();
         assert_eq!(starts, [0, 100]);
+    }
+
+    #[test]
+    fn notes_move_that_moves_nothing_leaves_no_undo_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 127, "start_ticks": 0})).unwrap();
+        // Already at the start and at the highest pitch.
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "ticks": -10, "semitones": 1})).unwrap();
+        assert_eq!(r["indices"], json!([0]), "the note stays selected");
+        e.execute("edit.undo", &json!({})).unwrap();
+        let n = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        assert!(n["notes"].as_array().unwrap().is_empty(), "undo takes back the added note, not the move");
     }
 
     #[test]

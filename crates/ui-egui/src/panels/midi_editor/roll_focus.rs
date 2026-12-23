@@ -310,8 +310,11 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
         } else if app.midi.selected.is_empty() {
             app.midi.selected.push(current);
         }
-        if !app.midi.selected.contains(&next) {
-            app.midi.selected.push(next);
+        // Home and End go past other notes, which Shift takes along too.
+        for i in if extend { current.min(next)..=current.max(next) } else { next..=next } {
+            if !app.midi.selected.contains(&i) {
+                app.midi.selected.push(i);
+            }
         }
         app.midi.note_cursor = next;
         ui.ctx().request_repaint();
