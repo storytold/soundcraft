@@ -8,11 +8,12 @@ use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
-use soundcraft_model::{Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
+use soundcraft_model::{BitDepthSetting, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
 mod audiosuite;
+pub mod delete_playlists;
 mod files;
 pub mod memory_location;
 mod strip_silence;
@@ -91,6 +92,10 @@ pub enum Dialog {
         tracks: Vec<TrackId>,
         names: Vec<String>,
         message: String,
+    },
+    // A track's playlist menu › Delete Unused…: the unused playlists of all tracks.
+    DeletePlaylists {
+        rows: Vec<delete_playlists::Row>,
     },
     PathPrompt {
         cmd: String,
@@ -328,6 +333,7 @@ impl Dialogs {
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
             Dialog::DeleteTracks { .. } => "delete_tracks",
+            Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
@@ -374,6 +380,7 @@ impl Dialogs {
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
                     | Dialog::DeleteTracks { .. }
+                    | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
@@ -485,6 +492,7 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::DeletePlaylists { .. }
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
@@ -546,14 +554,23 @@ impl Dialogs {
         true
     }
 
-    /// Open the dialog for a command; false when the command has no dialog.
+    /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it. A
+    /// pending Save-then-continue action is then left in place.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
-        // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
+        let pending = self.after_save.take();
+        let opened = self.open_command_dialog(e, id);
+        if !opened {
+            self.after_save = pending;
+        }
+        opened
+    }
+
+    fn open_command_dialog(&mut self, e: &Engine, id: &str) -> bool {
+        // Unloop with no looped clip opens nothing.
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
         }
-        self.after_save = None;
         let mut home = default_dir();
         // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
         if id == "session.save_template"
@@ -569,6 +586,7 @@ impl Dialogs {
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
+            "track.playlist_delete_unused" => return self.open_delete_playlists(e, &e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => {
@@ -628,7 +646,14 @@ impl Dialogs {
                 self.open_group(e, &e.session().edit.selected_tracks);
                 return true;
             }
-            "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
+            "setup.session" => {
+                let bit_depth = match e.session().bit_depth {
+                    BitDepthSetting::Int16 => "16",
+                    BitDepthSetting::Int24 => "24",
+                    BitDepthSetting::Float32 => "32f",
+                };
+                Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: bit_depth.into() }
+            }
             "setup.midi_input_filter" => {
                 let (mode, kinds) = midi_filter_selection(e.session());
                 Dialog::MidiInputFilter { mode: mode.into(), kinds, opened: (mode, kinds), document_epoch: self.document_epoch }
@@ -846,8 +871,18 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             picked = files.pop();
         }
     }
-    // Save As Template saves a session too, so its Browse asks where to save.
-    let saves = matches!(cmd, "session.save_as" | "session.save_copy" | "session.save_template");
+    // These write the file, which need not exist yet, so their Browse asks where to save.
+    let saves = matches!(
+        cmd,
+        "session.save_as"
+            | "session.save_copy"
+            | "session.save_template"
+            | "file.export_selected_tracks_as_session"
+            | "file.export_sibelius"
+            | "file.print_score"
+            | "file.export_clip_groups"
+            | "track.save_preset"
+    );
     if let Some(pick) = &app.services.pick_open
         && !multi
         && !saves
@@ -876,7 +911,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         Some(Err(e)) => app.ui.status = crate::localization::error_text(&e.to_string()),
         None => {}
     }
-    let file = soundcraft_engine::io::session_file(path);
+    let file = soundcraft_engine::io::written_file(cmd, path);
     let replaces = soundcraft_engine::io::replaces(&app.engine, cmd, &file);
     if replaces {
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
@@ -1099,6 +1134,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Unloop { .. } => "Unloop",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
+        Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
@@ -1242,9 +1278,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             .small()
                             .color(Tokens::current().text_dim),
                     );
-                    if buttons(ui, "Bounce", enter) {
-                        let p = bounce_path(path, *format);
-                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"});
+                    let p = bounce_path(path, *format);
+                    let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
+                    if replace {
+                        ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                    if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
+                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
                         if *sample_rate != app.engine.session().sample_rate.hz() {
                             params["sample_rate"] = json!(sample_rate);
                         }
@@ -1271,6 +1311,16 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             // Something replaced the named tracks while the question was open: delete nothing.
                             keep = false;
                             app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                        }
+                    }
+                }
+                Dialog::DeletePlaylists { rows } => {
+                    if let Some(params) = delete_playlists::form(ui, rows, enter, first_frame) {
+                        if delete_playlists::unchanged(app.engine.session(), rows) {
+                            action = Some(("track.playlist_delete_unused".into(), params));
+                        } else {
+                            keep = false;
+                            app.ui.status = crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned();
                         }
                     }
                 }
@@ -2304,6 +2354,16 @@ mod tests {
         }
         assert!(app.quit_requested && song.exists(), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_with_nothing_to_ask_about_keeps_the_pending_save_action() {
+        let e = Engine::default();
+        for id in ["track.playlist_delete_unused", "track.delete", "clip.clear", "clip.rename", "clip.loop", "clip.auto_rename"] {
+            let mut d = Dialogs { after_save: Some(("app.quit".into(), json!({}))), ..Dialogs::default() };
+            assert!(!d.open_for_command(&e, id), "{id}");
+            assert!(d.after_save.is_some(), "{id}");
+        }
     }
 
     #[test]
