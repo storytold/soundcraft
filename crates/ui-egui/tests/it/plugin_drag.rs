@@ -157,6 +157,7 @@ fn an_instrument_given_again_to_its_track_keeps_its_settings() {
         h.state_mut().run("mix.instrument", json!({"track": track.0, "plugin": p.id, "params": {param.id: value}})).unwrap();
         h.state_mut().run("edit.select", json!({"tracks": [track.0]})).unwrap();
         h.run_steps(3);
+        // (named by its plugin first)
         let slot = centre_where(&h, "Instrument for Keys", |l| l.ends_with("Instrument for Keys"));
         let revision = h.state().engine.revision;
         if way == "slot menu" {

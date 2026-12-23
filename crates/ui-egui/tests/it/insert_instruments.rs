@@ -69,6 +69,25 @@ fn searching_a_midi_tracks_insert_menu_finds_instruments() {
     assert!(track.mixer.inserts.iter().all(Option::is_none));
 }
 
+/// Picking the instrument the track already plays keeps its settings, as the Instrument section does (#2881).
+#[test]
+fn picking_the_held_instrument_in_the_insert_menu_keeps_its_settings() {
+    let mut h = harness("instrument");
+    let p = other_instrument(&h);
+    let param = p.params.first().expect("a built-in instrument with a parameter");
+    let value = if param.default == param.max { param.min } else { param.max };
+    let track = h.state().engine.session().tracks[0].id;
+    h.state_mut().run("mix.instrument", json!({"track": track.0, "plugin": p.id, "params": {param.id: value}})).unwrap();
+    h.run_steps(2);
+    open_insert_menu(&mut h);
+    h.event(egui::Event::Text(p.name.into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let held = h.state().engine.session().tracks[0].instrument.clone().unwrap();
+    assert_eq!((held.plugin.as_str(), held.params.get(param.id).copied()), (p.id, Some(value)), "{}", h.state().ui.status);
+}
+
 #[test]
 fn tracks_without_an_instrument_keep_the_effects_menu() {
     for kind in ["audio", "aux"] {

@@ -11,13 +11,12 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let t = Tokens::current();
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
-    let info = ins.and_then(|i| plugin_info(&i.plugin));
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
+    let shown = ins.map(shown_name);
     // A filled slot's name starts with the plugin name it shows.
     let whose = crate::localized_format!("Instrument for {}", track.name);
-    let name = info.map_or_else(|| whose.clone(), |info| format!("{}, {whose}", info.short_name));
+    let name = shown.as_ref().map_or_else(|| whose.clone(), |(name, _)| format!("{name}, {whose}"));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-    let shown = ins.map(shown_name);
     match shown {
         Some((name, color)) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, color, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),

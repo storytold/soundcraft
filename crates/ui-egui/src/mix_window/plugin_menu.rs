@@ -12,18 +12,18 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
 /// [`plugin_menu`] with a search of its own, named `search_key`: two menus of one slot that can
 /// open straight after each other (its dot's list and its right-click menu) each start empty.
 pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool, search_key: &'static str) {
-    // On an instrument or MIDI track the inserts also list instruments, whose picks go to the track's
-    // instrument slot — the menu is where a Pro Tools user looks for the VI (#372).
+    // On an instrument or MIDI track the inserts also list instruments, whose picks go to the
+    // track's instrument slot (#372, #2337).
+    let hosts_instrument = hosts_instrument(app, id);
     let mut search = MenuSearch::show(ui, egui::Id::unique((search_key, id.0, slot)), crate::localization::text("Search plugins…"));
     // The picker says how to reach more tracks, as its slot does: focus starts in this field.
     let mac = ui.ctx().os().is_mac();
-    let hosts_instrument = hosts_instrument(app, id);
     let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac, hosts_instrument)));
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
     if search.typing() {
         if let Some((plugin, instrument)) = plugin_search_kinds(ui, &mut search, hosts_instrument, true, &marks) {
             if instrument {
-                pick_instrument_here(app, ui, id, &plugin);
+                pick_insert_instrument(app, ui, id, &plugin);
             } else {
                 pick_insert(app, ui, id, slot, &plugin);
             }
@@ -62,7 +62,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
                 picked = Some(p);
             }
             if let Some(plugin) = picked {
-                pick_instrument_here(app, ui, id, &plugin);
+                pick_insert_instrument(app, ui, id, &plugin);
             }
         });
     }
@@ -108,8 +108,13 @@ struct Hosted {
 impl Hosted {
     /// The name with its vendor and format, so the builds of one plugin, and plugins of one name, are told apart.
     fn full_name(&self) -> String {
+        self.full_name_as(&self.name)
+    }
+
+    /// [`Self::full_name`], with `name` in place of the plugin's own.
+    fn full_name_as(&self, name: &str) -> String {
         let format = self.format;
-        if self.vendor.is_empty() { format!("{} ({format})", self.name) } else { format!("{} — {} ({format})", self.name, self.vendor) }
+        if self.vendor.is_empty() { format!("{name} ({format})") } else { format!("{name} — {} ({format})", self.vendor) }
     }
 }
 
@@ -371,9 +376,9 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
 }
 
-/// Loads the instrument picked in an insert's menu as the track's instrument (the command the
-/// Instrument section runs) and shows the Instrument section, where it now lives.
-fn pick_instrument_here(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
+/// Loads the instrument picked in an insert's menu as the track's instrument, as the Instrument
+/// section does, and shows that section, where it now lives.
+fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
     pick_instrument(app, id, plugin);
     let loaded = app.engine.session().track(id).and_then(|t| t.instrument.as_ref()).is_some_and(|i| i.plugin == plugin);
     if loaded && !app.ui.mix_views.iter().any(|v| v == "instruments") {
@@ -644,15 +649,20 @@ fn plugin_search_kinds(
     let ids: Vec<&str> = order.iter().map(|&row| id_at(row)).collect();
     // The highlight stays on its plugin when a mark or a scan reorders the matches.
     search.follow(ui, &ids);
+    // A list that offers both kinds says which rows are instruments: those replace the track's one
+    // instrument instead of filling the slot.
+    let mark = |name: &str, instrument: bool| {
+        if instrument && include_effects { format!("{name} — {}", crate::localization::text("Instrument")) } else { name.to_string() }
+    };
     let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| {
         let row = order[i];
         let side = side(row.instruments);
         if row.own {
             let p = side.built_in[row.index];
-            menu_row(ui, highlighted, &marks.label(p.id, p.name))
+            menu_row(ui, highlighted, &marks.label(p.id, &mark(p.name, row.instruments)))
         } else {
             let p = side.hosted[row.index];
-            menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name()))
+            menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name_as(&mark(&p.name, row.instruments))))
         }
     });
     if n == 0 {
