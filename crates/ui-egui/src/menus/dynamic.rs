@@ -97,14 +97,19 @@ pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
 /// app as it is now. While Preferences is open nothing runs, as for every other menu entry then
 /// disabled. An instrument entry names the session and track that were selected when the submenu
 /// was built; if either has changed, the pick is refused rather than applied to a track the user
-/// no longer has selected, and the status line says so.
+/// no longer has selected, or to a MIDI track that has since been left with its instrument only in an insert, and
+/// the status line says so.
 pub fn run(app: &mut SoundApp, action: &Action) {
     if app.ui.show_preferences {
         return;
     }
     let _language = crate::localization::enter(app.ui.language);
     if let Action::SetInstrument { document, track, .. } | Action::EditInstrument { document, track } = action
-        && (*document != app.doc_epoch || super::instrument_track(app.engine.session()) != Some(*track))
+        && (*document != app.doc_epoch
+            || super::instrument_track(app.engine.session()) != Some(*track)
+            // The menu offered no pick for a MIDI track whose instrument sits in an insert; one that gained that state
+            // since (its own instrument moved away) is refused too.
+            || app.engine.session().track(*track).and_then(crate::mix_window::midi_instrument_insert).is_some())
     {
         app.ui.status = text("The selected track changed: choose the instrument again").to_string();
         return;
@@ -366,6 +371,26 @@ mod tests {
         app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
         let [_, Contents { entries, .. }] = submenus(&mut app);
         assert!(!picks(&entries).is_empty(), "with an instrument of its own, the menu picks again");
+    }
+
+    /// A pick from a submenu built while the MIDI track had an instrument of its own is refused once that instrument
+    /// has moved away and only an insert holds one: it would add a second instrument beside the insert's.
+    #[test]
+    fn a_pick_for_a_midi_track_whose_instrument_moved_to_an_insert_only_state_is_refused() {
+        let mut app = app();
+        let midi = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let other = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [midi]})).unwrap();
+        app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
+        let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let pick = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).expect("the own instrument's menu picks");
+        app.run("mix.instrument_transfer", json!({"track": midi, "to_track": other})).unwrap();
+        run(&mut app, &pick);
+        let track = app.engine.session().track(TrackId(midi)).unwrap();
+        assert!(track.instrument.is_none(), "the stale pick changed nothing");
+        assert!(app.ui.status.contains("choose the instrument again"), "{}", app.ui.status);
     }
 
     #[test]
