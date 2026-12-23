@@ -269,6 +269,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // the pass: the widgets run after this and may move the focus, or end the list's, so the keys after it are no
     // longer the list's.
     let mut list_ends = false;
+    // Enter or Space for the focused control earlier in the pass: it presses or opens, after this runs (a selector's
+    // menu, say), so a chord after it is not the session's: the menu is not open yet for `covered` to see.
+    let mut control_acts = false;
     for event in events {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
@@ -276,6 +279,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         };
         list_ends |= wants_keys && matches!(key, Key::Enter | Key::Space);
+        // A Space that runs play or stop here is taken from the control (above), so it acts on nothing.
+        control_acts |= wants_keys && (key == Key::Enter || key == Key::Space && !(transport && space_runs_a_command(mods, mac)));
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
         // behind it, and the focus state read above no longer applies.
@@ -301,7 +306,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
         let chord = passes_focus(key, mods);
         let passes = chord && chords && !covered(app, ctx) || transport && key == Key::Space || history;
-        if wants_keys && !passes || focused && may_edit && text_chord(key, mods) && !history {
+        if wants_keys && !passes || focused && may_edit && text_chord(key, mods) && !history || control_acts && chord && !history {
             may_edit |= !chord;
             continue;
         }

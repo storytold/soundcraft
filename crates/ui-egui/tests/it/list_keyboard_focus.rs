@@ -307,3 +307,19 @@ fn a_group_letter_right_after_the_panel_was_hidden_is_not_the_lists() {
     h.run_steps(2);
     assert_eq!(drums(&h), before);
 }
+
+/// Enter presses the focused button after the shortcuts ran, so a chord right after it is not the session's: the
+/// control may be opening a menu. The same chord alone still is.
+#[test]
+fn a_chord_right_after_enter_for_a_focused_control_is_not_the_sessions() {
+    for enter in [true, false] {
+        let mut h = harness();
+        h.get_by_role_and_label(Role::Button, CLIPS).focus();
+        h.run_steps(1);
+        let chord = key(Key::Equals, Modifiers::COMMAND);
+        h.input_mut().events.extend(if enter { vec![key(Key::Enter, Modifiers::NONE), chord] } else { vec![chord] });
+        h.run_steps(2);
+        let window = if enter { soundcraft_ui_egui::MainWindow::Edit } else { soundcraft_ui_egui::MainWindow::Mix };
+        assert_eq!(h.state().ui.window, window, "after Enter: {enter}");
+    }
+}
