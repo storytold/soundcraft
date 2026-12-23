@@ -409,6 +409,11 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
             }
         }
     }
+    // The paths still relative now are from the folder of the session file it came from: saving
+    // takes them from there, not from the autosave's folder.
+    if let Some(home) = left.origin.as_deref().and_then(|o| Path::new(o).parent()) {
+        s.folder = Some(home.to_path_buf());
+    }
     e.replace_session(Session::default());
     *e.session_mut() = s;
     e.renew_state_generations();
@@ -1117,6 +1122,38 @@ mod tests {
         assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&r), [0.5]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link in such a folder is autosaved as it was stored, relative to the session: saving the
+    /// recovered session must not take it from the autosave's folder.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_link_beside_a_session_in_a_folder_named_like_a_device_survives_recovery_and_save() {
+        let dir = Gone(folder("autosave-device-link"));
+        let home = dir.0.join("AUX");
+        std::fs::create_dir_all(home.join("Audio Files")).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
+        let take = dir.0.join("Take.wav");
+        std::fs::write(&take, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
+        std::fs::copy(&take, home.join("Audio Files/Take.wav")).unwrap();
+        let song = home.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": take, "link": true})).unwrap();
+        // As a session moved into the folder keeps it: linking a file there is refused.
+        e.session_mut().sources[0].path = "Audio Files/Take.wav".into();
+        e.session_mut().folder = Some(home.clone());
+        e.execute("session.save", &json!({"path": song})).unwrap();
+        backdate(Path::new(&song));
+        let root = dir.0.join("Autosave");
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert!(recover(&mut r, &leftovers(&root)[0]).unwrap().is_empty());
+        r.execute("session.save", &json!({})).unwrap();
+        let mut opened = Engine::default();
+        assert_eq!(opened.execute("session.open", &json!({"path": song})).unwrap()["missing"], json!([]));
+        assert_eq!(opened.session().sources[0].path, "Audio Files/Take.wav");
     }
 
     #[test]
