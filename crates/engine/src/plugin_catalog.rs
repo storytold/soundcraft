@@ -17,6 +17,8 @@ const MAX_MARK_REVISIONS: usize = 8192;
 pub(crate) const LOCK_FILE: &str = "plugins.json.lock";
 /// How long a save waits for another to finish before keeping its change for this run only.
 pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest a waiting save sleeps before it tries for the lock again.
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Where a plugin comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -389,6 +391,8 @@ pub struct PluginMarks {
     /// Counts the changes made through this engine (marks, settings, recent inserts, scans), so a window can tell
     /// that a command from elsewhere changed what it shows.
     changes: u64,
+    /// When this engine last finished writing the file: see [`Self::take_turn`].
+    last_write: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -848,12 +852,24 @@ impl PluginMarks {
         SetOutcome::Done { value, saved }
     }
 
+    /// The save lock, giving way to another program first. A save that waits for the lock looks for it at most
+    /// [`LOCK_PAUSE`] apart, so an engine that saves again and again would take it back each time before the other
+    /// one looked, until that one gave up. Right after a write this waits out the rest of that pause.
+    fn take_turn(&self, dir: &Path) -> Result<SaveLock, String> {
+        // A little longer than the pause, so the other save has woken up by then.
+        let turn = LOCK_PAUSE + std::time::Duration::from_millis(10);
+        if let Some(rest) = self.last_write.and_then(|at| turn.checked_sub(at.elapsed())) {
+            std::thread::sleep(rest);
+        }
+        SaveLock::take(dir)
+    }
+
     fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool, temp: Option<&Path>) -> Result<bool, Refusal> {
         self.save_observed = false;
         self.lock_snapshot = self.readable && self.disk.lineage.is_some();
         let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
         let Some(temp) = temp else { return Err(Refusal::NotSaved("no settings folder".into())) };
-        let _lock = match SaveLock::take(&dir) {
+        let _lock = match self.take_turn(&dir) {
             Ok(lock) => {
                 self.lock_snapshot = false;
                 lock
@@ -873,8 +889,9 @@ impl PluginMarks {
         }
         let mut next = self.disk.clone();
         next.apply(&(mark, id.to_string(), value));
-        self.write(&dir, temp, next, &[(mark, id.to_string())])?;
-        Ok(value)
+        let written = self.write(&dir, temp, next, &[(mark, id.to_string())]);
+        self.last_write = Some(std::time::Instant::now());
+        written.map(|()| value)
     }
 
     /// Sets one mark on many ids at once, in one save (marking every listed plugin seen). When the file can't be
@@ -912,7 +929,7 @@ impl PluginMarks {
             self.save_observed = false;
             self.lock_snapshot = self.readable && self.disk.lineage.is_some();
             let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
-            let _lock = match SaveLock::take(&dir) {
+            let _lock = match self.take_turn(&dir) {
                 Ok(lock) => {
                     self.lock_snapshot = false;
                     lock
@@ -933,7 +950,9 @@ impl PluginMarks {
             }
             let Some(temp) = temp.as_deref() else { return Err(Refusal::NotSaved("no settings folder".into())) };
             let changed: Vec<_> = changes.iter().map(|(id, _)| (mark, id.clone())).collect();
-            self.write(&dir, temp, next, &changed)
+            let written = self.write(&dir, temp, next, &changed);
+            self.last_write = Some(std::time::Instant::now());
+            written
         })();
         if let Err(ref why) = saved {
             // Every key in this failed batch shares the same retry authority. Keep older
@@ -1134,6 +1153,36 @@ mod retry_order_tests {
             .collect();
         let temp = PluginMarks::temp_path(dir);
         assert!(mark_store.write(dir, &temp, next, &changed).is_ok(), "fixture write should succeed");
+    }
+
+    #[test]
+    fn a_waiting_save_gets_its_turn_between_the_saves_of_a_busy_engine() {
+        let dir = settings_dir("turns");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started, busy) = std::sync::mpsc::channel();
+        // An engine that saves again and again on a slow disk, for longer than a save waits.
+        let saver = std::thread::spawn({
+            let (dir, stop) = (dir.clone(), stop.clone());
+            move || {
+                let mut marks = PluginMarks::new(&dir);
+                for _ in 0..15 {
+                    let lock = marks.take_turn(&dir);
+                    let _ = started.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    marks.last_write = Some(std::time::Instant::now());
+                    drop(lock);
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+        });
+        busy.recv().unwrap();
+        let waited = SaveLock::take(&dir).map(drop);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        saver.join().unwrap();
+        assert_eq!(waited, Ok(()), "the other save got in between");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn defer_mark(mark_store: &mut PluginMarks, dir: &Path, mark: Mark, id: &str, value: bool, blocked_temp_name: &str) {
@@ -1844,7 +1893,7 @@ impl SaveLock {
                 return Err(format!("another save holds {}", path.display()));
             }
             std::thread::sleep(pause);
-            pause = (pause * 2).min(std::time::Duration::from_millis(50));
+            pause = (pause * 2).min(LOCK_PAUSE);
         }
     }
 }
