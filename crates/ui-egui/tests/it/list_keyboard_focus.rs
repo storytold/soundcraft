@@ -227,3 +227,23 @@ fn a_letter_right_after_a_click_in_find_is_not_the_lists() {
     h.run_steps(2);
     assert_eq!(drums(&h), before);
 }
+
+/// Hidden in Mix and opened again in Edit, the panel is on its way back into Mix's layout: the letter counts.
+#[test]
+fn a_group_letter_right_after_a_change_of_window_reaches_groups_opened_again_in_the_other() {
+    let mut h = harness();
+    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Mix;
+    h.state_mut().ui.show_tracks_list = false;
+    h.run_steps(3);
+    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Edit;
+    h.run_steps(3);
+    h.state_mut().ui.show_tracks_list = true;
+    h.run_steps(3);
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "groups"})).unwrap();
+    h.run_steps(2);
+    let before = drums(&h);
+    h.input_mut().events.extend([key(Key::Equals, Modifiers::COMMAND), key(Key::A, Modifiers::NONE)]);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(drums(&h), !before);
+}
