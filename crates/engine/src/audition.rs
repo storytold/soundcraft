@@ -1,7 +1,7 @@
 //! Bands held soloed for listening while a control is down (a band soloed with Alt held on its
 //! node). They are runtime state beside the session, never in it: no Undo step, no Redo cleared,
 //! nothing journaled, saved or autosaved. Playback plays them over the insert's stored `solo`
-//! ([`soundcraft_mix::Audition`]).
+//! ([`soundcraft_mix::BandAudition`]).
 //!
 //! The session gives inserts no identity of their own, so an audition stays on its slot. It moves
 //! only with `mix.insert_move`, and lasts through a change only while its slot holds the same
@@ -11,7 +11,7 @@
 //! replacement there, and a released button ends it anyway.
 
 use crate::Engine;
-use soundcraft_mix::{Audition, Auditions, MAX_AUDITIONS};
+use soundcraft_mix::{Auditions, BandAudition, MAX_AUDITIONS};
 use soundcraft_model::{Insert, Session, TrackId};
 
 /// One audition and the id its start returned, so whoever started it can stop exactly it.
@@ -34,7 +34,7 @@ impl Engine {
     pub fn auditions(&self) -> Auditions {
         let mut a = [None; MAX_AUDITIONS];
         for (d, x) in a.iter_mut().zip(&self.auditions) {
-            *d = Some(Audition { track: x.track, slot: x.slot, band: x.band });
+            *d = Some(BandAudition { track: x.track, slot: x.slot, band: x.band });
         }
         a
     }

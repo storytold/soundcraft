@@ -56,6 +56,7 @@ pub use callback::AudioHealth;
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
+mod audition;
 mod callback;
 mod stream;
 
@@ -171,9 +172,12 @@ enum Cmd {
     },
     Stop,
     Locate(Samples),
+    /// Auditions queued before this place in the audition queue never sound
+    /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
+    CutAuditions(usize),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
-    /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::Audition`]).
+    /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
     Auditions(Auditions),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
@@ -189,6 +193,8 @@ struct Shared {
     meters: Mutex<MeterSnapshot>,
     /// What the output stream's callbacks report (see [`Player::output_latency`]).
     output_latency: latency::ReportedLatency,
+    /// Notes the editor auditions, for the callback ([`Player::audition`]).
+    audition: audition::AuditionQueue,
 }
 
 /// What stopped the audio output.
@@ -310,6 +316,7 @@ impl Player {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
+            audition: audition::AuditionQueue::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -657,10 +664,12 @@ impl Player {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
     }
 
-    /// Start playback at `from`, stopping at `end`, or looping `looped`.
+    /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
+    /// resets the instruments and cancels the auditions sent before it.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         self.shared.position.store(from, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         let _ = self.tx.send(Cmd::Play { from, end, looped });
     }
 
@@ -672,6 +681,15 @@ impl Player {
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
         let _ = self.tx.send(Cmd::Midi(feed));
+    }
+
+    /// Sound or release a note on `track`'s instrument, whether or not the track is
+    /// record-enabled or monitored (the editor's piano keys and frets). The callback plays it at
+    /// its next block, also while the transport is stopped. False when the queue was full: the
+    /// note is dropped, and every auditioned note is released at the next block, as the dropped
+    /// one may have been a release. With the silent clock (no device) nothing is heard.
+    pub fn audition(&self, track: TrackId, event: soundcraft_mix::AuditionEvent) -> bool {
+        self.shared.audition.push(soundcraft_mix::Audition { track, event })
     }
 
     pub fn set_recording(&self, on: bool) {
@@ -693,12 +711,15 @@ impl Player {
         let _ = self.tx.send(Cmd::Punch(punch));
     }
 
+    /// Stop. Auditions sent before this never sound after it, even when they reach the audio
+    /// thread in the same callback as the Stop.
     pub fn stop(&self) {
         self.shared.playing.store(false, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         let _ = self.tx.send(Cmd::Stop);
     }
 
-    /// Hold `a` over the instances it names (see [`soundcraft_mix::Audition`]) until the next
+    /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next
     /// call; the session is not touched.
     pub fn set_auditions(&self, a: Auditions) {
         let _ = self.tx.send(Cmd::Auditions(a));
@@ -712,9 +733,18 @@ impl Player {
         let _ = self.tx.send(Cmd::ResetLoudness);
     }
 
+    /// Move to `at`. Like [`Player::stop`], it cancels the auditions sent before it.
     pub fn locate(&self, at: Samples) {
         self.shared.position.store(at, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         let _ = self.tx.send(Cmd::Locate(at));
+    }
+
+    /// How many Plays, Stops and Locates have cancelled the auditions before them: when it changes
+    /// while auditions wait to be sent ([`Player::audition`]), one of them went out after
+    /// they were asked for, and they are not to sound.
+    pub fn audition_cuts(&self) -> u64 {
+        self.shared.audition.cuts()
     }
 
     pub fn set_speed(&self, speed: f32) {

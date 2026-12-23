@@ -91,7 +91,10 @@ pub use instances::{
     is_third_party, made_outside, param_text_on_this_thread,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
-pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};
+pub use live_midi::{
+    AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
+    MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
+};
 pub use meter::{Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
 use midi::{sync_impulse, sync_sample};
@@ -138,21 +141,21 @@ pub fn main_channels(s: &Session) -> usize {
 /// insert's stored `solo` and is never part of the session, so it reaches no history, save or
 /// bounce. Fixed-size, so handing a set to the audio thread allocates nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Audition {
+pub struct BandAudition {
     pub track: TrackId,
     pub slot: usize,
     /// The plugin's `solo` value: 1-based band.
     pub band: f32,
 }
 
-/// The plugin parameter an [`Audition`] plays over.
+/// The plugin parameter a [`BandAudition`] plays over.
 pub const AUDITION_PARAM: &str = "solo";
 
 /// How many auditions play at once.
 pub const MAX_AUDITIONS: usize = 4;
 
 /// The auditions in force.
-pub type Auditions = [Option<Audition>; MAX_AUDITIONS];
+pub type Auditions = [Option<BandAudition>; MAX_AUDITIONS];
 
 /// The channel format a track's strip, and every insert on it, processes, given the main mix's
 /// width ([`main_channels`]): a mono instrument renders in stereo, the master at the main width.
@@ -162,7 +165,7 @@ pub fn strip_processing_format(t: &Track, main_ch: usize) -> ChannelFormat {
 
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
 pub struct MixEngine {
-    /// Bands held soloed for listening (see [`Audition`]).
+    /// Bands held soloed for listening (see [`BandAudition`]).
     auditions: Auditions,
     sample_rate: f32,
     max_block: usize,
@@ -208,6 +211,13 @@ pub struct MixEngine {
     /// Ports ([`midi_port_bit`]) whose events were dropped before this block, set by the audio
     /// host for one block: what they hold is released at its start, before `midi` is played.
     pub midi_lost: u64,
+    /// Notes the editor auditions for the next block, set by the audio host: each reaches its
+    /// track's instrument whether or not the track is record-enabled or monitored (see
+    /// [`Audition`]). Keep its capacity; `render` only reads.
+    pub audition: Vec<Audition>,
+    /// Auditions were dropped before this block, set by the audio host for one block: after
+    /// `audition` is played, every auditioned note is released, as a release may be among them.
+    pub audition_lost: bool,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
@@ -280,6 +290,8 @@ impl MixEngine {
             midi: Vec::new(),
             midi_ports: None,
             midi_lost: 0,
+            audition: Vec::new(),
+            audition_lost: false,
             monitor_only: false,
             recording: false,
             punch: None,
@@ -639,6 +651,7 @@ impl MixEngine {
         stream::next_render_round();
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let armed_input = self.armed_input(pos, frames);
+        self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
@@ -674,6 +687,38 @@ impl MixEngine {
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+        // A reverb on an aux or a master rings on after the auditioned track itself is silent.
+        if self.auditioning() {
+            let peak = strip::loudest(&self.main, frames);
+            self.strips.values_mut().filter(|st| st.live.auditioning()).for_each(|st| st.live.hear(peak));
+        }
+    }
+
+    /// Whether an instrument holds an auditioned note, or still rings after one: a stopped host
+    /// keeps rendering meanwhile, though nothing is monitored.
+    pub fn auditioning(&self) -> bool {
+        self.strips.values().any(|s| s.live.auditioning())
+    }
+
+    /// A track that renders nothing in this block (inactive, removed, or without a working
+    /// instrument) would never see its auditions' releases: forget what they hold, or the engine
+    /// would go on rendering for them and the instrument would keep the note for when it plays
+    /// again.
+    fn drop_silent_auditions(&mut self, s: &Session) {
+        for (id, st) in &mut self.strips {
+            if !st.live.auditioning() {
+                continue;
+            }
+            let instrument = st.instrument.as_mut().filter(|i| !i.failed);
+            if instrument.is_some() && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
+                continue;
+            }
+            let reset = match instrument {
+                Some(i) => st.live.drop_auditions(Some(i.plugin.as_mut())),
+                None => st.live.drop_auditions(None),
+            };
+            st.restore_controllers |= reset;
+        }
     }
 
     /// The live audio and MIDI input of the block.
@@ -683,6 +728,8 @@ impl MixEngine {
             midi: &self.midi,
             ports: self.midi_ports.as_deref(),
             midi_lost: self.midi_lost,
+            audition: &self.audition,
+            audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
             armed_input,
