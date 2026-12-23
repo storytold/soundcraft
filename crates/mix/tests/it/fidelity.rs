@@ -12,7 +12,16 @@ use std::sync::{Arc, Mutex};
 
 const SR: u32 = 48_000;
 const FRAMES: usize = 9_600;
-const SETTLE: usize = 2_048;
+/// Phase-1 signals are static from their first sample, so compare the whole render.
+const SETTLE: usize = 0;
+/// Maximum RMS residual against the f64 summing oracle, in dBFS. Measured residuals are
+/// about -136 to -166 dBFS; -120 leaves margin and rejects a 16-bit-rounded mix (about
+/// -101 dBFS) or a one-sample timing offset (about -17 to -21 dBFS).
+const SUMMING_LIMIT_DB: f64 = -120.0;
+/// Relative tolerance for a constant gain check, with an absolute floor near zero.
+const GAIN_RELATIVE_TOLERANCE: f64 = 1e-4;
+const GAIN_ABSOLUTE_FLOOR: f64 = 1e-7;
+const BLOCK_SIZE_TOLERANCE: f64 = 1e-6;
 const DEFAULT_LAW: PanLaw = PanLaw::Minus3;
 static REPORT: Mutex<()> = Mutex::new(());
 
@@ -136,6 +145,14 @@ fn report_residual(name: &str, actual_db: f64, limit_db: f64) {
     );
 }
 
+fn report_residual_caught(name: &str, actual_db: f64, limit_db: f64) {
+    println!(
+        "| {name} | > {limit_db:.1} dBFS | {actual_db:.1} dBFS | {:.1} dB | {} |",
+        actual_db - limit_db,
+        if actual_db > limit_db { "caught" } else { "MISSED" }
+    );
+}
+
 fn sum_expected(tracks: &[(Vec<f32>, f32, f32)], law: PanLaw) -> Vec<Vec<f64>> {
     let mut left = vec![0.0; FRAMES];
     let mut right = vec![0.0; FRAMES];
@@ -151,21 +168,31 @@ fn sum_expected(tracks: &[(Vec<f32>, f32, f32)], law: PanLaw) -> Vec<Vec<f64>> {
     vec![left, right]
 }
 
-fn summing_case(name: &str, signals: Vec<Vec<f32>>, law: PanLaw, limit_db: f64) {
+fn track_mix(index: usize, count: usize) -> (f32, f32) {
+    let volume_db = -(index as f32 % 5.0) * 1.5;
+    let pan = if count <= 1 { 0.0 } else { (index as f32 / (count - 1) as f32) * 1.5 - 0.75 };
+    (volume_db, pan)
+}
+
+fn summing_session(name: &str, signals: Vec<Vec<f32>>) -> (Session, Vec<(Vec<f32>, f32, f32)>) {
     let mut session = session();
     let mut tracks = Vec::new();
     for (i, signal) in signals.iter().enumerate() {
-        let volume_db = -(i as f32 % 5.0) * 1.5;
-        let pan = if signals.len() <= 1 { 0.0 } else { (i as f32 / (signals.len() - 1) as f32) * 1.5 - 0.75 };
+        let (volume_db, pan) = track_mix(i, signals.len());
         add_mono_track(&mut session, &format!("{name} {i}"), signal.clone(), volume_db, pan);
         tracks.push((signal.clone(), volume_db, pan));
     }
-    let actual = render_range(&session, Range::new(0, FRAMES as i64), 512);
+    (session, tracks)
+}
+
+fn summing_case(name: &str, signals: Vec<Vec<f32>>, law: PanLaw) {
+    let (session, tracks) = summing_session(name, signals);
+    let actual = render_with_law(&session, law, 512);
     assert_render_shape(name, &actual);
     let expected = sum_expected(&tracks, law);
     let residual = residual_db(&actual, &expected, SETTLE);
-    report_residual(name, residual, limit_db);
-    assert!(residual <= limit_db, "{name}: residual {residual:.1} dBFS");
+    report_residual(name, residual, SUMMING_LIMIT_DB);
+    assert!(residual <= SUMMING_LIMIT_DB, "{name}: residual {residual:.1} dBFS");
 }
 
 fn render_with_law(session: &Session, law: PanLaw, block: usize) -> Vec<Vec<f32>> {
@@ -186,10 +213,10 @@ fn render_with_law(session: &Session, law: PanLaw, block: usize) -> Vec<Vec<f32>
 }
 
 fn relative_tolerance(expected: f64) -> f64 {
-    1e-4 * expected.abs() + 1e-7
+    GAIN_RELATIVE_TOLERANCE * expected.abs() + GAIN_ABSOLUTE_FLOOR
 }
 
-/// The sample with the largest error in each channel over the settled tail, and that error.
+/// The sample with the largest error in each channel over the compared render, and that error.
 fn settled_worst(render: &[Vec<f32>], expected: [f64; 2]) -> ([f64; 2], [f64; 2]) {
     let mut worst = [0.0f64; 2];
     let mut errors = [0.0f64; 2];
@@ -248,17 +275,68 @@ fn fader_case(name: &str, volume_db: f32) -> bool {
     pass
 }
 
+fn summing_cases() -> Vec<(&'static str, Vec<Vec<f32>>)> {
+    vec![
+        ("sum 1 correlated", vec![dc(0.1)]),
+        ("sum 10 correlated", vec![dc(0.1); 10]),
+        ("sum 50 correlated", vec![dc(0.02); 50]),
+        ("sum 100 correlated", vec![dc(0.01); 100]),
+        ("sum 10 uncorrelated", (0..10).map(|seed| noise(0x1000 + seed, 0.1)).collect()),
+        ("sum 100 uncorrelated", (0..100).map(|seed| noise(0x2000 + seed, 0.02)).collect()),
+    ]
+}
+
+fn noise_cases() -> Vec<(&'static str, Vec<Vec<f32>>)> {
+    vec![
+        ("sum 10 uncorrelated", (0..10).map(|seed| noise(0x1000 + seed, 0.1)).collect()),
+        ("sum 100 uncorrelated", (0..100).map(|seed| noise(0x2000 + seed, 0.02)).collect()),
+    ]
+}
+
 #[test]
 fn summing_matches_the_f64_reference() {
     let _report = report_guard();
     println!("| case | limit | residual | margin | result |");
     println!("|---|---:|---:|---:|---|");
-    summing_case("sum 1 correlated", vec![dc(0.1)], DEFAULT_LAW, -110.0);
-    summing_case("sum 10 correlated", vec![dc(0.1); 10], DEFAULT_LAW, -105.0);
-    summing_case("sum 50 correlated", vec![dc(0.02); 50], DEFAULT_LAW, -100.0);
-    summing_case("sum 100 correlated", vec![dc(0.01); 100], DEFAULT_LAW, -100.0);
-    summing_case("sum 10 uncorrelated", (0..10).map(|seed| noise(0x1000 + seed, 0.1)).collect(), DEFAULT_LAW, -100.0);
-    summing_case("sum 100 uncorrelated", (0..100).map(|seed| noise(0x2000 + seed, 0.02)).collect(), DEFAULT_LAW, -95.0);
+    for (name, signals) in summing_cases() {
+        summing_case(name, signals, DEFAULT_LAW);
+    }
+}
+
+#[test]
+fn the_harness_catches_16_bit_rounding() {
+    let _report = report_guard();
+    println!("| case | limit | residual | margin | result |");
+    println!("|---|---:|---:|---:|---|");
+    for (name, signals) in summing_cases() {
+        let (session, tracks) = summing_session(name, signals);
+        let expected = sum_expected(&tracks, DEFAULT_LAW);
+        let actual = render_with_law(&session, DEFAULT_LAW, 512);
+        assert_render_shape(name, &actual);
+        let rounded: Vec<Vec<f32>> =
+            actual.iter().map(|channel| channel.iter().map(|sample| (sample * 32_768.0).round() / 32_768.0).collect()).collect();
+        let residual = residual_db(&rounded, &expected, SETTLE);
+        report_residual_caught(&format!("{name}, 16-bit rounded"), residual, SUMMING_LIMIT_DB);
+        assert!(residual > SUMMING_LIMIT_DB, "{name}: 16-bit rounding read {residual:.1} dBFS");
+    }
+}
+
+#[test]
+fn the_harness_catches_a_one_sample_offset() {
+    let _report = report_guard();
+    println!("| case | limit | residual | margin | result |");
+    println!("|---|---:|---:|---:|---|");
+    for (name, signals) in noise_cases() {
+        let (session, tracks) = summing_session(name, signals);
+        let expected = sum_expected(&tracks, DEFAULT_LAW);
+        let actual = render_with_law(&session, DEFAULT_LAW, 512);
+        assert_render_shape(name, &actual);
+        let shifted: Vec<Vec<f32>> =
+            actual.iter().map(|channel| std::iter::once(0.0).chain(channel.iter().copied().take(FRAMES - 1)).collect()).collect();
+        let residual = residual_db(&shifted, &expected, SETTLE);
+        report_residual_caught(&format!("{name}, one sample late"), residual, SUMMING_LIMIT_DB);
+        assert!(residual > SUMMING_LIMIT_DB, "{name}: one-sample offset read {residual:.1} dBFS");
+    }
 }
 
 #[test]
@@ -306,8 +384,11 @@ fn block_size_does_not_change_a_static_mix() {
             .zip(&other)
             .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs()))
             .fold(0.0f64, f64::max);
-        println!("| block {block} | 0 | {difference:.2e} | 1e-6 | {} |", if difference <= 1e-6 { "pass" } else { "FAIL" });
-        assert!(difference <= 1e-6, "block {block}: max difference {difference}");
+        println!(
+            "| block {block} | 0 | {difference:.2e} | {BLOCK_SIZE_TOLERANCE:.0e} | {} |",
+            if difference <= BLOCK_SIZE_TOLERANCE { "pass" } else { "FAIL" }
+        );
+        assert!(difference <= BLOCK_SIZE_TOLERANCE, "block {block}: max difference {difference}");
     }
 }
 
