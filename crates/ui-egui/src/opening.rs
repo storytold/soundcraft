@@ -248,17 +248,6 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     }
     let done = file_access::confine(roots.as_ref(), || app.run(&id, params));
     app.engine.drop_offered_session();
-    let missing = done.as_ref().map(|v| v["missing"].as_array().map_or(0, Vec::len));
-    // A notice already on the status line stays, unless there is missing media to report.
-    if let Ok(missing) = missing
-        && (missing > 0 || app.ui.status.is_empty())
-    {
-        app.ui.say(if missing == 0 {
-            crate::localized_format!("Opened {name}", name = name)
-        } else {
-            crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing)
-        });
-    }
     Some(done)
 }
 
@@ -421,7 +410,7 @@ mod tests {
         assert!(!app.opening.busy());
         assert!(app.engine.session().track_by_name("Kick").is_some());
         assert_eq!(app.engine.path.as_deref(), saved.song().to_str());
-        assert_eq!(app.ui.status, "Opened Song.scraft");
+        assert_eq!(app.ui.status, "Opened Song");
         assert!(app.opening.inspect().is_null());
     }
 
@@ -695,6 +684,7 @@ mod tests {
             param: "cutoff".into(),
             value: 1234.0,
             session_at_queue: Some(1000.0),
+            generation: app.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT),
         });
         tx.send(saved.read()).unwrap();
         step(&mut app);

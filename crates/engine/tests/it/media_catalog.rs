@@ -387,7 +387,7 @@ fn a_take_recorded_into_a_media_folder_plays_from_there() {
         let (mut e, track) = recording_into(&dir, &media);
         let (plan, files) = recorded(&e, &dir, rate, &[&ramp(0, 1000), &ramp(1000, 1000), &ramp(2000, 300)]);
         assert_eq!(run(&mut e, "media.refresh", json!({}))["files"], json!([]), "a take isn't listed before it is whole");
-        assert_eq!(io::place_recording(&mut e, &plan, files).len(), 3);
+        assert_eq!(io::place_recording(&mut e, &plan, files).clips.len(), 3);
         let sources = e.session().sources.clone();
         for (n, src) in sources.iter().enumerate() {
             assert_eq!(location(src).unwrap().parent(), Some(media.as_path()));
@@ -425,7 +425,7 @@ fn a_take_its_media_folder_refuses_is_kept_with_the_session() {
     let mut bytes = fs::read(&files[0].1).unwrap();
     bytes.push(0);
     fs::write(&files[0].1, &bytes).unwrap();
-    assert_eq!(io::place_recording(&mut e, &plan, files.clone()).len(), 1);
+    assert_eq!(io::place_recording(&mut e, &plan, files.clone()).clips.len(), 1);
     assert_eq!(fs::read(&files[0].1).unwrap(), bytes);
     let expected = render(&e);
     let session = dir.join("mix.scraft");
@@ -690,7 +690,7 @@ fn a_media_folder_path_a_session_cant_keep_is_not_linked() {
     let (mut e, _) = recording_into(&dir, &media);
     let audio = ramp(0, 1000);
     let (plan, files) = recorded(&e, &dir, 48_000, &[&audio]);
-    assert_eq!(io::place_recording(&mut e, &plan, files).len(), 1);
+    assert_eq!(io::place_recording(&mut e, &plan, files).clips.len(), 1);
     let src = &e.session().sources[0];
     assert!(src.unsaved && !src.reference.external, "{src:?}");
     assert_eq!(e.session().pool.get(src.id).unwrap().buffer.channels[0], audio);
