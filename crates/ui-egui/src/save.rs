@@ -10,6 +10,7 @@ use crate::SoundApp;
 use serde_json::Value;
 use soundcraft_engine::file_access;
 use soundcraft_engine::io::SaveAhead;
+use soundcraft_model::Session;
 use std::sync::{Arc, Weak, mpsc};
 
 /// Saves the selected tracks as a session of their own.
@@ -69,13 +70,13 @@ struct Then {
     cmd: String,
     params: Value,
     roots: Roots,
-    /// Whether it goes on without asking about unsaved changes: the person said Don't Save.
-    confirmed: bool,
+    /// The session whose unsaved changes may go: the person said Don't Save. Not what is edited after that.
+    confirmed: Option<Arc<Session>>,
 }
 
 impl Then {
     fn new((cmd, params): (String, Value)) -> Self {
-        Then { cmd, params, roots: file_access::current(), confirmed: false }
+        Then { cmd, params, roots: file_access::current(), confirmed: None }
     }
 }
 
@@ -214,7 +215,8 @@ pub(crate) fn wait_for(app: &mut SoundApp, cmd: &str, params: &Value) -> bool {
 pub(crate) fn quit_waits(app: &mut SoundApp) -> bool {
     let busy = app.saves.busy();
     if busy {
-        wait(app, Then { confirmed: true, ..Then::new(("app.quit".into(), Value::Null)) });
+        let confirmed = Some(app.engine.session_arc());
+        wait(app, Then { confirmed, ..Then::new(("app.quit".into(), Value::Null)) });
     }
     busy
 }
@@ -343,7 +345,8 @@ fn finish(app: &mut SoundApp, job: Job) {
     let Some(Then { cmd, params, roots, confirmed }) = job.then else { return };
     file_access::confine(roots.as_ref(), || {
         // An edit made since, or work the save had to leave out: ask, as without a save.
-        if !confirmed && crate::dialogs::ask_to_save(app, &cmd, &params) {
+        let ask = confirmed.is_none_or(|before| app.engine.edited_since(&before));
+        if ask && crate::dialogs::ask_to_save(app, &cmd, &params) {
             return;
         }
         if let Err(e) = crate::dialogs::run_then(app, &cmd, params) {
@@ -538,6 +541,26 @@ mod tests {
         assert!(!app.quit_requested);
         assert!(matches!(&app.dialogs.open, Some(Dialog::SaveChanges { then }) if then.0 == "app.quit"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Don't Save is about the changes there were when it was answered.
+    #[test]
+    fn an_edit_made_after_dont_save_is_asked_about() {
+        for edited in [false, true] {
+            let (mut app, dir, _) = app_with_audio("dont-save");
+            assert!(app.engine.is_dirty() && start(&mut app, "session.save_copy", &json!({"path": dir.join("Copy.scraft")})));
+            app.run("app.quit", json!({})).unwrap();
+            if edited {
+                app.run("track.new", json!({"kind": "audio"})).unwrap();
+            } else {
+                app.run("edit.select", json!({"start": 0, "end": 100})).unwrap();
+            }
+            settle(&mut app);
+            assert_eq!(app.quit_requested, !edited);
+            let asks = matches!(&app.dialogs.open, Some(Dialog::SaveChanges { then }) if then.0 == "app.quit");
+            assert_eq!(asks, edited);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
