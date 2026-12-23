@@ -8,6 +8,8 @@ pub(crate) struct ClipFx {
     gain_db: f32,
     sr: f32,
     ch: usize,
+    /// Not used since it was made or reset.
+    pub(crate) starting: bool,
 }
 
 /// Clip-effect parameters of a clip, or None when it has none or they are bypassed.
@@ -58,10 +60,12 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, starting: true }
     }
-    /// Clear filter, detector and lookahead history (transport stop / locate).
+    /// Clear filter, detector and lookahead history and end every glide (transport stop / locate, and once a
+    /// clip that starts has its settings).
     pub(crate) fn reset(&mut self) {
+        self.starting = true;
         for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
             p.reset();
         }
@@ -104,10 +108,6 @@ impl ClipFx {
                 self.gain_db = if v.is_nan() { 0.0 } else { v.clamp(soundcraft_dsp::MIN_DB, crate::CLIP_FX_MAX_GAIN_DB) };
             }
         }
-    }
-    /// Whether the EQ or compressor is on: only they carry parameters that settle (a gain does not).
-    pub(crate) fn has_smoothed_modules(&self) -> bool {
-        self.eq.is_some() || self.comp.is_some()
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         if let Some(eq) = &mut self.eq {

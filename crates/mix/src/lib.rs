@@ -362,6 +362,7 @@ impl MixEngine {
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten() {
                 p.plugin.reset();
+                p.starting = true;
                 if p.failed && !p.retried {
                     p.failed = false;
                     p.retried = true;
@@ -370,6 +371,7 @@ impl MixEngine {
             if let Some(i) = &mut s.instrument {
                 i.plugin.all_notes_off();
                 i.plugin.reset();
+                i.starting = true;
                 if i.failed && !i.retried {
                     i.failed = false;
                     i.retried = true;
@@ -383,6 +385,7 @@ impl MixEngine {
             s.align_pre.clear();
             s.out_extra.clear();
             s.lfe.reset();
+            s.running = false;
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -507,6 +510,7 @@ impl MixEngine {
             if strip.buf.len() != ch {
                 // Clip effects, like the inserts below, are made for a number of channels.
                 strip.clip_fx.clear();
+                strip.running = false;
             }
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
@@ -531,6 +535,10 @@ impl MixEngine {
                         let old = slot.take();
                         cx.retire(old);
                         *slot = cx.make(t.id, idx, i, ch);
+                        // Put in while the track plays, it glides in from its defaults.
+                        if let Some(p) = slot.as_mut() {
+                            p.starting = !strip.running;
+                        }
                     }
                     None => {
                         let old = slot.take();
@@ -640,6 +648,11 @@ impl MixEngine {
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+        // From here on, settings glide. Also those of a bypassed plugin, which had no part in this block.
+        for st in self.strips.values_mut() {
+            st.running = true;
+            st.plugins.iter_mut().flatten().chain(&mut st.instrument).for_each(|p| p.starting = false);
+        }
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
             let peak = strip::loudest(&self.main, frames);

@@ -172,9 +172,6 @@ pub fn fold_down_stereo(fmt: ChannelFormat, ch: &[Vec<f32>]) -> Vec<Vec<f32>> {
 const CLIP_FX_BLOCK: usize = 4096;
 /// Most a clip effect keeps rendering past its clip's end in [`render_clips`], in seconds.
 const MAX_CLIP_FX_TAIL_SECONDS: f64 = 10.0;
-/// Silent lead-in run before a clip with effects so smoothed parameters (EQ) settle, in seconds
-/// (the smoothers settle within ~0.3 s).
-const CLIP_FX_SETTLE_SECONDS: f64 = 1.0;
 /// Frames an effect advances its smoothed parameters by at a time (the EQ's chunk). Processing starts on a
 /// multiple of it from the selection's start, as a render of the whole selection would, so the smoothers
 /// step at the same samples.
@@ -200,30 +197,15 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
                 }
                 let mut fx = ClipFx::new(s.sample_rate.as_f64() as f32, out.len());
                 fx.configure(params);
+                fx.reset();
                 // The effects start from silence, so nothing comes out before the clip starts:
                 // process from there through the clip and a bounded tail, not the whole selection.
                 let offset = |at: Samples| usize::try_from(at.saturating_sub(range.start).max(0)).unwrap_or(usize::MAX).min(len);
                 let first = offset(c.start);
                 let clip_end = offset(c.end());
                 let tail_end = offset(c.end().saturating_add(max_tail));
-                // Smoothed parameters start at their defaults; settle them on silence, as the
-                // full-span render did, so the clip opens at the configured setting.
                 // (the clip's own samples start inside the first chunk when `first` is not on the grid)
                 let grid = first - first % CLIP_FX_CHUNK;
-                let mut lead = grid.min(usize::try_from(s.sample_rate.samples(CLIP_FX_SETTLE_SECONDS).max(0)).unwrap_or(0));
-                lead -= lead % CLIP_FX_CHUNK;
-                // a gain-only effect has no smoother to settle
-                if !fx.has_smoothed_modules() {
-                    lead = 0;
-                }
-                while lead > 0 {
-                    let n = lead.min(CLIP_FX_BLOCK);
-                    for ch in &mut block {
-                        ch.fill(0.0);
-                    }
-                    fx.process(&mut block, n);
-                    lead -= n;
-                }
                 let mut done = grid;
                 while done < len {
                     let n = (len - done).min(CLIP_FX_BLOCK);

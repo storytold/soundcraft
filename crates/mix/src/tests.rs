@@ -2848,6 +2848,7 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
         crate::clips::render_clip(s, c, range.start, len, &mut tmp, &mut scratch);
         let mut fx = crate::clips::ClipFx::new(48_000.0, tmp.len());
         fx.configure(params);
+        fx.reset();
         for done in (0..len).step_by(4096) {
             let n = (len - done).min(4096);
             let mut block: Vec<Vec<f32>> = tmp.iter().map(|ch| ch[done..done + n].to_vec()).collect();
