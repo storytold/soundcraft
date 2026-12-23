@@ -20,6 +20,45 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
+    /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
+    /// remembers its string for every caller, panel or automation alike (the parameter counts
+    /// strings from 1, high E; the store from 0).
+    fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if !matches!(id, "midi.note_add" | "midi.fret_write") {
+            return;
+        }
+        let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64()) else { return };
+        let key = self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+        if id == "midi.fret_write"
+            && let Some(key) = key
+            && let Some(string) = params["string"].as_u64().and_then(|s| usize::try_from(s).ok()).and_then(|s| s.checked_sub(1))
+        {
+            self.midi.fingering.remember(key, string);
+        }
+    }
+
+    /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
+    /// it; `sent` stays true only when it is in the player's queue.
+    fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
+        if id == "midi.audition" && v["sent"] == true {
+            if !self.auditions_can_go_now() {
+                // A transport command or a session update is ahead of it: it goes after
+                // them, at the end of this frame ([`Self::logic`]).
+                v["sent"] = Value::Bool(false);
+                v["pending"] = Value::Bool(true);
+                v["reason"] = Value::from("pending");
+                v["message"] = Value::from("the note goes to the audio engine at the end of this frame, after the commands before it");
+            } else if !self.forward_auditions() {
+                v["sent"] = Value::Bool(false);
+                v["reason"] = Value::from("queue_full");
+                v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
+                // The note of a key held in the editor may be among those released.
+                midi_editor::audition_dropped(self);
+            }
+        }
+    }
+
     fn announce_clip_mute_inversion(&mut self, result: &Value) {
         let count = result["clips"].as_u64().unwrap_or(0);
         if count == 0 {
@@ -56,6 +95,19 @@ impl SoundApp {
         }
     }
 
+    /// Puts a command's error on the status line, and keeps its text when a session replacement should clear it.
+    fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
+        self.ui.status = crate::localization::error_text(&e.to_string());
+        // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
+        let document_error =
+            matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
+        self.document_command_status = document_error.then(|| self.ui.status.clone());
+        if id == "edit.move_clips" {
+            // A refused drop is heard, like one that lands.
+            self.ui.announce_status();
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_following(id, params, true)
@@ -74,6 +126,9 @@ impl SoundApp {
             return Err(self.ui.status.clone());
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
+                self.document_command_status = None;
+            }
             return r;
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
@@ -125,8 +180,10 @@ impl SoundApp {
         let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
-            Ok(v) => {
+            Ok(mut v) => {
+                self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
+                self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }
@@ -189,11 +246,7 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
-                self.ui.status = crate::localization::error_text(&e.to_string());
-                if id == "edit.move_clips" {
-                    // A refused drop is heard, like one that lands.
-                    self.ui.announce_status();
-                }
+                self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
