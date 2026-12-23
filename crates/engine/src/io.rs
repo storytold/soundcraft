@@ -1388,7 +1388,8 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
-        let audio = render_track_checked(s, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
+        // Only this clip is rendered, so a clip overlapping it on the track is not mixed in.
+        let audio = render_track_checked(s, t, c.range(), &c.name, |s, t, r| soundcraft_mix::render_one_clip(s, t, *id, r))?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);

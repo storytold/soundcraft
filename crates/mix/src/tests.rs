@@ -455,6 +455,20 @@ fn soloing_an_empty_vca_mutes_nothing() {
     assert_eq!(shaded(&s), [false, false], "track, VCA");
 }
 
+#[test]
+fn an_inactive_vca_leaves_its_members_alone() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let alone = render_range(&s, Range::new(0, 4800), 512);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
+    s.track_mut(member).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().inactive = true;
+    for (db, mute) in [(-12.0, false), (0.0, true)] {
+        let vca = s.track_mut(vca).unwrap();
+        (vca.mixer.volume_db, vca.mixer.mute) = (db, mute);
+        assert_eq!(render_range(&s, Range::new(0, 4800), 512), alone, "the VCA at {db} dB, muted: {mute}");
+    }
+}
+
 /// A member of a VCA that is not soloed itself, reaching an aux through its output or through a send, next to a
 /// track the solo mutes. Tracks: member, other, aux, VCA. The solo goes on the member, or on its VCA.
 fn member_through_aux(by_send: bool, solo_vca: bool) -> Session {

@@ -4020,6 +4020,35 @@ fn dragging_a_marker_on_its_ruler_moves_it() {
     assert_eq!(start_of(&h), Some(48_000), "one undo puts the marker back");
 }
 
+/// #3076: a name held at the view's left edge does not drag its marker while the flag is out of view.
+#[test]
+fn dragging_a_held_name_moves_its_marker_only_with_the_flag_in_view() {
+    let at = 480_000;
+    for flag_in_view in [false, true] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.session_mut().edit.rulers = vec!["markers".into()];
+        let spp = 400.0;
+        engine.session_mut().edit.zoom.samples_per_px = spp;
+        let scroll = if flag_in_view { at - (100.0 * spp) as i64 } else { at + (200.0 * spp) as i64 };
+        engine.session_mut().edit.zoom.scroll = scroll;
+        engine.execute("markers.add", &json!({"at": at, "name": "Held"})).unwrap();
+        // A later marker keeps the first one's band running into the view.
+        engine.execute("markers.add", &json!({"at": scroll + (600.0 * spp) as i64, "name": "Next"})).unwrap();
+        let mut h = harness_with(engine);
+        let start_of = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Held").map(|m| m.start);
+        let (text, _) = name_extent(&h, "Held").expect("the name shows");
+        let from = pos2(text.center().x, timeline(&h).min.y - 11.5);
+
+        drag(&mut h, from, from + vec2(120.0, 0.0));
+        let start = start_of(&h).unwrap();
+        if flag_in_view {
+            assert!(start > at, "dragging the name of a marker in view moves it: {start}");
+        } else {
+            assert_eq!(start, at, "a marker out of view stays put");
+        }
+    }
+}
+
 /// A press between two close markers drags the one nearest the pointer, not the first one in reach.
 #[test]
 fn dragging_between_close_markers_moves_the_nearest() {

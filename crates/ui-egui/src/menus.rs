@@ -185,6 +185,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.playlist_delete_unused",
     "markers.add",
     "track.new",
     "file.bounce_mix",
@@ -783,6 +784,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return;
+    }
     // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
     if id == "ui.new_tracks_dialog" {
         let _ = app.dialogs.open_for_command(&app.engine, "track.new");
@@ -808,7 +813,14 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+        return true;
+    }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return true;
+    }
+    crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
