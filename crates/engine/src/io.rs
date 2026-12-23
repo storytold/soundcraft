@@ -1875,8 +1875,9 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
 /// replaced must be one this user may write and have no second name (#1359: a hard link inside an
 /// automation root can name a file outside it), and it is only replaced while it is still the
 /// file found, with the mode, owner, group and access list it had: otherwise the new file would
-/// undo a change made to them meanwhile. That last check and the swap are two calls, so a file put
-/// there between them is replaced unseen. `write` puts the bytes in the new file.
+/// undo a change made to them meanwhile. A name that was free must still be free. That last check
+/// and the swap are two calls, so a file put there between them is replaced unseen. `write` puts
+/// the bytes in the new file.
 ///
 /// `read_checked`: where a file is written in place, its old contents are read to keep a copy of
 /// them while it is written. A preset is a file the caller also reads, so reading it must be
@@ -1927,7 +1928,7 @@ fn replace_resolved(
         let kept = keep_permissions(&f, file, replaced);
         let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
         drop(f);
-        let written = written.and_then(|()| held.as_ref().map_or(Ok(()), |held| held.unchanged(file)));
+        let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
         swap_in(&tmp, file, written, replaced.is_some())?;
         // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
         // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
@@ -1939,6 +1940,16 @@ fn replace_resolved(
 
 fn changed_meanwhile() -> std::io::Error {
     std::io::Error::other("the file changed while the new one was being written; nothing was replaced")
+}
+
+/// Nothing has taken the name of a `file` that was not there when its save began. One that has is
+/// not the file the caller found, and none of the checks on a file being replaced were made on it.
+fn still_free(file: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+        Ok(_) => Err(std::io::Error::other("another file took this name while the new one was being written; it was left as it is")),
+    }
 }
 
 /// The file [`replace_resolved`] is about to replace, as it was found, with its [`access_rules`].
@@ -3605,6 +3616,20 @@ mod export_replacement_tests {
             std::io::Write::write_all(file, bytes)
         });
         assert!(result.is_err_and(|e| e.to_string().contains("changed while the new one was being written")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A new export does not replace a file that got its name while it was being written.
+    #[test]
+    fn a_new_export_does_not_replace_a_file_put_there_while_it_was_written() {
+        let dir = scratch("name-taken");
+        let path = dir.join("new.mid");
+        let result = replace_resolved(&path, None, b"new", false, |file, bytes| {
+            std::fs::write(&path, b"someone else's")?;
+            std::io::Write::write_all(file, bytes)
+        });
+        assert!(result.is_err_and(|e| e.to_string().contains("another file took this name")));
         assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
         std::fs::remove_dir_all(dir).unwrap();
