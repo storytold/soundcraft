@@ -95,6 +95,26 @@ fn header_keys_freeze_silence_and_show_automation() {
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
+/// A stereo track pans each channel, and each panner has an automation lane of its own to pick (#2850).
+#[test]
+fn the_track_view_menu_offers_a_lane_for_each_panner() {
+    // The mix doesn't pan a master fader or a VCA.
+    for (kind, format, stereo) in [("audio", "mono", false), ("audio", "stereo", true), ("master", "stereo", false), ("vca", "stereo", false)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Pad", "kind": kind, "format": format})).unwrap();
+        let (mut h, _, _) = header_harness(app, "Pad", "medium", "view.edit_io");
+        let selector = h.get_by_label("Track view for Pad").rect().center();
+        click(&mut h, selector);
+        assert!(h.query_by_label("pan").is_some(), "{format} {kind}: the menu didn't open");
+        let right = h.query_by_label("pan 2").map(|entry| entry.rect().center());
+        assert_eq!(right.is_some(), stereo, "{format} {kind}: a lane for the right panner is offered only where there is one");
+        if let Some(right) = right {
+            click(&mut h, right);
+            assert_eq!(AutoParam::parse(&track(&h, "Pad").view), Some(AutoParam::Pan(1)), "the picked view is the right panner's");
+        }
+    }
+}
+
 /// From the Edit window's insert column, clicking a plugin opens it, Cmd-click bypasses it, right-click changes or
 /// removes it through the menu and an empty slot adds a plugin.
 #[test]
@@ -132,6 +152,108 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     let pick = h.get_by_label(plugin.name).rect().center();
     click(&mut h, pick);
     assert_eq!(insert(&h, 2).as_deref(), Some(plugin.id));
+}
+
+/// On an instrument track an insert slot's menu also lists instruments; picking one assigns the
+/// track's instrument through `mix.instrument`, leaving the insert slot empty (#372).
+#[test]
+fn instrument_tracks_list_instruments_in_the_insert_menu() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let id = h.state().engine.session().track_by_name("VI").unwrap().id;
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..4 {
+        step(&mut h);
+    }
+
+    let slot = h.get_by_label("Insert A for VI").rect();
+    assert!(h.ctx.content_rect().contains(slot.center()), "the named insert slot is visible after scrolling");
+    press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.query_by_label("Instruments").is_some(), "right-clicking the named insert slot opened its menu");
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let pick = h.get_by_label("Drum Synth").rect().center();
+    click(&mut h, pick);
+
+    let t = h.state().engine.session().track(id).unwrap();
+    assert_eq!(t.instrument.as_ref().map(|i| i.plugin.as_str()), Some("drum_synth"));
+    assert!(t.mixer.inserts.first().is_none_or(Option::is_none));
+}
+
+/// Picking an instrument from a filled insert slot's menu still assigns the track's instrument:
+/// the existing effect in that insert slot is not replaced or lost (#372).
+#[test]
+fn picking_an_instrument_from_a_filled_insert_slot_keeps_the_insert() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    let id = h.state().engine.session().track_by_name("VI").unwrap().id;
+    let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    h.state_mut().run("mix.insert", json!({"track": id.0, "slot": 0, "plugin": effect.id})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    let slot = h.get_by_label("Insert A for VI").rect();
+    assert!(h.ctx.content_rect().contains(slot.center()), "the named insert slot is visible after scrolling");
+    press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.query_by_label("Instruments").is_some(), "right-clicking the filled insert slot opened its menu");
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let pick = h.get_by_label("Drum Synth").rect().center();
+    click(&mut h, pick);
+
+    let t = h.state().engine.session().track(id).unwrap();
+    assert_eq!(t.instrument.as_ref().map(|i| i.plugin.as_str()), Some("drum_synth"));
+    assert_eq!(t.mixer.inserts.first().and_then(|i| i.as_ref()).map(|i| i.plugin.as_str()), Some(effect.id));
+}
+
+/// An audio track's insert menu has no Instruments section.
+#[test]
+fn audio_tracks_do_not_list_instruments_in_the_insert_menu() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let slot = |i: usize| pos2(row[0] + HEADER_W + 37.5, row[1] + 8.5 + i as f32 * 18.0);
+    press(&mut h, slot(4), PointerButton::Secondary, Modifiers::NONE);
+    let popup = popup_rect(&h);
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::TextInput).any(|node| popup.contains_rect(node.rect())),
+        "right-clicking the insert slot opened its menu search"
+    );
+    assert!(h.query_by_label("Instruments").is_none());
+}
+
+/// The insert menu's Instruments section follows the user's hidden marks too (#372).
+#[test]
+fn a_hidden_instrument_stays_out_of_the_insert_menus_instruments() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    h.state_mut().run("plugins.set_hidden", json!({"plugin": "subtractive_synth", "value": true})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    let slot = h.get_by_label("Insert A for VI").rect();
+    press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Drum Synth").is_some(), "the visible instruments are listed");
+    assert!(h.query_by_label("Subtractive Synth").is_none(), "the hidden one is not");
 }
 
 /// Short tracks draw insert slots as squares that still open, bypass, open the slot panel and the quick menu.
@@ -682,12 +804,36 @@ fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
     assert_eq!(undo_steps(&h), before);
 }
 
-/// The Instruments column has the MIDI input of an instrument track, the one its Input selector in the I/O column has (#1921).
+/// The Instruments column has a slot on the tracks whose strip has one in the Mix window: a MIDI track picks an
+/// instrument of its own there too, and one held by an insert shows as that insert.
 #[test]
-fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
+fn the_instruments_column_has_a_slot_on_every_track_that_can_have_an_instrument() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    for (name, kind) in [("Keys", "instrument"), ("Seq", "midi"), ("Bass", "midi"), ("Vox", "audio")] {
+        app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+    }
+    let bass = app.engine.session().track_by_name("Bass").unwrap().id;
+    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+    app.engine.session_mut().track_mut(bass).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+    let (h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
+    let slots = ["Instrument for Keys", "Instrument for Seq", "Instrument for Bass", "Insert A for Bass", "Instrument for Vox", "Insert A for Vox"];
+    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_by_label(slot).is_some()).collect();
+    assert_eq!(shown, ["Instrument for Keys", "Instrument for Seq", "Insert A for Bass"]);
+}
+
+/// The Instruments column has the MIDI input of an instrument or MIDI track, the one its Input selector in the I/O column has (#1921).
+#[test]
+fn a_tracks_midi_input_is_picked_in_the_instruments_column() {
+    for kind in ["instrument", "midi"] {
+        picks_the_midi_input(kind);
+    }
+}
+
+fn picks_the_midi_input(kind: &str) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Pad".into()]));
-    for (name, kind) in [("Keys", "instrument"), ("Vox", "audio")] {
+    for (name, kind) in [("Keys", kind), ("Vox", "audio")] {
         app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
     }
     app.run("view.edit_io", json!({})).unwrap();
@@ -703,6 +849,6 @@ fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
         click(&mut h, at);
     }
     for name in ["MIDI input for Keys", "Input for Keys"] {
-        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{name}");
+        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{kind}: {name}");
     }
 }
