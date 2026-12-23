@@ -29,6 +29,8 @@ pub struct MidiEditorState {
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
     pub clip: Option<ClipId>,
+    /// The clip whose notes the piano roll last scrolled to. The other views open clips too.
+    centred: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
     /// The velocity-lane drag in progress.
@@ -120,12 +122,20 @@ impl MidiEditorState {
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
     /// any gesture in progress are dropped when the clip changes. So are the other tracks seen: the
     /// edited track is never among them, so they differ by clip without anyone changing them.
-    fn switch_clip(&mut self, id: ClipId) {
+    pub(crate) fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
             self.clear_note_interaction();
             self.reference = None;
         }
         self.clip = Some(id);
+    }
+
+    /// Select every note of `id`, wherever in the editor the pointer is.
+    pub(crate) fn select_all_notes(&mut self, s: &Session, id: ClipId) {
+        self.switch_clip(id);
+        if let Some(ClipContent::Midi { sequence }) = s.find_clip(id).map(|(_, c)| &c.content) {
+            self.selected = (0..sequence.notes.len()).collect();
+        }
     }
 
     fn clear_note_interaction(&mut self) {
@@ -201,7 +211,8 @@ pub struct NoteDrag {
 }
 
 /// The MIDI clip being edited: the first selected MIDI clip, else a MIDI clip under the insertion
-/// point on a selected track.
+/// point on a selected track. The one that is open stays while the selection reaches it, so
+/// Select All doesn't swap it for another clip under the next key.
 pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
     let s = app.engine.session();
     for id in &s.edit.selected_clips {
@@ -212,11 +223,16 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
         }
     }
     let at = s.edit.selection.start;
-    s.tracks
-        .iter()
-        .filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi())
-        .flat_map(|t| t.clips().iter())
-        .find(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection))
+    let reached = || {
+        s.tracks
+            .iter()
+            .filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi())
+            .flat_map(|t| t.clips().iter())
+            .filter(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection))
+    };
+    reached()
+        .find(|c| Some(c.id) == app.midi.clip)
+        .or_else(|| reached().next())
         .or_else(|| s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi()).flat_map(|t| t.clips().iter()).next())
         .map(|c| c.id)
 }
@@ -583,10 +599,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     if MidiEditorView::current(app.engine.session()) == MidiEditorView::StepGrid {
         // The Step Sequencer edits steps, not notes: the note tools and toolbar don't apply to it.
         live_region(app, ui, header);
-        if target_clip(app).is_none() {
+        let Some(cid) = target_clip(app) else {
             empty_state(app, ui, full, header);
             return;
-        }
+        };
+        app.midi.switch_clip(cid);
         let body = Rect::from_min_max(pos2(full.min.x + 6.0, header.max.y + 4.0), pos2(full.max.x - 4.0, full.max.y - 2.0));
         super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)), focus_grid);
         return;
@@ -608,10 +625,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     };
     // Take over the new clip before anything reads the selection: the header count and the
     // toolbar's velocity steps would otherwise pair this clip with the old clip's note indices.
-    let switched = app.midi.clip != Some(cid);
-    if switched {
-        app.midi.switch_clip(cid);
-    }
+    app.midi.switch_clip(cid);
     let grid_ticks = grid_ticks_of(app);
     // The toolbar sits at the right end of the header. When it would not fit between the tool
     // palette and the right edge (a narrow editor), it moves to a row of its own below the header,
@@ -693,9 +707,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
-    // Vertical range: centre on the notes the first time.
+    // Vertical range: centre on a clip's notes the first time the roll shows it.
     let rows = (roll.height() / ROW_H).floor() as i32;
-    if switched {
+    if app.midi.centred.replace(cid) != Some(cid) {
         let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
         let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
@@ -2362,6 +2376,177 @@ mod tests {
         fn sent(&self) -> (usize, usize) {
             let on = |want: bool| self.app.engine.journal.iter().filter(|(id, p)| id == "midi.audition" && (p["on"] == true) == want).count();
             (on(true), on(false))
+        }
+    }
+
+    const VIEWS: [&str; 4] = ["piano_roll", "step_grid", "fretboard", "event_list"];
+
+    /// A second clip on the track, with these notes, open in `view` with the pointer over it.
+    fn second_clip_in(view: &str, notes: &[u8]) -> (NoteRig, ClipId) {
+        let mut rig = NoteRig::new();
+        let new = json!({"track": "Keys", "start": 96_000, "length": 96_000});
+        let open = rig.app.run("midi.new_clip", new).unwrap()["clip"].as_u64().unwrap();
+        for pitch in notes {
+            rig.app.run("midi.note_add", json!({"clip": open, "pitch": pitch, "start_ticks": 0})).unwrap();
+        }
+        rig.app.run("edit.select", json!({"clips": [open]})).unwrap();
+        if view == "event_list" {
+            rig.app.ui.show_midi_editor = false;
+            rig.app.ui.show_event_list = true;
+        } else {
+            rig.app.run("midi.editor_view", json!({"view": view})).unwrap();
+        }
+        rig.frame(vec![]);
+        if view == "event_list" {
+            rig.at = rig.ctx.memory(|m| m.area_rect(egui::Id::unique(crate::panels::windows::EVENT_LIST))).unwrap().center();
+        }
+        rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+        (rig, ClipId(open))
+    }
+
+    fn press(rig: &mut NoteRig, key: egui::Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            let press = egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            rig.frame(vec![egui::Event::ModifiersChanged(modifiers), press]);
+        }
+    }
+
+    /// Every clip but `open`, as it is.
+    fn other_clips(rig: &NoteRig, open: ClipId) -> Vec<soundcraft_model::Clip> {
+        rig.app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.id != open).cloned().collect()
+    }
+
+    fn pitches(rig: &NoteRig, clip: ClipId) -> Option<Vec<u8>> {
+        let (_, c) = rig.app.engine.session().find_clip(clip)?;
+        if let ClipContent::Midi { sequence } = &c.content { Some(sequence.notes.iter().map(|n| n.pitch).collect()) } else { None }
+    }
+
+    /// The other clips are out of sight from a MIDI editor, so no key pressed over one may take them:
+    /// not when everything was selected before, not in an empty clip and not when pressed again.
+    #[test]
+    fn select_all_delete_and_cut_over_a_midi_editor_reach_only_the_open_clip() {
+        use egui::Key::{A, Backspace, Delete, X};
+        let (none, cmd) = (Modifiers::NONE, Modifiers::COMMAND);
+        let all_first = [(A, cmd), (Backspace, none), (Backspace, none), (Delete, none)];
+        let runs = [&all_first[..], &all_first[1..], &[(A, cmd), (X, cmd), (X, cmd)], &[(X, cmd), (Delete, none)]];
+        for view in VIEWS {
+            for (keys, everything, notes) in runs.iter().flat_map(|k| [(k, false, &[60][..]), (k, true, &[60]), (k, true, &[])]) {
+                let (mut rig, open) = second_clip_in(view, notes);
+                if everything {
+                    rig.app.run("edit.select_all", json!({})).unwrap();
+                    rig.frame(vec![]);
+                }
+                let before = other_clips(&rig, open);
+                for (key, modifiers) in *keys {
+                    press(&mut rig, *key, *modifiers);
+                }
+                assert!(other_clips(&rig, open) == before, "{view}, everything selected {everything}, notes {notes:?}, {keys:?}");
+                assert_eq!(pitches(&rig, open), None, "{view}: {keys:?} takes the open clip");
+            }
+        }
+    }
+
+    #[test]
+    fn select_all_over_the_piano_roll_and_its_velocity_lane_selects_the_notes() {
+        for lane in [false, true] {
+            let (mut rig, open) = second_clip_in("piano_roll", &[60, 64]);
+            if lane {
+                let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+                rig.frame(vec![egui::Event::PointerMoved(pos2(rig.at.x, body.max.y - VEL_H / 2.0))]);
+            }
+            let before = other_clips(&rig, open);
+            press(&mut rig, egui::Key::A, Modifiers::COMMAND);
+            assert_eq!(rig.app.engine.session().edit.selected_clips, [open]);
+            press(&mut rig, egui::Key::Backspace, Modifiers::NONE);
+            assert_eq!(pitches(&rig, open), Some(vec![]), "lane {lane}: the notes go, the clip stays");
+            assert!(other_clips(&rig, open) == before);
+        }
+    }
+
+    /// Over the tracks Select All is still everything, and the editor stays on the clip it has open.
+    #[test]
+    fn select_all_over_the_tracks_keeps_the_open_clip_in_the_editor() {
+        for view in VIEWS {
+            let (mut rig, open) = second_clip_in(view, &[60]);
+            let [x0, y0, ..] = rig.app.edit_layout.timeline;
+            rig.frame(vec![egui::Event::PointerMoved(pos2(x0 + 5.0, y0 + 5.0))]);
+            press(&mut rig, egui::Key::A, Modifiers::COMMAND);
+            let s = rig.app.engine.session();
+            assert_eq!(s.edit.selected_tracks.len(), s.tracks.len(), "{view}: everything is selected");
+            assert_eq!(target_clip(&rig.app), Some(open), "{view}");
+            press(&mut rig, egui::Key::Backspace, Modifiers::NONE);
+            assert!(other_clips(&rig, open).is_empty(), "{view}: Delete over the tracks clears it all");
+        }
+    }
+
+    /// A selected range takes its part of the open clip alone, and beside the clip it takes nothing.
+    #[test]
+    fn delete_over_a_midi_editor_takes_the_selected_part_of_the_open_clip() {
+        let (mut rig, open) = second_clip_in("step_grid", &[60]);
+        let before = other_clips(&rig, open);
+        let mut delete = |start: i64, end: i64| {
+            rig.app.run("edit.select", json!({"tracks": ["Keys", "Kick"], "start": start, "end": end})).unwrap();
+            press(&mut rig, egui::Key::Backspace, Modifiers::NONE);
+            rig.app.engine.session_arc()
+        };
+        let clips = |s: &Session| s.tracks.iter().flat_map(|t| t.clips()).filter(|c| c.id != open).cloned().collect::<Vec<_>>();
+        // From the first clip's end to the middle of the open one.
+        let s = delete(96_000, 144_000);
+        let kept = clips(&s);
+        assert!(before.iter().all(|c| kept.contains(c)), "the drums play on");
+        let keys = s.track_by_name("Keys").unwrap();
+        assert!(!keys.clips().iter().any(|c| c.range().contains(100_000)), "the selected half is gone");
+        assert!(keys.clips().iter().any(|c| c.range().contains(150_000)), "the other half stays");
+        // The gap it left: the editor shows another clip of the track, none of it selected.
+        assert!(delete(97_000, 143_000).tracks == s.tracks);
+    }
+
+    /// In Shuffle the next clip closes the gap: pressed again, Delete leaves it.
+    #[test]
+    fn delete_twice_over_a_midi_editor_in_shuffle_takes_one_clip() {
+        let (mut rig, second) = second_clip_in("step_grid", &[60]);
+        let first = ClipId(rig.clip);
+        rig.app.run("edit.mode", json!({"mode": "shuffle"})).unwrap();
+        rig.app.run("edit.select", json!({"clips": [first]})).unwrap();
+        rig.frame(vec![]);
+        for _ in 0..2 {
+            press(&mut rig, egui::Key::Backspace, Modifiers::NONE);
+        }
+        let s = rig.app.engine.session();
+        assert!(s.find_clip(first).is_none());
+        assert_eq!(s.find_clip(second).map(|(_, c)| c.start), Some(0), "it moved into the gap and stays");
+    }
+
+    /// Deleting only the end of the open clip in Shuffle also moves the next clip into the gap.
+    #[test]
+    fn delete_twice_at_the_end_of_the_open_clip_in_shuffle_leaves_the_next_clip_whole() {
+        let (mut rig, second) = second_clip_in("step_grid", &[60]);
+        let first = ClipId(rig.clip);
+        rig.app.run("edit.mode", json!({"mode": "shuffle"})).unwrap();
+        rig.app.run("edit.select", json!({"clips": [first]})).unwrap();
+        rig.frame(vec![]);
+        rig.app.run("edit.select", json!({"tracks": ["Keys"], "start": 48_000, "end": 96_000})).unwrap();
+        for _ in 0..2 {
+            press(&mut rig, egui::Key::Backspace, Modifiers::NONE);
+        }
+        let s = rig.app.engine.session();
+        assert_eq!(s.find_clip(first).map(|(_, c)| c.length), Some(48_000), "its end is gone");
+        assert_eq!(s.find_clip(second).map(|(_, c)| (c.start, c.length)), Some((48_000, 96_000)), "it moved into the gap, whole");
+    }
+
+    /// A clip opened in another view first is still scrolled to when the piano roll shows it.
+    #[test]
+    fn the_piano_roll_scrolls_to_the_notes_of_a_clip_opened_in_another_view() {
+        let (mut rig, _) = second_clip_in("piano_roll", &[20]);
+        let direct = rig.app.midi.scroll;
+        rig.app.run("edit.select", json!({"clips": [rig.clip]})).unwrap();
+        rig.frame(vec![]);
+        assert_ne!(rig.app.midi.scroll, direct);
+        for view in ["step_grid", "fretboard"] {
+            let (mut rig, _) = second_clip_in(view, &[20]);
+            rig.app.run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
+            rig.frame(vec![]);
+            assert_eq!(rig.app.midi.scroll, direct, "{view}");
         }
     }
 

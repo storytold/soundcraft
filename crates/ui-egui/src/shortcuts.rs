@@ -5,6 +5,8 @@ use crate::dialogs::Dialog;
 use crate::{MainWindow, SoundApp};
 use egui::{Key, Modifiers};
 use serde_json::json;
+use soundcraft_model::{ClipId, TrackId};
+use soundcraft_time::Range;
 
 /// Parse "Cmd+Shift+X" style strings. Returns None for descriptive ones ("F1-F4", "Plus/Minus").
 pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
@@ -267,9 +269,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let ran = if repeat {
             repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
-            if !crate::menus::invoke_shortcut_dialog(app, id) {
-                let _ = app.run(id, json!({}));
-            }
+            run_shortcut(app, id);
             true
         } else {
             fixed(app, key, mods, mac)
@@ -358,9 +358,7 @@ fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers) {
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
 fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
     if let Some(id) = command_for(key, mods, mac) {
-        if !crate::menus::invoke_shortcut_dialog(app, id) {
-            let _ = app.run(id, json!({}));
-        }
+        run_shortcut(app, id);
         true
     } else if let Some(id) = ui_command_for(key, mods, mac) {
         let _ = app.run(id, json!({}));
@@ -368,6 +366,60 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
     } else {
         false
     }
+}
+
+/// Run the registry command a shortcut stands for, or open its dialog.
+fn run_shortcut(app: &mut SoundApp, id: &str) {
+    if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
+        let _ = app.run(id, json!({}));
+    }
+}
+
+/// Select All, Clear and Cut with the pointer over a MIDI editor stay inside the clip it has open,
+/// whatever else is selected: the other clips are out of sight there. False when `id` is another
+/// command, or no editor with a clip is under the pointer.
+fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
+    use crate::panels::midi_editor::target_clip;
+    if !matches!(id, "edit.select_all" | "edit.clear" | "edit.cut") {
+        return false;
+    }
+    let docked = midi_dock_drawn(app) && midi_dock_has_pointer(app);
+    if !docked && !event_list_has_pointer(app) {
+        return false;
+    }
+    let Some(open) = target_clip(app) else { return false };
+    if id == "edit.select_all" {
+        let _ = app.run("edit.select", json!({"clips": [open]}));
+        if docked && piano_roll_shown(app) {
+            app.midi.select_all_notes(app.engine.session(), open);
+        }
+        return true;
+    }
+    let Some((track, part)) = selected_part(app, open) else { return true };
+    let s = app.engine.session();
+    if s.edit.selection != part || s.edit.selected_tracks != [track] {
+        let whole = s.find_clip(open).is_some_and(|(_, c)| c.range() == part);
+        let only = if whole { json!({"clips": [open]}) } else { json!({"tracks": [track], "start": part.start, "end": part.end, "exact": true}) };
+        let _ = app.run("edit.select", only);
+    }
+    let _ = app.run(id, json!({}));
+    // In Shuffle the next clip moves into the gap: the next Delete must not take it as well.
+    if target_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
+        let _ = app.run("edit.select", json!({"start": part.start}));
+    }
+    true
+}
+
+/// The part of `clip` that is selected, with its track.
+fn selected_part(app: &SoundApp, clip: ClipId) -> Option<(TrackId, Range)> {
+    let s = app.engine.session();
+    let (track, c) = s.find_clip(clip)?;
+    let (range, selection) = (c.range(), s.edit.selection);
+    if selection.is_empty() {
+        return s.edit.selected_clips.contains(&clip).then_some((track, range));
+    }
+    let part = Range::new(range.start.max(selection.start), range.end.min(selection.end));
+    range.overlaps(&selection).then_some((track, part))
 }
 
 fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -474,7 +526,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             if midi_editor_drawn(app) && !app.midi.selected.is_empty() {
                 return false;
             }
-            let _ = app.run("edit.clear", json!({}));
+            run_shortcut(app, "edit.clear");
             true
         }
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
@@ -796,17 +848,35 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
-    piano_roll_shown(app)
+    piano_roll_shown(app) && midi_dock_drawn(app)
+}
+
+/// [`midi_editor_drawn`] in any of its views.
+fn midi_dock_drawn(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
 }
 
 /// Whether the pointer is over the MIDI editor, whose piano roll moves the selected notes with the arrow keys.
 fn piano_roll_has_pointer(app: &SoundApp) -> bool {
-    piano_roll_shown(app)
+    piano_roll_shown(app) && midi_dock_has_pointer(app)
+}
+
+/// Whether the pointer is over the docked MIDI editor, in any of its views.
+fn midi_dock_has_pointer(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
         && app.docking_context.as_ref().is_some_and(|c| {
             let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
             c.pointer_hover_pos().zip(body).is_some_and(|(p, r)| r.contains(p))
+        })
+}
+
+/// Whether the pointer is over the MIDI Event List window.
+fn event_list_has_pointer(app: &SoundApp) -> bool {
+    app.ui.show_event_list
+        && app.docking_context.as_ref().is_some_and(|c| {
+            c.pointer_hover_pos().and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.id == egui::Id::unique(crate::panels::windows::EVENT_LIST))
         })
 }
 
