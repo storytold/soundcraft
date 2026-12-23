@@ -43,6 +43,14 @@ pub struct Vst3Plugin {
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
     unsynced: Arc<[AtomicU64]>,
+    /// Which parameters a MIDI controller drives (see `Instance::midi_mapped_ids`; same order as
+    /// `ids`). Filled by `prepare`.
+    midi_driven: Vec<bool>,
+    /// Parameters `set_param` has written since the last state load (same order as `ids`).
+    host_set: Vec<bool>,
+    /// A MIDI controller message has gone to the plugin, so its MIDI-driven parameters may no
+    /// longer be at the values we hold.
+    controller_played: bool,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
@@ -94,6 +102,9 @@ impl Vst3Plugin {
             values: Vec::with_capacity(ids.len()),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
+            midi_driven: vec![false; ids.len()],
+            host_set: vec![false; ids.len()],
+            controller_played: false,
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
             controls: Vec::with_capacity(EVENT_CAP),
@@ -201,6 +212,7 @@ impl Vst3Plugin {
             }
         }
         self.pending.clear();
+        self.host_set.fill(false);
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
         }
@@ -208,13 +220,34 @@ impl Vst3Plugin {
 
     /// Queues every parameter value for the next block, so a re-activated plugin matches the
     /// session even when it reset its parameters while activating.
+    ///
+    /// Not the parameters a MIDI controller drives that the host never set. JUCE has a stand-in
+    /// parameter for every controller of every channel and plays each change to one as that
+    /// message, so re-sending the untouched ones would play CC 121 "reset all controllers" and
+    /// CC 123 "all notes off" at the start of the block, after anything the host sends in it.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
+            if flag(&self.midi_driven, i) && !flag(&self.host_set, i) {
+                continue;
+            }
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
                 self.pending.push((id, n));
             }
         }
+    }
+
+    /// Whether setting parameter `i` to `v` would only play a MIDI controller message for a value
+    /// the plugin already has. Sessions saved while choosing a plugin stored every reported default
+    /// (#2681) set every untouched stand-in to its default this way, CC 121 and CC 123 included.
+    /// Only for a controller stand-in, which can't be automated: a real parameter with a controller
+    /// mapped to it may have been moved by the plugin itself.
+    fn untouched_stand_in(&self, i: usize, v: f32) -> bool {
+        flag(&self.midi_driven, i)
+            && !flag(&self.host_set, i)
+            && !self.controller_played
+            && self.info.params.get(i).is_some_and(|p| !p.automatable)
+            && self.values.get(i).is_some_and(|&now| now.to_bits() == v.to_bits())
     }
 
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -222,6 +255,10 @@ impl Vst3Plugin {
     fn push_note(&mut self, e: NoteEvent) {
         push_sorted(&mut self.notes, e);
     }
+}
+
+fn flag(flags: &[bool], i: usize) -> bool {
+    flags.get(i).copied().unwrap_or(false)
 }
 
 /// Same bound as the AU and CLAP hosts: 256 Unicode scalars are still parsed, one more is refused
@@ -340,6 +377,10 @@ impl Plugin for Vst3Plugin {
                 self.latency = self.inst.latency() as usize;
                 self.tail = self.inst.tail() as usize;
                 self.midi_map = self.inst.midi_mapping();
+                let driven = self.inst.midi_mapped_ids();
+                for (d, id) in self.midi_driven.iter_mut().zip(&self.ids) {
+                    *d = driven.binary_search(id).is_ok();
+                }
             }
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
@@ -371,8 +412,14 @@ impl Plugin for Vst3Plugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
+        if self.untouched_stand_in(i, v) {
+            return true;
+        }
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
+        }
+        if let Some(set) = self.host_set.get_mut(i) {
+            *set = true;
         }
         let Some(n) = self.normalized_from_plain(i, v) else { return true };
         if let Some(u) = self.unsynced.get(i) {
@@ -537,6 +584,7 @@ impl Plugin for Vst3Plugin {
             && self.controls.len() < self.controls.capacity()
         {
             self.controls.push((time, id, value));
+            self.controller_played = true;
         }
     }
 
