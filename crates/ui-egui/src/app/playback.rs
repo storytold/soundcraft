@@ -100,6 +100,21 @@ impl SoundApp {
         self.engine.transport.position = at;
     }
 
+    /// Stop for a reason that is no transport request (playback ran to its end, the audio device
+    /// went, a file action ended a recording). The player's Stop resets the instruments, so a note
+    /// the editor shows as sounding is not heard any more: its key goes dark, as after a Stop
+    /// request ([`crate::panels::midi_editor::audition_cancelled`]). A note-on still waiting among
+    /// the transport requests goes out after the Stop, so that note stays held.
+    pub(crate) fn stop_play_unasked(&mut self) {
+        let cuts = self.audition_cuts();
+        self.stop_play();
+        if self.audition_cuts() != cuts {
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
+        }
+    }
+
     pub(crate) fn stop_play(&mut self) {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
@@ -985,7 +1000,7 @@ impl SoundApp {
             }
             feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             if ended {
-                self.stop_play();
+                self.stop_play_unasked();
             }
         } else if let Some((pos, end, looped)) = &mut self.sim {
             let sr = self.engine.session().sample_rate.as_f64();

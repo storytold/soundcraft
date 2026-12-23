@@ -512,6 +512,28 @@ mod tests {
         assert_eq!(app.midi.audition.sounding(a), None, "so its key is not lit");
     }
 
+    /// Playback that ends by itself (a selection's end) stops the player without a Stop request:
+    /// the instruments are reset all the same.
+    #[test]
+    fn a_key_held_when_playback_ends_by_itself_goes_dark_and_is_not_struck_again() {
+        let (mut app, a, _) = app();
+        with_player(&mut app);
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        // The transport shows playing, the player has run to its end.
+        app.engine.transport.playing = true;
+        app.handle_transport(0.0);
+        assert!(!app.engine.transport.playing, "playback ended");
+        assert_eq!(app.midi.audition.sounding(a), None, "the Stop that ended it cut the note, so its key is not lit");
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), None, "still dark while the pointer holds it");
+        let ons = calls(&app).iter().filter(|c| c.1 == Some(60) && c.2).count();
+        assert_eq!(ons, 1, "and not struck again: {:?}", calls(&app));
+    }
+
     #[test]
     fn a_stop_darkens_a_held_key_whose_note_it_cut_and_does_not_strike_it_again() {
         let (mut app, a, _) = app();
