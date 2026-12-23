@@ -176,10 +176,15 @@ fn pieces(from: (i64, f64), to: (i64, f64), work: &mut usize) -> impl Iterator<I
     let tries = if count > 0 && to.0 - from.0 > 1 { count + 1 } else { 0 };
     *work = work.saturating_add(tries as usize);
     let mut last = from.0;
-    (0..tries).filter_map(move |i| {
+    let places = move |i: i64| {
         let gain = 10f64.powf((low + (high - low) * (i as f64 / count.max(1) as f64)) / 20.0);
         let along = ((gain - from.1) / (to.1 - from.1)).clamp(0.0, 1.0);
-        let at = from.0 + (along * (to.0 - from.0) as f64).round() as i64;
+        let place = along * (to.0 - from.0) as f64;
+        // Where the line enters or leaves the range, the samples on both sides keep the corner sharp.
+        let sides = if i == 0 || i == count { [place.floor(), place.ceil()] } else { [place.round(); 2] };
+        sides.map(|side| from.0 + side as i64)
+    };
+    (0..tries).flat_map(places).filter_map(move |at| {
         let new = at > last && at < to.0;
         if new {
             last = at;
@@ -270,6 +275,20 @@ mod tests {
     }
     fn near(got: f64, want: f64) -> bool {
         (20.0 * (got / want).log10()).abs() < 0.3
+    }
+
+    #[test]
+    fn a_ramp_out_of_the_range_keeps_its_corner() {
+        let loud = level(1.0, 0, true, &[(0, 0.0), (48_000, 1e8)], 48_000);
+        assert!((20.0 * plays(&loud, 24_000).log10() - 36.0).abs() < 0.2, "halfway: {}", plays(&loud, 24_000));
+        let short = level(1.0, 0, true, &[(0, 0.0), (4, 200.0)], 4);
+        for (rel, want) in [(1, 50.0), (2, 63.1), (3, 63.1)] {
+            assert!(near(plays(&short, rel), want), "at {rel}: {}", plays(&short, rel));
+        }
+        let down = level(1.0, 0, true, &[(0, 200.0), (4, 0.0)], 4);
+        for (rel, want) in [(1, 63.1), (2, 63.1), (3, 50.0)] {
+            assert!(near(plays(&down, rel), want), "down at {rel}: {}", plays(&down, rel));
+        }
     }
 
     #[test]
