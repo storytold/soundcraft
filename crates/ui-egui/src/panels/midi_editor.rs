@@ -257,18 +257,18 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
     if old == new && !reordered {
         return;
     }
+    if history {
+        app.midi.notes_changed(old, new);
+    } else {
+        app.midi.end_layout_gestures();
+        match map {
+            Some(new_of) => app.midi.renumber(&new_of),
+            None => app.midi.selected.clear(),
+        }
+    }
     // Whatever changed: the values an Erase drag checks when it draws can't tell a crossed note
     // from an identical one put in its place, nor keep the drag off a note just added (#2919).
     drop_erase(app);
-    if history {
-        app.midi.notes_changed(old, new);
-        return;
-    }
-    app.midi.end_layout_gestures();
-    match map {
-        Some(new_of) => app.midi.renumber(&new_of),
-        None => app.midi.selected.clear(),
-    }
 }
 
 /// End an Erase drag without erasing anything, and say so: the notes changed under it.
