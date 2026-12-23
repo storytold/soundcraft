@@ -621,8 +621,8 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         if pieces.len() >= MAX_SPLIT_PIECES {
             return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
         }
-        // An uncut note stays as it is: near the last tick, `end` saturates and would shorten it.
-        pieces.push(if from == n.start { *n } else { Note { start: from, length: end.saturating_sub(from), ..*n } });
+        // What the cuts left of its length, not `end`: near the last tick that saturates and would shorten the note.
+        pieces.push(Note { start: from, length: n.length.saturating_sub(from.saturating_sub(n.start)), ..*n });
     }
     let indices = if split > 0 {
         let indices = replace_notes(&mut seq, kept, pieces);
@@ -647,14 +647,16 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let before = chosen.len();
     chosen.sort_by_key(|n| (n.channel, n.pitch, n.start));
+    // In `i128`: a note near the last tick can end past the largest `i64`.
+    let end_of = |n: &Note| i128::from(n.start) + i128::from(n.length);
     let mut joined: Vec<Note> = Vec::with_capacity(before);
     for n in chosen {
-        let end = n.start.saturating_add(n.length);
+        let end = end_of(&n);
         match joined.last_mut() {
             // The earliest note gives the velocity, the one that ends last the release velocity.
-            Some(last) if last.channel == n.channel && last.pitch == n.pitch && n.start <= last.start.saturating_add(last.length) => {
-                if end > last.start.saturating_add(last.length) {
-                    last.length = end.saturating_sub(last.start);
+            Some(last) if last.channel == n.channel && last.pitch == n.pitch && i128::from(n.start) <= end_of(last) => {
+                if end > end_of(last) {
+                    last.length = i64::try_from(end - i128::from(last.start)).map_err(|_| bad(CMD, "the joined note would be too long"))?;
                     last.release_velocity = n.release_velocity;
                 }
             }
@@ -1257,6 +1259,24 @@ mod tests {
             }
         }
         assert_eq!(spans(&mut e, clip), before);
+    }
+
+    #[test]
+    fn split_and_join_keep_the_length_of_a_note_that_ends_past_the_last_tick() {
+        let (mut e, clip) = clip_with(&[(60, i64::MAX - 100, 480)]);
+        let lengths = |e: &mut Engine| -> Vec<i64> {
+            let r = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+            r["notes"].as_array().unwrap().iter().map(|n| n["length"].as_i64().unwrap()).collect()
+        };
+        e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "at_ticks": i64::MAX - 50})).unwrap();
+        assert_eq!(lengths(&mut e), [50, 430]);
+        e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0, 1]})).unwrap();
+        assert_eq!(lengths(&mut e), [480]);
+        // A joined length that no note can hold is refused, and nothing changes.
+        let (mut e, clip) = clip_with(&[(60, 0, i64::MAX)]);
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 10, "length_ticks": i64::MAX})).unwrap();
+        assert!(e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0, 1]})).is_err());
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().len(), 2);
     }
 
     #[test]
