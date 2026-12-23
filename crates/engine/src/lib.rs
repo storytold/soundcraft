@@ -977,10 +977,17 @@ impl Engine {
         }
     }
 
-    /// Record an undo point manually (for interactive gestures committed by the UI).
+    /// Record an undo point manually (for interactive gestures committed by the UI). It is a step of
+    /// its own: a gesture or automation pass still going on (a take placed by a punch-out while a
+    /// fader is ridden) goes on in a new step after it, so undoing the rest of it leaves this one.
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
+        if Arc::ptr_eq(&before, &self.doc) {
+            return;
+        }
         let gens = Arc::clone(&self.state_gens);
         self.push_history(label, before, gens);
+        // Inside `execute_merged` that call decides which gesture goes on.
+        self.merge_key = None;
     }
 
     fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<StateGenerations>) {
@@ -1630,6 +1637,30 @@ mod merge_tests {
         e.hold_merge(None);
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -6.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 2);
+    }
+
+    /// A take placed while a fader is ridden (a punch-out with playback going on) is its own step:
+    /// undoing what was ridden after it must not remove the take.
+    #[test]
+    fn a_step_recorded_during_a_held_merge_is_undone_on_its_own() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let volume = |e: &Engine| e.session().track(t).unwrap().mixer.volume_db;
+        e.hold_merge(Some("pass"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        let before = e.session_arc();
+        e.session_mut().name = "with a take".into();
+        e.push_undo("Record", before);
+        for db in [-2.0, -3.0] {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+        }
+        e.undo();
+        assert_eq!((e.session().name.as_str(), volume(&e)), ("with a take", -1.0), "only the ride after the take is undone");
+        e.undo();
+        assert_ne!(e.session().name, "with a take");
+        assert_eq!(volume(&e), -1.0, "the ride before the take is still there");
+        e.undo();
+        assert_eq!(volume(&e), 0.0);
     }
 
     /// Undo inside a gesture hands the newest step back to history: the next tick starts a step.
