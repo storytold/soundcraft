@@ -124,6 +124,29 @@ fn recovering_keeps_the_unsaved_work_it_replaces() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An agent recovers and discards in the window what the question at launch offers.
+#[test]
+fn the_recovery_commands_do_what_the_question_does() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-commands");
+    let root = dir.join("Autosave");
+    for name in ["Vocal", "Bass"] {
+        let mut app = launch(&root);
+        app.run("track.new", json!({"name": name})).unwrap();
+        app.close_autosave();
+    }
+    let mut app = launch(&root);
+    app.engine.recovery.folder = Some(root.clone());
+    let found = app.run("session.recovery.list", json!({})).unwrap()["found"].clone();
+    assert_eq!((found.as_array().unwrap().len(), app.leftovers.len()), (2, 2));
+    let opened = app.run("session.recovery.open", json!({"dir": found[0]["dir"]})).unwrap();
+    assert!(opened["removed"] == true && app.engine.is_dirty() && app.engine.session().tracks.len() == 1, "{opened}");
+    assert_eq!(app.leftovers.len(), 1);
+    app.run("session.recovery.discard", json!({"dir": found[1]["dir"]})).unwrap();
+    assert!(app.leftovers.is_empty() && leftovers(&root).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn closing_the_session_or_quitting_drops_its_autosave() {
     let _one = one_at_a_time();

@@ -104,7 +104,12 @@ impl Headless {
 impl Backend for Headless {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let roots = self.roots.clone();
-        file_access::confine(roots.as_ref(), || self.answer(method, params))
+        file_access::confine(roots.as_ref(), || {
+            self.engine.recovery.check();
+            let answer = self.answer(method, params);
+            soundcraft_engine::recovery::keep_changes(&mut self.engine);
+            answer
+        })
     }
     fn has_ui(&self) -> bool {
         false

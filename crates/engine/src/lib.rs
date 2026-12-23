@@ -25,6 +25,7 @@ mod live;
 pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
+pub mod recovery;
 pub mod score;
 mod selection_repeat;
 mod undo_options;
@@ -301,6 +302,8 @@ pub struct Engine {
     pub journal: std::collections::VecDeque<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// Autosave without a window, and where unsaved work is recovered from.
+    pub recovery: recovery::Recovery,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -478,6 +481,7 @@ impl Engine {
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
+            recovery: Default::default(),
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),
@@ -977,7 +981,8 @@ impl Engine {
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
     /// session or quit under it.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
-        self.transport.recording && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit")
+        self.transport.recording
+            && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open" | "app.quit")
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the

@@ -590,3 +590,23 @@ fn without_roots_nothing_is_confined() {
     ok(&mut srv, "file.bounce_mix", json!({"path": s(f.outside.join("free.wav")), "start": 0, "end": 4800}));
     assert!(f.outside.join("free.wav").is_file());
 }
+
+/// The first call after an autosave failed says so, whichever call it is.
+#[test]
+fn inspecting_reports_an_autosave_that_failed_since_the_last_call() {
+    let base = std::env::temp_dir().join(format!("sc-autosave-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let blocked = base.join("Autosave");
+    std::fs::write(&blocked, "").unwrap();
+    let mut e = Engine::default();
+    e.recovery.folder = Some(blocked);
+    e.recovery.keeper = soundcraft_engine::recovery::Keeper::Commands;
+    let mut h = Headless::new(e);
+    let call = |h: &mut Headless, m: &str, p: Value| soundcraft_automation::Backend::call(h, m, p).unwrap();
+    call(&mut h, "engine.execute", json!({"command": "track.new", "params": {}}));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(call(&mut h, "session.inspect", json!({}))["autosave_error"].is_string());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&base);
+}

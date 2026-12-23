@@ -23,6 +23,7 @@ mod new_track_rows;
 mod processing_keeps_crossfades;
 mod random_edits;
 mod recording;
+mod recovery;
 mod selection_repeat;
 mod session_inspect;
 mod session_transport;
