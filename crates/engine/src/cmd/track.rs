@@ -1366,11 +1366,16 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
-            tr.format = f;
-            tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
+            set_width(tr, f);
         }
     }
     Ok(json!({"format": f}))
+}
+
+/// Gives the track width `f`, with that width's default pan.
+pub(super) fn set_width(tr: &mut soundcraft_model::Track, f: ChannelFormat) {
+    tr.format = f;
+    tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
 }
 
 /// The nearest ancestor folder of `folder` that is not itself being deleted (walks at most 64 levels).

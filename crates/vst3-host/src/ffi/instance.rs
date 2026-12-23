@@ -308,8 +308,34 @@ impl Instance {
         Ok(channels)
     }
 
+    /// Whether the plugin takes a mono main input with a stereo main output, and chooses its layouts:
+    /// one that also takes 5.1 in with mono out accepts whatever it is asked (as the SDK's own default
+    /// does), which says nothing about its sound. An instance that takes the layout is left in it, until
+    /// [`Instance::configure`] asks for the one to run in.
+    pub fn mono_to_stereo(&self) -> bool {
+        let (din, dout) = (sv::BusDirections_::kInput, sv::BusDirections_::kOutput);
+        let (Ok(nin), Ok(nout), Some(p)) = (self.audio_bus_count(din), self.audio_bus_count(dout), self.processor()) else { return false };
+        let current = |dir: sv::BusDirections, n: i32| -> Vec<sv::SpeakerArrangement> {
+            (0..n).map(|i| self.arrangement(dir, i).unwrap_or(sv::SpeakerArr::kStereo)).collect()
+        };
+        let (ins, outs) = (current(din, nin), current(dout, nout));
+        let (Some(&main_in), Some(&main_out)) = (ins.first(), outs.first()) else { return false };
+        let accepts = |i: sv::SpeakerArrangement, o: sv::SpeakerArrangement| {
+            let (mut ins, mut outs) = (ins.clone(), outs.clone());
+            (ins[0], outs[0]) = (i, o);
+            // SAFETY: valid, inactive processor; the arrays hold exactly `nin`/`nout` arrangements and
+            // outlive the call.
+            ok(unsafe { p.setBusArrangements(ins.as_mut_ptr(), nin, outs.as_mut_ptr(), nout) })
+        };
+        if accepts(sv::SpeakerArr::k51, sv::SpeakerArr::kMono) {
+            accepts(main_in, main_out);
+            return false;
+        }
+        accepts(sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo)
+    }
+
     /// Stops processing, deactivates, negotiates the bus layout (main buses mono or stereo as
-    /// asked, falling back to stereo and then to the plugin's own choice), activates the main
+    /// asked, falling back to stereo, then mono in with stereo out, then the plugin's own choice), activates the main
     /// buses, sets up 32-bit processing and activates the component. A layout beyond
     /// `MAX_BUSES` buses or `MAX_BUS_CHANNELS` channels per bus is an error, and the component
     /// stays inactive.
@@ -326,22 +352,21 @@ impl Instance {
         let want = if mono { sv::SpeakerArr::kMono } else { sv::SpeakerArr::kStereo };
         let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
         let mut tried_ok = false;
-        for main in [want, sv::SpeakerArr::kStereo] {
+        // A plugin that runs neither mono nor stereo throughout may make stereo from mono.
+        let (mono, stereo) = (sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo);
+        for (main_in, main_out) in [(want, want), (stereo, stereo), (mono, stereo)] {
             let mut ins = current(self, din, nin);
             let mut outs = current(self, dout, nout);
             if let Some(a) = ins.first_mut() {
-                *a = main;
+                *a = main_in;
             }
             if let Some(a) = outs.first_mut() {
-                *a = main;
+                *a = main_out;
             }
             // SAFETY: valid processor; the arrays hold exactly `nin`/`nout` arrangements and
             // outlive the call.
             if ok(unsafe { p.setBusArrangements(ins.as_mut_ptr(), nin, outs.as_mut_ptr(), nout) }) {
                 tried_ok = true;
-                break;
-            }
-            if main == sv::SpeakerArr::kStereo {
                 break;
             }
         }
