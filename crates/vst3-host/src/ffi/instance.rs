@@ -4,8 +4,8 @@ use super::module::Bundle;
 use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
 use super::{
     Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
-    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, STATE_MAGIC, Transport,
-    Vst3Error, ok, read_c16, sb, sv,
+    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, QUEUE_POINTS,
+    STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -463,10 +463,18 @@ impl Instance {
         Ok(())
     }
 
-    /// Runs one `process` call over `frames` frames: `params` become one point each at offset 0,
-    /// `controls` (time, id, value) one point at their time when it falls in this call (the last
-    /// one wins per parameter), and `notes` (sorted by time) have their times made relative to
-    /// `offset`.
+    /// Makes the queues for the parameter changes the host sends: room for `params` parameters,
+    /// and for every MIDI controller in case the parameters they drive aren't among those.
+    /// Allocates; called once, before the first `process`, which sends nothing without it.
+    pub fn size_param_queues(&mut self, params: usize) {
+        let cap = params.min(PARAM_QUEUE_CAP).saturating_add(PITCH_BEND + 1);
+        self.in_params = ComWrapper::new(ParamChanges::new(cap, QUEUE_POINTS));
+    }
+
+    /// Runs one `process` call over `frames` frames: `params` (id, value, order) become points at
+    /// offset 0, `controls` (time, id, value, order) points at their time when it falls in this
+    /// call, and `notes` (sorted by time) have their times made relative to `offset`. Of two
+    /// points for one parameter at one offset, the one with the higher order wins.
     pub fn process(&mut self, input: ProcessInput<'_>) -> Result<(), Vst3Error> {
         let ProcessInput { frames, inputs, outputs, params, controls, notes, offset, project_time, transport } = input;
         if !self.active {
@@ -483,12 +491,12 @@ impl Instance {
             self.processing = true;
         }
         self.in_params.clear();
-        for &(id, v) in params.iter().take(PARAM_QUEUE_CAP) {
-            self.in_params.set(id, 0, v.clamp(0.0, 1.0));
+        for &(id, v, order) in params.iter().take(PARAM_QUEUE_CAP) {
+            self.in_params.set(id, 0, v.clamp(0.0, 1.0), order);
         }
-        for &(time, id, v) in controls {
+        for &(time, id, v, order) in controls {
             if let Some(at) = time.checked_sub(offset).filter(|&t| (t as usize) < frames) {
-                self.in_params.set(id, i32::try_from(at).unwrap_or(0), v.clamp(0.0, 1.0));
+                self.in_params.set(id, i32::try_from(at).unwrap_or(0), v.clamp(0.0, 1.0), order);
             }
         }
         self.out_params.clear();
@@ -536,8 +544,8 @@ pub(crate) struct ProcessInput<'a> {
     pub frames: usize,
     pub inputs: &'a mut BusBuffers,
     pub outputs: &'a mut BusBuffers,
-    pub params: &'a [(u32, f64)],
-    pub controls: &'a [(u32, u32, f64)],
+    pub params: &'a [(u32, f64, u64)],
+    pub controls: &'a [(u32, u32, f64, u64)],
     pub notes: &'a [NoteEvent],
     pub offset: u32,
     pub project_time: i64,
