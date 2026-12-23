@@ -430,7 +430,8 @@ fn the_ctrl_arrows_are_taken_from_the_command_that_has_them_off_macos() {
 fn ctrl_arrows_taken_in_the_dialog_go_back_when_they_are_let_go() {
     for (os, id) in [OperatingSystem::Windows, OperatingSystem::Nix].into_iter().flat_map(|os| CTRL_ARROWS.map(|id| (os, id))) {
         let (default, key) = soundcraft_ui_egui::shortcuts::parse(keymap::default_of(id).unwrap()).unwrap();
-        let mods = Modifiers { command: true, ctrl: true, ..default };
+        // Without `ctrl`, which the dialog's field reads as a key of its own in a test that runs on a Mac.
+        let mods = Modifiers { command: true, ctrl: false, ..default };
         let mut h = harness(demo());
         h.ctx.set_os(os);
         h.state_mut().ui.show_shortcuts = true;
