@@ -183,7 +183,7 @@ pub(crate) fn copy_with_gain(levels: &[Level<'_>], pos: Samples, frames: usize, 
     });
 }
 
-pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
+fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     let base = t.mixer.pan.get(idx).copied().unwrap_or(if idx == 0 { 0.0 } else { 1.0 });
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::Pan(u8::try_from(idx).unwrap_or(0)))
@@ -192,6 +192,16 @@ pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
         return l.value_at(pos, base);
     }
     base
+}
+
+/// Where the two channels of the track's strip go at `pos`. A mono instrument renders in stereo but has one panner: in
+/// the middle it leaves the channels left and right, and towards a side it brings both there.
+pub(crate) fn pan_pair(t: &Track, strip_channels: usize, pos: Samples) -> [f32; 2] {
+    let pan = pan_at(t, 0, pos);
+    if strip_channels == 2 && t.channels() == 1 {
+        return [(2.0 * pan - 1.0).max(-1.0), (2.0 * pan + 1.0).min(1.0)];
+    }
+    [pan, pan_at(t, 1, pos)]
 }
 
 /// Pan automation is read on a grid of [`PAN_STEP`] timeline samples rather than once per block,

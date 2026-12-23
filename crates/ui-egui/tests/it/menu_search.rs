@@ -253,3 +253,83 @@ fn scripted_keys_reach_the_search_with_the_window_in_the_background() {
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().expect("Enter works without window focus, as typing does");
     assert_eq!(insert.plugin, plates[0].id);
 }
+
+/// The `rows` of the open menu that are drawn in bold; a screen reader hears of the same ones that another track uses them.
+fn in_use<'a>(h: &Harness<SoundApp>, rows: &[&'a str]) -> Vec<&'a str> {
+    let bold = egui::FontFamily::Name("bold".into());
+    let mut found = rows.to_vec();
+    found.retain(|label| {
+        let row = h.get_by_role_and_label(Role::Button, label);
+        let is_bold = h.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == *label && row.rect().contains(t.visual_bounding_rect().center()) => {
+                t.galley.job.sections[0].format.font_id.family == bold
+            }
+            _ => false,
+        });
+        assert_eq!(row.accesskit_node().description().as_deref(), is_bold.then_some("Used by another track"), "{label}");
+        is_bold
+    });
+    found
+}
+
+/// A menu in which two tracks could be given one input or output unnoticed shows which ones other tracks have (#1920).
+#[test]
+fn a_path_another_track_uses_is_bold_in_the_io_menus() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for (name, format, input, output) in [("Vox", "mono", "In 3", "Verb"), ("Drums", "stereo", "In 5-6", "main"), ("Keys", "mono", "In 1", "Delay")] {
+        let track = engine.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].clone();
+        engine.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+    }
+    // A MIDI track plays into its output only when it has an instrument of its own.
+    for (name, output, plugin) in [("Pads", "Synth", Some("drum_synth")), ("Cues", "Click", None)] {
+        let track = engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap()["tracks"][0].clone();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+        if let Some(plugin) = plugin {
+            engine.execute("mix.instrument", &json!({"track": track, "plugin": plugin})).unwrap();
+        }
+    }
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Input for Keys");
+    let inputs = ["no input", "In 1", "In 2", "In 3", "In 4", "In 5", "In 6", "In 7", "In 8", "Verb", "Delay"];
+    assert_eq!(in_use(&h, &inputs), ["In 3", "In 5", "In 6"], "neither the track's own input nor a bus that no track reads");
+    press(&mut h, Key::Escape);
+
+    open(&mut h, "Output for Keys");
+    assert_eq!(in_use(&h, &["no output"]), [""; 0]);
+    for (submenu, rows, used) in
+        [("Output", vec![main.as_str()], vec![main.as_str()]), ("Bus", vec!["Verb", "Delay", "Synth", "Click"], vec!["Verb", "Synth"])]
+    {
+        h.get_by_label(submenu).hover();
+        h.run_steps(3);
+        assert_eq!(in_use(&h, &rows), used);
+    }
+    type_text(&mut h, "e");
+    assert_eq!(in_use(&h, &["Verb", "Delay"]), ["Verb"], "the search's rows, too");
+}
+
+/// A bus can have the name of a hardware input. They are two paths.
+#[test]
+fn a_used_input_and_a_bus_of_its_name_are_told_apart_in_the_input_menu() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["Vox", "Drums", "Keys"] {
+        engine.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap();
+    }
+    engine.execute("track.input", &json!({"track": "Vox", "input": "In 3"})).unwrap();
+    for name in ["In 3", "In 4"] {
+        engine.execute("setup.io", &json!({"action": "create_bus", "name": name})).unwrap();
+    }
+    engine.execute("track.input", &json!({"track": "Drums", "input": "In 4"})).unwrap();
+    let mut h = harness(engine);
+    open(&mut h, "Input for Keys");
+    let used = |h: &Harness<SoundApp>, label: &str| -> Vec<bool> {
+        h.get_all_by_role_and_label(Role::Button, label).map(|row| row.accesskit_node().description().is_some()).collect()
+    };
+    // The input's row, then the bus's: Vox has the input In 3, Drums the bus In 4.
+    let expected = (vec![true, false], vec![false, true]);
+    assert_eq!((used(&h, "In 3"), used(&h, "In 4")), expected);
+    type_text(&mut h, "In");
+    assert_eq!((used(&h, "In 3"), used(&h, "In 4")), expected, "the search's rows, too");
+}
