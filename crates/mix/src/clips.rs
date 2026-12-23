@@ -15,6 +15,11 @@ pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Ite
     if s.edit.values.is_empty() || Key::new(format_args!("clip_fx.bypass.{clip}")).is_none_or(|k| s.edit.flag(k.as_str())) {
         return None;
     }
+    stored_clip_fx_params(s, clip)
+}
+
+/// Clip-effect parameters the session holds for a clip, bypassed or not. None when it has none.
+pub(crate) fn stored_clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Item = (&str, f32)> + Clone> {
     let pre = Key::new(format_args!("clip_fx.{clip}."))?;
     let mut params = s
         .edit
@@ -86,6 +91,16 @@ impl ClipFx {
             self.comp = self.make("compressor");
         } else if !has_comp {
             self.comp = None;
+        }
+        // The session holds only what was changed: a parameter that left it (Undo, Paste Clip
+        // Effects) goes back to its default.
+        for (module, prefix) in [(&mut self.eq, "eq."), (&mut self.comp, "comp.")] {
+            let Some(module) = module else { continue };
+            for p in module.info().params {
+                if module.param(p.id) != Some(p.default) && !params.clone().any(|(k, _)| k.strip_prefix(prefix) == Some(p.id)) {
+                    module.set_param(p.id, p.default);
+                }
+            }
         }
         for (k, v) in params {
             if let Some(p) = k.strip_prefix("eq.") {

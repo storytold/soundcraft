@@ -53,7 +53,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     lanes.sort_by_key(|(i, _)| *i);
     let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
     let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
-    let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+    let audio_dir = p.with_file_name(&audio_dir_name);
     let mut audio = BTreeMap::new();
     let mut out_lanes = Vec::new();
     for (_, v) in lanes {
@@ -64,13 +64,15 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
                 && let std::collections::btree_map::Entry::Vacant(slot) = audio.entry(source.0)
                 && let (Some(buf), Some(src)) = (s.pool.get(source), s.sources.iter().find(|x| x.id == source))
             {
-                let rel = format!("{audio_dir_name}/{}_{}.wav", crate::io::sanitize_name(&src.name), source.0);
-                crate::io::make_dir(dir.join(&audio_dir_name))?;
+                let stem = format!("{}_{}", crate::io::sanitize_name(&src.name), source.0);
+                crate::io::make_dir(&audio_dir)?;
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let buf = soundcraft_mix::whole(buf).map_err(EngineError::Io)?;
                 let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-                crate::io::write_path(dir.join(&rel), bytes)?;
-                slot.insert(rel);
+                // As a session's audio is saved, never over other audio: another group's can be here, from a session
+                // whose source has the same name and id.
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes)?;
+                slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
         }
@@ -209,7 +211,7 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
     Ok(placed)
 }
 
-fn with_extension(path: &str) -> PathBuf {
+pub(crate) fn with_extension(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     if p.extension().is_none() { p.with_extension(EXTENSION) } else { p }
 }
