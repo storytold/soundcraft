@@ -6,21 +6,19 @@ mod fretboard;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
-use crate::theme::{Tokens, bold, regular};
+use crate::theme::{MidiRollTokens, Tokens, bold, regular};
+use crate::widgets::{SelectorLabels, selector_box_named};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
-use soundcraft_midi::Note;
+use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView, ScaleChoice, midi_editor_scale, session_key_at};
+use soundcraft_midi::{KeyScale, Note, Scale, pitch_class_name};
 use soundcraft_model::{ClipContent, ClipId, Session, Tool, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 const KEY_W: f32 = 48.0;
 const ROW_H: f32 = 9.0;
 const VEL_H: f32 = 64.0;
-/// Roll rows for white and black keys.
-const ROW_WHITE: Color32 = Color32::from_rgb(40, 40, 42);
-const ROW_BLACK: Color32 = Color32::from_rgb(30, 30, 32);
-/// WCAG non-text minimum: reference-note outlines keep it against the lighter roll row.
+/// WCAG non-text minimum: reference-note outlines keep it against every roll row.
 const REFERENCE_CONTRAST: f64 = 3.0;
 
 #[derive(Debug, Clone, Default)]
@@ -382,10 +380,13 @@ struct RefNote {
     pitch: u8,
 }
 
-/// A reference track's colour, lightened where needed to keep `REFERENCE_CONTRAST` against the roll.
-fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
-    let bg = craft_theme::Rgba::rgb(ROW_WHITE.r(), ROW_WHITE.g(), ROW_WHITE.b());
-    let craft_theme::Rgba([r, g, b, _]) = craft_theme::ensure_contrast(craft_theme::Rgba::rgb(r, g, b), bg, REFERENCE_CONTRAST);
+/// A reference track's colour, moved away from the roll's where needed to keep `REFERENCE_CONTRAST`
+/// against every row of the theme, with a scale highlighted or not. A theme's rows are all dark or all
+/// light, so every step moves the ink the same way and keeps the contrast the steps before it gained.
+fn reference_ink([r, g, b]: [u8; 3], m: &MidiRollTokens) -> Color32 {
+    let craft_theme::Rgba([r, g, b, _]) = [m.row_white, m.row_black, m.row_in_scale, m.row_out_scale]
+        .into_iter()
+        .fold(craft_theme::Rgba::rgb(r, g, b), |ink, row| craft_theme::ensure_contrast(ink, row.into(), REFERENCE_CONTRAST));
     Color32::from_rgb(r, g, b)
 }
 
@@ -397,11 +398,12 @@ fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
 fn reference_notes(s: &Session, edited: ClipId, edited_track: TrackId, base_tick: i64, len_ticks: i64) -> impl Iterator<Item = RefNote> + '_ {
     let range = s.find_clip(edited).map(|(_, c)| c.range());
     let sr = s.sample_rate;
+    let roll = Tokens::current().midi;
     let clips = soundcraft_engine::cmd::midi_reference_tracks(s)
         .into_iter()
         .filter_map(move |id| s.track(id).filter(|t| t.id != edited_track))
         .flat_map(move |track| {
-            let ink = reference_ink(track.color);
+            let ink = reference_ink(track.color, &roll);
             track.clips().iter().filter(move |c| range.is_some_and(|r| c.range().overlaps(&r))).map(move |c| (ink, c))
         });
     clips.flat_map(move |(ink, other)| {
@@ -709,7 +711,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let px_per_tick = roll.width() / len_ticks as f32;
     let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
-    draw_roll_background(&painter, &g);
+    draw_roll_background(&painter, &g, midi_editor_scale(&s).resolve(&s, clip.start));
     // Other tracks' notes behind the edited ones; they take no part in editing.
     draw_reference_notes(&painter, &g, reference_notes(&s, cid, track, base_tick, len_ticks));
     // Notes.
@@ -918,8 +920,9 @@ fn toolbar_width(app: &SoundApp) -> f32 {
     if app.midi.toolbar_width > 0.0 { app.midi.toolbar_width } else { 420.0 }
 }
 
-/// The toolbar, left to right: the Actions menu, the Grid menu, the velocity buttons, and Quantize
-/// with its options. Every item runs a registered command on the edited clip, Legato and Quantize
+/// The toolbar, left to right: the Actions menu, the Grid menu, the scale pickers, the velocity
+/// buttons, and Quantize with its options. The scale pickers show in the piano roll only, whose rows
+/// they highlight. Every other item runs a registered command on the edited clip, Legato and Quantize
 /// on the whole clip and the velocity steps on the selected notes only; settings the engine
 /// doesn't keep yet (note colour, snap, note length, the time ruler, audition, follow) have no
 /// item. It is laid out left to right, so Tab follows what the eye reads, and right-aligned in
@@ -962,6 +965,9 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     });
     widths.push(actions.response.rect.width());
     widths.push(grid_menu(app, &mut tb));
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::PianoRoll {
+        widths.extend(scale_pickers(app, &mut tb, cid));
+    }
     // The velocity steps change the selected notes only, so they wait for a selection.
     let has_selection = !app.midi.selected.is_empty();
     let vel_down = crate::localization::text("Vel −10");
@@ -1097,8 +1103,101 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
     width
 }
 
-/// Background rows, piano keys and the grid.
-fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
+/// The scale pickers: a root, and a scale or follow the session key or none. Each is as wide as the
+/// value it shows, up to [`PICKER_MAX_W`]. Returns their widths, for the toolbar's sum.
+fn scale_pickers(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) -> [f32; 2] {
+    let s = app.engine.session();
+    let at = s.find_clip(cid).map_or(0, |(_, c)| c.start);
+    let choice = midi_editor_scale(s);
+    let (followed, shown) = (session_key_at(s, at), choice.resolve(s, at));
+    let scale_value = match (choice, followed) {
+        (ScaleChoice::Follow, Some(k)) => {
+            let key = format!("{} {}", pitch_class_name(k.root), crate::localization::text(k.scale.label()));
+            crate::localized_format!("Session key: {key}", key = key)
+        }
+        (ScaleChoice::Follow, None) => crate::localization::text("Session key: none").to_owned(),
+        (ScaleChoice::Off, _) => crate::localization::text("None").to_owned(),
+        (ScaleChoice::Fixed(k), _) => crate::localization::text(k.scale.label()).to_owned(),
+    };
+    let root_value = shown.map_or("–", |k| pitch_class_name(k.root));
+    let mut pick: Option<serde_json::Value> = None;
+    let root = picker(ui, crate::localization::text("Scale root"), root_value, |ui| {
+        for pc in 0..12u8 {
+            if ui.selectable_label(shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
+                // A root on its own keeps the scale shown, or starts at Major.
+                let scale = shown.map_or(Scale::Major, |k| k.scale);
+                pick = Some(json!({"scale": scale.id(), "root": pc}));
+            }
+        }
+        if pick.is_some() {
+            // A choice by Enter is not a pointer click, so close the menu here.
+            ui.close();
+        }
+    });
+    let scale = picker(ui, crate::localization::text("Scale"), &scale_value, |ui| {
+        if ui.selectable_label(choice == ScaleChoice::Follow, crate::localization::text("Follow Session Key")).clicked() {
+            pick = Some(json!({"scale": "follow"}));
+        }
+        if ui.selectable_label(choice == ScaleChoice::Off, crate::localization::text("None")).clicked() {
+            pick = Some(json!({"scale": "none"}));
+        }
+        ui.separator();
+        for scale in Scale::ALL {
+            let on = matches!(choice, ScaleChoice::Fixed(k) if k.scale == scale);
+            if ui.selectable_label(on, crate::localization::text(scale.label())).clicked() {
+                // Choosing a scale while following keeps the followed root.
+                let root = shown.map_or(0, |k| k.root);
+                pick = Some(json!({"scale": scale.id(), "root": root}));
+            }
+        }
+        if pick.is_some() {
+            ui.close();
+        }
+    });
+    if let Some(p) = pick
+        && let Err(e) = app.run("midi.scale", p)
+    {
+        announce(app, e);
+    }
+    [root, scale]
+}
+
+/// The widest a scale picker gets; a longer value (a translation, say) ends in "…" and is whole in
+/// the tooltip.
+const PICKER_MAX_W: f32 = 200.0;
+
+/// One picker of the toolbar: a selector named `name` as wide as `value` needs, with its `menu`.
+/// Returns its width.
+fn picker(ui: &mut Ui, name: &str, value: &str, menu: impl FnOnce(&mut Ui)) -> f32 {
+    let t = Tokens::current();
+    let h = HEADER_H - 4.0;
+    // The selector's own text size, and the room it keeps for its arrow and margins.
+    let text_w = ui.painter().layout_no_wrap(value.to_owned(), regular((h * 0.62).clamp(8.0, 12.0)), t.text).size().x;
+    let w = (text_w + h * 0.8 + 8.0).ceil().min(PICKER_MAX_W);
+    let tooltip = format!("{name}: {value}");
+    let resp = selector_box_named(ui, w, h, value, t.text, SelectorLabels { name, value, tooltip: &tooltip });
+    picker_menu(&resp, menu);
+    resp.rect.width()
+}
+
+/// Show `menu` under the selector `resp`, handing focus back to the selector when the menu
+/// closes (by a choice or Escape), so the keyboard stays on the picker.
+fn picker_menu(resp: &egui::Response, menu: impl FnOnce(&mut Ui)) {
+    let id = egui::Popup::default_response_id(resp);
+    let was_open = egui::Popup::is_id_open(&resp.ctx, id);
+    egui::Popup::menu(resp).show(menu);
+    if was_open && !egui::Popup::is_id_open(&resp.ctx, id) {
+        resp.request_focus();
+    }
+}
+
+/// Width of the strip that marks an in-scale row at the roll's left edge.
+const SCALE_STRIP_W: f32 = 4.0;
+
+/// Background rows, piano keys and the grid. With a scale, rows in it are tinted and marked by a
+/// strip at the left edge, and the root's rows are underlined and named on their key.
+fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>, scale: Option<KeyScale>) {
+    let m = Tokens::current().midi;
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
@@ -1106,18 +1205,38 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
         let pitch = top - r;
         let y = g.y_of(pitch);
         let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), ROW_H));
-        painter.rect_filled(row, 0.0, if is_black(pitch) { ROW_BLACK } else { ROW_WHITE });
+        let fill = match scale {
+            Some(k) if k.contains(pitch) => m.row_in_scale,
+            Some(_) => m.row_out_scale,
+            None if is_black(pitch) => m.row_black,
+            None => m.row_white,
+        };
+        painter.rect_filled(row, 0.0, fill);
+        if scale.is_some_and(|k| k.contains(pitch)) {
+            painter.rect_filled(Rect::from_min_size(row.min, vec2(SCALE_STRIP_W, ROW_H)), 0.0, m.scale_mark);
+        }
         let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, ROW_H - 1.0));
-        painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
+        painter.rect_filled(key, 1.0, if is_black(pitch) { m.key_black } else { m.key_white });
+        let root = scale.is_some_and(|k| k.is_root(pitch));
+        if (pitch.rem_euclid(12) == 0 || root)
+            && let Ok(p) = u8::try_from(pitch)
+            && p <= 127
+        {
+            let ink = if is_black(pitch) { m.key_label_on_black } else { m.key_label };
+            painter.text(pos2(key.max.x - 3.0, key.center().y), Align2::RIGHT_CENTER, soundcraft_midi::note_name(p), regular(8.0), ink);
+        }
         if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
-            painter.text(
-                pos2(key.max.x - 3.0, key.center().y),
-                Align2::RIGHT_CENTER,
-                soundcraft_midi::note_name(pitch as u8),
-                regular(8.0),
-                Color32::from_rgb(40, 40, 40),
-            );
-            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, m.octave_line));
+        }
+    }
+    // Root rows are underlined inside their own row, after every row is filled.
+    if let Some(k) = scale {
+        for r in 0..=rows + 1 {
+            let pitch = top - r;
+            if k.is_root(pitch) && (0..=127).contains(&pitch) {
+                let y = g.y_of(pitch) + ROW_H - 1.0;
+                painter.line_segment([pos2(roll.min.x, y), pos2(roll.max.x, y)], Stroke::new(2.0, m.scale_mark));
+            }
         }
     }
     // Grid.
@@ -1126,10 +1245,7 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     while tick <= len_ticks {
         let bar = tick % (TICKS_PER_QUARTER * 4) == 0;
         let x = g.x_of(tick);
-        painter.line_segment(
-            [pos2(x, roll.min.y), pos2(x, roll.max.y)],
-            Stroke::new(1.0, if bar { Color32::from_rgb(80, 80, 86) } else { Color32::from_rgb(50, 50, 54) }),
-        );
+        painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, if bar { m.bar_line } else { m.grid_line }));
         tick = tick.saturating_add(step);
     }
 }
@@ -1160,6 +1276,7 @@ fn grid_stride(grid_ticks: i64, px_per_tick: f32) -> i64 {
 /// The notes, with a drag in progress applied.
 fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color32) {
     let Roll { sequence, grid_ticks, .. } = *g;
+    let m = Tokens::current().midi;
     // Notes.
     let drag = app.midi.drag.clone();
     for (i, n) in sequence.notes.iter().enumerate() {
@@ -1179,11 +1296,11 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
-            Color32::WHITE
+            m.note_selected
         } else {
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
-        painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+        painter.rect(r, 2.0, fill, Stroke::new(1.0, m.note_outline), StrokeKind::Inside);
     }
 }
 
@@ -1229,13 +1346,8 @@ fn note_pointer(
     // Rubber-band selection on empty space.
     if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
         let band = Rect::from_two_pos(a, b);
-        ui.painter().rect(
-            band,
-            0.0,
-            Color32::from_rgba_unmultiplied(120, 170, 255, 40),
-            Stroke::new(1.0, Color32::from_rgb(120, 170, 255)),
-            StrokeKind::Inside,
-        );
+        let accent = Tokens::current().accent;
+        ui.painter().rect(band, 0.0, accent.gamma_multiply(0.16), Stroke::new(1.0, accent), StrokeKind::Inside);
         if resp.drag_stopped() {
             app.midi.selected = sequence
                 .notes
@@ -1591,15 +1703,25 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     let Roll { sequence, vel, .. } = *g;
     let t = Tokens::current();
     // Velocity lane.
-    ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
+    ui.painter().rect_filled(vel, 0.0, t.midi.lane_bg);
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
+    // Each mark sits on an outline, as the notes do, so a track colour close to the lane's
+    // (most of them on the light lane) still shows.
+    let outline = |fill: Color32| {
+        let [r, g, b, a] = craft_theme::identifiable_outline(t.midi.note_outline.into(), fill.into(), &[t.midi.lane_bg.into()], false).0;
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+    let (base_outline, selected_outline) = (outline(base), outline(t.midi.note_selected));
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
-        let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
-        ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
-        ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
+        let (col, edge) = if app.midi.selected.contains(&i) { (t.midi.note_selected, selected_outline) } else { (base, base_outline) };
+        let (foot, tip) = (pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h));
+        ui.painter().line_segment([foot + vec2(0.0, 1.0), tip], Stroke::new(5.0, edge));
+        ui.painter().circle_filled(tip, 3.5, edge);
+        ui.painter().line_segment([foot, tip], Stroke::new(3.0, col));
+        ui.painter().circle_filled(tip, 2.5, col);
     }
     if let Some(down) = ui.input(|i| primary_press(&i.events)) {
         app.midi.vel_press = Some(down).filter(|(p, _)| vel.contains(*p));
@@ -2081,6 +2203,19 @@ mod tests {
             assert!(2.0 * trim_zone(width) < width, "a {width} pt note has a middle outside its trim zones");
         }
         assert!(trim_zone(400.0) > trim_zone(3.0), "wide notes get a larger zone than narrow ones");
+    }
+
+    #[test]
+    fn reference_notes_stand_out_on_every_row_of_both_themes() {
+        for (name, m) in [("dark", Tokens::DARK.midi), ("light", Tokens::LIGHT.midi)] {
+            for track in [[0, 0, 0], [40, 40, 42], [90, 140, 220], [230, 200, 60], [255, 255, 255]] {
+                let ink = reference_ink(track, &m);
+                for row in [m.row_white, m.row_black, m.row_in_scale, m.row_out_scale] {
+                    let ratio = craft_theme::contrast::contrast_ratio(ink.into(), row.into());
+                    assert!(ratio >= REFERENCE_CONTRAST, "{name}: {track:?} drawn as {ink:?} is {ratio:.2} on {row:?}");
+                }
+            }
+        }
     }
 
     #[test]

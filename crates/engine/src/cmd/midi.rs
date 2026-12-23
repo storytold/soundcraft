@@ -1,11 +1,12 @@
 //! MIDI note editing (MIDI Editor, pencil on MIDI tracks).
 use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, track_param, tracks_required};
 
+use super::more_util::{set_text, text};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
-use soundcraft_time::TICKS_PER_QUARTER;
+use soundcraft_midi::{KeyScale, Note, Scale, Sequence, parse_pitch_class, pitch_class_name};
+use soundcraft_model::{Clip, ClipContent, ClipId, EditState, Session, TrackId};
+use soundcraft_time::{Samples, TICKS_PER_QUARTER};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -60,6 +61,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{tracks?, shown?: bool} (toggles when omitted) — MIDI tracks whose notes the MIDI Editor shows, read-only, behind the edited clip",
             has_tracks,
             reference_tracks
+        ),
+        cmd!(
+            noundo "midi.scale",
+            "MIDI Editor Scale",
+            [],
+            None,
+            "{scale?: 'follow'|'none'|'major'|'natural_minor'|…, root?: 'C'…'B' or 0–11} (without scale: the current one) — rows the MIDI Editor highlights; 'follow' uses the session key at the edited clip's start",
+            always,
+            editor_scale
         ),
     ]
 }
@@ -402,6 +412,113 @@ pub(super) fn seq_ref<'a>(e: &'a Engine, id: ClipId, cmd: &str) -> Result<&'a Se
     }
 }
 
+/// `edit.flags` text setting holding the MIDI Editor's scale: absent follows the session key.
+const SCALE_SETTING: &str = "midi_editor.scale";
+
+/// The scale the MIDI Editor highlights, as chosen by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleChoice {
+    /// Not chosen: use the session key at the edited clip's start.
+    Follow,
+    /// Highlighting turned off.
+    Off,
+    Fixed(KeyScale),
+}
+
+impl ScaleChoice {
+    /// The scale to highlight for a clip starting at `at`.
+    pub fn resolve(self, s: &Session, at: Samples) -> Option<KeyScale> {
+        match self {
+            ScaleChoice::Follow => session_key_at(s, at),
+            ScaleChoice::Off => None,
+            ScaleChoice::Fixed(k) => Some(k),
+        }
+    }
+}
+
+/// The stored scale setting as it is, absent when following; Undo and Redo carry it over.
+pub(crate) fn scale_setting(edit: &EditState) -> Option<String> {
+    text(edit, SCALE_SETTING)
+}
+
+pub(crate) fn set_scale_setting(edit: &mut EditState, value: Option<&str>) {
+    set_text(edit, SCALE_SETTING, value);
+}
+
+/// The MIDI Editor's scale choice. A saved value it can't read counts as not chosen.
+pub fn midi_editor_scale(s: &Session) -> ScaleChoice {
+    match text(&s.edit, SCALE_SETTING).as_deref() {
+        None => ScaleChoice::Follow,
+        Some("none") => ScaleChoice::Off,
+        Some(v) => KeyScale::parse(v).map_or(ScaleChoice::Follow, ScaleChoice::Fixed),
+    }
+}
+
+/// The session key in effect at `at`, if its text reads as a key ("D minor"); otherwise no key.
+pub fn session_key_at(s: &Session, at: Samples) -> Option<KeyScale> {
+    s.key_signatures.iter().rev().find(|(t, _)| *t <= at).and_then(|(_, k)| KeyScale::parse(k))
+}
+
+/// Set (or, without `scale`, report) the scale the MIDI Editor highlights. The reply names it as the
+/// parameters do, so a script can put back what it read.
+fn editor_scale(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.scale";
+    let root = match p.get("root") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n < 12)
+                .and_then(|n| u8::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(parse_pitch_class))
+                .ok_or_else(|| bad(CMD, "`root` must be a note name C to B or a number 0 to 11"))?,
+        ),
+    };
+    if p.get("scale").is_none_or(Value::is_null) {
+        // Not read as a query: the root asked for would be dropped without a word.
+        if root.is_some() {
+            return Err(bad(CMD, "`root` needs a `scale`"));
+        }
+        return Ok(scale_reply(midi_editor_scale(e.session())));
+    }
+    let Some(scale) = str_param(p, "scale") else {
+        return Err(bad(CMD, "`scale` must be a string: follow, none or a scale id"));
+    };
+    let choice = match scale {
+        "follow" | "none" if root.is_some() => return Err(bad(CMD, format!("`root` does not apply to `{scale}`"))),
+        "follow" => ScaleChoice::Follow,
+        "none" => ScaleChoice::Off,
+        id => {
+            let scale = Scale::from_id(id).ok_or_else(|| {
+                let ids: Vec<_> = Scale::ALL.iter().map(|s| s.id()).collect();
+                bad(CMD, format!("unknown scale `{id}`; use follow, none or one of {}", ids.join(", ")))
+            })?;
+            let root = root.unwrap_or(match midi_editor_scale(e.session()) {
+                ScaleChoice::Fixed(k) => k.root,
+                _ => 0,
+            });
+            ScaleChoice::Fixed(KeyScale::new(root, scale))
+        }
+    };
+    let value = match choice {
+        ScaleChoice::Follow => None,
+        ScaleChoice::Off => Some("none".to_string()),
+        ScaleChoice::Fixed(k) => Some(k.storage()),
+    };
+    if scale_setting(&e.session().edit) != value {
+        set_scale_setting(&mut e.session_mut().edit, value.as_deref());
+    }
+    Ok(scale_reply(choice))
+}
+
+fn scale_reply(choice: ScaleChoice) -> Value {
+    let scales = Scale::ALL.map(Scale::id);
+    match choice {
+        ScaleChoice::Follow => json!({"scale": "follow", "scales": scales}),
+        ScaleChoice::Off => json!({"scale": "none", "scales": scales}),
+        ScaleChoice::Fixed(k) => json!({"scale": k.scale.id(), "root": pitch_class_name(k.root), "scales": scales}),
+    }
+}
+
 pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
     match e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => Ok(sequence),
@@ -617,6 +734,73 @@ mod tests {
     use soundcraft_model::{ChannelFormat, TrackKind};
 
     #[test]
+    fn the_scale_choice_is_saved_and_can_follow_the_session_key_again() {
+        let mut e = Engine::default();
+        assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Follow);
+        let r = e.execute("midi.scale", &json!({"scale": "dorian", "root": "D"})).unwrap();
+        assert_eq!((&r["scale"], &r["root"]), (&json!("dorian"), &json!("D")));
+        let dorian = ScaleChoice::Fixed(KeyScale::new(2, Scale::Dorian));
+        let back = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(midi_editor_scale(&back), dorian, "the choice is saved with the session");
+        // A new scale keeps the chosen root; a flat name picks the same root as its sharp.
+        e.execute("midi.scale", &json!({"scale": "blues"})).unwrap();
+        assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Fixed(KeyScale::new(2, Scale::Blues)));
+        e.execute("midi.scale", &json!({"scale": "major", "root": "Eb"})).unwrap();
+        assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Fixed(KeyScale::new(3, Scale::Major)));
+        e.execute("midi.scale", &json!({"scale": "none"})).unwrap();
+        assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Off);
+        e.execute("midi.scale", &json!({"scale": "follow"})).unwrap();
+        assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Follow);
+    }
+
+    #[test]
+    fn a_scale_read_without_parameters_can_be_put_back() {
+        let mut e = Engine::default();
+        for choice in [json!({"scale": "follow"}), json!({"scale": "none"}), json!({"scale": "harmonic_minor", "root": "F#"})] {
+            e.execute("midi.scale", &choice).unwrap();
+            let (before, chosen) = (e.session().edit.flags.clone(), midi_editor_scale(e.session()));
+            let read = e.execute("midi.scale", &json!({})).unwrap();
+            assert_eq!((&read["scale"], read.get("root")), (&choice["scale"], choice.get("root")));
+            assert_eq!(e.session().edit.flags, before, "reading changes nothing");
+            e.execute("midi.scale", &json!({"scale": "major", "root": "C"})).unwrap();
+            e.execute("midi.scale", &read).unwrap();
+            assert_eq!(midi_editor_scale(e.session()), chosen, "{read}");
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_scale_choice() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        e.execute("midi.new_clip", &json!({"track": t.0})).unwrap();
+        e.execute("midi.scale", &json!({"scale": "dorian", "root": "D"})).unwrap();
+        let dorian = ScaleChoice::Fixed(KeyScale::new(2, Scale::Dorian));
+        assert!(e.undo());
+        assert_eq!(midi_editor_scale(e.session()), dorian, "undoing an edit keeps the scale");
+        e.execute("midi.scale", &json!({"scale": "follow"})).unwrap();
+        assert!(e.redo());
+        assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Follow, "redoing an edit keeps following");
+    }
+
+    #[test]
+    fn a_bad_scale_or_root_changes_nothing() {
+        let mut e = Engine::default();
+        e.execute("midi.scale", &json!({"scale": "lydian", "root": 5})).unwrap();
+        let before = e.session().edit.flags.clone();
+        for p in [
+            json!({"root": "D"}),
+            json!({"scale": 2}),
+            json!({"scale": "klezmer"}),
+            json!({"scale": "major", "root": "H"}),
+            json!({"scale": "major", "root": 12}),
+            json!({"scale": "none", "root": "C"}),
+        ] {
+            assert!(e.execute("midi.scale", &p).is_err(), "{p}");
+            assert_eq!(e.session().edit.flags, before, "{p}");
+        }
+    }
+
+    #[test]
     fn editor_tool_switches_and_refuses_unknown_tools() {
         let mut e = Engine::default();
         assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "select");
@@ -659,6 +843,19 @@ mod tests {
             assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");
             assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "piano_roll");
         }
+    }
+
+    #[test]
+    fn following_uses_the_key_in_effect_and_ignores_unreadable_keys() {
+        let mut e = Engine::default();
+        e.execute("event.add_key_change", &json!({"key": "D minor", "at": 0})).unwrap();
+        e.execute("event.add_key_change", &json!({"key": "my own key", "at": 48000})).unwrap();
+        e.execute("event.add_key_change", &json!({"key": "Bb major", "at": 96000})).unwrap();
+        let s = e.session();
+        assert_eq!(session_key_at(s, 47999), Some(KeyScale::new(2, Scale::NaturalMinor)));
+        assert_eq!(session_key_at(s, 48000), None, "unreadable key text is no key");
+        assert_eq!(ScaleChoice::Follow.resolve(s, 96000), Some(KeyScale::new(10, Scale::Major)));
+        assert_eq!(ScaleChoice::Off.resolve(s, 96000), None);
     }
 
     #[test]
