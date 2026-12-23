@@ -223,6 +223,10 @@ fn recorded_sequence(
         MidiPass::Loop { stopped: Some(at), .. } if events.len() <= MAX_MIDI_TAKE_EVENTS => Some(at.clamp(range.start, range.end)),
         _ => None,
     };
+    // Stopped before the loop began, in its pre-roll: a key pressed there was not heard in the loop.
+    if round == 0 && stop_at == Some(range.start) {
+        down.retain(|_, open| open.3 >= range.start);
+    }
     for (key, open) in down {
         close(&mut seq, key, open, stop_at.map_or(end_tick, tick), 64, round, stop_at.unwrap_or(range.end));
     }
@@ -684,6 +688,36 @@ mod tests {
         let got =
             notes_of(&midi_take_sequence(&s, &MidiInput::default(), range, MidiPass::Loop { stopped: Some(48_000), marked: true }, &events, &[]));
         assert_eq!(got.iter().map(|n| (n.2, n.3)).collect::<Vec<_>>(), [(960, 2880)]);
+    }
+
+    #[test]
+    fn a_stop_in_the_loop_pre_roll_keeps_the_parts_in_the_loop() {
+        let mut e = Engine::default();
+        let tracks = [armed(&mut e, "Keys", "none"), armed(&mut e, "Pad", "none")];
+        let range = Range::new(96_000, 192_000);
+        add_midi_recording(&mut e, range, &[ev(120_000, 0, 0x90, 60, 100), ev(144_000, 0, 0x80, 60, 0)], &[], false);
+        let parts = tracks.map(|t| sequence(&e, t, range));
+        let inputs = midi_record_inputs(&e);
+        // A key pressed in the pre-roll and still down at the stop, before the loop or right where it starts.
+        let held = ev(50_000, 0, 0x90, 72, 100);
+        let pass = |stopped: Samples| MidiPass::Loop { stopped: Some(stopped), marked: true };
+        for stopped in [60_000, range.start] {
+            let take = add_midi_recording_from(&mut e, range, pass(stopped), &[held], &[], &inputs, false);
+            assert!(take.clips.is_empty(), "nothing was played in the loop (stopped at {stopped})");
+        }
+        assert_eq!(tracks.map(|t| sequence(&e, t, range)), parts);
+        e.run("edit.undo").unwrap();
+        assert!(tracks.iter().all(|t| e.session().track(*t).unwrap().clips().is_empty()), "the stops made no undo step");
+        // What was played in the loop is recorded: the key itself once the loop started, also when
+        // the pass stopped where the next round starts, and a key pressed in the loop before the
+        // playhead was moved in front of it.
+        let notes = |stopped: Samples, events: &[MidiTakeEvent]| {
+            let seq = midi_take_sequence(e.session(), &MidiInput::default(), range, pass(stopped), events, &[]);
+            seq.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect::<Vec<_>>()
+        };
+        assert_eq!(notes(120_000, &[held]), [(72, 0, 960)]);
+        assert_eq!(notes(range.start, &[held, ev(range.end, u8::MAX, MidiTakeEvent::WRAP, 0, 0)]), [(72, 0, 3840)]);
+        assert_eq!(notes(60_000, &[ev(120_000, 0, 0x90, 60, 100)]).len(), 1);
     }
 
     #[test]
