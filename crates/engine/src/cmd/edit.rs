@@ -72,7 +72,9 @@ pub fn specs() -> Vec<CommandSpec> {
             s.edit.selection = s.edit.timeline_selection;
             Ok(json!({}))
         }),
-        cmd!(noundo "edit.move_selection_left", "Move Edit Left", ["Edit", "Selection"], Some("Cmd+Alt+L"), "{}", always, |e, _| shift_selection(e, -1)),
+        cmd!(noundo "edit.move_selection_left", "Move Edit Left", ["Edit", "Selection"], Some("Cmd+Alt+Shift+L"), "{}", always, |e, _| shift_selection(e, -1)),
+        // No Shift, unlike Move Edit Left: with Shift the ' key can type another character (" on Dvorak, where egui
+        // then reports the key as Q), and the shortcut would not run.
         cmd!(noundo "edit.move_selection_right", "Move Edit Right", ["Edit", "Selection"], Some("Cmd+Alt+'"), "{}", always, |e, _| shift_selection(e, 1)),
         cmd!(noundo "edit.halve_selection", "Halve Edit", ["Edit", "Selection"], None, "{}", always, |e, _| scale_selection(e, 0.5)),
         cmd!(noundo "edit.double_selection", "Double Edit", ["Edit", "Selection"], None, "{}", always, |e, _| scale_selection(e, 2.0)),
