@@ -25,6 +25,9 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
     let snd = src.mixer.sends.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let dst = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    if !soundcraft_mix::has_pan_and_sends(dst.kind) {
+        return Err(bad(CMD, super::NO_SENDS));
+    }
     // A move within its track changes no routing: a send that already loops (a feedback delay) or
     // whose bus is gone can still change slots.
     let reroutes = copy || t != to_t;
@@ -61,11 +64,16 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(a) = shown {
         tr.view = view_id(&on_slot(&a, to8));
     }
+    // The slot's send is another one now (the one it held is replaced), and a moved send has left its slot.
+    e.replace_send(to_t, to);
+    if !copy {
+        e.replace_send(t, from);
+    }
     Ok(json!({"track": to_t, "slot": to}))
 }
 
 /// The send slot a send lane belongs to.
-fn send_of(a: &AutoParam) -> Option<u8> {
+pub(super) fn send_of(a: &AutoParam) -> Option<u8> {
     match a {
         AutoParam::SendLevel(i) | AutoParam::SendPan(i) | AutoParam::SendMute(i) => Some(*i),
         _ => None,

@@ -341,3 +341,69 @@ fn save_copy_refuses_the_open_destination_even_when_its_file_is_missing() {
     app.run("session.save_copy", json!({"path":copy})).unwrap();
     assert!(soundcraft_engine::io::session_file(copy.to_str().unwrap()).exists());
 }
+
+#[test]
+fn export_snapshot_keeps_pending_instrument_values_without_consuming_the_live_queue() {
+    let dir = Folder::new();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    let live_param = |engine: &Engine| engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params["cutoff"];
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    let original_value = live_param(&app.engine);
+    let generation = app.engine.state_generation(keys, soundcraft_mix::INSTRUMENT_SLOT);
+    app.editor_instrument_params.push(crate::QueuedInstrumentParam {
+        track: keys,
+        param: "cutoff".into(),
+        value: 440.0,
+        session_at_queue: Some(original_value),
+        generation,
+    });
+    let doc = app.engine.session_arc();
+    let rev = app.engine.revision;
+    let copy = dir.path("Queue.scraft");
+    app.run("session.save_copy", json!({"path":copy})).unwrap();
+    let mut reopened = Engine::default();
+    soundcraft_engine::io::open_session(&mut reopened, &copy).unwrap();
+    assert_eq!(live_param(&reopened), 440.0);
+    assert_eq!(live_param(&app.engine), original_value);
+    assert_eq!(app.editor_instrument_params.len(), 1);
+    assert_eq!(app.editor_instrument_params[0].value, 440.0);
+    assert_eq!(app.engine.revision, rev);
+    assert!(Arc::ptr_eq(&doc, &app.engine.session_arc()));
+
+    // A later explicit edit supersedes the queued gesture when making another snapshot.
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 880})).unwrap();
+    assert_eq!(live_param(&app.export_engine()), 880.0);
+    assert_eq!(app.editor_instrument_params.len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_copy_cannot_replace_the_open_session_via_a_missing_parent_traversal() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let active = dir.path("Open.scraft");
+    app.run("session.save_as", json!({"path":active})).unwrap();
+    let bytes = std::fs::read(&active).unwrap();
+    app.captured_states_for_test = Some(capture(track));
+    let alias = dir.path("new/../Open.scraft");
+    assert!(app.run("session.save_copy", json!({"path":alias,"replace":true})).is_err());
+    assert_eq!(std::fs::read(&active).unwrap(), bytes);
+    assert!(!dir.path("new").exists());
+    assert!(!app.engine.is_dirty());
+}
+
+#[test]
+fn save_copy_never_removes_the_open_session_as_a_staging_file() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let active = dir.path("Copy.scraft.tmp");
+    app.run("session.save_as", json!({"path":active})).unwrap();
+    let bytes = std::fs::read(&active).unwrap();
+    app.captured_states_for_test = Some(capture(track));
+    let copy = dir.path("Copy.scraft");
+    assert!(app.run("session.save_copy", json!({"path":copy,"replace":true})).is_err());
+    assert_eq!(std::fs::read(&active).unwrap(), bytes);
+    assert!(!copy.exists());
+    assert!(!app.engine.is_dirty());
+}

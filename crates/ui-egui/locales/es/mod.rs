@@ -1711,8 +1711,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send to Back" => "Enviar al fondo",
         "Send To..." => "Enviar a...",
         "Send {which}" => "Envío {which}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic derecho para opciones"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · {fine_drag} o Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic con {mute_key} para silenciar · clic derecho para opciones"
         }
         "Send {which} · Choose destination" => "Envío {which} · Elegir destino",
         "Send {} · {}" => "Envío {} · {}",
@@ -1801,6 +1801,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espaciar clips…",
         "Spanish" => "Español",
         "Simplified Chinese" => "Chino simplificado",
+        "Finnish" => "Finlandés",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Dividir en mono",
@@ -2184,7 +2185,8 @@ error_templates! {
     "`{name}` has no parameter(s): {list}" => "`{name}` no tiene el/los parámetro(s): {list}",
     "`{name}` is not a Video track" => "`{name}` no es una pista de vídeo",
     "`{name}` is not a built-in instrument" => "`{name}` no es un instrumento integrado",
-    "`{name}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too" => "`{name}` lo usan {n} clip{plural} de la línea de tiempo; pasa `with_clips: true` para eliminarlos también",
+    "`{name}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too" => "`{name}` lo usa 1 clip de la línea de tiempo; pasa `with_clips: true` para eliminarlo también",
+    "`{name}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too" => "`{name}` lo usan {n} clips de la línea de tiempo; pasa `with_clips: true` para eliminarlos también",
     "a bus named `{name}` exists" => "ya existe un bus llamado `{name}`",
     "a group named `{name}` already exists" => "ya existe un grupo llamado `{name}`",
     "a group needs at least one track" => "un grupo necesita al menos una pista",
@@ -2273,7 +2275,7 @@ error_templates! {
     "score too large: over {n} bytes" => "partitura demasiado grande: más de {n} bytes",
     "select MIDI clips" => "selecciona clips MIDI",
     "select a MIDI or instrument track" => "selecciona una pista MIDI o de instrumento",
-    "select a VCA master" => "selecciona un VCA master",
+    "select an active VCA master" => "selecciona un VCA master activo",
     "select a clip" => "selecciona un clip",
     "select a clip in the Clip List, or pass `clips`" => "selecciona un clip en la Lista de clips o pasa `clips`",
     "select a range on the timeline" => "selecciona un rango en la línea de tiempo",

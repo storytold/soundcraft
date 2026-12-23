@@ -4,7 +4,7 @@ use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
-    write_session,
+    write_session, write_session_at,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -17,9 +17,15 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         return save_session_bundle(e, path);
     }
     let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let held = e.clipboard.held_sources(e.session());
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
+    // The session now holds new audio handles for what it played from the old files; the copied
+    // sources it held keep being held, so a paste in this session doesn't add them a second time.
+    let mut clipboard = std::mem::take(&mut e.clipboard);
+    clipboard.rehold(e.session(), &held);
+    e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
@@ -54,10 +60,30 @@ pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    save_session_copy_to(e, super::session_file(path))
 }
 
-/// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
+/// Save to the same resolved name checked by the command, including an extensionless file that
+/// may disappear between the replace confirmation and the write.
+pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
+    let bad = |message: &str| EngineError::BadParams("session.save_copy".into(), message.into());
+    crate::file_access::check_write(&file).map_err(EngineError::Io)?;
+    // Traversal under a missing folder may acquire a different meaning when the writer creates
+    // it; refuse ambiguous paths before creating any directories. An existing alias is resolved
+    // normally by the destination comparison.
+    if file.components().any(|c| matches!(c, std::path::Component::ParentDir)) && file.parent().is_some_and(|parent| parent.canonicalize().is_err()) {
+        return Err(bad("choose a destination without parent traversal through a missing folder"));
+    }
+    if let Some(open) = e.path.as_deref().map(Path::new)
+        && (super::same_save_destination(open, &file) || super::same_save_destination(open, &file.with_extension("scraft.tmp")))
+    {
+        return Err(bad("choose a destination other than the open session"));
+    }
+    write_session_at(e.session(), file, false).map(|(_, n, _)| n)
+}
+
+/// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
+/// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
     open_session_linked(e, path, path)
@@ -70,13 +96,16 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
-    let samples: std::collections::HashSet<_> = s.tracks.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
+    let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
     let mut reader = SourceReader::new(e, s.sample_rate.hz());
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
         match reader.read(src, links, samples.contains(&src.id)) {
-            Ok(audio) => s.pool.insert(src.id, audio),
+            Ok(audio) => {
+                missing.extend(cut_short(src, &audio));
+                s.pool.insert(src.id, audio);
+            }
             Err(err) => missing.push(err),
         }
     }
@@ -97,6 +126,41 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
     let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
     let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
     Ok(Arc::new(SourceAudio::new(buf)))
+}
+
+/// What to report of `src` when its file held less audio than the session saved for it, as a file does that
+/// was cut off while it was copied. The audio there is plays; the rest of `src` is silent.
+pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    let (expected, rounding) = expected_frames(src, audio);
+    (frames.saturating_add(rounding) < expected)
+        .then(|| format!("{}: its audio is shorter than the session expects ({frames} of {expected} frames)", src.path))
+}
+
+/// The length to save for `src` when it goes on at the rate of `audio`: that of `audio`. Of a file that was cut off,
+/// the length it should have, so that opening names it again until it is whole. Not of a recording that opens only at
+/// its saved length ([`length_checked`]): with another one it would be offline.
+pub(crate) fn frames_to_save(src: &Source, audio: &SourceAudio) -> u64 {
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    if length_checked(src) {
+        return frames;
+    }
+    let (expected, rounding) = expected_frames(src, audio);
+    frames.max(expected.saturating_sub(rounding))
+}
+
+/// Whether opening `src` at its own rate takes only a file that holds exactly as many frames as `src` says
+/// (on the desktop: [`SourceReader::read`] verifies it).
+fn length_checked(src: &Source) -> bool {
+    src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some())
+}
+
+/// The length the session expects of `src` at the rate of `audio`, and how many frames rounding may take from it.
+/// Audio brought into a session at another rate has another length, rounded there and here. Not `resampled_len`,
+/// which ends at the longest audio a conversion in memory gives.
+fn expected_frames(src: &Source, audio: &SourceAudio) -> (u64, u64) {
+    let (from, to) = (u64::from(src.sample_rate), u64::from(audio.buffer.sample_rate));
+    if from == to || from == 0 { (src.frames, 0) } else { (src.frames.saturating_mul(to) / from, to.div_ceil(from) + 1) }
 }
 
 /// Whether a session plays `src` from a file outside it, which saving leaves where it is.
@@ -147,7 +211,7 @@ impl SourceReader {
     fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
-        if src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some()) {
+        if length_checked(src) {
             let key = (src.path.clone(), src.reference.digest);
             let same = |x: &Source| {
                 x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)
@@ -356,6 +420,39 @@ mod save_tests {
         save_session(&mut e, &path).unwrap();
         assert_eq!(open_session(&mut r, &path).unwrap(), Vec::<String>::new());
         assert_eq!(r.session().tracks, e.session().tracks);
+    }
+
+    /// #2920: a file that was cut off behind its header opens with the audio it still holds, and is named.
+    #[test]
+    fn opening_names_a_file_that_was_cut_off() {
+        let dir = Scratch::new("cut-off");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        save_session(&mut with_take(0.5), &path).unwrap();
+        let wav = dir.0.join("Audio Files/Audio 1_02.wav");
+        let whole = std::fs::metadata(&wav).unwrap().len();
+        std::fs::File::options().write(true).open(&wav).unwrap().set_len(whole / 2).unwrap();
+        // Decoded into memory, then played from disk.
+        for streamed in [false, true] {
+            let _threshold = streamed.then(|| StreamThreshold::set(1));
+            let mut e = Engine::default();
+            let missing = open_session(&mut e, &path).unwrap();
+            let audio = e.session().pool.get(e.session().sources[0].id).unwrap();
+            assert_eq!(soundcraft_mix::streamed(audio).is_some(), streamed);
+            let left = soundcraft_mix::source_frames(audio);
+            assert!((1..4_800).contains(&left), "{left}");
+            assert_eq!(missing, [format!("Audio Files/Audio 1_02.wav: its audio is shorter than the session expects ({left} of 4800 frames)")]);
+            assert_eq!(e.execute("session.revert", &json!({})).unwrap()["missing"], json!(missing));
+        }
+    }
+
+    /// Longer than a conversion in memory gives, too.
+    #[test]
+    fn a_file_at_another_rate_is_measured_by_the_length_the_session_has() {
+        let mut src = with_take(0.5).session().sources[0].clone();
+        src.frames = 1 << 30;
+        let audio = SourceAudio::new(AudioBuffer { sample_rate: 2 * src.sample_rate, channels: vec![vec![0.0; 10]] });
+        let named = cut_short(&src, &audio).unwrap();
+        assert!(named.ends_with(&format!("(10 of {} frames)", 1u64 << 31)), "{named}");
     }
 
     #[test]
@@ -616,6 +713,26 @@ mod save_tests {
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
+    }
+
+    #[test]
+    fn a_paste_after_save_as_still_finds_the_copied_streamed_take_held() {
+        let dir = Scratch::new("stream-save-as-paste");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut e = reopen(&path);
+        let (track, source) = (e.session().tracks[0].id, e.session().sources[0].id);
+        e.execute("edit.copy", &json!({"tracks": [track], "start": 0, "end": 10_000})).unwrap();
+        let before = e.session().pool.get(source).unwrap().clone();
+        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        save_session(&mut e, &moved).unwrap();
+        assert!(!Arc::ptr_eq(&before, e.session().pool.get(source).unwrap()), "the save replaced the audio handle");
+        let n = e.session().sources.len();
+        e.execute("edit.paste", &json!({"tracks": [track], "at": frames as i64 + 48_000})).unwrap();
+        let pasted = e.session().track(track).unwrap().clips().iter().map(|c| c.source()).collect::<Vec<_>>();
+        assert_eq!(e.session().sources.len(), n, "the paste added a second copy of the take");
+        assert!(pasted.iter().all(|s| *s == Some(source)), "{pasted:?}");
     }
     #[cfg(any(unix, windows))]
     #[test]
@@ -1734,4 +1851,27 @@ mod pipe_tests {
         assert_eq!(opened.unwrap(), [fifo.display().to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn save_session_copy_writes_the_exact_checked_extensionless_path() {
+    // The extensionless file is chosen while it exists. If it disappears before writing, the
+    // normal path resolver would otherwise redirect this copy over the open .scraft file.
+    let dir = std::env::temp_dir().join(format!("soundcraft-copy-resolved-path-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let open = dir.join("Song.scraft");
+    let extensionless = dir.join("Song");
+    let mut e = Engine::default();
+    save_session(&mut e, open.to_str().unwrap()).unwrap();
+    let before = std::fs::read(&open).unwrap();
+    std::fs::write(&extensionless, b"old copy").unwrap();
+    let resolved = super::session_file(extensionless.to_str().unwrap());
+    assert_eq!(resolved, extensionless);
+    std::fs::remove_file(&extensionless).unwrap();
+    assert_eq!(super::session_file(extensionless.to_str().unwrap()), open);
+    save_session_copy_to(&e, resolved).unwrap();
+    assert!(extensionless.is_file());
+    assert_eq!(std::fs::read(&open).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

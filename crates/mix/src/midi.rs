@@ -204,7 +204,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
 }
 
 /// Session audio shared with a sample-playing instrument.
-struct PoolSample(Arc<SourceAudio>);
+pub(crate) struct PoolSample(pub(crate) Arc<SourceAudio>);
 
 impl SampleSource for PoolSample {
     fn sample_rate(&self) -> f32 {
@@ -216,6 +216,33 @@ impl SampleSource for PoolSample {
     fn channel(&self, ch: usize) -> Option<&[f32]> {
         self.0.channel(ch)
     }
+}
+
+/// Hands an insert that plays an impulse response (the IR Reverb) the audio of its
+/// insert's source when it changed: a new response, a cleared one, or a new instance. The plugin
+/// works the response out here, so this belongs to [`MixEngine::sync`](crate::MixEngine::sync),
+/// which may allocate, and never to a render. Missing media plays no reverb.
+pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &soundcraft_model::Insert, s: &Session, external: bool) {
+    let audio = want.sample.and_then(|id| s.pool.get(id));
+    let same = match (slot.impulse.as_ref(), audio) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if same {
+        return;
+    }
+    // A realtime host makes the instance for each response, and for none, off the audio thread
+    // (`create_spec_instance`), and `sync` adopts it: nothing is worked out or freed here. Until
+    // that instance arrives the slot plays what it has.
+    if external {
+        slot.impulse = audio.cloned();
+        return;
+    }
+    let taken = slot.plugin.load_impulse(audio.map(|a| PoolSample(Arc::clone(a))).as_ref().map(|p| p as &dyn SampleSource));
+    // A plugin that plays no impulse response is not asked again for the same audio.
+    let _ = taken;
+    slot.impulse = audio.cloned();
 }
 
 /// Hands a strip's instrument the audio of its insert's sample source when it changed (a new

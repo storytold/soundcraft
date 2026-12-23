@@ -11,17 +11,39 @@ pub(crate) fn is_detached(id: &str) -> bool {
 
 impl SoundApp {
     pub(crate) fn export_engine(&self) -> Engine {
+        let states = self.export_states();
+        let mut copy = detached_engine(&self.engine, states);
+        // The plugin state alone does not include parameters still held by the session: these
+        // override the state on load. Overlay pending editor values on the copy, not the live
+        // session, and use the same generation/value check as a normal save.
+        for entry in self.editor_instrument_params.iter().filter(|entry| self.queued_param_matches_session(entry)) {
+            let params = json!({"track": entry.track.0, "slot": "instrument", "params": {(entry.param.as_str()): entry.value}});
+            if let Err(error) = copy.execute("mix.insert_params", &params) {
+                log::warn!("export: held instrument value skipped; retaining saved value: {error}");
+            }
+        }
+        copy
+    }
+
+    fn export_states(&self) -> soundcraft_playback::PluginStates {
         #[cfg(test)]
         if let Some(states) = &self.captured_states_for_test {
-            let states = current_states(&self.engine, states.clone(), |track, slot| {
+            return current_states(&self.engine, states.clone(), |track, slot| {
                 self.captured_generation_for_test.filter(|&(t, s, _)| t == track && s == slot).map(|(_, _, generation)| generation)
             });
-            return detached_engine(&self.engine, states);
         }
-        let states = self.player.as_ref().map_or_else(Vec::new, |player| {
-            current_states(&self.engine, player.capture_states(), |track, slot| player.state_generation(track, slot))
-        });
-        detached_engine(&self.engine, states)
+        self.player
+            .as_ref()
+            .map_or_else(Vec::new, |player| current_states(&self.engine, player.capture_states(), |track, slot| player.state_generation(track, slot)))
+    }
+
+    pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
+        if let Err(error) = &result {
+            self.ui.status = crate::localization::error_text(error);
+            log::warn!("{id}: {error}");
+        }
+        result
     }
 }
 

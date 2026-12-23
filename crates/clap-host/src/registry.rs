@@ -4,7 +4,7 @@ use crate::ffi::{Bundle, Instance, RawParam};
 use crate::plugin::ClapPlugin;
 use crate::scan as paths;
 use crate::{ClapDescriptor, ClapError, parse_id};
-use clap_sys::ext::params::{CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
+use clap_sys::ext::params::{CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,10 +27,15 @@ struct Registry {
     extra_dirs: Vec<PathBuf>,
     /// The folders the user added (`set_search_dirs`), kept apart so setting them never drops the others.
     user_dirs: Vec<PathBuf>,
+    /// Set by a test harness through [`set_system_folders`]: scans read only `CLAP_PATH` and the
+    /// added folders.
+    no_system_folders: bool,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     /// Each is kept with the copy it was learned from, which the id is made from for the rest of the run.
     infos: HashMap<String, (ClapDescriptor, &'static PluginInfo)>,
+    /// Ids in `infos` whose plugin makes stereo from mono.
+    mono_to_stereo: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
@@ -226,6 +231,9 @@ fn helper_error(path: &Path, why: String) -> ClapError {
 /// which aborts) takes the app down before any error can be logged. The log file is written
 /// unbuffered, so the last `scanning` line then names the plugin that did it.
 fn read_in_process(bundles: &[PathBuf]) -> Vec<Result<Vec<ClapDescriptor>, ClapError>> {
+    // A test may have just stored a progress value in these same counters.
+    #[cfg(test)]
+    let _hold = crate::isolated::hold_progress();
     let started = Instant::now();
     crate::isolated::start_progress(bundles.len());
     let mut failed = 0usize;
@@ -412,8 +420,7 @@ fn plan_walked(
     walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk,
 ) -> (MutexGuard<'static, Registry>, ScanPlan, bool) {
     let r = wait_idle(r);
-    let mut fixed = paths::default_search_paths();
-    fixed.extend(r.extra_dirs.iter().cloned());
+    let fixed = scan_roots(&r);
     let dirs: Vec<PathBuf> = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().collect();
     let (r, w) = unlocked(r, force, || walk_with(&fixed, &dirs));
     let all = w.found.len();
@@ -584,7 +591,7 @@ pub fn scan_reporting(all: bool) -> crate::ScanRead {
 /// and the error says a restart is needed). Returns how many plugins it holds, or why it failed.
 pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
     let r = ensure_scanned_idle(lock());
-    let fixed = in_fixed_folder(path, paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()));
+    let fixed = in_fixed_folder(path, scan_roots(&r));
     if !fixed && !may_load(path) {
         return Err(ClapError::Load(path.display().to_string(), "it is outside the folders this caller may read".into()));
     }
@@ -675,7 +682,7 @@ pub fn set_search_dirs(dirs: Vec<PathBuf>) {
 /// Waits for a scan that is reading, which would otherwise publish the removed folder's plugins again.
 pub fn forget_unsearched() {
     let mut r = wait_idle(lock());
-    let mut searched = paths::default_search_paths();
+    let mut searched = standard_dirs(&r);
     searched.extend(added(&r));
     forget_outside(&mut r, &searched);
 }
@@ -694,7 +701,40 @@ fn forget_outside(r: &mut Registry, searched: &[PathBuf]) {
 /// The standard folders, then the added ones.
 pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let r = lock();
-    (paths::default_search_paths(), added(&r))
+    (standard_dirs(&r), added(&r))
+}
+
+/// The standard folders (unless a test harness turned them off), then `CLAP_PATH`.
+fn standard_dirs(r: &Registry) -> Vec<PathBuf> {
+    if r.no_system_folders { paths::env_search_paths() } else { paths::default_search_paths() }
+}
+
+/// The folders a scan reads as its own: the standard ones (unless turned off), `CLAP_PATH`, then the added ones.
+fn scan_roots(r: &Registry) -> Vec<PathBuf> {
+    let mut dirs = standard_dirs(r);
+    dirs.extend(r.extra_dirs.iter().cloned());
+    dirs
+}
+
+/// Waits while a scan runs, or while a background scan is queued and has not stored its list, so a
+/// change to the folders or the cache isn't overwritten by the list that scan publishes afterwards.
+fn wait_for_scan(mut r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
+    while r.scanning || (r.background && r.scanned.is_none()) {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
+    }
+    r
+}
+
+/// Whether scans read the machine's standard plugin folders (on until turned off). Test harnesses
+/// turn them off so a test never loads the installed plugins; the app never does. Changing it
+/// forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    // A scan running or queued would publish a list from the old folders after this dropped it.
+    let mut r = wait_for_scan(lock());
+    if r.no_system_folders == on {
+        r.no_system_folders = !on;
+        r.publish(None);
+    }
 }
 
 /// The added folders: `add_search_dir`'s, then the user's, each once.
@@ -763,6 +803,24 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
+/// A scan is running or queued on the background thread. Cheap: copies no list.
+pub fn scan_running() -> bool {
+    let r = lock();
+    r.scanning || r.background
+}
+
+/// How far a scan that is already running got. `None` when none is running, including after one
+/// ended without a list. Never starts a scan: a menu refresh can read this and stay idle.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    let r = lock();
+    (r.scanning || r.background).then(crate::isolated::progress)
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan.
+pub fn is_scanned() -> bool {
+    lock().scanned.is_some()
+}
+
 /// Clears the background-scan flag when the background scan ends, also if it unwinds.
 struct BackgroundDone;
 
@@ -773,13 +831,10 @@ impl Drop for BackgroundDone {
 }
 
 pub fn add_search_dir(dir: &Path) -> usize {
-    let mut r = lock();
     // Not while a scan reads: it would publish its own list afterwards and drop what this added.
     // Also while a background scan is queued but has not started: publishing this directory's
     // plugins as the scanned list would make that scan skip the default folders.
-    while r.scanning || (r.background && r.scanned.is_none()) {
-        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
-    }
+    let mut r = wait_for_scan(lock());
     if !r.extra_dirs.iter().any(|d| d == dir) {
         r.extra_dirs.push(dir.to_path_buf());
     }
@@ -812,9 +867,25 @@ pub fn add_search_dir(dir: &Path) -> usize {
             ids.extend(ds.into_iter().map(|d| d.id));
         }
     }
-    // One rebuild for the folder, not one per file.
-    r.publish_merged();
+    publish_added(&mut r);
+    // With no cached scan, the scan the next lookup would run reads every root now, the folder's files kept as just
+    // read: a caller that only reads the cache finds the folder's plugins at once, and no other root's is hidden.
+    if r.scanned.is_none() {
+        let force = std::mem::take(&mut r.force_next);
+        drop(scan_into(r, true, force));
+    }
     ids.len()
+}
+
+/// Publishes what a folder added to the cache, once for the folder rather than once per file. With no cached scan
+/// (none yet, or one dropped by `set_system_folders`) no list is published, only the change: publishing only this
+/// folder's plugins would hide the other roots' until a rescan, so `add_search_dir` then scans every root.
+fn publish_added(r: &mut Registry) {
+    if r.scanned.is_some() {
+        r.publish_merged();
+    } else {
+        r.publish(None);
+    }
 }
 
 fn leak(s: String) -> &'static str {
@@ -847,6 +918,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
         unit,
         taper: Taper::Linear,
         choices,
+        automatable: p.flags & CLAP_PARAM_IS_AUTOMATABLE != 0,
     }
 }
 
@@ -869,14 +941,19 @@ fn build_info(d: &ClapDescriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapError> {
     let plugin_id = parse_id(id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
-    let desc = {
+    let (mut desc, known) = {
         let r = ensure_scanned(lock());
         let desc = copy_for(&r, id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(ClapError::Instantiate(plugin_id.to_string(), "failed before".into()));
         }
-        desc
+        (desc, r.infos.contains_key(id))
     };
+    // The first successful instance pins the verified copy and its info for this id.
+    if !known && let Err(why) = crate::isolated::confirm_first_load(&mut desc) {
+        lock().failed.insert(id.to_string(), desc.path.clone());
+        return Err(helper_error(&desc.path, why));
+    }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(plugin_id));
@@ -895,6 +972,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
                 None => {
                     let i = build_info(&desc, &inst);
                     r.infos.insert(id.to_string(), (desc.clone(), i));
+                    if inst.mono_to_stereo() {
+                        r.mono_to_stereo.insert(id.to_string());
+                    } else {
+                        r.mono_to_stereo.remove(id);
+                    }
                     i
                 }
             };
@@ -929,14 +1011,53 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     instantiate_raw(id).ok().map(|(_, info)| info)
 }
 
+pub fn mono_to_stereo(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().mono_to_stereo.contains(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clears a `background` flag this test set, including when an assertion fails.
+    struct BackgroundGuard;
+    impl Drop for BackgroundGuard {
+        fn drop(&mut self) {
+            lock().background = false;
+        }
+    }
+
+    #[test]
+    fn reading_progress_does_not_start_a_scan_and_reports_one_already_queued() {
+        // Every other test that scans or marks the registry as scanning holds this too, so the registry stays idle
+        // between the checks below.
+        let _registry = crate::registry_test_guard();
+        let had_list = {
+            let r = lock();
+            assert!(!r.scanning && !r.background, "no scan runs while the registry is held by this test");
+            r.scanned.is_some()
+        };
+        assert!(scan_progress().is_none(), "an idle registry has no progress");
+        assert_eq!(is_scanned(), had_list, "asking whether a list is stored does not scan");
+        {
+            let mut r = lock();
+            assert!(!r.scanning && !r.background);
+            assert_eq!(r.scanned.is_some(), had_list, "reading progress does not scan");
+            r.background = true;
+        }
+        let _guard = BackgroundGuard;
+        // Scans in this process reset the same counters.
+        let _hold = crate::isolated::hold_progress();
+        crate::isolated::start_progress(3);
+        crate::isolated::step_progress();
+        assert_eq!(scan_progress(), Some((1, 3)));
+    }
 
     /// The folders are walked and their files stat-ed with the registry unlocked, so its other callers (the plugin
     /// menu asks every frame) don't wait for a slow folder, while another scan does.
     #[test]
     fn a_scan_walks_the_folders_with_the_registry_unlocked() {
+        let _guard = crate::registry_test_guard();
         let (r, _, _) = plan_walked(lock(), false, false, |_, _| {
             let during = registry().try_lock().map(|r| r.scanning);
             assert!(matches!(during, Ok(true)), "the registry is free during the walk, marked as scanning");
@@ -1062,6 +1183,7 @@ mod tests {
     /// A scan for new plugins that finds every file unchanged reports nothing read, however many plugins are listed.
     #[test]
     fn a_scan_that_reads_nothing_says_so() {
+        let _guard = crate::registry_test_guard();
         let dir = std::env::temp_dir().join(format!("sc-clap-read-nothing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Kept.clap");
@@ -1096,6 +1218,7 @@ mod tests {
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.
     #[test]
     fn a_scan_counts_the_files_it_took_in() {
+        let _guard = crate::registry_test_guard();
         let dir = std::env::temp_dir().join(format!("sc-clap-took-in-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("New.clap");
@@ -1269,5 +1392,34 @@ mod tests {
         scan_found(&mut r, vec![path.clone()], &[], true, read, |_| false);
         assert_eq!(reads.get(), 1, "a file that failed itself is skipped while it is unchanged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scan's roots: the standard folders until a test harness turns them off, then only the
+    /// `CLAP_PATH` entries; added folders either way.
+    #[test]
+    fn turning_the_system_folders_off_keeps_only_the_env_and_added_folders() {
+        let mut r = Registry::default();
+        r.extra_dirs.push(PathBuf::from("added"));
+        let on = scan_roots(&r);
+        assert!(paths::default_search_paths().iter().all(|d| on.contains(d)), "{on:?}");
+        assert!(on.contains(&PathBuf::from("added")));
+        r.no_system_folders = true;
+        assert_eq!(scan_roots(&r), [paths::env_search_paths(), vec![PathBuf::from("added")]].concat());
+    }
+
+    /// A folder added while there is no cached scan (none yet, or one just dropped) does not
+    /// become the whole cache: the next lookup still scans every root.
+    #[test]
+    fn adding_a_folder_without_a_cached_scan_leaves_none_cached() {
+        let mut r = Registry::default();
+        let path = PathBuf::from("no-such-folder").join("P.clap");
+        r.files.insert(path.clone(), (at(1), vec![desc("p", &path)]));
+        let version = r.published;
+        publish_added(&mut r);
+        assert!(r.scanned.is_none(), "the next lookup scans every root");
+        assert_ne!(r.published, version, "the change is still announced");
+        r.scanned = Some(Vec::new());
+        publish_added(&mut r);
+        assert!(r.scanned.as_ref().is_some_and(|l| l.iter().any(|d| d.id == "p")), "a cached scan takes the folder's plugins");
     }
 }
