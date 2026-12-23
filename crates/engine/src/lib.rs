@@ -291,6 +291,9 @@ pub struct Engine {
     /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
     pub defer_catalog: bool,
+    /// What plugins were doing when an earlier run ended without quitting (`plugins.last_crash`). The desktop
+    /// app fills it at launch.
+    pub plugin_crashes: Vec<soundcraft_dsp::plugin_activity::Note>,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -477,6 +480,7 @@ impl Engine {
             catalog_index: None,
             #[cfg(any(unix, windows))]
             defer_catalog: false,
+            plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),

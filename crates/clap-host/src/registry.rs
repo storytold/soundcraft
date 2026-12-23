@@ -5,6 +5,7 @@ use crate::plugin::ClapPlugin;
 use crate::scan as paths;
 use crate::{ClapDescriptor, ClapError, parse_id};
 use clap_sys::ext::params::{CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
+use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -906,7 +907,9 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
     }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
+    let activity = note(crate::FORMAT, &desc.name, Action::Load);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(plugin_id));
+    drop(activity);
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
@@ -920,7 +923,9 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
             let info = match r.infos.get(id).filter(|(d, _)| d.path == desc.path) {
                 Some((_, i)) => *i,
                 None => {
+                    let reading = note(crate::FORMAT, &desc.name, Action::Load);
                     let i = build_info(&desc, &inst);
+                    drop(reading);
                     r.infos.insert(id.to_string(), (desc.clone(), i));
                     i
                 }
@@ -936,6 +941,7 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
 
 pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, ClapError> {
     let (inst, info) = instantiate_raw(id)?;
+    let _activity = note(crate::FORMAT, info.name, Action::SetUp);
     let mut p = ClapPlugin::new(inst, info);
     p.prepare(48_000.0, 1024, 2);
     Ok(Box::new(p))

@@ -55,6 +55,10 @@ use std::path::{Path, PathBuf};
 /// Prefix of every hosted-CLAP plugin id.
 pub const ID_PREFIX: &str = "clap:";
 
+/// The format's name in plugin activity notes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FORMAT: &str = "CLAP";
+
 /// The CLAP plugin id inside a `clap:<id>` SoundCraft id (`None` for other ids or an empty id).
 pub fn parse_id(id: &str) -> Option<&str> {
     id.strip_prefix(ID_PREFIX).filter(|s| !s.is_empty() && !s.contains('\0'))

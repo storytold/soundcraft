@@ -61,6 +61,10 @@ use soundcraft_dsp::{Category, Plugin, PluginInfo};
 /// Prefix of every hosted-Audio-Unit plugin id.
 pub const ID_PREFIX: &str = "au:";
 
+/// The format's name in plugin activity notes.
+#[cfg(target_os = "macos")]
+pub(crate) const FORMAT: &str = "Audio Unit";
+
 /// `aufx`: an audio effect.
 pub const TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");
 /// `aumf`: a music effect (an effect that also takes MIDI).

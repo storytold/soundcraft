@@ -24,7 +24,9 @@
 //!   delay lines and reverb tails there); `setActive` does not.
 //!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
-//! lifecycle" below) and aborts the process when it is broken.
+//! lifecycle" below) and aborts the process when it is broken. With `VST3_FIXTURE_CRASH_IN` set,
+//! "Fixture Gain" ends the process itself: `state` when its state is restored, `second_activate`
+//! the second time it is activated.
 //!
 //! Test code: panics are fine here, the host must survive anything anyway.
 
@@ -190,6 +192,10 @@ impl IComponentTrait for GainProcessor {
     unsafe fn setActive(&self, state: TBool) -> tresult {
         log_call(if state != 0 { "setActive(true)" } else { "setActive(false)" });
         if state != 0 {
+            static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
+            if ACTIVATIONS.fetch_add(1, Ordering::SeqCst) == 1 {
+                crash_if_asked("second_activate");
+            }
             if FAIL_NEXT_ACTIVATE.with(|c| c.replace(false)) {
                 return kInternalError;
             }
@@ -207,6 +213,7 @@ impl IComponentTrait for GainProcessor {
         if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } != kResultOk || n != 8 {
             return kResultFalse;
         }
+        crash_if_asked("state");
         let g = f64::from_le_bytes(bytes);
         if !(0.0..=1.0).contains(&g) {
             return kResultFalse;
@@ -1080,6 +1087,13 @@ impl Drop for Live {
 fn violation(what: &str) -> ! {
     eprintln!("vst3-fixture: host contract violation: {what}");
     unsafe { _exit(3) }
+}
+
+/// Stands in for a plugin that crashes: the process is gone, and nothing of the host runs after it.
+fn crash_if_asked(at: &str) {
+    if std::env::var("VST3_FIXTURE_CRASH_IN").is_ok_and(|v| v == at) {
+        unsafe { _exit(9) }
+    }
 }
 
 /// The OS id of the calling thread (`std::thread::current` is gone in exit handlers).
