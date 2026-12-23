@@ -229,7 +229,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // particular event was injected.
     let scripted = app.scripted_key_press_indices();
     // Widgets run after this, so a press or a key the focused control gets earlier in the pass can start a text edit
-    // that `chords_only` cannot see yet. A chord text also uses, coming after one, is not the session's (last field).
+    // that `chords_only` and `typing` cannot see yet. A chord text also uses, coming after one, is not the session's
+    // (last field), whether the control is in the session view or in a floating window.
     let mut may_edit = false;
     let events: Vec<(Key, Option<Key>, Modifiers, bool, bool)> = ctx.input(|i| {
         i.events
@@ -272,7 +273,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
         if transport_only && key != Key::Space && !history
-            || chords_only && (!passes_focus(key, mods) || may_be_text || crate::framework::overlay_open(app, ctx))
+            || chords_only && (!passes_focus(key, mods) || crate::framework::overlay_open(app, ctx))
+            || focused && may_be_text
         {
             continue;
         }

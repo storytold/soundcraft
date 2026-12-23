@@ -207,6 +207,15 @@ fn button_style(selected_fill: Color32, normal_icon: Color32, radius: u8) -> Ico
     }
 }
 
+/// Ends the undo step `key` of the value field `resp` once its drag or its typing is over. In a field that is typed
+/// in, a drag selects text and ends nothing. The step of something else, such as an automation pass, goes on.
+pub(crate) fn end_value_edit(engine: &mut soundcraft_engine::Engine, resp: &Response, key: &str) {
+    let ended = resp.lost_focus() || (resp.drag_stopped() && !resp.has_focus());
+    if ended && engine.merge_key() == Some(key) {
+        engine.end_merge();
+    }
+}
+
 /// Give a bare text field an accessible name without changing its visible layout.
 ///
 /// `TextEdit` alone has a text-input node but no label; kittest 0.37 panics on a visible unnamed
@@ -592,11 +601,12 @@ pub struct FineSlider<'a> {
     integer: bool,
     default: Option<f64>,
     suffix: &'a str,
+    curve: Option<&'a soundcraft_dsp::ParamInfo>,
 }
 
 impl<'a> FineSlider<'a> {
     pub fn new(value: &'a mut f64, range: std::ops::RangeInclusive<f64>) -> Self {
-        Self { value, range, text: "", id_salt: None, show_value: true, logarithmic: false, integer: false, default: None, suffix: "" }
+        Self { value, range, text: "", id_salt: None, show_value: true, logarithmic: false, integer: false, default: None, suffix: "", curve: None }
     }
 
     /// Text after the number in the value box, as `egui::Slider::suffix`.
@@ -640,14 +650,26 @@ impl<'a> FineSlider<'a> {
         self
     }
 
-    /// Whole numbers only, as `egui::Slider::integer`.
+    /// The rail follows the parameter's own travel ([`soundcraft_dsp::Taper::Curve`]) instead of a
+    /// linear or logarithmic one, whatever [`Self::logarithmic`] says. The slider's range must be the parameter's. It never
+    /// shows a value box.
+    pub fn curve(mut self, param: &'a soundcraft_dsp::ParamInfo) -> Self {
+        self.curve = Some(param);
+        self
+    }
+
+    /// Whole numbers only, as `egui::Slider::integer`. Does nothing with [`Self::curve`]: egui would round the travel,
+    /// which is 0 to 1, and only the two ends could be reached.
     pub fn integer(mut self) -> Self {
         self.integer = true;
         self
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let Self { value, range, text, id_salt, show_value, logarithmic, integer, default, suffix } = self;
+        let Self { value, range, text, id_salt, show_value, logarithmic, integer, default, suffix, curve } = self;
+        // The rail is the curve's travel then, 0 to 1: egui must not round it, bend it or show it as the value.
+        let straight = curve.is_none();
+        let (integer, logarithmic, show_value) = (integer && straight, logarithmic && straight, show_value && straight);
         let id = ui.scope_id().with(("fine_slider", id_salt.unwrap_or(text)));
         let before = *value;
         let (fine, x) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.pointer.interact_pos().map(|p| p.x)));
@@ -664,10 +686,24 @@ impl<'a> FineSlider<'a> {
         let travel = f64::from((ui.spacing().slider_width - 2.0 * thickness / 2.5).max(1.0));
         // Where a value sits along the rail (0 to 1), and back, as `egui::Slider` maps them.
         let span = if log { (hi / lo).ln() } else { hi - lo };
-        let along = |v: f64| if span > 0.0 { if log { (v / lo).ln() / span } else { (v - lo) / span } } else { 0.0 };
+        let along = |v: f64| match curve {
+            Some(p) => f64::from(p.to_normalized(v as f32)),
+            None if span > 0.0 => {
+                if log {
+                    (v / lo).ln() / span
+                } else {
+                    (v - lo) / span
+                }
+            }
+            None => 0.0,
+        };
         let at = |n: f64| {
             let n = n.clamp(0.0, 1.0);
-            if log { lo * (n * span).exp() } else { lo + n * span }
+            match curve {
+                Some(p) => f64::from(p.from_normalized(n as f32)),
+                None if log => lo * (n * span).exp(),
+                None => lo + n * span,
+            }
         };
         // How far the value moves for one point of the rail at `v`.
         let per_point = |v: f64| if log { v * span / travel } else { span / travel };
@@ -685,16 +721,44 @@ impl<'a> FineSlider<'a> {
                 *value = moved.clamp(lo, hi);
             }
         }
+        // A screen reader sets the value of a curve's slider, not the travel, so its request is taken before the rail
+        // reads it as travel. The rail's own id is known from the pass before, which put the slider in the tree.
+        let rail_id = id.with("rail");
+        if curve.is_some()
+            && let Some(rail) = ui.data(|d| d.get_temp::<egui::Id>(rail_id))
+        {
+            use egui::accesskit::{Action, ActionData};
+            ui.input_mut(|i| {
+                i.events.retain(|e| match e {
+                    egui::Event::AccessKitActionRequest(r) if r.action == Action::SetValue && r.target_node == rail.accesskit_id() => {
+                        if let Some(ActionData::NumericValue(v)) = r.data
+                            && v.is_finite()
+                        {
+                            *value = v.clamp(lo, hi);
+                        }
+                        false
+                    }
+                    _ => true,
+                });
+            });
+        }
         let start = *value;
         let hold = reset || drag.is_some_and(|d| d.relative);
         let speed = per_point(*value) * scale;
-        let mut slider = egui::Slider::from_get_set(range, |v| {
+        // egui draws only linear and logarithmic rails, so a curve's slider runs over the travel.
+        let rail_range = if curve.is_some() { 0.0..=1.0 } else { range };
+        let mut slider = egui::Slider::from_get_set(rail_range, |v| {
             if let Some(v) = v
                 && !hold
             {
-                *value = v;
+                // egui writes back what it read on every pass; the travel would round the value.
+                if curve.is_none() {
+                    *value = v;
+                } else if v != along(*value) {
+                    *value = at(v);
+                }
             }
-            *value
+            if curve.is_some() { along(*value) } else { *value }
         })
         .show_value(show_value)
         .logarithmic(log)
@@ -708,6 +772,16 @@ impl<'a> FineSlider<'a> {
             slider = slider.drag_value_speed(speed);
         }
         let mut resp = ui.add(slider);
+        if curve.is_some() {
+            ui.data_mut(|d| d.insert_temp(rail_id, resp.id));
+            let shown = *value;
+            ui.ctx().accesskit_node_builder(resp.id, |n| {
+                n.set_min_numeric_value(lo);
+                n.set_max_numeric_value(hi);
+                n.set_numeric_value(shown);
+                n.clear_numeric_value_step();
+            });
+        }
         // A drag from the anchor set the value before the slider read it.
         if *value != before {
             resp.mark_changed();
