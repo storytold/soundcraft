@@ -163,6 +163,9 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn shutdown() {
+        crate::isolated::stop_helpers();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -229,6 +232,7 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn shutdown() {}
 }
 
 /// Every plugin in the standard CLAP folders, `CLAP_PATH` and folders added with
@@ -392,6 +396,14 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// For the app's exit: stops the scan helper processes that are running and starts no more, so a
+/// plugin stuck while loading cannot outlive the app (the helpers' time limit runs only in the app
+/// that started them). The scans that were using them end with their files unread, which the
+/// next launch reads again. Call it once, when the app quits; there is no way back.
+pub fn shutdown() {
+    api::shutdown();
 }
 
 // Scans release the registry while walking folders and reading files. Keep other tests out of
