@@ -124,6 +124,8 @@ mod tests {
 
     #[test]
     fn an_unknown_plugin_stays_unknown_even_when_the_live_instance_parses_text() {
+        // An unknown hosted id is scanned for: never in the machine's installed plugins.
+        crate::cmd::leave_out_system_plugin_folders();
         let mut e = Engine::default();
         let audio = track(&mut e, None);
         plant_insert(&mut e, audio, "clap:does.not.exist", "gain", 0.1);
