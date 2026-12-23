@@ -67,7 +67,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   buffer. The note says the size the device runs at (`device.buffer_running`, from the open
   stream), and a device that reports one size (shared-mode WASAPI reports its period, 480 frames at
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
-  another (a host may round it) is said too.
+  another (a host may round it) is said too. The open input has the same note, under Input and as
+  `input_buffer_note`.
 - **Done (2026-12-08):** latency reporting: the Playback Engine, `ui.audio_device` and
   `setup.playback_engine` show the input and output latency cpal reports per stream. ASIO reports
   the driver's figures; WASAPI shared under-reports (an RME UFX reported 49 ms for a measured 79 ms

@@ -43,6 +43,9 @@ pub struct DeviceInfo {
     pub max_channels: u16,
     /// Standard rates the device accepts (in a format the streams convert).
     pub sample_rates: Vec<u32>,
+    /// The rates (lowest, highest) it accepts, standard or not.
+    #[serde(skip)]
+    pub rate_ranges: Vec<(u32, u32)>,
     /// Buffer range the device reports (`None` when it does not say).
     pub buffer_min: Option<u32>,
     pub buffer_max: Option<u32>,
@@ -68,7 +71,8 @@ impl DeviceInfo {
     /// own that is not known here; its lowest rate then, so [`DeviceInfo::buffer_sizes`] leaves
     /// out no size that may run.
     pub fn opening_rate(&self, wanted: &[u32]) -> Option<u32> {
-        wanted.iter().find(|r| self.sample_rates.contains(r)).or_else(|| self.sample_rates.iter().min()).copied()
+        let offered = |r: &u32| self.rate_ranges.iter().any(|(min, max)| (min..=max).contains(&r));
+        wanted.iter().copied().find(offered).or_else(|| self.rate_ranges.iter().map(|(min, _)| *min).min())
     }
 }
 
@@ -131,6 +135,7 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
     };
     let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
+    let rate_ranges = ranges.iter().map(|c| (c.min_sample_rate(), c.max_sample_rate())).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
     for c in &ranges {
         if let cpal::SupportedBufferSize::Range { min, max } = c.buffer_size() {
@@ -139,7 +144,16 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
         }
     }
     let server = d.id().is_ok_and(|id| behind_server(id.host().name(), id.id()));
-    Some(DeviceInfo { is_default: default_name == Some(name.as_str()), name, max_channels, sample_rates, buffer_min, buffer_max, server })
+    Some(DeviceInfo {
+        is_default: default_name == Some(name.as_str()),
+        name,
+        max_channels,
+        sample_rates,
+        rate_ranges,
+        buffer_min,
+        buffer_max,
+        server,
+    })
 }
 
 /// Every audio system on this machine with its devices. Enumerating can take a moment (some
@@ -239,6 +253,9 @@ pub enum BufferNote {
     /// The open stream runs at another size: the host rounded a fixed size to one the hardware
     /// supports, or the chosen one was too short to run ([`runnable_buffer`]).
     Rounded { want: u32, running: u32 },
+    /// The chosen size was too short to run, so the stream was opened with `used`; it does not
+    /// report the size it runs at.
+    Raised { want: u32, used: u32 },
 }
 
 impl BufferNote {
@@ -255,6 +272,7 @@ impl BufferNote {
             }
             BufferNote::Refused { want, running: None } => format!("The device did not take {want} samples; it runs at its default buffer."),
             BufferNote::Rounded { want, running } => format!("The device runs at {running} samples, not {want}."),
+            BufferNote::Raised { want, used } => format!("The device was opened with {used} samples, not {want}."),
         }
     }
 }
@@ -265,7 +283,10 @@ impl BufferNote {
 pub fn buffer_note(want: Option<u32>, used: Option<u32>, range: Option<(u32, u32)>, running: Option<u32>) -> Option<BufferNote> {
     let want = want?;
     if let Some(used) = used {
-        return Some(running.unwrap_or(used)).filter(|&n| n != want).map(|running| BufferNote::Rounded { want, running });
+        return match running {
+            Some(running) => (running != want).then_some(BufferNote::Rounded { want, running }),
+            None => (used != want).then_some(BufferNote::Raised { want, used }),
+        };
     }
     Some(match range {
         Some((min, max)) if !(min..=max).contains(&want) => BufferNote::OutsideRange { min, max, running },
@@ -431,6 +452,7 @@ mod tests {
             is_default: true,
             max_channels: 2,
             sample_rates: vec![48_000],
+            rate_ranges: vec![],
             buffer_min: Some(64),
             buffer_max: Some(1024),
             server: false,
@@ -461,6 +483,7 @@ mod tests {
             is_default: true,
             max_channels: 2,
             sample_rates: vec![],
+            rate_ranges: vec![],
             buffer_min: Some(1),
             buffer_max: Some(1 << 20),
             server: true,
@@ -483,28 +506,32 @@ mod tests {
     /// A device without the session's rate opens at another one, and the buffers that run follow it.
     #[test]
     fn the_buffers_offered_follow_the_rate_the_device_opens_at() {
-        let device = |sample_rates: Vec<u32>| DeviceInfo {
+        let device = |rate_ranges: Vec<(u32, u32)>| DeviceInfo {
             name: "x".into(),
             is_default: true,
             max_channels: 2,
-            sample_rates,
+            sample_rates: vec![],
+            rate_ranges,
             buffer_min: None,
             buffer_max: None,
             server: true,
         };
         let offered = |d: &DeviceInfo, wanted: &[u32]| d.buffer_sizes(d.opening_rate(wanted).unwrap());
-        let fixed = device(vec![48_000]);
+        let fixed = device(vec![(48_000, 48_000)]);
         assert_eq!(offered(&fixed, &[192_000]), offered(&fixed, &[48_000]), "192 kHz is not offered, so it does not count");
-        let both = device(vec![48_000, 96_000]);
+        let both = device(vec![(48_000, 48_000), (96_000, 96_000)]);
         assert_eq!(both.opening_rate(&[96_000, 48_000]), Some(96_000), "the chosen rate before the session's");
         assert_eq!(both.opening_rate(&[192_000, 96_000]), Some(96_000), "the session's when the chosen one is not offered");
+        // `ui.audio_device` takes rates the window does not list.
+        assert_eq!(device(vec![(8_000, 96_000)]).opening_rate(&[24_000, 48_000]), Some(24_000));
     }
 
     #[test]
     fn a_longer_buffer_opened_in_place_of_a_short_one_gets_a_note() {
         let note = buffer_note(Some(64), Some(128), Some((1, 1 << 20)), Some(128)).unwrap();
         assert_eq!(note, BufferNote::Rounded { want: 64, running: 128 });
-        assert_eq!(buffer_note(Some(64), Some(128), None, None), Some(note), "also when the stream does not say its size");
+        let unconfirmed = buffer_note(Some(64), Some(128), None, None);
+        assert_eq!(unconfirmed, Some(BufferNote::Raised { want: 64, used: 128 }), "not a size the stream did not report");
     }
 
     #[test]
