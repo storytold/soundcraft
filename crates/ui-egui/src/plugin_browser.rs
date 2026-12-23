@@ -193,6 +193,8 @@ pub struct PluginBrowser {
     scan_warnings: Vec<String>,
     /// The live region says a scan's result: once the list is read, how many lines match the search goes beside it.
     scan_said: bool,
+    /// Drawn since the last frame began. Closed, or behind another tab, its live region says nothing.
+    drawn: bool,
     /// The progress the live region said last. The count that moves is drawn in its place.
     scan_progress_said: String,
     /// The empty list's scan button, while it has the keyboard: what the scan finds takes the button away.
@@ -719,11 +721,19 @@ pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let _language = crate::localization::enter(app.ui.language);
     let b = &mut app.plugin_browser;
+    let drawn = std::mem::take(&mut b.drawn);
     if let Some(result) = now.last.filter(|_| now.finished != before.finished) {
-        b.note = with_warnings(scan_result(result), &std::mem::take(&mut b.scan_warnings));
+        let said = with_warnings(scan_result(result), &std::mem::take(&mut b.scan_warnings));
         // Read before the live region counts the matches, also when nothing new was found.
-        (b.stale, b.scan_said) = (true, true);
-        app.ui.status.clone_from(&b.note);
+        (b.stale, b.scan_said) = (true, drawn);
+        if drawn {
+            b.note.clone_from(&said);
+            app.ui.status = said;
+        } else {
+            // Said now by the status line, not at the browser's next opening.
+            b.note.clear();
+            app.ui.say(said);
+        }
         ctx.request_repaint();
     } else if now.running && !before.running {
         // Said once: the count that moves is drawn in its place, outside the live region.
@@ -763,6 +773,7 @@ enum Ask {
 
 /// The window's contents: the three panes.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
+    app.plugin_browser.drawn = true;
     refresh(app);
     let t = Tokens::current();
     let mut asks: Vec<Ask> = Vec::new();
@@ -1363,7 +1374,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
         Ask::Manager => {
             // The command would close it when it is open: then it only comes to the front, with the keyboard.
             if app.ui.show_plugins {
-                app.plugin_manager.opened();
+                app.plugin_manager.come_forward();
             } else if let (Err(e), _) = run_noted(app, "window.plugins", json!({})) {
                 app.plugin_browser.note = crate::localization::error_text(&e);
             }

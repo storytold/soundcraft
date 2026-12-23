@@ -108,6 +108,10 @@ fn load_session(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErr
 }
 
 fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), CliError> {
+    // A plugin scan started in the background would stop with this program: it is waited for.
+    while e.plugin_scan_status().running {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     if let Some(path) = &args.bounce {
         let mut p = json!({"path": unicode(path)?});
         if let Some(s) = &args.start {

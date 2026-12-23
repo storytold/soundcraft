@@ -239,6 +239,11 @@ impl PluginManager {
     /// The window was opened: read everything afresh.
     pub fn opened(&mut self) {
         self.reopened();
+        self.come_forward();
+    }
+
+    /// Asked for while it is open already: to the front, with the keyboard in the search. What it shows stays.
+    pub(crate) fn come_forward(&mut self) {
         self.focus_search = true;
         self.reveal = true;
     }

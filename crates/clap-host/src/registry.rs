@@ -44,8 +44,8 @@ struct Registry {
     loaded: HashMap<PathBuf, (Stamp, Vec<ClapDescriptor>)>,
     /// A scan is reading files (with the lock released); see [`read_files`].
     scanning: bool,
-    /// A background scan was started and has not stored its result yet.
-    background: bool,
+    /// How many background scans were started and are not over yet: one can wait for another.
+    background: usize,
     /// The next scan ignores the helper processes' cache (a rescan).
     force_next: bool,
 }
@@ -305,7 +305,6 @@ impl Drop for ScanOwner {
         }
         let mut r = lock();
         r.scanning = false;
-        r.background = false;
         r.force_next |= self.forced;
         scan_finished().notify_all();
     }
@@ -751,15 +750,15 @@ pub fn scan_in_background() -> crate::ScanState {
     if !crate::isolated::enabled() {
         return crate::ScanState::Ready(ensure_scanned(r).scanned.clone().unwrap_or_default());
     }
-    if !r.scanning && !r.background {
-        r.background = true;
+    if !r.scanning && r.background == 0 {
+        r.background = 1;
         crate::isolated::start_progress(0);
         let spawned = std::thread::Builder::new().name("clap-scan".into()).spawn(|| {
             let _done = BackgroundDone;
             drop(ensure_scanned(lock()));
         });
         if spawned.is_err() {
-            r.background = false;
+            r.background = 0;
             return crate::ScanState::Ready(ensure_scanned(r).scanned.clone().unwrap_or_default());
         }
     }
@@ -778,15 +777,17 @@ pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
     {
         let mut r = lock();
         // A scan still running keeps its own count until this one takes over.
-        if !r.scanning && !r.background {
+        if !r.scanning && r.background == 0 {
             crate::isolated::start_progress(0);
         }
-        r.background = true;
+        r.background += 1;
     }
+    // Dropped with the closure when no thread starts, so the scan stops counting then too.
+    let done = BackgroundDone;
     let (tell, told) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("clap-scan".into()).spawn(move || {
         let read = {
-            let _done = BackgroundDone;
+            let _done = done;
             scan_reporting(false)
         };
         // Sent once the scan no longer counts as running. A caller that is gone needs no answer.
@@ -794,7 +795,6 @@ pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
     });
     if let Err(e) = spawned {
         log::warn!("no thread for the plugin scan: {e}");
-        lock().background = false;
         return None;
     }
     Some(told)
@@ -803,14 +803,14 @@ pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
 /// A scan is running or queued on the background thread. Cheap: copies no list.
 pub fn scan_running() -> bool {
     let r = lock();
-    r.scanning || r.background
+    r.scanning || r.background > 0
 }
 
 /// How far a scan that is already running got. `None` when none is running, including after one
 /// ended without a list. Never starts a scan: a menu refresh can read this and stay idle.
 pub fn scan_progress() -> Option<(usize, usize)> {
     let r = lock();
-    (r.scanning || r.background).then(crate::isolated::progress)
+    (r.scanning || r.background > 0).then(crate::isolated::progress)
 }
 
 /// Whether a scan has stored its list. Copies nothing and never starts a scan.
@@ -818,12 +818,15 @@ pub fn is_scanned() -> bool {
     lock().scanned.is_some()
 }
 
-/// Clears the background-scan flag when the background scan ends, also if it unwinds.
+/// Counts a background scan as over when it ends, also if it unwinds.
 struct BackgroundDone;
 
 impl Drop for BackgroundDone {
     fn drop(&mut self) {
-        lock().background = false;
+        let mut r = lock();
+        r.background = r.background.saturating_sub(1);
+        // `add_search_dir` waits for this too.
+        scan_finished().notify_all();
     }
 }
 
@@ -832,7 +835,7 @@ pub fn add_search_dir(dir: &Path) -> usize {
     // Not while a scan reads: it would publish its own list afterwards and drop what this added.
     // Also while a background scan is queued but has not started: publishing this directory's
     // plugins as the scanned list would make that scan skip the default folders.
-    while r.scanning || (r.background && r.scanned.is_none()) {
+    while r.scanning || (r.background > 0 && r.scanned.is_none()) {
         r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
     }
     if !r.extra_dirs.iter().any(|d| d == dir) {
@@ -994,12 +997,24 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 mod tests {
     use super::*;
 
-    /// Clears a `background` flag this test set, including when an assertion fails.
+    /// Clears a `background` count this test set, including when an assertion fails.
     struct BackgroundGuard;
     impl Drop for BackgroundGuard {
         fn drop(&mut self) {
-            lock().background = false;
+            lock().background = 0;
         }
+    }
+
+    /// A scan queued behind another one stays running when the first one ends.
+    #[test]
+    fn a_queued_scan_still_counts_when_the_one_before_it_ends() {
+        let _registry = crate::registry_test_guard();
+        let _guard = BackgroundGuard;
+        lock().background = 2;
+        drop(BackgroundDone);
+        assert!(scan_running(), "the queued one is still to come");
+        drop(BackgroundDone);
+        assert!(!scan_running());
     }
 
     #[test]
@@ -1009,16 +1024,16 @@ mod tests {
         let _registry = crate::registry_test_guard();
         let had_list = {
             let r = lock();
-            assert!(!r.scanning && !r.background, "no scan runs while the registry is held by this test");
+            assert!(!r.scanning && r.background == 0, "no scan runs while the registry is held by this test");
             r.scanned.is_some()
         };
         assert!(scan_progress().is_none(), "an idle registry has no progress");
         assert_eq!(is_scanned(), had_list, "asking whether a list is stored does not scan");
         {
             let mut r = lock();
-            assert!(!r.scanning && !r.background);
+            assert!(!r.scanning && r.background == 0);
             assert_eq!(r.scanned.is_some(), had_list, "reading progress does not scan");
-            r.background = true;
+            r.background = 1;
         }
         let _guard = BackgroundGuard;
         // Scans in this process reset the same counters.

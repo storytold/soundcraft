@@ -84,15 +84,15 @@ struct Job {
 }
 
 impl Job {
-    /// `told`: where the host sends what it read; `None` when its scan couldn't start.
-    fn new<R: Send + 'static>(told: Option<Receiver<R>>, counts: fn(R) -> (usize, usize, usize), progress: fn() -> Option<(usize, usize)>) -> Self {
-        let ask = move || match told.as_ref().map(Receiver::try_recv) {
-            Some(Ok(r)) => {
+    /// `told`: where the host sends what it read.
+    fn new<R: Send + 'static>(told: Receiver<R>, counts: fn(R) -> (usize, usize, usize), progress: fn() -> Option<(usize, usize)>) -> Self {
+        let ask = move || match told.try_recv() {
+            Ok(r) => {
                 let (files, plugins, failures) = counts(r);
                 Answer::Read { files, plugins, failures }
             }
-            Some(Err(TryRecvError::Empty)) => Answer::Running,
-            Some(Err(TryRecvError::Disconnected)) | None => Answer::Lost,
+            Err(TryRecvError::Empty) => Answer::Running,
+            Err(TryRecvError::Disconnected) => Answer::Lost,
         };
         Self { ask: Box::new(ask), progress, answer: Answer::Running, done: 0, total: 0 }
     }
@@ -109,18 +109,19 @@ pub struct PluginScan {
 
 impl PluginScan {
     /// Starts the hosts' background scans for new and changed files. `false`, with nothing started, where a scan loads
-    /// plugins in this process: that stays on the thread that asks.
-    pub(crate) fn start(&mut self, clap_on: bool, vst3_on: bool) -> bool {
+    /// plugins in this process: that stays on the thread that asks. An error when a host got no thread for its scan;
+    /// one the other host started runs on, but isn't followed.
+    pub(crate) fn start(&mut self, clap_on: bool, vst3_on: bool) -> Result<bool, &'static str> {
         if (clap_on && clap::scans_in_process()) || (vst3_on && vst3::scans_in_process()) {
-            return false;
+            return Ok(false);
         }
-        if clap_on {
-            self.jobs.push(Job::new(clap::scan_new_in_background(), |r| (r.files, r.plugins, r.failures), clap::scan_progress));
-        }
-        if vst3_on {
-            self.jobs.push(Job::new(vst3::scan_new_in_background(), |r| (r.files, r.plugins, r.failures), vst3::scan_progress));
-        }
-        true
+        let clap =
+            clap_on.then(|| clap::scan_new_in_background().map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), clap::scan_progress)));
+        let vst3 =
+            vst3_on.then(|| vst3::scan_new_in_background().map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), vst3::scan_progress)));
+        let jobs: Option<Vec<Job>> = [clap, vst3].into_iter().flatten().collect();
+        self.jobs = jobs.ok_or("the plugin scan couldn't start: the system gave it no thread")?;
+        Ok(true)
     }
 
     /// Takes the result of a scan that is over.
@@ -173,8 +174,8 @@ mod tests {
     fn a_scan_ends_when_every_host_answered_and_says_when_one_did_not() {
         let ((clap, from_clap), (vst3, from_vst3)) = (channel(), channel());
         let mut scan = PluginScan::default();
-        scan.jobs.push(Job::new(Some(from_clap), |r| r, || Some((1, 4))));
-        scan.jobs.push(Job::new(Some(from_vst3), |r| r, || Some((2, 6))));
+        scan.jobs.push(Job::new(from_clap, |r| r, || Some((1, 4))));
+        scan.jobs.push(Job::new(from_vst3, |r| r, || Some((2, 6))));
         let now = scan.status();
         assert!(now.running && now.last.is_none());
         assert_eq!((now.done, now.total), (3, 10), "both hosts' files are counted");
@@ -199,7 +200,7 @@ mod tests {
             e.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
         }
         let (host, told) = channel();
-        e.plugin_scan.jobs.push(Job::new(Some(told), |r| r, || None));
+        e.plugin_scan.jobs.push(Job::new(told, |r| r, || None));
         for (id, params) in [
             ("plugins.scan", json!({})),
             ("plugins.list", json!({"scan": true})),
