@@ -120,7 +120,7 @@ impl SoundApp {
         w.begin_midi(MidiRecording {
             start: self.record_start.saturating_sub(self.record_heard_lag).max(0),
             punch: self.punch,
-            looped: pass.map(|len| Range::new(self.record_start, self.record_start.saturating_add(len))).or(self.play_loop),
+            looped: loop_of_pass(pass, self.punch, self.record_start, self.play_loop),
             devices: device_names(m),
             inputs: self.midi_take_inputs.clone(),
         });
@@ -232,6 +232,17 @@ fn take_event(e: &RecordedMidi) -> MidiTakeEvent {
 /// The names of the MIDI devices by port.
 fn device_names(m: &MidiInputs) -> Vec<String> {
     (0..soundcraft_mix::MAX_MIDI_PORTS).map(|i| u8::try_from(i).ok().and_then(|i| m.feed().ports().name(i)).unwrap_or_default().to_string()).collect()
+}
+
+/// The loop a record pass goes round: with loop recording it is `pass` samples long and starts at the
+/// punch-in, after the pre-roll, or without one where the pass `started`. A pass punched in while a
+/// loop was playing goes on round that one (`playing`).
+pub(crate) fn loop_of_pass(pass: Option<Samples>, punch: Option<Range>, started: Samples, playing: Option<Range>) -> Option<Range> {
+    let looped = pass.map(|len| {
+        let start = punch.map_or(started, |range| range.start);
+        Range::new(start, start.saturating_add(len))
+    });
+    looped.or(playing)
 }
 
 /// Where the MIDI of a record pass goes and how the pass ran over that range. `looped` is the

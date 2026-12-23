@@ -359,7 +359,13 @@ pub fn place_midi_recording(e: &mut Engine, plan: &MidiRecording, events: &[Midi
     // The playhead is noted now and then, so the last events can be past it; the range takes them in.
     let stopped = events.iter().map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
     let (range, pass) = match (plan.looped, plan.punch) {
-        (Some(l), _) => (l, MidiPass::Loop { stopped: Some(playhead), marked: true }),
+        (Some(l), _) => {
+            // The playhead goes round before what is heard does: one behind the newest event is in the
+            // next round, and the keys still down were held to the end of this one.
+            let round = events.rsplit(|ev| ev.status == MidiTakeEvent::WRAP).next().unwrap_or_default();
+            let stopped = round.iter().all(|ev| ev.at <= playhead).then_some(playhead);
+            (l, MidiPass::Loop { stopped, marked: true })
+        }
         (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped) }, MidiPass::Linear),
         (None, None) => (Range { start: plan.start, end: stopped }, MidiPass::Linear),
     };
