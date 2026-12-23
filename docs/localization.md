@@ -54,6 +54,17 @@ to the shared repository when SoundCraft takes that step.
 
 ## Choosing the language
 
+The desktop app starts in the language its session asks for. On a first run, when there is no
+`ui.json` yet, it reads the locale variables — `LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, then `LANG` —
+and the first one set to a nonempty value decides: within it, the first entry naming a catalog this
+build ships wins (`LANGUAGE` is a colon-separated list, tried in order), and a variable naming none
+starts in English. `zh_CN.UTF-8`, `zh-CN` and `zh-Hans-CN` mean Simplified Chinese, `pt_BR` means
+Portuguese (Brazil), and `fr_FR` or `es_ES` mean French and Spanish. A `C` or `POSIX` session starts
+in English, as does a Traditional Chinese one (`zh_TW`, `zh-Hant`), which would otherwise draw
+Simplified characters; an explicit script wins over the region, so `zh-Hans-TW` is Simplified. The
+choice is saved with the UI state, so after the first run it changes only through the menu or
+`ui.language`; delete `ui.json` to ask the desktop again.
+
 `Setup ▸ Appearance ▸ Language` (or the `ui.language` command) selects it while the app runs, and
 the choice is a global preference saved with the UI state:
 
