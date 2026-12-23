@@ -48,38 +48,58 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     }
 }
 
-/// Its id stands for its name, as in an insert's slot. An empty slot would say that the session has lost it. The slot
-/// may cut the id off, so the hover text has the whole of it.
+/// `window` with an instrument track that plays `plugin`, and the pointer resting on the slot, which has to show `name`.
+fn pointing_at_slot(window: MainWindow, plugin: &str, name: &str) -> egui_kittest::Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+    let keys = &mut engine.session_mut().tracks[0];
+    keys.instrument = Some(Insert::new(plugin));
+    keys.height = TrackHeight::Large;
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.ui.window = window;
+    app.ui.mix_views.push("instruments".into());
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let slot = h.output().shapes.iter().find(|s| text(&s.shape) == name).unwrap_or_else(|| panic!("{window:?} doesn't show {name}"));
+    let at = slot.shape.visual_bounding_rect().left_center() + vec2(4.0, 0.0);
+    h.hover_at(at);
+    h.run_steps(60);
+    h
+}
+
+fn text(shape: &Shape) -> String {
+    if let Shape::Text(t) = shape { t.galley.text().to_string() } else { String::new() }
+}
+
+const NOT_INSTALLED: &str = "clap:org.soundcraft.test.not-installed";
+
+/// Its id stands for its name, as in an insert's slot. An empty slot would say that the session has lost it.
 #[test]
 fn an_instrument_that_is_not_installed_shows_in_its_slot() {
     let _hosts = crate::plugin_manager::scanning_hosts();
-    let id = "clap:org.soundcraft.test.not-installed";
-    for (window, hover) in [(MainWindow::Mix, format!("{id}\nClick: open instrument")), (MainWindow::Edit, format!("Instrument: {id}"))] {
-        let mut engine = soundcraft_engine::Engine::default();
-        engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
-        let keys = &mut engine.session_mut().tracks[0];
-        keys.instrument = Some(Insert::new(id));
-        keys.height = TrackHeight::Large;
-        let mut app = SoundApp::new(engine, None, Services::default());
-        app.ui.window = window;
-        app.ui.mix_views.push("instruments".into());
-        let mut h = egui_kittest::Harness::builder()
-            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
-            .with_size(vec2(1600.0, 1000.0))
-            .build_ui_state(
-                |ui, app: &mut SoundApp| {
-                    app.logic(ui.ctx());
-                    app.ui(ui);
-                },
-                app,
-            );
-        h.run_steps(4);
-        let text = |s: &Shape| if let Shape::Text(t) = s { t.galley.text().to_string() } else { String::new() };
-        let slot = h.output().shapes.iter().find(|s| text(&s.shape) == id).unwrap_or_else(|| panic!("{window:?} shows no id"));
-        let at = slot.shape.visual_bounding_rect().left_center() + vec2(4.0, 0.0);
-        h.hover_at(at);
-        h.run_steps(60);
-        assert!(h.output().shapes.iter().any(|s| text(&s.shape).starts_with(&hover)), "{window:?} has no hover text with the id");
+    for window in [MainWindow::Mix, MainWindow::Edit] {
+        pointing_at_slot(window, NOT_INSTALLED, NOT_INSTALLED);
+    }
+}
+
+/// The slot has room for a short name only.
+#[test]
+fn the_hover_text_of_an_instruments_slot_names_it_in_full() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    for (plugin, short, full) in [("drum_synth", "Drums", "Drum Synth"), (NOT_INSTALLED, NOT_INSTALLED, NOT_INSTALLED)] {
+        for (window, hover) in [(MainWindow::Mix, format!("{full}\nClick: open instrument")), (MainWindow::Edit, format!("Instrument: {full}"))] {
+            let h = pointing_at_slot(window, plugin, short);
+            assert!(h.output().shapes.iter().any(|s| text(&s.shape).starts_with(&hover)), "{window:?}, {full}");
+        }
     }
 }
 

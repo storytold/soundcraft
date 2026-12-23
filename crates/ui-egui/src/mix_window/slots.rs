@@ -27,14 +27,14 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
     super::instrument_drag::drag_and_drop(app, ui, &resp, r, crate::InstrumentDrag { track: id }, used);
-    let menu_resp = if let Some((name, _)) = shown {
+    let menu_resp = if let Some(plugin) = ins {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
         let help = crate::localized_format!(
             "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
             alt = alt
         );
-        // The slot cuts a long name off.
-        resp.clone().on_hover_text(format!("{name}\n{help}"))
+        // The slot has the short name, and cuts a long id off.
+        resp.clone().on_hover_text(format!("{}\n{help}", full_name(plugin)))
     } else {
         resp.clone()
     };
@@ -51,6 +51,11 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
 pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> (&str, Color32) {
     let t = Tokens::current();
     plugin_info(&plugin.plugin).map_or((plugin.plugin.as_str(), t.text_dim), |info| (info.short_name, t.text))
+}
+
+/// The whole name of `plugin`, for a hover text: its id when it isn't installed here.
+pub(crate) fn full_name(plugin: &soundcraft_model::Insert) -> &str {
+    plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| info.name)
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for
