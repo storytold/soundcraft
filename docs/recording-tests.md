@@ -25,15 +25,17 @@ hear where each take belongs. The steps ask for other words when a second take h
 4. Leave the tempo at 120 and the meter at 4/4. One bar is then 2 seconds.
 5. Click **GRID** at the top left, open the menu next to the grid value, and pick **1 bar**. Clicks and
    drags in the track now land on bar lines.
-6. Press **F7** for the Selector tool, and keep it for every test. With the default tool, a drag can
-   move the old take instead of selecting bars.
+6. Press **F7** (**fn+F7** on a Mac), or click the Selector in the toolbar, and keep that tool for
+   every test. With the default tool, a drag can move the old take instead of selecting bars.
 7. In **Options**, tick **Punch Recording**, which is off in a new session. Check that **Click** is
    ticked, and that **Loop Record**, **Loop Playback** and **Pre/Post-Roll** are not. **Count Off**, in
    the toolbar, should be off too.
-8. Click the track's **R** button so it turns red.
+8. Click the track's **R** button so it turns red. On a Mac, allow the microphone when macOS asks. If
+   you hear nothing in test 1, look in **System Settings › Privacy & Security › Microphone**.
 
-The steps say *press Record*. Use **F12**, or **Ctrl+Space** on Windows and Linux. *Play* and
-*Stop* are both **Space**. Messages appear in the line at the bottom of the window.
+The steps say *press Record*. Use **F12**, or **Ctrl+Space** on Windows and Linux. On a Mac, use
+**fn+F12** or the **Record** button in the toolbar: F12 alone turns the volume up. *Play* and *Stop*
+are both **Space**. Messages appear in the line at the bottom of the window.
 
 Stop between tests, and inside a test only where a step says so. *Undo* means **Edit › Undo**. If the
 track doesn't look right at the start of a test, undo until the old take is whole again.
@@ -116,10 +118,12 @@ on, and each later round has its own. Pick a playlist, click at bar 4, play, and
 
 After [#1939](https://github.com/storytold/soundcraft/pull/1939), the last round is on the track and
 there are no new playlists. Every round is in the **Clips** list on the right, so check that all three
-are there, play the one on the track, and stop. You should hear only "third". To hear the first two
-as well, turn on **Setup › Preferences › Operation › Create New Playlists when Loop Recording** and
-record the three rounds again: "first" and "second" then get a playlist each, to play as above. For
-step 5, look outside bars 4 and 5 on the track's own playlist.
+are there, play the one on the track, and stop. You should hear only "third". To hear the first two,
+drag each from the **Clips** list onto the track at an empty bar after the old take, and play it: one
+holds only "first", the other only "second". Then undo those two drags. For step 5, look outside bars
+4 and 5 on the track's own playlist. To check the playlists too, turn on **Setup › Preferences ›
+Operation › Create New Playlists when Loop Recording** and record the three rounds again: "first" and
+"second" then get a playlist each, to play as above.
 
 **Waits on [#1770](https://github.com/storytold/soundcraft/pull/1770)**, with **Pre/Post-Roll** on: the
 pre-roll should play once, before the first round. Until then it doesn't play. Also after #1770, a last
