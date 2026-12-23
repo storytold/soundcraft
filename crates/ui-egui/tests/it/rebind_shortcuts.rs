@@ -453,6 +453,27 @@ fn a_cleared_command_does_not_run_by_its_second_keys_either() {
     }
 }
 
+/// Holding the keys given to a zoom keeps zooming, also when the system reports them by their shifted character.
+#[test]
+fn holding_shifted_punctuation_given_to_a_zoom_repeats_it() {
+    let ctx = egui::Context::default();
+    let mut app = demo();
+    app.run("ui.shortcut", json!({"command": "view.zoom_in", "shortcut": "Shift+/"})).unwrap();
+    let mut last = app.engine.session().edit.zoom.samples_per_px;
+    for press in ["first", "repeated"] {
+        // Not let go in between: egui tells the second press for a repeat by that.
+        let key =
+            egui::Event::Key { key: Key::Questionmark, physical_key: Some(Key::Slash), pressed: true, repeat: false, modifiers: Modifiers::SHIFT };
+        let events = vec![egui::Event::ModifiersChanged(Modifiers::SHIFT), key];
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
+            .textures_delta
+            .clear();
+        let now = app.engine.session().edit.zoom.samples_per_px;
+        assert!(now < last, "the {press} press zooms in");
+        last = now;
+    }
+}
+
 /// Delete is more than Clear's second key: over the piano roll it deletes the notes. It stays when Clear gets other keys.
 #[test]
 fn delete_still_clears_when_clear_has_other_keys() {

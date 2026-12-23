@@ -199,6 +199,27 @@ fn a_key_given_to_undo_works_from_a_focused_cell() {
     assert!(focused_label(&h).is_some(), "the cell keeps the focus");
 }
 
+/// With Shift held the system reports the character, `?` for the key a shortcut names `/`. Undo and Play given such keys
+/// work from the grid like any others.
+#[test]
+fn keys_reported_by_their_shifted_character_work_from_a_focused_cell() {
+    let slash = |h: &mut Harness<'_, SoundApp>| {
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key: Key::Questionmark, physical_key: Some(Key::Slash), pressed, repeat: false, modifiers: Modifiers::SHIFT });
+        }
+        h.run_steps(2);
+    };
+    let mut h = harness();
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h).len(), 1);
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Shift+/"})).unwrap();
+    slash(&mut h);
+    assert!(notes(&h).is_empty(), "Shift+/ takes the step back");
+    h.state_mut().run("ui.shortcut", json!({"command": "transport.play", "shortcut": "Shift+/"})).unwrap();
+    slash(&mut h);
+    assert!(h.state().is_playing(), "and plays, once that has it");
+}
+
 /// Space given to a command that doesn't run from the grid is the cell's again: it sets the step, as on any focused
 /// control, and is not lost.
 #[test]

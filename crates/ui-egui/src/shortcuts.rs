@@ -259,7 +259,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && !passes(key, mods) {
+        let named = rebound_key(key, physical, mods, mac);
+        if transport_only && !passes(named, mods) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -270,8 +271,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let ran = if repeat {
-            repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
-        } else if rebound(app, key, mods, mac) {
+            repeating_command(app, named, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+        } else if rebound(app, named, mods, mac) {
             // A shortcut the person set comes before the keys with a meaning of their own, the older clipboard
             // chords among them.
             true
@@ -281,8 +282,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             }
             true
         } else {
-            shifted_symbol_base(key, physical, mods).is_some_and(|base| rebound(app, base, mods, mac))
-                || (!released(key, mods, mac) && fixed(app, key, mods, mac))
+            (!released(key, mods, mac) && fixed(app, key, mods, mac))
                 || registered(app, key, mods, mac)
                 || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
         };
@@ -398,6 +398,13 @@ fn released(key: Key, mods: Modifiers, mac: bool) -> bool {
 /// The command a shortcut the person set (`keymap`) runs for this press.
 fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
     crate::keymap::rebound_command(|m, k| k == key && mods_match(m, mods, mac))
+}
+
+/// The key by which a shortcut the person set names this press: the one reported or, for a shifted character, the one it
+/// is typed with ([`shifted_symbol_base`]). The key reported when neither was given to a command.
+fn rebound_key(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Key {
+    let given = |key: &Key| rebound_for(*key, mods, mac).is_some();
+    if given(&key) { key } else { shifted_symbol_base(key, physical, mods).filter(given).unwrap_or(key) }
 }
 
 /// The commands whose keys reach the session from a plugin window or the Step Sequencer.
