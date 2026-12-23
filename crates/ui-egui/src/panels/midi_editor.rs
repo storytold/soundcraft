@@ -261,16 +261,24 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
         return;
     }
     let Some((old, new)) = before.zip(now).filter(|_| target_clip(app) == Some(id)) else {
+        if before != now || reordered {
+            drop_erase_drag(app);
+        }
         app.midi.clear_note_interaction();
         return;
     };
     if history {
+        let marked = old != new && app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty());
         app.midi.notes_changed(old, new);
+        if marked {
+            say_erase_dropped(app);
+        }
         return;
     }
     if old == new && !reordered {
         return;
     }
+    drop_erase_drag(app);
     app.midi.end_layout_gestures();
     match map {
         Some(new_of) => app.midi.renumber(&new_of),
@@ -1482,6 +1490,21 @@ fn note_sound(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, track: TrackId, resp: &
     }
 }
 
+/// End an Erase drag whose marked notes can no longer be trusted because the clip changed under
+/// it, and say so when it had marked any: the release erases nothing.
+fn drop_erase_drag(app: &mut SoundApp) {
+    if app.midi.erasing.take().is_some_and(|drag| !drag.notes.is_empty()) {
+        say_erase_dropped(app);
+    }
+}
+
+/// Tell the user, on the status line and to screen readers, that an Erase drag was dropped.
+fn say_erase_dropped(app: &mut SoundApp) {
+    let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
+    app.ui.status.clone_from(&words);
+    announce(app, words);
+}
+
 /// The Erase tool: a click deletes the note under the pointer; a drag marks every note it crosses
 /// and deletes them all when it ends, as one undo step. Escape drops the drag without deleting. If
 /// the clip changes during the drag (an undo, a command from elsewhere), the notes it marked may
@@ -1500,10 +1523,7 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
     if let Some(drag) = &app.midi.erasing
         && drag.notes.iter().any(|(i, n)| g.sequence.notes.get(*i) != Some(n))
     {
-        app.midi.erasing = None;
-        let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
-        app.ui.status.clone_from(&words);
-        announce(app, words);
+        drop_erase_drag(app);
     }
     // The last stretch is taken on the frame the button comes up too.
     if (resp.dragged() || resp.drag_stopped())
