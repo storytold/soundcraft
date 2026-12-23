@@ -52,6 +52,14 @@ pub(crate) fn host_key(s: &str) -> Option<String> {
     (!s.is_empty() && s != "auto").then_some(s)
 }
 
+/// The system the device id `device` belongs to, as a host id; `None` for a device name.
+pub(crate) fn system_of(device: &str) -> Option<String> {
+    if device.starts_with(JACK_PORTS) {
+        return Some("jack".into());
+    }
+    device.parse::<cpal::DeviceId>().ok().map(|id| id.host().to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     Output,
@@ -137,7 +145,7 @@ fn first_open<T>(order: &[String], mut open: impl FnMut(&str) -> Option<T>) -> O
 pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host> {
     let ids = host_ids();
     let available: Vec<String> = ids.iter().map(ToString::to_string).collect();
-    let (forced, configured) = (forced(), cfg.system.as_deref().and_then(host_key));
+    let (forced, configured) = (forced(), cfg.system_for(direction));
     for want in [&forced, &configured].into_iter().flatten() {
         if !available.contains(want) {
             log::warn!("audio host '{want}' is not available here (have: {}); choosing automatically", available.join(", "));
@@ -160,10 +168,15 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
         };
         // A host the user asked for is taken at its word; one that is only probed must have
         // something to play to.
-        let has_device = has_default(&host, direction, !asked.is_some_and(|a| a == want));
+        let asked_for = asked.is_some_and(|a| a == want);
+        // ASIO loads one driver at a time and lists nothing past it: while the output plays on any
+        // but the first, no input is found. Taken at its word, that is an error when the input
+        // opens; passed over, another system's microphone would be recorded instead.
+        let hidden = asked_for && direction == Direction::Input && want == "asio";
+        let has_device = hidden || has_default(&host, direction, !asked_for);
         if !has_device {
             // Only the host the user asked for is worth a warning; the rest are just probed.
-            if asked.is_some_and(|a| a == want) {
+            if asked_for {
                 log::warn!("audio host {} has no {what} device (is its server running?); choosing automatically", id.name());
             } else {
                 log::debug!("audio host {}: no default {what} device", id.name());
@@ -181,10 +194,7 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
 pub(crate) fn has_default(host: &cpal::Host, direction: Direction, automatic: bool) -> bool {
     use cpal::traits::{DeviceTrait, HostTrait};
     match direction {
-        // ASIO loads one driver at a time and lists nothing past it: while the output plays on any
-        // but the first, no input is found. Taken at its word, that is an error when the input
-        // opens; passed over, another system's microphone would be recorded instead.
-        Direction::Input => host.id().to_string() == "asio" || host.default_input_device().is_some(),
+        Direction::Input => host.default_input_device().is_some(),
         Direction::Output if host.default_output_device().is_none() => false,
         Direction::Output if !automatic => true,
         Direction::Output => match host.id().to_string().as_str() {
@@ -379,6 +389,19 @@ pub(crate) fn interface_id(direction: Direction, host: &cpal::Host, device: Opti
         return Some(id);
     }
     let _ = (direction, host);
+    device.map(str::to_string)
+}
+
+/// `cfg`'s device of `direction` as it is to be kept: a JACK interface given by name by its id. An
+/// id is never mistaken for a device of another system when JACK is not running.
+pub(crate) fn kept_device(direction: Direction, cfg: &AudioConfig) -> Option<String> {
+    let device = cfg.device_for(direction);
+    #[cfg(all(feature = "jack", not(target_arch = "wasm32")))]
+    if device.is_some_and(|name| system_of(name).is_none())
+        && let Some(host) = pick(cfg, direction)
+    {
+        return interface_id(direction, &host, device);
+    }
     device.map(str::to_string)
 }
 

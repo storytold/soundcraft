@@ -868,7 +868,8 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
+/// the choice and reopens the devices. A new `system` alone resets a device that was chosen by
+/// the id of another system. Always returns the choice, the open device (with the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
 /// and the `latency` the backend reports for the output and input (`{samples, ms}` each, the
@@ -878,9 +879,14 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     use serde_json::Value;
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
-    for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
+    let text = |v: &Value| v.as_str().map(str::to_string).filter(|s| !s.is_empty());
+    if let Some(v) = p.get("system") {
+        cfg.choose_system(text(v));
+        changed = true;
+    }
+    for (key, slot) in [("output", &mut cfg.output), ("input", &mut cfg.input)] {
         if let Some(v) = p.get(key) {
-            *slot = v.as_str().map(str::to_string).filter(|s| !s.is_empty());
+            *slot = text(v);
             changed = true;
         }
     }
