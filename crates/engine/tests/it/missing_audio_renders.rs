@@ -4,8 +4,10 @@
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, io};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackId, TrackKind};
+use soundcraft_time::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// A saved session with a clip whose file has gone away, opened again.
 fn with_missing_audio(dir: &Path) -> (Engine, u64, ClipId) {
@@ -59,6 +61,30 @@ fn consolidate_still_works_beside_a_clip_whose_file_is_missing() {
     let (mut e, track, _) = with_missing_audio(dir.path());
     let range = json!({"tracks": [track], "start": 48_000, "end": 96_000});
     assert_eq!(e.execute("edit.consolidate", &range).unwrap()["consolidated"], 1);
+}
+
+/// The preview changes nothing, so one missing file doesn't take it away from the other tracks.
+#[test]
+fn the_strip_silence_preview_still_shows_the_clips_that_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut e, gone, _) = with_missing_audio(dir.path());
+    let s = e.session_mut();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Guitar"));
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+    let source = io::add_source(s, "Riff", buf, None, FileFormat::Wav);
+    let id = s.new_clip_id();
+    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Riff", source, 0, 0, 48_000));
+    let range = Range::new(0, 48_000);
+    let shown = |t| io::strip_silence_ranges(e.session(), t, range, -40.0, 100, (0, 0), &AtomicBool::new(false)).unwrap();
+    assert_eq!((shown(track), shown(TrackId(gone))), (vec![range], vec![]));
+}
+
+/// Signal Generator puts its tone in place of the clip's audio, which it doesn't need.
+#[test]
+fn a_generator_fills_a_clip_whose_file_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut e, _, clip) = with_missing_audio(dir.path());
+    e.execute("audiosuite.process", &json!({"process": "signal_generator", "clips": [clip.0]})).unwrap();
 }
 
 /// Commit needs the impulse response of an IR Reverb that is on. One that is bypassed isn't heard.

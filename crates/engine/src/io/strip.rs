@@ -111,6 +111,8 @@ pub fn strip_silence(
     named: bool,
 ) -> Result<usize> {
     let r = bounded_to_track(s, t, r);
+    // Only here: the preview can still show where the other clips would be cut.
+    super::refuse_missing_audio(s, "edit.strip_silence", t, r)?;
     let keep = non_silent(s, t, r, thr, min_len, pad, &AtomicBool::new(false))?;
     let mut cut_points = vec![r.start];
     for (a, b) in &keep {
@@ -224,7 +226,6 @@ fn non_silent(
     stop: &AtomicBool,
 ) -> Result<Vec<(Samples, Samples)>> {
     let Some(tr) = s.track(t) else { return Ok(Vec::new()) };
-    super::refuse_missing_audio(s, "edit.strip_silence", t, r)?;
     let mut clips: Vec<Range> = tr.clips().iter().filter(|c| c.is_audio() && !c.muted).filter_map(|c| c.range().intersect(&r)).collect();
     clips.sort_by_key(|x| x.start);
     let mut spans: Vec<Range> = Vec::new();
