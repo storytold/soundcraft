@@ -53,6 +53,9 @@ struct Queued {
     /// was dropped on): it is dropped rather than placed in a session opened meanwhile, whose tracks can have
     /// the same ids. `None` goes to whichever session is open, as a picked file always did.
     doc: Option<u64>,
+    /// The file's audio, when it was decoded already (while it hovered) but an earlier import was still running or
+    /// waiting: it is placed in its turn, without reading the file again.
+    ready: Option<Box<soundcraft_engine::io::DecodedImport>>,
 }
 
 impl Queued {
@@ -62,7 +65,7 @@ impl Queued {
     }
 
     fn new(params: Value) -> Self {
-        Self { params, roots: file_access::current(), doc: None }
+        Self { params, roots: file_access::current(), doc: None, ready: None }
     }
 
     /// An import aimed at a place in the document `doc`.
@@ -190,31 +193,37 @@ pub fn start(app: &mut SoundApp, params: Value) {
 
 /// Imports the file of `params` at a place in the open session (a track, a position under the pointer), using what
 /// is `prepared` of it: audio that is ready is placed now, a decode under way is waited for instead of starting
-/// another, and otherwise the file is read in its turn. If another session is opened before the audio is placed,
-/// the import is dropped.
+/// another, and otherwise the file is read in its turn. Files are placed in the order they were released: while an
+/// import is running or waiting, a file whose audio is ready waits behind it (keeping its audio) rather than being
+/// placed ahead of it. If another session is opened before the audio is placed, the import is dropped.
 pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
-    let job = Queued::aimed(params, app.doc_epoch);
-    let path = job.params.get("path").and_then(Value::as_str);
-    let (has_path, name) = (path.is_some(), file_name(path.unwrap_or_default()));
-    let decoded = match prepared {
-        Prepared::Ready(decoded) => *decoded,
+    let mut job = Queued::aimed(params, app.doc_epoch);
+    let has_path = job.params.get("path").and_then(Value::as_str).is_some();
+    let idle = !app.imports.busy();
+    match prepared {
+        Prepared::Ready(decoded) if idle => place_ready(app, job, *decoded),
+        Prepared::Ready(decoded) => {
+            job.ready = Some(decoded);
+            app.imports.queue.push_back(job);
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        Prepared::Decoding { rate, rx } if app.imports.running.is_none() && has_path => {
+        Prepared::Decoding { rate, rx } if idle && has_path => {
             // Cancel lets go of it as of any other import; the worker, which holds the audio in memory and can't
             // stop early, is waited for before the next file is read.
+            let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
             let (session, cancel) = (app.engine.session_serial(), Default::default());
             app.imports.running = Some(Running { job, name, rate, session, rx, cancel, hovered: true, cancelled: false });
-            return;
         }
         _ if cfg!(target_arch = "wasm32") || !has_path => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
-            return;
         }
-        _ => {
-            app.imports.queue.push_back(job);
-            return;
-        }
-    };
+        _ => app.imports.queue.push_back(job),
+    }
+}
+
+/// Places `job`'s file from its audio, decoded already.
+fn place_ready(app: &mut SoundApp, job: Queued, decoded: soundcraft_engine::io::DecodedImport) {
+    let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
     app.engine.offer_import(decoded);
     if file_access::confine(job.roots.as_ref(), || run_now(app, job.params)) {
         app.ui.status = crate::localized_format!("Imported {name}", name = name);
@@ -233,18 +242,30 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         app.imports.queue.retain(|q| q.doc.is_none_or(|doc| doc == open));
         // A cancelled decode still running holds its memory (an in-memory one can't stop early):
         // the next waits for it, so cancelling and importing again never runs two at once.
-        if app.imports.running.is_none()
+        // A file whose audio is ready is placed at once, so the ones behind it need not wait a frame.
+        while app.imports.running.is_none()
             && app.imports.stopping.is_empty()
-            && let Some(job) = app.imports.queue.pop_front()
+            && let Some(mut job) = app.imports.queue.pop_front()
         {
-            spawn(app, job, ctx);
+            match job.ready.take() {
+                Some(decoded) => place_ready(app, job, *decoded),
+                None => {
+                    spawn(app, job, ctx);
+                    break;
+                }
+            }
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        while let Some(job) = app.imports.queue.pop_front() {
-            file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
+        while let Some(mut job) = app.imports.queue.pop_front() {
+            match job.ready.take() {
+                Some(decoded) => place_ready(app, job, *decoded),
+                None => {
+                    file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
+                }
+            }
         }
     }
 }
@@ -516,6 +537,32 @@ mod tests {
         let s = app.engine.session();
         assert_eq!(s.sources.len(), 1, "only the file imported after the cancel");
         assert!(app.ui.status.starts_with("Imported after-cancel.wav"), "{}", app.ui.status);
+    }
+
+    /// Files are placed in the order they were released: one whose audio is ready (decoded while it hovered) waits
+    /// behind a drop still being read, and is placed right after it without reading the file again, so the undo
+    /// steps run in the opposite order of the drops.
+    #[test]
+    fn a_dropped_file_with_ready_audio_waits_behind_an_earlier_drop() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"kind": "audio", "format": "stereo", "name": "FX"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let rate = app.engine.session().sample_rate.hz();
+        let (first, second) = (tone_wav("order-first.wav"), tone_wav("order-second.wav"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        place(&mut app, json!({"path": first, "at": 480, "track": track.0, "new_tracks": false}), Prepared::Decoding { rate, rx });
+        let ready = soundcraft_engine::io::decode_import(&second, rate).unwrap();
+        place(&mut app, json!({"path": second, "at": 48_000, "track": track.0, "new_tracks": false}), Prepared::Ready(Box::new(ready)));
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "the later drop is not placed ahead of the earlier one");
+        assert_eq!(app.imports.queue.len(), 1);
+        tx.send(soundcraft_engine::io::decode_import(&first, rate).map_err(|e| e.to_string())).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(app.imports.spawned, 0, "neither file was read again");
+        let starts = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>();
+        assert_eq!(starts(&app), vec![480, 48_000]);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(starts(&app), vec![480], "the file released last was placed last");
     }
 
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.

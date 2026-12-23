@@ -85,7 +85,7 @@ mod stream;
 mod strip;
 mod threads;
 
-use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
+use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
@@ -99,7 +99,8 @@ pub use meter::{Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
-    MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
+    MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
+    source_channels,
 };
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
@@ -226,6 +227,8 @@ pub struct MixEngine {
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
+    /// What a send with a moving level taps, with that level.
+    send_buf: Vec<Vec<f32>>,
 }
 
 /// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
@@ -279,6 +282,7 @@ impl MixEngine {
             unload: Vec::new(),
             retired: Vec::new(),
             work: Vec::new(),
+            send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
         }
     }
 
@@ -444,6 +448,33 @@ impl MixEngine {
                 if is_third_party(&p.id) {
                     p.plugin.prepare(sr, mb, p.ch);
                 }
+            }
+        }
+    }
+
+    /// Runs the hosted instruments on `seconds` of silence before a render that starts at `pos`
+    /// (see [`strip::warm_up_instrument`]), waits until `settle` has passed, once for all of them,
+    /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
+    /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
+    /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
+    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) {
+        self.ensure_synced(s);
+        let frames = (f64::from(self.sample_rate) * seconds) as usize;
+        let mut warmed = Vec::new();
+        for t in s.tracks.iter().filter(|t| is_live(t)) {
+            if let Some(strip) = self.strips.get_mut(&t.id)
+                && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
+            {
+                warmed.push(t.id);
+            }
+        }
+        if warmed.is_empty() {
+            return;
+        }
+        std::thread::sleep(settle);
+        for id in warmed {
+            if let Some(inst) = self.strips.get_mut(&id).and_then(|strip| strip.instrument.as_mut()) {
+                inst.plugin.reset();
             }
         }
     }
@@ -711,6 +742,12 @@ impl MixEngine {
             self.last_end = pos.saturating_add(frames as i64);
         }
         self.ensure_synced(s);
+        // Clip effects that were all removed must not come back with their old state when one is set again,
+        // so they go at once, whatever their track does: its clip may not play, or it may hear its input.
+        // Bypassed ones stay, so switching them on again makes no plugins.
+        for st in self.strips.values_mut() {
+            st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
+        }
         for b in self.busses.values_mut() {
             b.age = send_automation::SignalAge::Empty;
             for c in b.buf.iter_mut() {
@@ -845,7 +882,9 @@ impl MixEngine {
                     }
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.
-                copy_with_gain(&[volume_level(t)], pos, frames, f32::INFINITY, &strip.buf, &mut self.main);
+                let level = volume_level(t);
+                let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], pos, frames);
+                copy_with_gain(&[level, ramp], pos, frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, 0.0);
                 m.plugin_failures = strip.failures;
@@ -923,6 +962,8 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
+        // While stopped (monitoring only) the position stands still, and the level of a send with it.
+        let level_frames = if self.monitor_only { 1 } else { frames };
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
         let track_muted = strip::mute_automation_at(t);
@@ -937,7 +978,7 @@ impl MixEngine {
             if strip.muted && !snd.pre_fader {
                 continue;
             }
-            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
+            let tap = if snd.pre_fader { &strip.pre } else { &strip.buf };
             let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let clock = age.clock(pos);
             let Route::Bus(b) = &snd.target else { continue };
@@ -947,12 +988,12 @@ impl MixEngine {
             if mute.is_none() && snd.mute {
                 continue;
             }
-            let lvl = send_level(t, i, snd.level_db, pos);
-            let gain = db_to_gain(lvl);
+            let (gain, moving) = send_gain(t, i, snd.level_db, pos, level_frames);
             if gain <= 0.0 {
                 continue;
             }
             dst.age.include(age);
+            let src = with_level(moving, pos, frames, tap, &mut self.send_buf);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
                 .flatten();
@@ -973,7 +1014,9 @@ impl MixEngine {
             let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
                 (Some(split), Some(feed)) => {
                     feed.aim(lfe::bus_number(b));
-                    feed.filter(lfe_hz, sample_rate, src, 0..frames, &split.gains);
+                    // The low-pass keeps what went through, so it hears the signal without the level.
+                    feed.filter(lfe_hz, sample_rate, tap, 0..frames, &split.gains);
+                    apply_gain(moving.as_slice(), pos, frames, SEND_LEVEL_MAX_DB, &mut feed.buf);
                     // A pre-fader send taps the strip before the mute and keeps sending.
                     if !snd.pre_fader
                         && let Some(muted) = muted_at(strip.align.len)
@@ -1037,7 +1080,7 @@ impl MixEngine {
         let mut start = 0;
         while start < frames {
             let (at, end) = pan_segment(t, pos, start, frames);
-            let spec = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
+            let spec = PanSpec { stereo: pan_pair(t, src.len(), at), surround: t.mixer.surround.as_ref() };
             let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
             match lfe_send {
                 Some(split) => {
@@ -1071,8 +1114,14 @@ std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is, and a VCA
+/// passes no audio at all.
+pub fn has_pan_and_sends(kind: TrackKind) -> bool {
+    !matches!(kind, TrackKind::Master | TrackKind::Vca)
+}
+
 fn is_live(t: &Track) -> bool {
-    !(t.kind == TrackKind::Master || t.inactive || t.kind == TrackKind::Vca)
+    !t.inactive && has_pan_and_sends(t.kind)
 }
 
 fn is_aux(t: &Track) -> bool {

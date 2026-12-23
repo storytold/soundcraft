@@ -23,15 +23,15 @@ mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
-pub(crate) use plugin_menu::{SCAN_REFRESH, in_process_scan_note, scanning_text};
+pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
-pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window};
-pub(crate) use slots::{finish_bypass_gesture, gesture_holds_merge, insert_slot, instrument_slot};
+pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
+pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
@@ -235,7 +235,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
-                let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+                let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
             drawn
         });
@@ -463,9 +463,9 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// The text colour for a folder's or a MIDI note's colour fill: black or white, whichever reads better. One of the two always
 /// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
-fn ink_on(fill: Color32) -> Color32 {
+pub(crate) fn ink_on(fill: Color32) -> Color32 {
     if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
@@ -726,12 +726,11 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
                     crate::localization::text("Input Trim"),
                     track.name
                 ));
+            let step = format!("trim:{}", id.0);
             if resp.changed() {
-                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
+                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &step);
             }
-            if resp.drag_stopped() || resp.lost_focus() {
-                app.engine.end_merge();
-            }
+            crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
         } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
             // No input to trim, but a trim saved on this track (by an older session) still sets its
             // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
@@ -784,29 +783,51 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
     if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
-        let hosts = matches!(track.kind, TrackKind::Instrument | TrackKind::Midi) || slot.is_some();
-        if hosts {
+        if instrument_row(app, ui, track, Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0))) {
             section_label(ui, sec, "INSTRUMENT", narrow);
-            let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
-            // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
-            // only instrument sits in an insert slot (and any other strip with one) shows that insert.
-            let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
-            match slot {
-                _ if own => instrument_slot(app, ui, track, sr),
-                // The insert also shows in its Inserts row: this copy gets its own id scope so the two
-                // don't share egui's interaction and focus state.
-                Some(k) => {
-                    // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
-                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
-                    insert_slot(app, &mut child, track, k, sr);
-                }
-                None => {}
-            }
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// A track's instrument in `r`, here and in the Edit window's Instruments column. False, with nothing drawn, on a
+/// track that has none and can't pick one.
+pub(crate) fn instrument_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) -> bool {
+    let slot = instrument_insert(track);
+    // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
+    // only instrument sits in an insert slot (and any other strip with one) shows that insert.
+    let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
+    match slot {
+        _ if own => instrument_slot(app, ui, track, r),
+        // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+        // don't share egui's interaction and focus state.
+        Some(k) => {
+            // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(r));
+            insert_slot(app, &mut child, track, k, r);
+        }
+        None => return false,
+    }
+    true
+}
+
+/// The first insert of `track` that holds an instrument plugin.
+fn instrument_insert(track: &Track) -> Option<usize> {
+    track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)))
+}
+
+/// The insert that [`instrument_row`] shows as the instrument of a MIDI track with none of its own, a session
+/// saved with its instrument in an insert. The Track menu's Instrument entry only names that instrument, and the
+/// native menu bar refuses a pick made before the track got into this state.
+pub(crate) fn midi_instrument_insert(track: &Track) -> Option<usize> {
+    if track.kind == TrackKind::Midi && track.instrument.is_none() { instrument_insert(track) } else { None }
+}
+
+/// The name of the instrument that [`midi_instrument_insert`] finds in `track`, as the plugin list names it.
+pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
+    let held = track.mixer.inserts[midi_instrument_insert(track)?].as_ref()?;
+    Some(plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name).to_string())
 }
 
 /// The insert and send sections.
@@ -823,7 +844,12 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
             continue;
         }
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 5.0 * 17.0));
+        y = sec.max.y + 4.0;
         inset(ui.painter(), sec, t.strip_section);
+        // An empty panel keeps the sections of all strips level.
+        if is_send && !soundcraft_mix::has_pan_and_sends(track.kind) {
+            continue;
+        }
         section_label(ui, sec, title, narrow);
         for k in 0..5 {
             let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + k as f32 * 17.0), vec2(inner_w - 4.0, 15.0));
@@ -833,7 +859,6 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
                 insert_slot(app, ui, track, off + k, sr);
             }
         }
-        y = sec.max.y + 4.0;
     }
     y
 }
@@ -953,6 +978,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
                 let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
                 let mut out = egui::TextEdit::multiline(&mut c)
                     .id(edit_id)
+                    .char_limit(soundcraft_model::MAX_COMMENT_CHARS)
                     .desired_width(inner_w)
                     .desired_rows(COMMENTS_ROWS)
                     // With Track Color shown the box runs down to meet the colour band.
@@ -990,7 +1016,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
             })
             .inner;
         if field.changed() {
-            let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
+            app.store_track_comments(id, &c);
         }
         return Some((field.id, sec));
     }
@@ -1159,7 +1185,8 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         }
         y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
-        let n = track.mixer.pan.len().min(2);
+        // A master fader has nothing to pan. The room for the knobs stays, so its fader is level with the others.
+        let n = if soundcraft_mix::has_pan_and_sends(track.kind) { track.mixer.pan.len().min(2) } else { 0 };
         let ks = if n == 2 { (inner_w / 2.0 - 6.0).min(32.0) } else { 34.0 };
         for i in 0..n {
             let cx = if n == 2 { x0 + inner_w * (0.25 + 0.5 * i as f32) } else { x0 + inner_w * 0.5 };
@@ -1208,12 +1235,17 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
-        if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label).clicked() {
-            let _ = app.run("mix.input_monitor", json!({"track": id.0}));
+        let input = text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label);
+        let video = track.kind == TrackKind::Video;
+        if input.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
+            let mods = row.input(|i| i.modifiers);
+            crate::solo_mute::record_input_click(app, id, mods, "mix.input_monitor", track.mixer.input_monitor);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
-        if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label).clicked() {
-            let _ = app.run("mix.record_arm", json!({"track": id.0}));
+        let record = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
+        if record.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
+            let mods = row.input(|i| i.modifiers);
+            crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", track.mixer.record_arm);
         }
     }
     y += 22.0;
@@ -1509,6 +1541,7 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
 mod tests {
     use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+    use egui_kittest::kittest::Queryable;
     use soundcraft_model::TrackKind;
 
     fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
@@ -1686,5 +1719,44 @@ mod tests {
         }
         frame(vec![], true);
         assert_eq!(frame(vec![], true), (true, None), "hidden, the field lost focus, so the readout is back");
+    }
+
+    /// The field opens with a value rounded for display, so leaving it must not set that one.
+    #[test]
+    fn a_readout_sets_only_what_is_typed() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 14.0));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 100.0)).build_ui_state(
+            |ui, set: &mut Vec<f32>| {
+                let readout = Readout { name: "Volume", display: "-5.4", edit_initial: "-5.4", parse: parse_db, reset: 0.0 };
+                set.extend(editable_readout(ui, r, egui::Id::unique("readout"), readout).1);
+            },
+            vec![],
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Vec<f32>>, pos| {
+            h.event(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            h.run_steps(4);
+        };
+        for typed in [Some("-3"), None, Some("-5.4")] {
+            for enter in [true, false] {
+                h.state_mut().clear();
+                click(&mut h, r.center());
+                assert!(h.query_by_label("Volume").is_some(), "the click opens the field");
+                if let Some(text) = typed {
+                    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+                    h.event(Event::Text(text.into()));
+                }
+                if enter {
+                    h.key_press(egui::Key::Enter);
+                    h.run_steps(4);
+                } else {
+                    click(&mut h, pos2(150.0, 80.0));
+                }
+                assert!(h.query_by_label("Volume").is_none(), "the field is closed");
+                assert_eq!(*h.state(), typed.iter().map(|text| text.parse().unwrap()).collect::<Vec<f32>>(), "typed {typed:?}, Enter {enter}");
+            }
+        }
     }
 }
