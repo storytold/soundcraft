@@ -77,6 +77,23 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     Level::Fixed(t.mixer.volume_db)
 }
 
+/// A track's trim automation: an offset on top of its volume.
+pub(crate) fn trim_level(t: &Track) -> Level<'_> {
+    t.automation
+        .iter()
+        .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
+        .filter(|l| !l.points.is_empty())
+        .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0))
+}
+
+/// Whether the sum of `levels` is above silence anywhere. Lanes are linear between their points and
+/// flat outside them, so the sum is highest at a point of one of them.
+pub(crate) fn ever_opens(levels: &[Level<'_>]) -> bool {
+    let points = levels.iter().flat_map(|l| if let Level::Lane(l, _) = l { l.points.as_slice() } else { &[] });
+    let open = |at: Samples| soundcraft_dsp::db_to_gain(levels.iter().map(|l| l.at(at)).sum()) > 0.0;
+    open(0) || points.map(|p| p.at).any(open)
+}
+
 /// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block at `pos` over which the sum of
 /// `levels` is linear in dB, with its values at `i` and `j`. Lanes are linear between breakpoints,
 /// so a stretch ends at the next breakpoint or at the block's last frame.

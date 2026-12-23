@@ -1244,6 +1244,21 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(eng.failed_plugins(&s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
     s.track_mut(aux).unwrap().mixer.volume_db = -144.0;
     assert_eq!(eng.failed_plugins(&s, None), [(m, 0)], "a fader all the way down");
+    // Its VCA master and trim automation add to it before silence is decided.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().mixer.volume_db = 12.0;
+    let all = [(synth, INSTRUMENT_SLOT), (m, 0)];
+    assert_eq!(eng.failed_plugins(&s, None), all, "the VCA lifts it");
+    for t in [aux, vca] {
+        s.track_mut(t).unwrap().mixer.volume_db = -80.0;
+    }
+    assert_eq!(eng.failed_plugins(&s, None), [(m, 0)], "-160 dB together");
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    s.track_mut(aux).unwrap().lane_mut(&trim).points =
+        [(0, 0.0), (100, 30.0), (200, 0.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).into();
+    assert_eq!(eng.failed_plugins(&s, None), all, "trim lifts it for a while");
+    s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
     s.track_mut(aux).unwrap().mixer.volume_db = 0.0;
     s.track_mut(aux).unwrap().mixer.mute = true;
     render_block(&mut eng, &s, 3072);
@@ -1254,6 +1269,9 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(eng.failed_plugins(&s, Some(bus)), []);
     s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
     assert_eq!(eng.failed_plugins(&s, Some(bus)), heard);
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Ambisonics(1);
+    assert_eq!(eng.failed_plugins(&s, Some(bus)), [], "the mixer reads no mute lane into an ambisonic bus");
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
     s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
     assert_eq!(eng.failed_plugins(&s, Some(bus)), []);
     // The mixer plays no send to the main mix.
