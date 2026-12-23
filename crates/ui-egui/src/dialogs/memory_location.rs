@@ -431,8 +431,12 @@ impl Location {
     }
 
     /// One pass of the open form: takes its values, puts back a Start and End a change of Type moved, and lets OK be
-    /// pressed only while the values can be sent, saying why not under the rows.
-    pub(super) fn sync(&mut self, s: &Session, form: &mut HostedParamDialog) {
+    /// pressed only while the values can be sent, saying why not under the rows. The Comments box takes what a comment
+    /// can hold and no more, so a pasted text can lose its end there: a full box says so under the rows too. Returns
+    /// that line when this pass found the box newly full, for the status line.
+    pub(super) fn sync(&mut self, s: &Session, form: &mut HostedParamDialog) -> Option<String> {
+        let max = soundcraft_model::MAX_COMMENT_CHARS;
+        let was_full = self.comments.chars().count() >= max;
         let fields = form.fields().clone();
         if self.refused.as_ref().is_some_and(|r| r.0 != snapshot(&fields)) {
             self.refused = None;
@@ -448,13 +452,13 @@ impl Location {
             form.refuse(None);
         }
         let reason = problem.map(|p| crate::localization::text(p).to_owned());
-        form.set_notes(match &reason {
-            Some(r) if self.refused.is_none() => vec![r.clone().into()],
-            _ => Vec::new(),
-        });
+        let full = (self.comments.chars().count() >= max).then(|| crate::localized_format!("Comments can hold {} characters", max));
+        let shown_reason = reason.as_ref().filter(|_| self.refused.is_none());
+        form.set_notes(shown_reason.into_iter().chain(&full).map(|line| line.clone().into()).collect());
         if let Ok(mut v) = self.verdict.lock() {
             *v = (snapshot(form.fields()), reason);
         }
+        full.filter(|_| !was_full)
     }
 
     /// Checks the values the last pass took against `s` again, for the form's OK to follow what `s` holds now.
