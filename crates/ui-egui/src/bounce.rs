@@ -44,6 +44,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
+    app.ui.announce_status();
     app.bounce = None;
 }
 
@@ -73,7 +74,7 @@ pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
     let named = reply["failed_plugins"].as_array().into_iter().flatten();
     let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
     if let Some(status) = failed_plugins(&failed) {
-        app.ui.status = status;
+        app.ui.say(status);
     }
 }
 

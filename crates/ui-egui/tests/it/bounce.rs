@@ -274,10 +274,11 @@ fn the_status_line_names_a_plugin_that_dropped_out_of_a_bounce() {
     finish_bounce(&mut h);
     let status = &h.state().ui.status;
     assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
+    assert_eq!(&h.state().ui.announcement, status, "screen readers hear it");
     for (command, params) in [("file.bounce_stems", json!({"dir": dir.join("stems")})), ("track.commit", json!({"tracks": [track.0]}))] {
-        h.state_mut().ui.status.clear();
+        h.state_mut().ui.say(String::new());
         h.state_mut().run(command, params).unwrap();
-        assert_eq!(h.state().ui.status, says, "{command}");
+        assert_eq!((h.state().ui.status.as_str(), h.state().ui.announcement.as_str()), (says, says), "{command}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
