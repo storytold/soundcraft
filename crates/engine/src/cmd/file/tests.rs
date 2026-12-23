@@ -1604,8 +1604,8 @@ fn each_source_reports_whether_it_plays_from_disk_and_why_not() {
     let slow = write("slow.wav", craft_audio::EncodeFormat::Wav, &AudioBuffer { sample_rate: 44_100, channels: buf.channels.clone() });
     let short = write("short.wav", craft_audio::EncodeFormat::Wav, &AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]] });
     let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    // Not saved yet, so there is no folder a converted copy could go in.
     let mut e = Engine::default();
-    crate::io::save_session(&mut e, &session).unwrap();
     for path in [&wav, &flac, &slow, &short] {
         e.execute("file.import_audio", &json!({"path": path})).unwrap();
     }
