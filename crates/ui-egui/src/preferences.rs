@@ -1542,6 +1542,23 @@ mod tests {
         }
     }
 
+    /// Recalling a layout keeps the current frame-time option, whether the snapshot saved it or predates it.
+    #[test]
+    fn configuration_recall_keeps_the_frame_time_option() {
+        for current in [false, true] {
+            for legacy in [false, true] {
+                let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+                let mut saved = serde_json::to_value(crate::UiState { show_frame_time: !current, ..Default::default() }).unwrap();
+                if legacy {
+                    saved.as_object_mut().unwrap().remove("show_frame_time");
+                }
+                app.ui.show_frame_time = current;
+                crate::windows::recall_configuration(&mut app, &saved).unwrap();
+                assert_eq!(app.ui.show_frame_time, current, "legacy snapshot: {legacy}");
+            }
+        }
+    }
+
     /// Recalling a layout clamps hostile current history settings before synchronizing the engine.
     #[test]
     fn configuration_recall_bounds_the_current_history_limit() {

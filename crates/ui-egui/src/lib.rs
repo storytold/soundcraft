@@ -181,7 +181,8 @@ pub struct UiState {
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
     /// The status bar shows the UI frame time, a readout for debugging, at any value (idle gaps between frames count
-    /// too); Window › System Usage always shows it.
+    /// too); Window › System Usage always shows it. A preference, not part of the layout: recalling a window
+    /// configuration keeps the current one.
     pub show_frame_time: bool,
     pub show_task_manager: bool,
     pub show_metadata: bool,
