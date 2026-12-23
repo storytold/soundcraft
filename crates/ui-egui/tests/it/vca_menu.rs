@@ -88,6 +88,16 @@ fn the_track_menu_assigns_the_selected_tracks_to_a_vca() {
         h.run_steps(3);
         assert!(assigned(&h).is_empty());
 
+        // Going back to None reaches every selected track, too.
+        assert_eq!(choices(&mut h, "Voice A"), [Some(Toggled::True), Some(Toggled::False)]);
+        item(&h, "Voices").click();
+        h.run_steps(3);
+        assert_eq!(assigned(&h), ["Voice A", "Voice B"]);
+        assert_eq!(choices(&mut h, "Voice A"), [Some(Toggled::False), Some(Toggled::True)]);
+        item(&h, "None").click();
+        h.run_steps(3);
+        assert!(assigned(&h).is_empty(), "None applies to every selected track");
+
         h.state_mut().run("edit.select", json!({"tracks": ["Voice A"]})).unwrap();
         assert_eq!(choices(&mut h, "Voice B"), [Some(Toggled::True), Some(Toggled::False)]);
         item(&h, "Voices").click();
@@ -117,4 +127,16 @@ fn the_track_menu_offers_a_vca_only_where_it_does_something() {
     h.state_mut().run("track.delete", json!({"tracks": ["Voices"]})).unwrap();
     open_menu(&mut h, "Voice A");
     assert!(h.query_by_label_contains("Assign to VCA").is_none(), "no VCA Master");
+}
+
+/// The Mix window shows no Video track, so only the Edit window can tell that a Video track is left out.
+#[test]
+fn the_edit_window_offers_no_vca_for_a_video_track() {
+    let mut h = harness(MainWindow::Edit);
+    h.state_mut().run("track.new", json!({"name": "Picture", "kind": "video"})).unwrap();
+    h.run_steps(4);
+    open_menu(&mut h, "Picture");
+    assert!(h.query_by_label_contains("Assign to VCA").is_none(), "Picture");
+    open_menu(&mut h, "Voice A");
+    assert!(h.query_by_label_contains("Assign to VCA").is_some(), "an audio track still has it");
 }
