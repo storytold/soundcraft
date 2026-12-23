@@ -19,7 +19,7 @@ const STABLE_PACKAGE_ID: &str = "ai.storyteller.soundcraft";
 const NIGHTLY_PACKAGE_ID: &str = "ai.storyteller.soundcraft.nightly";
 const FORBIDDEN_ENV_VARS: &[&str] = &[crate::env::CONFIG_DIR];
 const PORTABLE_MARKERS: &[&str] = &[crate::config::PORTABLE_MARKER];
-const FOLDER_ONLY_ENTRIES: &[&str] = &["Autosave", "Presets", "logs"];
+const FOLDER_ONLY_ENTRIES: &[&str] = &["Autosave", "Presets", "Templates", "logs"];
 
 static STABLE: Profile = Profile::Stable;
 
@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(spec.profile_root_env, None);
         assert_eq!(spec.forbidden_env_vars, &["SOUNDCRAFT_CONFIG_DIR"]);
         assert_eq!(spec.portable_markers, &["portable.txt"]);
-        assert_eq!(spec.folder_only_entries, &["Autosave", "Presets", "logs"]);
+        assert_eq!(spec.folder_only_entries, &["Autosave", "Presets", "Templates", "logs"]);
     }
 
     #[test]
