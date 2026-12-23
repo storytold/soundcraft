@@ -253,8 +253,8 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.separator();
         let mut c = s.comments.clone();
-        ui.label(crate::localization::text("Session comments"));
-        if ui.text_edit_multiline(&mut c).changed() {
+        let label = ui.label(crate::localization::text("Session comments"));
+        if ui.text_edit_multiline(&mut c).labelled_by(label.id).changed() {
             app.engine.session_mut().comments = c;
         }
     });
