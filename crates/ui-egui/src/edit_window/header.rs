@@ -267,8 +267,8 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         if ui.button(crate::localization::text("Duplicate...")).clicked() {
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
-        if ui.button(crate::localization::text("Delete Unused...")).clicked() {
-            let _ = app.run("track.playlist_delete_unused", json!({"track": id.0}));
+        if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
+            crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
         for (i, p) in track.playlists.iter().enumerate() {
@@ -300,6 +300,11 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 continue;
             }
             let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied);
+            let resp = if matches!(key, HeaderKey::Rec | HeaderKey::Input) {
+                resp.on_hover_text(crate::solo_mute::record_input_hint(track.kind == TrackKind::Video))
+            } else {
+                resp
+            };
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
             }
@@ -308,9 +313,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
-                    _ => {
-                        let _ = app.run(cmd, json!({"track": id.0}));
-                    }
+                    HeaderKey::Rec | HeaderKey::Input => crate::solo_mute::record_input_click(app, id, mods, cmd, lit),
                 }
             }
         }
@@ -485,13 +488,13 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             };
             crate::plugin_browser::drop_target(app, ui, &resp, target);
             if track.kind == TrackKind::Instrument {
-                let name = track
-                    .instrument
-                    .as_ref()
-                    .and_then(|i| crate::mix_window::plugin_info(&i.plugin))
-                    .map_or_else(|| crate::localization::text("no instrument"), |p| p.short_name);
-                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
-                egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Instrument")))
+                let instrument = track.instrument.as_ref();
+                let shown = instrument.map(crate::mix_window::shown_name);
+                let (name, color) = shown.unwrap_or_else(|| (crate::localization::text("no instrument"), t.text));
+                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), color);
+                let tip = crate::localization::text("Instrument");
+                let tip = instrument.map_or_else(|| tip.into(), |plugin| format!("{tip}: {}", crate::mix_window::full_name(plugin)));
+                egui::Popup::menu(&resp.on_hover_text(tip))
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| crate::mix_window::instrument_menu(app, ui, id));
             } else {
@@ -744,13 +747,13 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
             ui.painter().vline(r.min.x, r.y_range(), Stroke::new(1.0, Tokens::current().border));
             let mut c = track.comments.clone();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(3.0)));
+            let edit = egui::TextEdit::multiline(&mut c).char_limit(soundcraft_model::MAX_COMMENT_CHARS);
             let field = crate::widgets::named_text_field(
-                child.add(egui::TextEdit::multiline(&mut c).desired_width(r.width() - 6.0).font(regular(10.0))),
+                child.add(edit.desired_width(r.width() - 6.0).font(regular(10.0))),
                 &crate::localized_format!("Comments for {}", track.name),
             );
             if field.changed() {
-                let _ =
-                    app.engine.execute_merged("track.comments", &json!({"track": track.id.0, "comments": c}), &format!("comments:{}", track.id.0));
+                app.store_track_comments(track.id, &c);
             }
         }
         _ => plugin_column(app, ui, track, col, r),
@@ -1014,11 +1017,11 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
     let mut ui = column_ui(ui, col, r);
     if col == "instruments" {
-        if rows > 0 && track.kind == TrackKind::Instrument {
-            crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
+        if rows > 0 {
+            crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
         }
         // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
-        if rows > 1 && track.kind == TrackKind::Instrument {
+        if rows > 1 && track.kind.is_midi() {
             let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
             let name = crate::localized_format!("MIDI input for {}", track.name);
             let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
