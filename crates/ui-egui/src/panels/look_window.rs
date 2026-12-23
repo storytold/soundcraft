@@ -265,7 +265,10 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     let name = text(label);
     ui.label(RichText::new(name).color(own.text));
     let mut picked = current;
-    let swatch = ui.color_edit_button_srgba(&mut picked);
+    // Explicit ids: egui's automatic ones count the widgets before them, so a warning that comes or goes under an
+    // earlier colour would close this one's open picker and drop the keyboard focus.
+    let row = egui::Id::unique(("look_color", token.path()));
+    let swatch = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("swatch")), |ui| color_swatch(ui, &mut picked)).inner;
     let swatch_name = crate::localized_format!("{} color", name);
     let _ = swatch.ctx.accesskit_node_builder(swatch.id, |node| node.set_label(swatch_name.as_str()));
     // Only a change the user made: showing a translucent colour can round-trip it through the picker's own colour
@@ -275,8 +278,13 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     }
     let key = (DraftMode::of(mode), token.path());
     let mut typed = app.extra.look.drafts.get(&key).cloned().unwrap_or_else(|| hex(current));
-    let field =
-        egui::TextEdit::singleline(&mut typed).desired_width(96.0).min_size(vec2(96.0, 0.0)).clip_text(false).font(mono(12.0)).hint_text("#rrggbb");
+    let field = egui::TextEdit::singleline(&mut typed)
+        .id(row.with("hex"))
+        .desired_width(96.0)
+        .min_size(vec2(96.0, 0.0))
+        .clip_text(false)
+        .font(mono(12.0))
+        .hint_text("#rrggbb");
     let field = crate::widgets::named_text_field(ui.add(field), &crate::localized_format!("{}, hex color", name));
     if field.changed() {
         app.extra.look.drafts.insert(key, typed);
@@ -293,7 +301,8 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     ui.horizontal(|ui| {
         if app.ui.custom_look.color(mode, token).is_some() {
             ui.label(RichText::new(text("Custom")).font(regular(11.0)).color(own.text_dim));
-            let reset = ui.button(text("Reset")).on_hover_text(text("Go back to SoundCraft's color"));
+            let reset = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("reset")), |ui| ui.button(text("Reset"))).inner;
+            let reset = reset.on_hover_text(text("Go back to SoundCraft's color"));
             // Every changed row has a Reset, so each one's name says which color it is for, after the word it shows.
             let reset_name = format!("{}, {swatch_name}", text("Reset"));
             reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), reset_name.as_str()));
@@ -322,6 +331,41 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
         ui.allocate_space(vec2(0.0, line.min_rect().height()));
         ui.end_row();
     }
+}
+
+/// egui's colour button, with a picker that stays where it opened. egui's own hangs from its button, and a warning that
+/// comes or goes above moves the button: the picker would slide under the pointer that is dragging in it, and pick
+/// another colour.
+fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32) -> egui::Response {
+    let (rect, mut swatch) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
+    let popup = swatch.id.with("picker");
+    let open = egui::Popup::is_id_open(ui.ctx(), popup);
+    swatch.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), "Color");
+        info.current_text_value = Some(hex(*color));
+        info
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = if open { ui.visuals().widgets.open } else { *ui.style().interact(&swatch) };
+        let rect = rect.expand(visuals.expansion);
+        if color.is_opaque() {
+            ui.painter().rect_filled(rect, visuals.corner_radius, *color);
+        } else {
+            egui::color_picker::show_color_at(ui.painter(), *color, rect.shrink(1.0));
+        }
+        ui.painter().rect_stroke(rect, visuals.corner_radius, Stroke::new(1.0, visuals.bg_fill), StrokeKind::Inside);
+    }
+    let opened_at = popup.with("opened_at");
+    let anchor = if open { ui.data(|d| d.get_temp::<Rect>(opened_at)) } else { None }.unwrap_or(rect);
+    ui.data_mut(|d| d.insert_temp(opened_at, anchor));
+    let shown = egui::Popup::menu(&swatch).id(popup).anchor(anchor).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.spacing_mut().slider_width = 275.0;
+        egui::color_picker::color_picker_color32(ui, color, egui::color_picker::Alpha::BlendOrAdditive)
+    });
+    if shown.is_some_and(|s| s.inner) {
+        swatch.mark_changed();
+    }
+    swatch
 }
 
 /// Set or clear one colour through `ui.theme.color`; false when it is refused (the refusal is announced and shown).
@@ -541,6 +585,77 @@ mod tests {
                 assert_eq!(kept, kept_before, "{button} in {shown} must keep the other mode's colors");
             }
         }
+    }
+
+    #[test]
+    fn a_warning_that_appears_keeps_the_open_picker_and_the_focus() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("ui.theme", json!({"mode": "dark"})).unwrap();
+        let mut h = customization_window(app);
+        // A dark Text warns under Window background too, which comes first, so the Text row moves down.
+        let set_text = |h: &mut Harness<'_, SoundApp>, color: &str| {
+            h.state_mut().run("ui.theme.color", json!({"token": "text.normal", "color": color, "mode": "dark"})).unwrap();
+            h.run_steps(3);
+        };
+        let warned = |h: &Harness<'_, SoundApp>| h.query_all_by_label_contains("Low contrast with Text").count() > 0;
+
+        h.get_by_label("Text color").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Text color").click();
+        h.run_steps(3);
+        assert!(egui::Popup::is_any_open(&h.ctx), "the swatch opens its picker");
+        assert!(!warned(&h));
+        set_text(&mut h, "#3a3a3c");
+        assert!(warned(&h), "the dark Text is warned about");
+        assert!(egui::Popup::is_any_open(&h.ctx), "the warning must not close the picker");
+        set_text(&mut h, "#e6e6e6");
+        assert!(!warned(&h) && egui::Popup::is_any_open(&h.ctx), "nor must a warning that goes away");
+
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        h.get_by_label("Text, hex color").focus();
+        h.run_steps(3);
+        set_text(&mut h, "#3a3a3c");
+        assert!(h.get_by_label("Text, hex color").is_focused(), "the warning must not take the focus from the field");
+    }
+
+    #[test]
+    fn dragging_in_the_picker_across_a_warning_follows_the_pointer() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("ui.theme", json!({"mode": "dark"})).unwrap();
+        let mut h = customization_window(app);
+        h.get_by_label("Text color").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Text color").click();
+        h.run_steps(3);
+        // The field of shades starts under the Blending choices.
+        let blending = |h: &Harness<'_, SoundApp>| h.get_by_label("Normal").rect();
+        let opened_at = blending(&h);
+        let x = opened_at.left();
+        let (from, to) = (opened_at.bottom() + 40.0, opened_at.bottom() + 240.0);
+        h.drag_at(pos2(x, from));
+        h.step();
+        let brightness = |h: &Harness<'_, SoundApp>| {
+            let look = &h.state().ui.custom_look;
+            look.color(Mode::Dark, ColorToken::TextNormal).map(|c| c.r())
+        };
+        let mut last = None;
+        for i in 1..=40 {
+            h.hover_at(pos2(x, from + (to - from) * i as f32 / 40.0));
+            h.run_steps(2);
+            assert_eq!(blending(&h), opened_at, "step {i}: the picker must not move under the pointer");
+            let now = brightness(&h);
+            assert!(last.is_none() || now < last, "step {i}: moving down must darken the color ({last:?} to {now:?})");
+            last = now;
+        }
+        assert!(h.query_all_by_label_contains("Low contrast with Text").count() > 0, "the drag crossed the threshold");
+        h.drop_at(pos2(x, to));
+        h.run_steps(2);
+        assert!(egui::Popup::is_any_open(&h.ctx), "letting go keeps the picker open");
     }
 
     /// The color the text `words` is painted in inside `within`, and the fill of the smallest filled box around it.
