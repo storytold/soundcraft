@@ -68,10 +68,39 @@ pub fn default_of(id: &str) -> Option<&'static str> {
 
 /// Whether one shortcut can run `id`. It cannot run a command that needs a choice: one whose default keys are a
 /// family ("F5-F9" picks the tool by the key), or whose menu items each run it with their own choice (a rating, a
-/// ruler). Such a command keeps the keys it has.
+/// ruler), or that needs a parameter no menu item or dialog gives it (Zoom By's factor). Such a command keeps the
+/// keys it has.
 pub fn takes_keys(id: &str) -> bool {
     let one_chord = default_of(id).is_none_or(|keys| parse(keys).is_some());
-    one_chord && crate::menus::params_for("", id).as_object().is_none_or(serde_json::Map::is_empty)
+    one_chord && crate::menus::params_for("", id).as_object().is_none_or(serde_json::Map::is_empty) && runs_without_params(id)
+}
+
+/// Whether the parameters a command's documentation lists (`{name: ..., other?: ...}`) include one that is not optional.
+fn needs_params(doc: &str) -> bool {
+    let Some(body) = doc.trim().strip_prefix('{') else { return false };
+    let mut depth = 0usize;
+    let mut starts = vec![0];
+    for (at, c) in body.char_indices() {
+        match c {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => starts.push(at + 1),
+            _ => {}
+        }
+    }
+    starts.into_iter().any(|at| {
+        let rest = body[at..].trim_start();
+        let name = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        name > 0 && rest[name..].starts_with(':')
+    })
+}
+
+/// Whether a shortcut can supply what `id` needs to run: a command with a required parameter that is in no menu and has
+/// no keys of its own is run with none, unless its shortcut opens a dialog that asks for them. One in a menu is run by
+/// the menu as the shortcut runs it.
+fn runs_without_params(id: &str) -> bool {
+    let needs = soundcraft_engine::find_command(id).is_some_and(|c| c.menu.is_empty() && needs_params(c.params));
+    !needs || default_of(id).is_some() || crate::menus::wants_dialog(id)
 }
 
 /// What the person is told when they ask for the keys of a command [`takes_keys`] refuses.
@@ -591,6 +620,18 @@ mod tests {
         }
         assert!(takes_keys("session.save") && takes_keys("window.shortcuts"));
         assert_eq!(r, Rebinds::default());
+    }
+
+    #[test]
+    fn a_command_that_needs_a_parameter_nothing_gives_it_keeps_no_keys() {
+        assert!(!takes_keys("view.zoom_by"), "Zoom By is run with no factor by a shortcut");
+        assert!(Rebinds::default().set("view.zoom_by", Some("Cmd+Alt+K")).is_err());
+        assert!(needs_params("{factor: >1 zooms in, x?: px into the timeline}"));
+        assert!(needs_params("{x?: 1, tool: zoom|trim}"));
+        assert!(!needs_params("{x?: 1, y?: {z: 2}}"));
+        assert!(!needs_params("{}") && !needs_params(""));
+        // A command a menu item runs, and one with keys of its own, are run as they are.
+        assert!(takes_keys("session.save") && runs_without_params("edit.nudge"));
     }
 
     #[test]

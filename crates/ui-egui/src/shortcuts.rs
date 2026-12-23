@@ -157,6 +157,7 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
     // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
     let editing = crate::framework::widget_has_keyboard(ctx);
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let injected = craft_ui::runtime::windows::WindowHost::of(ctx).injected_pass();
     let paste = ctx.input_mut(|i| {
         let mut paste = false;
@@ -172,7 +173,8 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
                 Some(Clip::Cut) if editing => *e = egui::Event::Cut,
                 Some(Clip::Copy) if editing => *e = egui::Event::Copy,
                 Some(Clip::Paste) if editing => paste = true,
-                Some(Clip::Copy) => copy = true,
+                // A chord a command was given runs only that command: it is not label copy as well.
+                Some(Clip::Copy) if rebound_for(*key, *modifiers, mac).is_none() => copy = true,
                 _ => {}
             }
         }
@@ -1067,6 +1069,22 @@ mod tests {
         let seen = pass(vec![press(Key::C, PC_CTRL)]);
         assert!(matches!(seen.as_slice(), [egui::Event::Key { key: Key::C, .. }, egui::Event::Copy]), "{seen:?}");
         assert_eq!(command_for(Key::C, PC_CTRL, false), Some("edit.copy"));
+    }
+
+    #[test]
+    fn a_chord_given_to_a_command_is_not_label_copy_as_well() {
+        let ctx = egui::Context::default();
+        let mut rebinds = crate::keymap::Rebinds::default();
+        rebinds.set("window.shortcuts", Some("Cmd+C")).unwrap();
+        crate::keymap::sync(&rebinds);
+        let mut seen = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![press(Key::C, PC_CTRL)], ..Default::default() }, |ui| {
+            clipboard_keys(ui.ctx(), &[]);
+            seen = ui.ctx().input(|i| i.events.clone());
+        });
+        out.textures_delta.clear();
+        crate::keymap::sync(&crate::keymap::Rebinds::default());
+        assert!(matches!(seen.as_slice(), [egui::Event::Key { key: Key::C, .. }]), "{seen:?}");
     }
 
     #[test]

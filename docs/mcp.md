@@ -56,7 +56,8 @@ on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a 
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
 folder. An agent can't change the agent settings or patch UI state with `ui.set`, since UI paths
-can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
+can affect later file reads outside the agent folders, and can't change keyboard shortcuts with `ui.shortcut`, since
+a changed key runs its command on the person's own later key press. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
