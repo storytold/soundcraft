@@ -370,14 +370,13 @@ fn script_bounce_without_range_covers_the_session() {
 #[test]
 fn a_bounce_with_only_a_start_or_only_an_end_takes_the_rest_from_the_session() {
     let base = tmpdir("bounce-one-end");
-    let out = base.join("out.wav");
     let commands = [
         r#"track.new={"kind":"instrument","name":"Keys"}"#,
         r#"midi.new_clip={"track":"Keys","start":0,"end":{"seconds":4}}"#,
         r#"edit.select={"start":{"seconds":1},"end":{"seconds":2}}"#,
     ];
-    for (flag, at, seconds) in [("--start", "3", 1.0), ("--end", "3", 3.0)] {
-        let _ = std::fs::remove_file(&out);
+    for (flag, at, seconds, name) in [("--start", "3", 1.0, "start.wav"), ("--end", "3", 3.0, "end.wav")] {
+        let out = base.join(name);
         let mut args = vec!["run"];
         args.extend(commands.iter().flat_map(|c| ["--cmd", *c]));
         args.extend(["--bounce", out.to_str().unwrap(), flag, at]);
