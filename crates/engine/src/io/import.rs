@@ -668,7 +668,8 @@ fn length_at(path: &Path, rate: u32) -> Length {
         return Length::Unknown;
     }
     let frames = info.frames as f64 * f64::from(rate) / f64::from(info.sample_rate);
-    if frames * channels >= super::session::stream_min_samples() as f64 {
+    // (a file with more channels than that couldn't play from disk after the conversion either)
+    if info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS && frames * channels >= super::session::stream_min_samples() as f64 {
         return Length::Long;
     }
     Length::Fits

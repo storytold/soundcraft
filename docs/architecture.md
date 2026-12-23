@@ -62,7 +62,8 @@ separate cpal streams; the mix renders 512-sample blocks and resamples to the de
 they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
 (see [`hardware-parity.md`](hardware-parity.md)). Long PCM WAV and AIFF sources at the session's
 rate play from disk, a few blocks at a time in memory, and other long files are converted to one
-as they are imported; other sources are decoded whole into the `SourcePool`. Recordings are
+as they are imported; other sources (short ones, movie soundtracks, links to files that can't
+play as they are) are decoded whole into the `SourcePool`. Recordings are
 written to disk as they record, a long take going on in a new file.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer

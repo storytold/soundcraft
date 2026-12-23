@@ -20,7 +20,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import only; no AAF/OMF export, OMF import or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build | Ecosystem | [plugin-parity.md](plugin-parity.md) | 5–10 |
-| G-06 | Short sources, and long ones that can't play as they are when linked or imported by command into a session never saved, decoded whole into RAM (recording to disk is done: #84, #888; long files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-06 | Short sources, and long ones that can't play as they are when linked, copied into a Media Folder, part of a movie, or imported by command into a session never saved, decoded whole into RAM (recording to disk is done: #84, #888; long files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Nothing is compared against Pro Tools' output (no fidelity harness) | Features | this file | 20–30 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
 | G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
@@ -197,7 +197,9 @@ launch #142; Linux #45, #107.
   they are imported, and play from it.
 - **Missing:** a session never saved has a folder to convert into only when the import is made in
   the app; by command (command line, automation) those are held in memory. The converted file of a
-  session never saved stays in the autosave folder after the session is saved or discarded. A copy
+  session never saved stays in the autosave folder after the session is saved or discarded, and in a
+  saved session it stays in `Audio Files` after an undo or closing without saving. A movie's
+  soundtrack is still decoded whole. A copy
   into a Media Folder is still decoded whole, and so is a link to a compressed file or one at
   another rate, each time it is opened.
 - **Impact:** a session of many long compressed or converted links can exhaust memory.

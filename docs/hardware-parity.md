@@ -63,7 +63,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 |---|---|---|---|
 | Parallel mixing across cores | ✅ | ✅ | `soundcraft-mix` renders independent strips in parallel (rayon) |
 | Plugin delay compensation | ✅ | ✅ | Bounces of a bus that an aux returns onto are compensated like the main mix (#246). |
-| Disk streaming of long sources | ✅ | 🟡 | Long PCM WAV and AIFF files at the session's rate play from disk, from the import on (`soundcraft_mix::StreamedAudio`). Compressed files and files at another rate are converted to a WAV file that does as they are imported; links to such files, and imports by command into a session never saved, are decoded whole into the `SourcePool` |
+| Disk streaming of long sources | ✅ | 🟡 | Long PCM WAV and AIFF files at the session's rate play from disk, from the import on (`soundcraft_mix::StreamedAudio`). Compressed files and files at another rate are converted to a WAV file that does as they are imported; links to such files, copies into a Media Folder, movie soundtracks, and imports by command into a session never saved are decoded whole into the `SourcePool` |
 | Track count (Ultimate: 2,048 voices) | ✅ | unmeasured | No benchmark exists; add `cargo xtask bench` |
 | Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger |
 | Freeze / commit to save CPU | ✅ | 🟡 | `track.commit` renders; `track.freeze` only sets a flag (no CPU saved) |
