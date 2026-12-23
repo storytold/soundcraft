@@ -419,6 +419,7 @@ impl SoundApp {
             self.write_pass = crate::WritePass::default();
             return;
         }
+        self.forget_removed_sends();
         if may_write && self.write_pass.levels.is_empty() {
             self.remember_levels();
         }
@@ -460,6 +461,23 @@ impl SoundApp {
         {
             self.engine.end_merge();
         }
+    }
+
+    /// A send taken out of its slot during the pass leaves it: its lane went with it, so what the pass holds for it (the
+    /// lane it wrote, its Touch glide back, its starting level, its Latch touch) is dropped, and a send that comes into
+    /// the slot next starts as one nobody has touched, not on the removed send's curve or level.
+    fn forget_removed_sends(&mut self) {
+        let s = self.engine.session();
+        let gone = |t: TrackId, param: &str| {
+            matches!(soundcraft_model::AutoParam::parse(param), Some(soundcraft_model::AutoParam::SendLevel(i))
+                if s.track(t).is_some_and(|tr| tr.mixer.sends.get(usize::from(i)).is_none_or(Option::is_none)))
+        };
+        let pass = &mut self.write_pass;
+        pass.writing.retain(|(t, param), _| !gone(*t, param));
+        pass.levels.retain(|(t, param), _| !gone(*t, param));
+        pass.began.retain(|(t, param), _| !gone(*t, param));
+        pass.returning.retain(|((t, param), _, _)| !gone(*t, param));
+        self.touched_sends.retain(|&(t, slot)| !gone(t, &send_lane(slot)));
     }
 
     /// Each track's fader and send levels as the pass starts: what its lanes with no points play.
@@ -648,6 +666,7 @@ impl SoundApp {
     fn end_round(&mut self, end: Samples, from: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
+        self.forget_removed_sends();
         self.cut_glides(end);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
         for (t, param) in keys {
@@ -682,6 +701,7 @@ impl SoundApp {
             self.end_round(round.end, from);
             from = i64::MIN;
         }
+        self.forget_removed_sends();
         self.cut_glides(at);
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();

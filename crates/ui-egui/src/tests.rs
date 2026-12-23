@@ -2704,6 +2704,36 @@ fn stop_after_a_send_was_removed_in_the_pass_writes_no_lane_for_it() {
     assert!(lane.is_none_or(|l| l.points.is_empty()), "nothing of the pass is left for the emptied slot");
 }
 
+/// A send that comes into the slot of one taken out during the pass is not the one that was ridden: Stop writes
+/// nothing for it, neither from the Touch glide the removed send had running nor from the Latch touch it held.
+#[test]
+fn stop_after_a_send_was_replaced_in_the_pass_writes_no_lane_for_the_new_one() {
+    use soundcraft_model::AutoParam;
+    for mode in ["touch", "latch"] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        let bus = app.engine.session().busses[0].name.clone();
+        app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": mode})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        app.pointer_down = true;
+        app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+        app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -20.0}), &format!("send:{}:0", lead.0)).unwrap();
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        play_frames(&mut app, 1); // Touch: the glide back is running
+        app.run("mix.send_remove", json!({"track": "Lead", "slot": 0})).unwrap();
+        play_frames(&mut app, 1);
+        app.run("mix.send", json!({"track": "Lead", "slot": 0, "bus": bus, "level_db": -6.0})).unwrap();
+        play_frames(&mut app, 2);
+        stop_pass(&mut app);
+        let lane = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).cloned();
+        assert!(lane.is_none_or(|l| l.points.is_empty()), "{mode}: nothing of the removed send's pass is written for the new one");
+    }
+}
+
 /// Play Edit while playing starts over like a locate: a Touch glide still running is cut where the
 /// playhead leaves, and a Latch lane ends there.
 #[test]
