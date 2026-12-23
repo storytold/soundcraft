@@ -95,6 +95,38 @@ fn opening_a_session_that_lacks_audio_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// *Import Session Data* names such a file too, but there is no recording to find for it, also when the session lacks
+/// another one (#2920).
+#[cfg(any(unix, windows))]
+#[test]
+fn importing_a_file_that_was_cut_off_leaves_a_search_of_the_media_folders_alone() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-import-cut-off-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Media")).unwrap();
+    let mut donor = soundcraft_engine::demo::demo_engine();
+    let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+    soundcraft_engine::io::save_session(&mut donor, &path).unwrap();
+    let kick = donor.session().track_by_name("Kick").unwrap().clips()[0].source().unwrap();
+    let wav = dir.join(&donor.session().source(kick).unwrap().path);
+    std::fs::File::options().write(true).open(&wav).unwrap().set_len(1_000).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut away = donor.session().source(kick).unwrap().clone();
+    away.media_identity = Some(soundcraft_model::MediaIdentity::Mxf {
+        file_package_umid: [1; 32],
+        aaf_source_slot: None,
+        mxf_track_id: None,
+        material_package_umid: None,
+    });
+    away.reference.location = Some(Err("not connected".into()));
+    app.engine.session_mut().sources.push(away);
+    app.run("media.configure", json!({"enabled": true, "folders": [dir.join("Media")]})).unwrap();
+    crate::media_catalog::start(&mut app, &egui::Context::default());
+    let reply = app.run("file.import_session_data", json!({"path": path, "tracks": ["Kick"]})).unwrap();
+    assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(app.media.scanning(), "the search goes on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_status_names_a_plugin_the_engine_took_out() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

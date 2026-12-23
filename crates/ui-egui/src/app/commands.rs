@@ -131,8 +131,9 @@ impl SoundApp {
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
                     self.media.forget();
-                } else if id == "file.import_session_data" && v["missing"].as_array().is_some_and(|files| !files.is_empty()) {
-                    self.media.search_after_load();
+                } else if id == "file.import_session_data" {
+                    let imported = v["sources"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_default();
+                    self.media.search_after_import(self.engine.session(), imported);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "file.import_aaf" && v["offline"].as_array().is_some_and(|o| !o.is_empty()) {
