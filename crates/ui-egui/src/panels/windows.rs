@@ -202,10 +202,12 @@ fn unmeasured_why(player: Option<bool>, web: bool) -> &'static str {
     }
 }
 
-/// One decimal place below 10%, so a healthy 0.4% load is not rounded to 0%.
+/// One decimal place below 10%, so a healthy 0.4% load is not rounded to 0%. The number takes the
+/// active language's decimal separator.
 fn load_pct(load: f32) -> String {
     let pct = if load.is_finite() { load * 100.0 } else { 0.0 };
-    if pct.abs() < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") }
+    let number = if pct.abs() < 10.0 { format!("{pct:.1}") } else { format!("{pct:.0}") };
+    format!("{}%", crate::localization::current_language().localize_decimal(&number))
 }
 
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
@@ -1185,7 +1187,18 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod audio_load_tests {
-    use super::unmeasured_why;
+    use super::{load_pct, unmeasured_why};
+    use crate::localization::{Language, enter};
+
+    #[test]
+    fn a_load_percentage_takes_the_languages_decimal_separator() {
+        assert_eq!(load_pct(0.004), "0.4%");
+        assert_eq!(load_pct(0.5), "50%");
+        let _scope = enter(Language::PortugueseBrazil);
+        assert_eq!(load_pct(0.004), "0,4%");
+        assert_eq!(load_pct(0.5), "50%");
+        assert_eq!(load_pct(f32::NAN), "0,0%");
+    }
 
     #[test]
     fn an_unmeasured_load_says_why_on_desktop_and_web() {
