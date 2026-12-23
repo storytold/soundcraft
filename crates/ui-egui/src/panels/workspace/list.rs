@@ -2,6 +2,7 @@
 
 use super::super::windows::WorkspaceListing;
 use super::details::Details;
+use super::thumbs::Thumb;
 use super::{Entry, choose, clock, focused_row_id, open};
 use crate::SoundApp;
 use crate::localization::text;
@@ -18,6 +19,8 @@ use web_time::Instant;
 pub enum Column {
     #[default]
     Name,
+    /// (a picture: nothing to sort by)
+    Waveform,
     Length,
     Format,
     Rate,
@@ -27,13 +30,14 @@ pub enum Column {
 
 impl Column {
     /// The ones after the name.
-    const REST: [Column; 5] = [Column::Length, Column::Format, Column::Rate, Column::Channels, Column::Date];
+    const REST: [Column; 6] = [Column::Waveform, Column::Length, Column::Format, Column::Rate, Column::Channels, Column::Date];
     /// The order in which they go where there is no room for all.
-    const GO: [Column; 5] = [Column::Date, Column::Channels, Column::Rate, Column::Format, Column::Length];
+    const GO: [Column; 6] = [Column::Date, Column::Channels, Column::Rate, Column::Waveform, Column::Format, Column::Length];
 
     fn label(self) -> &'static str {
         text(match self {
             Column::Name => "Name",
+            Column::Waveform => "Waveform",
             Column::Length => "Length",
             Column::Format => "Format",
             Column::Rate => "Rate",
@@ -45,6 +49,7 @@ impl Column {
     fn width(self) -> f32 {
         match self {
             Column::Name => 170.0,
+            Column::Waveform => 130.0,
             Column::Length => 66.0,
             Column::Format => 84.0,
             Column::Rate => 66.0,
@@ -60,7 +65,7 @@ impl Column {
 
     fn cell(self, d: &Details) -> String {
         match self {
-            Column::Name => String::new(),
+            Column::Name | Column::Waveform => String::new(),
             // (a drum hit is no file without a length)
             Column::Length => d.length.map(|s| clock(s.max(1.0))).unwrap_or_default(),
             Column::Format if d.trouble.is_some() => text("unreadable").to_owned(),
@@ -79,7 +84,7 @@ impl Column {
 
     fn key(self, d: &Details) -> Option<SortKey> {
         match self {
-            Column::Name => None,
+            Column::Name | Column::Waveform => None,
             Column::Length => d.length.map(|s| SortKey::Number((s * 1000.0) as u128)),
             Column::Format => (!d.format.is_empty()).then(|| SortKey::Text(d.format.clone())),
             Column::Rate => d.rate.map(|n| SortKey::Number(n.into())),
@@ -214,6 +219,10 @@ fn header(app: &mut SoundApp, ui: &mut Ui, columns: &[(Column, f32, f32)], width
     ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(ui.available_width(), rect.height())), 0.0, t.panel_bg2);
     for (c, x, w) in columns {
         let cell = Rect::from_min_size(rect.min + vec2(*x, 0.0), vec2(*w, rect.height()));
+        if *c == Column::Waveform {
+            ui.painter().text(cell.left_center() + vec2(PAD, 0.0), Align2::LEFT_CENTER, c.label(), crate::theme::bold(11.0), t.text_dim);
+            continue;
+        }
         let sorted = app.ui.workspace_sort == *c;
         let arrow = match (sorted, app.ui.workspace_descending) {
             (true, false) => " ▲",
@@ -328,7 +337,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
             let sense = if i == stop_at { Sense::click() } else { Sense::CLICK };
             let r = ui.interact(rect, id(path), sense);
             let details = app.workspace.details.get(path).unwrap_or_default();
-            row(ui, rect, &r, &columns, (name, *is_dir, on, i % 2 == 1), &details);
+            let thumb = app.workspace.thumbs.get(path).unwrap_or_default();
+            row(ui, rect, &r, &columns, (name, *is_dir, on, i % 2 == 1), (&details, &thumb));
             let spoken = if *is_dir { crate::localized_format!("{name}, folder", name = name) } else { name.clone() };
             r.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, on, &spoken));
             describe(ui, &r, &details, *is_dir);
@@ -355,6 +365,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         }
     });
     let file = |i: usize| entry(i).filter(|e| !e.2).map(|e| e.0.as_path());
+    app.workspace.thumbs.want(seen.clone().filter_map(file), ui.ctx());
     app.workspace.details.want(seen.filter_map(file), ui.ctx());
     if let Some(path) = chosen {
         choose(app, path);
@@ -386,7 +397,7 @@ fn row(
     r: &egui::Response,
     columns: &[(Column, f32, f32)],
     (name, is_dir, on, odd): (&str, bool, bool, bool),
-    details: &Details,
+    (details, thumb): (&Details, &Thumb),
 ) {
     let t = Tokens::current();
     let fill = if on {
@@ -405,6 +416,10 @@ fn row(
         let label = match c {
             Column::Name => format!("{} {name}", icon(name, is_dir)),
             _ if is_dir => continue,
+            Column::Waveform => {
+                small_waveform(ui, cell.shrink2(vec2(PAD, 2.0)), thumb, if on { t.on_selection } else { t.accent });
+                continue;
+            }
             c => c.cell(details),
         };
         let galley =
@@ -416,6 +431,17 @@ fn row(
         let ring = if on { t.on_selection } else { t.accent };
         ui.painter().rect_stroke(rect.shrink(1.0), 0.0, egui::Stroke::new(1.5, ring), egui::StrokeKind::Inside);
     }
+}
+
+/// Paints the shape of a file, silence as a line.
+fn small_waveform(ui: &Ui, rect: Rect, thumb: &Thumb, color: egui::Color32) {
+    let width = rect.width() / thumb.peaks.len().max(1) as f32;
+    let y = |level: i8| rect.center().y - f32::from(level) / 127.0 * rect.height() / 2.0;
+    let bars = thumb.peaks.iter().enumerate().map(|(i, (lo, hi))| {
+        let x = rect.min.x + (i as f32 + 0.5) * width;
+        egui::Shape::vline(x, y(*hi) - 0.5..=y(*lo) + 0.5, egui::Stroke::new(width, color))
+    });
+    ui.painter().extend(bars);
 }
 
 /// Has screen readers hear a file's details after its name.
@@ -463,8 +489,8 @@ mod tests {
     #[test]
     fn a_narrow_window_keeps_the_name_and_drops_the_last_columns() {
         let (wide, narrow) = (columns(800.0), columns(360.0));
-        assert_eq!(wide.len(), 6);
-        assert!(narrow.len() < 6 && narrow[0].0 == Column::Name && narrow[1].0 == Column::Length);
+        assert_eq!(wide.len(), 7);
+        assert!(narrow.len() < 7 && narrow[0].0 == Column::Name && narrow[1].0 == Column::Length);
         for c in [&wide, &narrow] {
             assert!(c.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1 + 0.01), "side by side");
         }
