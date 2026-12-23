@@ -103,6 +103,6 @@ fn restore_leaves_a_folder_made_since_as_it_is() {
     e.execute("track.move_to_new_folder", &json!({"tracks": ["C"], "name": "New"})).unwrap();
     e.execute("track.folder_toggle", &json!({"track": "New", "open": false})).unwrap();
     e.execute("track.restore_shown", &json!({})).unwrap();
-    let folder = e.session().track(e.session().track_by_name("New").unwrap()).unwrap();
+    let folder = e.session().track_by_name("New").unwrap();
     assert!(!folder.folder_open);
 }
