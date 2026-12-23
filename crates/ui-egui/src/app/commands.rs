@@ -72,6 +72,14 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say on the status line, and through its live region, how the session opened that replaced another one. The
+    /// `take_note` is about a take of that one.
+    fn announce_opened(&mut self, result: &Value, take_note: Option<String>) {
+        if let Some(missing) = result["missing"].as_array() {
+            self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
+        }
+    }
+
     /// Say on the status line, and through its live region, why Consolidate did nothing when every
     /// track it was asked for is video.
     fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
@@ -168,7 +176,7 @@ impl SoundApp {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
-        let keep_take = replacing && self.preserve_unplaced_take()?;
+        let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -184,6 +192,8 @@ impl SoundApp {
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
         let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
+        #[cfg(any(unix, windows))]
+        let sources_before = self.engine.session().sources.len();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.hand_off_audition(id, &mut v);
@@ -204,8 +214,8 @@ impl SoundApp {
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
                     self.media.forget();
-                } else if id == "file.import_session_data" && v["missing"].as_array().is_some_and(|files| !files.is_empty()) {
-                    self.media.search_after_load();
+                } else if id == "file.import_session_data" {
+                    self.media.search_after_import(self.engine.session(), sources_before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "file.import_aaf" && v["offline"].as_array().is_some_and(|o| !o.is_empty()) {
@@ -214,6 +224,7 @@ impl SoundApp {
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
+                    self.announce_opened(&v, take_note);
                 }
                 if tool_before.is_some_and(|t| t != soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session())) {
                     // A gesture belongs to the tool it began with: drop it when the tool changes,

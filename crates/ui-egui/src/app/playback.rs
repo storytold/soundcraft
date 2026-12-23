@@ -1181,6 +1181,64 @@ mod tests {
         assert!(app.take_plan.is_none());
     }
 
+    /// The status that a waiting take won't be placed can still be read once another session is open, however it is opened.
+    #[test]
+    fn opening_a_session_keeps_the_note_that_a_waiting_take_is_not_placed() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.scraft");
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = None;
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        app.run("session.save_as", json!({"path": path})).unwrap();
+        let bytes = app.engine.session().to_json().unwrap().into_bytes();
+        let mut said = Vec::new();
+        for how in ["session.open", "session.revert", "in the browser"] {
+            let track = app.engine.session().tracks[0].id;
+            let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+            let before = app.ui.announcements;
+            match how {
+                "in the browser" => crate::dialogs::open_session_bytes(&mut app, "Song".into(), bytes.clone()),
+                "session.open" => drop(app.run(how, json!({"path": path})).unwrap()),
+                _ => drop(app.run(how, json!({})).unwrap()),
+            }
+            said.push((how, app.ui.status.clone(), app.ui.announcements > before && app.ui.announcement == app.ui.status));
+        }
+        for (how, status, heard) in said {
+            assert!(status.starts_with("Opened Song. ") && status.contains("won't be placed"), "{how}: {status}");
+            assert!(heard, "{how}: heard as well as seen");
+        }
+    }
+
+    /// Recovering other work says that a take of the session left behind won't be placed, after its own text, also when
+    /// the recovery fails.
+    #[test]
+    fn recovering_keeps_the_note_that_a_waiting_take_is_not_placed() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let mut earlier = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        earlier.autosave_dir = Some(root.clone());
+        earlier.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        earlier.autosave_changes();
+        earlier.autosaver.as_ref().unwrap().flush().unwrap();
+        earlier.close_autosave();
+        let left = soundcraft_engine::autosave::leftovers(&root);
+        assert_eq!(left.len(), 1, "{left:?}");
+        let gone = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Gone"), ..left[0].clone() };
+        for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &gone, "Couldn't recover ")] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = None;
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+            app.recover(leftover);
+            assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
+        }
+    }
+
     /// With no autosave folder, Stop gives up the plan of a take it couldn't read as it ends (the
     /// plan can't be kept, and nothing could recover it), says so, and Record isn't refused for it.
     #[test]
