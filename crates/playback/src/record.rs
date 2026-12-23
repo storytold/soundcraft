@@ -868,6 +868,9 @@ struct Reader {
     phase: f64,
     /// Reading has started: enough input is buffered. Cleared when the input runs dry.
     primed: bool,
+    /// Largest delivery of the input device (frames) since reading was given up last: what the
+    /// reserve is planned by. It only grows while someone listens.
+    block: usize,
     /// Extra frames kept in hand, grown each time the input ran dry.
     extra: usize,
     /// Fewest frames left after a read in the current half-second window, and its length so far.
@@ -912,8 +915,12 @@ pub struct InputRing {
     pub channels: AtomicUsize,
     /// Input device sample rate in Hz (0 when unknown, which reads as "same as the session").
     rate: u32,
-    /// Largest delivery of the input device (frames): a callback, whole.
-    push_block: AtomicUsize,
+    /// Largest delivery of the input device (frames; a callback, whole) in the current second of
+    /// input and in the one before, and the frames counted in the current one. Only the input
+    /// callback writes them.
+    block: AtomicUsize,
+    block_before: AtomicUsize,
+    counted: AtomicUsize,
     /// Times the input ran dry while being read (each is a gap in what is heard).
     underruns: AtomicUsize,
     /// The input found the ring full and dropped a block: what is buffered is stale.
@@ -954,7 +961,9 @@ impl InputRing {
             tail: AtomicUsize::new(0),
             channels: AtomicUsize::new(ch),
             rate,
-            push_block: AtomicUsize::new(0),
+            block: AtomicUsize::new(0),
+            block_before: AtomicUsize::new(0),
+            counted: AtomicUsize::new(0),
             underruns: AtomicUsize::new(0),
             overflowed: AtomicBool::new(false),
             dropped_at: AtomicUsize::new(0),
@@ -962,6 +971,7 @@ impl InputRing {
             reader: Mutex::new(Reader {
                 phase: 0.0,
                 primed: false,
+                block: 0,
                 extra: 0,
                 low: usize::MAX,
                 window: 0,
@@ -973,9 +983,12 @@ impl InputRing {
         })
     }
 
-    /// Frames per callback the input device delivers (0 before the first).
+    /// Frames per callback the input device delivers: the most in the last second or two (0
+    /// before the first).
     pub fn input_block(&self) -> usize {
-        self.push_block.load(Ordering::Relaxed)
+        // The current second first: when it has just begun anew, the one before is there too.
+        let block = self.block.load(Ordering::Acquire);
+        block.max(self.block_before.load(Ordering::Relaxed))
     }
 
     /// The peak level of each input channel since the last call (linear, 1.0 is full scale).
@@ -991,7 +1004,14 @@ impl InputRing {
     /// Input callback: the device delivered `frames` frames at once, which [`InputRing::push`]
     /// then gets in one piece or in several.
     pub fn delivery(&self, frames: usize) {
-        self.push_block.fetch_max(frames, Ordering::Relaxed);
+        let most = self.block.fetch_max(frames, Ordering::Relaxed).max(frames);
+        let counted = self.counted.load(Ordering::Relaxed).saturating_add(frames);
+        let second = if self.rate == 0 { 48_000 } else { self.rate as usize };
+        if counted >= second {
+            self.block_before.store(most, Ordering::Relaxed);
+            self.block.store(0, Ordering::Release);
+        }
+        self.counted.store(if counted >= second { 0 } else { counted }, Ordering::Relaxed);
     }
 
     /// Input callback: queue interleaved samples. A block that finds the ring full is dropped.
@@ -1005,7 +1025,7 @@ impl InputRing {
         }
         // The block size goes before the samples: the reader that sees them (the release store
         // to `head` below) sizes its reserve by it.
-        self.push_block.fetch_max(samples.len() / ch, Ordering::Relaxed);
+        self.block.fetch_max(samples.len() / ch, Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
         let free = self.slots.len().saturating_sub(head.wrapping_sub(self.tail.load(Ordering::Acquire)));
         if samples.len() > free {
@@ -1037,6 +1057,8 @@ impl InputRing {
         self.tail.store(self.head.load(Ordering::Acquire), Ordering::Release);
         if let Ok(mut r) = self.reader.try_lock() {
             r.primed = false;
+            // One long delivery some time ago does not make every later start wait for as much.
+            r.block = 0;
         }
     }
 
@@ -1068,7 +1090,11 @@ impl InputRing {
         // (what a start takes up) or the correction in force: the callback takes that much.
         let pace = ratio * (1.0 + if r.primed && !overflowed { r.trim } else { r.drift });
         let read = (frames as f64 * pace).ceil() as usize + 2;
-        let push = self.push_block.load(Ordering::Relaxed).max(1);
+        if overflowed {
+            r.block = 0;
+        }
+        r.block = r.block.max(self.input_block());
+        let push = r.block.max(1);
         // No more than the ring can hold, so that a ring filled by fresh input starts reading.
         let room = self.slots.len() / ch;
         // A callback too long for the ring (with an input block beside it) counts for what fits
@@ -1125,7 +1151,18 @@ impl InputRing {
             let mut before = std::mem::take(&mut r.before);
             // Nothing was heard before the first frame.
             before.iter_mut().enumerate().for_each(|(c, x)| *x = self.sample(tail.wrapping_add(c)));
-            *r = Reader { primed: true, extra: r.extra, phase: 0.0, low: usize::MAX, window: 0, target: 0, trim: r.drift, drift: r.drift, before };
+            *r = Reader {
+                primed: true,
+                block: r.block,
+                extra: r.extra,
+                phase: 0.0,
+                low: usize::MAX,
+                window: 0,
+                target: 0,
+                trim: r.drift,
+                drift: r.drift,
+                before,
+            };
         }
         let step = ratio * (1.0 + r.trim);
         for f in 0..frames {
@@ -1490,6 +1527,35 @@ mod ring_tests {
         }
         ring.pop_into(&mut out, 64, 64, 48_000);
         assert!(out[0].iter().all(|v| *v == -0.5), "the input since the pause is heard");
+    }
+
+    /// The device delivers one long block (a stall made up for), while someone listens or not, then
+    /// short ones again: monitoring that starts seconds later waits for no more input than without it.
+    #[test]
+    fn a_long_delivery_long_ago_does_not_delay_a_start() {
+        let blocks_until_heard = |long: usize, listening: bool| {
+            let ring = InputRing::new(1, 48_000);
+            let deliver = |frames: usize| {
+                ring.delivery(frames);
+                ring.push(&vec![0.5; frames]);
+            };
+            let mut out = vec![vec![0.0f32; 64]];
+            deliver(long);
+            if listening {
+                ring.pop_into(&mut out, 64, 64, 48_000);
+            }
+            (0..3 * 48_000 / 64).for_each(|_| deliver(64));
+            ring.clear();
+            (1..1_000).find(|_| {
+                deliver(64);
+                ring.pop_into(&mut out, 64, 64, 48_000);
+                out[0].iter().any(|v| *v != 0.0)
+            })
+        };
+        let usual = blocks_until_heard(64, false);
+        assert!(usual.is_some(), "the input is heard");
+        assert_eq!(blocks_until_heard(8192, false), usual, "nobody listened");
+        assert_eq!(blocks_until_heard(8192, true), usual, "someone listened");
     }
 
     /// A few callbacks shorter than the others, the last of them closing the half-second window,

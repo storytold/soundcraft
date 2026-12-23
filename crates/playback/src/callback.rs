@@ -787,6 +787,12 @@ impl AudioState {
 
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
+        self.fill_part(out, channels, out.len() / channels.max(1));
+    }
+
+    /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
+    /// filled in one device callback: no input arrives between them.
+    pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
         // The speed is read once: the callback renders at the speed it keeps for the ages of
@@ -895,9 +901,10 @@ impl AudioState {
             }
             return;
         }
-        // Session frames this callback takes in all, rendered in blocks of at most `BLOCK`.
-        let demand = (callback_frames as f64 * step).ceil() as usize;
-        let quantum = demand.clamp(1, BLOCK);
+        // Session frames the whole device callback takes; this part of it is rendered in blocks
+        // of at most `BLOCK`.
+        let demand = (device_frames as f64 * step).ceil() as usize;
+        let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
         if !midi_live {
             self.drop_midi();
         }

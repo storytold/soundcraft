@@ -1529,6 +1529,23 @@ fn monitoring_turned_on_in_a_mixed_rate_session_keeps_a_whole_callback_of_input(
     assert!(left[256..508].iter().all(|x| *x > 0.05), "the input lasts the whole callback: {:?}", left.iter().position(|x| *x <= 0.05));
 }
 
+/// A device callback longer than the output's scratch buffer (8192 frames) is filled in parts, with
+/// no input arriving between them: monitoring starts once there is enough for all of them, not for
+/// the first, and does not run dry in the last.
+#[test]
+fn monitoring_lasts_through_a_device_callback_filled_in_parts() {
+    let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    let mut out = vec![0.0f32; 2 * 3 * 8192];
+    for _ in 0..6 {
+        (0..3 * 8192 / 512).for_each(|_| ring.push(&[0.5; 512]));
+        out.chunks_mut(2 * 8192).for_each(|part| st.fill_part(part, 2, 3 * 8192));
+    }
+    assert!(out.iter().all(|x| x.abs() > 0.1), "the input is heard to the end of the callback");
+    assert_eq!(ring.underruns(), 0);
+}
+
 /// Stale input is dropped before the first read, whatever the input callback is doing: the monitor
 /// reads silence, not the stale frames; once enough new input is there only that is heard.
 #[test]
