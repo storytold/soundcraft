@@ -815,6 +815,15 @@ pub(crate) fn place_decoded(
     Ok((r, Placed(Some(file))))
 }
 
+/// The format of a new audio track made for a file with `channels` channels.
+pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
+    match channels {
+        // 7.1.4 is the only 12-channel layout in the registry.
+        12 => ChannelFormat::Atmos714,
+        _ => ChannelFormat::for_channels(channels),
+    }
+}
+
 fn place_import(
     e: &mut Engine,
     name: &str,
@@ -842,12 +851,7 @@ fn place_import(
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            // 7.1.4 is the only 12-channel layout in the registry.
-            let format = match channels {
-                12 => ChannelFormat::Atmos714,
-                _ => ChannelFormat::for_channels(channels),
-            };
-            let t = s.add_track(TrackKind::Audio, format, Some(&stem));
+            let t = s.add_track(TrackKind::Audio, new_track_format(channels), Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };

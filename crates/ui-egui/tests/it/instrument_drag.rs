@@ -184,20 +184,20 @@ fn a_copied_instrument_wins_over_the_live_one_it_replaces() {
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let mut app = SoundApp::new(e, Some(player), Services::default());
-    let live = |app: &SoundApp| app.player.as_ref().unwrap().capture_states().into_iter().find(|s| (s.0, s.1) == (bass, slot)).map(|s| s.2);
+    let live = |app: &SoundApp| app.player().unwrap().capture_states().into_iter().find(|s| (s.0, s.1) == (bass, slot)).map(|s| s.2);
     let stored = |app: &SoundApp, t: TrackId| app.engine.session().track(t)?.instrument.as_ref()?.state_bytes();
     assert_eq!(live(&app), Some(a.clone()));
 
     app.run("mix.instrument_transfer", json!({"track": keys.0, "to_track": bass.0, "copy": true})).unwrap();
     app.capture_plugin_states();
     assert_eq!(stored(&app, bass), Some(b.clone()), "the replaced instance's A is not stored over the copy");
-    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    app.player().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
     assert_eq!(live(&app), Some(b.clone()), "the live instrument holds the copied settings");
     app.capture_plugin_states();
     assert_eq!(stored(&app, bass), Some(b), "saving keeps the copy");
 
     app.run("edit.undo", json!({})).unwrap();
-    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    app.player().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
     assert_eq!(live(&app), Some(a.clone()));
     app.capture_plugin_states();
     assert_eq!(stored(&app, bass), Some(a));
