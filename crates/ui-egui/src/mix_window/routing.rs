@@ -204,17 +204,17 @@ fn route_reach(m: egui::Modifiers) -> (Reach, bool) {
 
 /// Sets the clicked track's input or output to `value`, or that of more tracks by the keys held
 /// ([`route_reach`]), as one command and so one undo step. After reaching for more tracks the
-/// status line says how many were set, which inputs they got when counting up, and how many were
-/// left out.
+/// status line says how many were set, which inputs they got when counting up or that this pick
+/// has none to count, and how many were left out.
 fn assign_route(app: &mut SoundApp, ui: &Ui, id: TrackId, input: bool, value: &str) {
     let (key, cmd) = if input { ("input", "track.input") } else { ("output", "track.output") };
     let (reach, count_up) = route_reach(ui.input(|i| i.modifiers));
     let session = app.engine.session();
     // Only a hardware input has a next one: a bus or "none" goes to every track alike.
-    let count_up = count_up && is_hardware_input(session, input, value);
+    let asked = count_up;
+    let count_up = asked && is_hardware_input(session, input, value);
     let reached = route_targets(session, id, reach, input, value, count_up);
-    // Nothing to count up over: a strip that plays no hardware input, with no audio track below.
-    if reach == Reach::One || reached.tracks.is_empty() {
+    if reach == Reach::One {
         if let Err(e) = app.run(cmd, json!({"track": id.0, key: value})) {
             app.ui.status = crate::localization::error_text(&e);
         }
@@ -229,6 +229,9 @@ fn assign_route(app: &mut SoundApp, ui: &Ui, id: TrackId, input: bool, value: &s
         Ok(_) => {
             let ends = if count_up { counted_inputs(app.engine.session(), &reached.tracks) } else { None };
             app.ui.status = route_summary(input, &reached, ends);
+            if asked && !count_up {
+                app.ui.status = crate::localized_format!("{head}; only hardware inputs count up", head = app.ui.status);
+            }
             app.ui.announcement = app.ui.status.clone();
             app.ui.announcements += 1;
         }
@@ -261,27 +264,28 @@ struct Reached {
     loops: usize,
     /// Selected tracks left out because their kind doesn't play the pick.
     unfit: usize,
+    /// Selected tracks above the clicked one, which counting up leaves alone.
+    above: usize,
 }
 
 /// The tracks a pick reaches. The clicked track always takes the pick and comes first, as a new bus
 /// takes the format of the first track; the others follow in session order:
 /// - a hardware input goes to audio tracks and a bus to aux tracks, the kinds that play them;
-///   "none" goes to both. An output also goes to instrument tracks and routing folders;
+///   "none" goes to both. An output also goes to instrument tracks and routing folders. A folder's
+///   input stays: it is the bus its members play into, and another would silence them;
 /// - a bus skips the tracks it would feed back into, directly or through other tracks;
-/// - inputs counting up go to audio tracks from the clicked one down, so those above keep theirs.
+/// - inputs counting up go on from the clicked track to the audio tracks below it; those above keep theirs.
 fn route_targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value: &str, count_up: bool) -> Reached {
     let hardware = is_hardware_input(s, input, value);
     let from_bus = input && !hardware && !value.eq_ignore_ascii_case("none");
     let looped = s.bus_by_name(value).map(|b| tracks_in_loop(s, b.id, input)).unwrap_or_default();
-    let mut reached = Reached::default();
-    if !count_up {
-        reached.tracks.push(clicked);
-    }
+    let mut reached = Reached { tracks: vec![clicked], ..Reached::default() };
     let from = if count_up { s.tracks.iter().position(|t| t.id == clicked).unwrap_or(0) } else { 0 };
+    if reach == Reach::Selected {
+        reached.above = s.tracks.iter().take(from).filter(|t| s.edit.selected_tracks.contains(&t.id)).count();
+    }
     for t in s.tracks.iter().skip(from) {
-        let is_clicked = t.id == clicked;
-        let selected = is_clicked || s.edit.selected_tracks.contains(&t.id);
-        if (is_clicked && !count_up) || (reach != Reach::All && !selected) {
+        if t.id == clicked || (reach != Reach::All && !s.edit.selected_tracks.contains(&t.id)) {
             continue;
         }
         let takes = match t.kind {
@@ -338,7 +342,7 @@ fn route_summary(input: bool, reached: &Reached, counted: Option<(String, String
         line = crate::localized_format!("{head}: {first} to {last}", head = line, first = first, last = last);
     }
     let unfit = if input { "these tracks can't play that input" } else { "these tracks have no such output" };
-    for (n, why) in [(reached.loops, "the bus would feed back into itself"), (reached.unfit, unfit)] {
+    for (n, why) in [(reached.loops, "the bus would feed back into itself"), (reached.unfit, unfit), (reached.above, "above the clicked track")] {
         if n > 0 {
             line = crate::localized_format!("{head}; {n} skipped: {why}", head = line, n = n, why = crate::localization::text(why));
         }
@@ -495,7 +499,11 @@ mod route_target_tests {
     fn inputs_count_up_over_audio_tracks_from_the_clicked_one() {
         let app = app();
         assert_eq!(reached(&app, "Gtr", Reach::All, true, "In 3", true).0, ["Gtr", "Bass"], "Vox keeps its input");
-        assert_eq!(reached(&app, "Verb", Reach::All, true, "In 3", true).0, ["Bass"], "an aux uses up no input");
+        assert_eq!(
+            reached(&app, "Verb", Reach::All, true, "In 3", true).0,
+            ["Verb", "Bass"],
+            "the clicked track takes the pick, whatever is below it"
+        );
     }
 
     #[test]
@@ -506,5 +514,8 @@ mod route_target_tests {
         let (names, r) = reached(&app, "Bass", Reach::Selected, true, "In 1", false);
         assert_eq!((names, r.unfit), (["Bass", "Vox"].map(String::from).to_vec(), 1));
         assert_eq!(route_summary(true, &r, None), "Set the input of 2 tracks; 1 skipped: these tracks can't play that input");
+        let (names, r) = reached(&app, "Bass", Reach::Selected, true, "In 1", true);
+        assert_eq!((names, r.above + r.unfit), (vec!["Bass".to_string()], 2), "both selected tracks are accounted for");
+        assert!(route_summary(true, &r, None).contains("skipped: above the clicked track"));
     }
 }

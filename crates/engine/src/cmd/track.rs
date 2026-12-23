@@ -305,7 +305,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name, cascade?: bool (`In N` on the first track, the channels after it on the next); MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|bus name|hardware name, cascade?: bool (`In N` on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}); MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -1792,7 +1792,8 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
                 next = next.saturating_add(channels);
             }
         }
-        return Ok(json!({"input": "cascade", "tracks": assigned}));
+        let first = assigned.first().map(|t| t["input"].clone());
+        return Ok(json!({"input": first, "tracks": assigned}));
     }
     if let Route::Hardware(name) = &r
         && create_bus
@@ -2477,6 +2478,7 @@ mod route_tests {
         let before = [vox, gtr, bass].map(|t| input(&e, t));
         let out = e.execute("track.input", &json!({"tracks": [vox, gtr, bass], "input": "In 3", "cascade": true})).unwrap();
         assert_eq!(out["tracks"].as_array().map(Vec::len), Some(3));
+        assert_eq!(out["input"], json!(Route::Hardware("In 3".into())), "`input` is a route, as without cascade");
         assert_eq!(input(&e, vox), Route::Hardware("In 3".into()));
         assert_eq!(input(&e, gtr), Route::Hardware("In 4-5".into()), "a stereo track takes two channels");
         assert_eq!(input(&e, bass), Route::Hardware("In 6".into()));
@@ -2499,7 +2501,15 @@ mod route_tests {
         e.execute("track.input", &json!({"tracks": [a, b], "input": " in 0 ", "cascade": true})).unwrap();
         assert_eq!(input(&e, a), Route::Hardware("In 1".into()));
         assert_eq!(input(&e, b), Route::Hardware("In 2-3".into()));
-        for (name, first) in [("In 7-8", Some(7)), ("Input", None), ("In ", None), ("In 99999999999999999999999", None)] {
+        for (name, first) in [
+            ("In 7-8", Some(7)),
+            ("Input", None),
+            ("In ", None),
+            ("3", None),
+            ("2 Mic", None),
+            ("In In 3", None),
+            ("In 99999999999999999999999", None),
+        ] {
             assert_eq!(crate::no_input::first_input_channel(name), first, "{name}");
         }
         let before = input(&e, a);

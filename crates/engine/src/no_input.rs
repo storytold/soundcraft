@@ -55,7 +55,9 @@ const MAX_HARDWARE_INPUT: usize = 1024;
 /// The first channel, from 1, that a hardware input path names: 3 for `In 3` and `In 3-4`. `None`
 /// for anything else.
 pub(crate) fn first_input_channel(name: &str) -> Option<usize> {
-    occupied_input_start(name.trim()).map(|start| start.saturating_add(1).min(MAX_HARDWARE_INPUT))
+    let (prefix, number) = name.trim().split_at_checked(3)?;
+    let start = prefix.eq_ignore_ascii_case("In ").then_some(number).and_then(parse_input_number);
+    start.map(|start| start.saturating_add(1).min(MAX_HARDWARE_INPUT))
 }
 
 /// Whether an existing route's channel range overlaps an aligned picker path.
