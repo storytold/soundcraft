@@ -25,7 +25,7 @@ fn float_bounce_preserves_headroom_and_reports_the_written_levels() {
     let dir = scratch("bounce-float-headroom");
     for extension in ["wav", "aiff"] {
         for normalize in [false, true] {
-            let path = dir.join(format!("Mix.{extension}"));
+            let path = dir.join(format!("Mix-{normalize}.{extension}"));
             let result = e
                 .execute(
                     "file.bounce_mix",
@@ -66,6 +66,18 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+// macOS creates AppleDouble sidecars for files and directories on FAT volumes.
+// Count the actual bounce output and staging entries, not filesystem metadata sidecars.
+fn bounce_entries(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            let entry = entry.as_ref().unwrap();
+            !cfg!(target_os = "macos") || !entry.file_name().to_string_lossy().starts_with("._")
+        })
+        .count()
+}
+
 #[test]
 fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
     let mut e = soundcraft_engine::Engine::default();
@@ -104,7 +116,6 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
     let e = soundcraft_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-exact");
-    let path = dir.join("Mix.wav");
     let r = Range::new(s.sample_rate.samples(10.0) + 7, s.sample_rate.samples(13.0));
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
     let verb = s.bus_by_name("Verb").unwrap().id;
@@ -115,6 +126,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
         };
         assert!(mix.iter().flatten().any(|v| v.abs() > 1e-3), "{bus:?}");
         for normalize in [false, true] {
+            let path = dir.join(format!("Mix-{}-{normalize}.wav", bus.is_some()));
             let mut bounce = Bounce::new(e.session_arc(), &path, r, &opts, bus, normalize, false).unwrap();
             let mut progress = vec![bounce.progress()];
             let done = loop {
@@ -137,7 +149,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
             assert_eq!((done.bytes, (done.peak_db, done.lufs, done.true_peak_db)), (bytes.len() as u64, levels));
         }
     }
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(bounce_entries(&dir), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -185,8 +197,89 @@ fn wav_bounces_carry_their_timecode_position_as_a_bwf_time_reference() {
     }
     // A session that starts at zero still says where the bounce starts.
     e.session_mut().timecode_start = 0;
-    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": start, "end": end})).unwrap();
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": start, "end": end, "replace": true})).unwrap();
     assert_eq!(stamp(&mix), Some(start));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stems_can_be_exported_again_to_the_same_folder() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-stems-refresh");
+    let args = serde_json::json!({"dir": dir, "start": 0, "end": 1024});
+    let first = e.execute("file.bounce_stems", &args).unwrap();
+    let files = first["files"].as_array().unwrap();
+    assert!(!files.is_empty());
+    let first_path = files[0].as_str().unwrap();
+    std::fs::write(first_path, b"old stem").unwrap();
+    let second = e.execute("file.bounce_stems", &args).unwrap();
+    assert_eq!(first["files"], second["files"]);
+    assert_ne!(std::fs::read(first_path).unwrap(), b"old stem");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn bounce_mix_preserves_original_media_named_by_a_saved_file_url() {
+    use soundcraft_engine::io::{add_source, open_session};
+
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let media = dir.join("Source Take.wav");
+    let mut e = soundcraft_engine::Engine::default();
+    let args = |path: &std::path::Path| serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": true});
+    e.execute("file.bounce_mix", &args(&media)).unwrap();
+    let original = std::fs::read(&media).unwrap();
+    let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
+
+    let document = dir.join("Session.scraft");
+    let stored = format!("file://{}/Source%20Take.wav", dir.display());
+    add_source(e.session_mut(), "Source Take", audio, Some(&stored), FileFormat::Wav);
+    std::fs::write(&document, e.session().to_json().unwrap()).unwrap();
+    let mut opened = soundcraft_engine::Engine::default();
+    assert!(open_session(&mut opened, &document).unwrap().is_empty());
+    let error = opened.execute("file.bounce_mix", &args(&media)).unwrap_err();
+    assert!(error.to_string().contains("destination not used by session media"), "{error}");
+    assert_eq!(std::fs::read(&media).unwrap(), original);
+    opened.execute("file.bounce_mix", &args(&dir.join("New Mix.wav"))).unwrap();
+}
+
+#[test]
+fn bounce_mix_preserves_a_relinked_source_at_its_current_location() {
+    let folder = tempfile::tempdir().unwrap();
+    let media = folder.path().join("Relinked.wav");
+    let mut e = soundcraft_engine::Engine::default();
+    let args = serde_json::json!({"path": media, "start": 0, "end": 1024, "replace": true});
+    e.execute("file.bounce_mix", &args).unwrap();
+    let original = std::fs::read(&media).unwrap();
+    let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
+    let session = e.session_mut();
+    session.folder = Some(folder.path().to_path_buf());
+    soundcraft_engine::io::add_source(session, "Take", audio, Some("Original.wav"), FileFormat::Wav);
+    let source = session.sources.last_mut().unwrap();
+    source.reference.external = true;
+    source.reference.location = Some(Ok(media.clone()));
+
+    let error = e.execute("file.bounce_mix", &args).unwrap_err();
+    assert!(error.to_string().contains("destination not used by session media"), "{error}");
+    assert_eq!(std::fs::read(&media).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bounced_mix_has_the_normal_file_creation_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-output-mode");
+    let control = dir.join("normal-file");
+    let mix = dir.join("mix.wav");
+    std::fs::write(&control, b"control").unwrap();
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": 0, "end": 1024})).unwrap();
+    assert_eq!(mode(&mix), mode(&control), "new mix");
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": 0, "end": 1024, "replace": true})).unwrap();
+    assert_eq!(mode(&mix), mode(&control), "replaced mix");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -280,10 +373,72 @@ fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     std::fs::write(&path, b"old").unwrap();
     let mut bounce = Bounce::new(e.session_arc(), &path, Range::new(0, 48_000), &EncodeOptions::default(), None, false, false).unwrap();
     assert_eq!(bounce.step(|| false).unwrap(), None);
-    assert!(dir.join("Mix.wav.part").exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     drop(bounce);
     assert_eq!(std::fs::read(&path).unwrap(), b"old");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn an_existing_mix_is_refused_before_render_staging() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Mix.wav");
+    std::fs::write(&path, b"old mix").unwrap();
+    let params = serde_json::json!({"path": path, "start": 0, "end": 1024});
+    assert!(soundcraft_engine::cmd::bounce_job(&e, &params).is_err());
+    assert_eq!(bounce_entries(dir.path()), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"old mix");
+}
+
+#[test]
+fn bounce_preserves_a_file_published_by_another_job() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-publish");
+    let path = dir.join("Mix.wav");
+    let job = || Bounce::new(e.session_arc(), &path, Range::new(0, 1024), &EncodeOptions::default(), None, false, false).unwrap();
+    let first = job();
+    let second = job();
+    assert_eq!(bounce_entries(&dir), 2);
+    first.run().unwrap();
+    let delivered = std::fs::read(&path).unwrap();
+    assert!(second.run().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), delivered);
+    assert_eq!(bounce_entries(&dir), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bounce_leaves_a_session_media_destination_reserved() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-reserved");
+    let path = dir.join("Original.wav");
+    let session = e.session_mut();
+    session.folder = Some(dir.clone());
+    session.sources[0].path = "Original.wav".into();
+    let args = serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": true});
+    let error = e.execute("file.bounce_mix", &args).unwrap_err();
+    assert!(error.to_string().contains("used by session media"), "{error}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bounce_reserves_missing_media_case_variants() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-reserved-case");
+    let session = e.session_mut();
+    session.folder = Some(dir.clone());
+    session.sources[0].path = "Original.wav".into();
+    let path = dir.join("original.wav");
+    for replace in [false, true] {
+        let args = serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": replace});
+        let error = e.execute("file.bounce_mix", &args).unwrap_err();
+        assert!(error.to_string().contains("used by session media"), "{error}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -678,6 +833,35 @@ fn bounce_delivery_rate_leaves_default_and_session_unchanged() {
     }
     assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn converted_bounce_only_replaces_when_requested_and_keeps_delivery_position() {
+    let mut e = soundcraft_engine::Engine::default();
+    let rate = e.session().sample_rate.hz();
+    let delivery = if rate == 44_100 { 48_000 } else { 44_100 };
+    e.session_mut().timecode_start = i64::from(rate) * 60;
+    let from = 101i64;
+    let to = 4101i64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Mix.wav");
+    let old = b"previous mix";
+    std::fs::write(&path, old).unwrap();
+    let mut params = serde_json::json!({
+        "path": path, "sample_rate": delivery, "start": from, "end": to, "bit_depth": "32f", "dither": false,
+    });
+    assert!(e.execute("file.bounce_mix", &params).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    params["replace"] = serde_json::json!(true);
+    e.execute("file.bounce_mix", &params).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, decoded) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+    let info = craft_audio::probe(&bytes, Some("wav")).unwrap();
+    let scale = |count: i64| u64::try_from((count * i64::from(delivery) + i64::from(rate / 2)) / i64::from(rate)).unwrap();
+    assert_eq!(decoded.sample_rate, delivery);
+    assert_eq!(decoded.frames() as u64, scale(to - from));
+    assert_eq!(info.bwf.unwrap().time_reference, scale(i64::from(rate) * 60 + from));
+    assert_eq!(e.session().sample_rate.hz(), rate);
 }
 
 #[test]
