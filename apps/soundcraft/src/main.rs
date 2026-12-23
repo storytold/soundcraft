@@ -31,7 +31,7 @@ mod switch;
 
 use env::Env;
 use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
+use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
 
@@ -44,10 +44,23 @@ fn set_title(ctx: &egui::Context, title: String) {
     }
 }
 
+/// Tells the Video window where the connected monitors are, when it wants to know: only the real window can say.
+fn hand_over_monitors(app: &mut SoundApp, frame: &eframe::Frame) {
+    if video_window::wants_monitors(app)
+        && let Some(window) = frame.winit_window()
+    {
+        let monitors = window.available_monitors().map(|m| {
+            let (at, size) = (m.position(), m.size());
+            video_window::monitor([at.x as f32, at.y as f32], [size.width as f32, size.height as f32], m.scale_factor() as f32)
+        });
+        video_window::set_monitors(app, monitors.collect());
+    }
+}
+
 impl eframe::App for App {
     /// Per-frame app logic: report audio-thread logs, run the shared app logic with the macOS menu driven around it,
     /// then handle dropped paths, quit/close requests, window geometry, recent-list persistence and the window title.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // What the realtime audio thread logged is written here, off that thread.
         if let Some(logger) = self.1 {
             logger.report_audio_thread();
@@ -56,6 +69,7 @@ impl eframe::App for App {
         if let Some(menu) = &mut self.3 {
             menu.process(&mut self.0);
         }
+        hand_over_monitors(&mut self.0, frame);
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.3 {
