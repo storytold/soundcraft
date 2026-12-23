@@ -157,6 +157,15 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
     }
 
+    /// Goes to `at`. When that is the marker a command went to, it stays in view: a stop just before
+    /// may have scrolled back to where playback was.
+    fn locate_showing(&mut self, at: Samples, marker_shown: Option<Samples>) {
+        self.locate_transport(at);
+        if marker_shown == Some(at) && !self.is_playing() {
+            self.scroll_into_view(at, 0.25);
+        }
+    }
+
     /// Scrolls the timeline to show `at`, unless it is in view already. `lead` is how much of the
     /// view stays before it: 0.0 puts it at the left edge.
     pub(super) fn scroll_into_view(&mut self, at: Samples, lead: f64) {
@@ -935,9 +944,7 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => {
-                    self.stop_play();
-                }
+                TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();
@@ -959,13 +966,7 @@ impl SoundApp {
                         self.start_recording();
                     }
                 }
-                TransportRequest::Locate(at) => {
-                    self.locate_transport(at);
-                    // A stop just before may have scrolled back to where playback was.
-                    if marker_shown == Some(at) && !self.is_playing() {
-                        self.scroll_into_view(at, 0.25);
-                    }
-                }
+                TransportRequest::Locate(at) => self.locate_showing(at, marker_shown),
                 TransportRequest::ReturnToZero => {
                     self.locate_transport(0);
                     // Decided here, after the earlier requests of this pass: only a stopped Return to Zero
