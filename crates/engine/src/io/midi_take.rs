@@ -38,9 +38,10 @@ pub enum MidiPass {
     /// earlier than its key press (the audio callback ran late) ends the note at the press.
     #[default]
     Linear,
-    /// Loop recording: over the range again and again. `stopped` is where inside the loop the
-    /// pass stopped: the keys still down end there. When that is not known they count as held
-    /// to the end of the range. `marked`: the take has a [`MidiTakeEvent::WRAP`] entry at every
+    /// Loop recording: over the range again and again. `stopped` is where the pass stopped,
+    /// inside the loop or, before the first round began, in the pre-roll: the keys still down
+    /// end there (a key held from the pre-roll of a pass that never reached the loop leaves
+    /// nothing). When that is not known they count as held to the end of the range. `marked`: the take has a [`MidiTakeEvent::WRAP`] entry at every
     /// round, as the audio engine writes them, and only those say that the loop went round (a
     /// release stamped before its press in one round is a late callback, as in a linear pass).
     /// A take without those entries is not `marked`: there a release earlier on the timeline
@@ -213,8 +214,9 @@ fn recorded_sequence(
             _ => {}
         }
     }
-    // Still down when the pass stopped. A loop pass stops somewhere inside the loop: the keys end
-    // there, in the round the stop is in. Otherwise, or when nothing says where it stopped, they
+    // Still down when the pass stopped. A loop pass stops somewhere inside the loop, or in the
+    // pre-roll before its first round (see below): the keys end there, in the round the stop is
+    // in. Otherwise, or when nothing says where it stopped, they
     // are held to the end of the range, in the round that was playing (after a round or more,
     // that is the whole loop).
     // A take cut at the event cap may have lost the marks of its last rounds: the stop position
@@ -497,6 +499,12 @@ mod tests {
             &[],
         ));
         assert_eq!(got.iter().map(|n| (n.2, n.3)).collect::<Vec<_>>(), [(0, 960)]);
+        // Stopped at the loop start after the loop went round: the key was played into the loop
+        // and held for a whole round, so it still covers the loop.
+        let wrap = ev(range.end, u8::MAX, MidiTakeEvent::WRAP, 0, 0);
+        let went_round = [pre_roll_key[0], wrap];
+        let seq = midi_take_sequence(&s, &MidiInput::default(), range, MidiPass::Loop { stopped: Some(range.start), marked: true }, &went_round, &[]);
+        assert!(!seq.notes.is_empty(), "a round later the held key is kept");
         let mut e = Engine::default();
         let keys = armed(&mut e, "Keys", "none");
         let clips = e.session().track(keys).map(|t| t.clips().len());
