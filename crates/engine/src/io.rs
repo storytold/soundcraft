@@ -4522,7 +4522,11 @@ mod loudness_tests {
             let quiet = Arc::new(tone_session(0.05));
             let name = if louder.is_some() { "Louder.wav" } else { "Mix.wav" };
             let mut b = Bounce::new(quiet, &dir.join(name), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
-            while b.measuring {
+            // `step` clears `measuring` when the measuring pass ends.
+            loop {
+                if !b.measuring {
+                    break;
+                }
                 assert!(b.step(|| false).unwrap().is_none());
             }
             if let Some(amp) = louder {
