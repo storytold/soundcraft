@@ -178,7 +178,7 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
-        let Ok((keep_current_take, _)) = self.preserve_unplaced_take() else { return };
+        let Ok((keep_current_take, take_note)) = self.preserve_unplaced_take() else { return };
         if !keep_current_take {
             self.close_autosave();
         }
@@ -224,9 +224,20 @@ impl SoundApp {
                     let elsewhere = crate::localization::text("Its session file may have changed since, so save this recovery as a new session.");
                     status = format!("{status} {elsewhere}");
                 }
+                // The take of the session left behind won't be placed, and the user is told so too.
+                if let Some(note) = take_note {
+                    status = format!("{status} {note}");
+                }
                 self.ui.status = status;
             }
-            Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
+            Err(e) => {
+                let mut status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
+                // The plan was dropped before the attempt, so the note holds whether or not it succeeded.
+                if let Some(note) = take_note {
+                    status = format!("{status} {note}");
+                }
+                self.ui.status = status;
+            }
         }
     }
 
