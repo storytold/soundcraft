@@ -333,24 +333,33 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     }
 }
 
-/// While a clip-gain gesture is dragged, the fader follows the pointer.
+/// Follow the pointer at `p` with a clip-gain drag. Returns whether the gesture is one.
+pub(super) fn drive_clip_gain(app: &mut SoundApp, ctx: &egui::Context, s: &Session, p: Pos2) -> bool {
+    let Some(Gesture::ClipGain { clip, pos, anchor, fine, .. }) = &mut app.gesture else { return false };
+    let mods = ctx.input(|i| i.modifiers);
+    // The fader follows the pointer from where it was pressed; ⌘ re-anchors for fine moves.
+    if *fine != (mods.command || mods.ctrl) {
+        *fine = !*fine;
+        *anchor = (p.y, *pos);
+    }
+    let scale = if *fine { 0.1 } else { 1.0 };
+    *pos = (anchor.1 + (anchor.0 - p.y) / CLIP_FADER_TRAVEL * scale).clamp(0.0, 1.0);
+    let db = crate::widgets::clip_gain_from_pos(*pos);
+    if s.find_clip(*clip).is_some_and(|(_, c)| (c.gain_db - db).abs() > 0.001) {
+        let _ = app.engine.execute_merged("clip.gain", &json!({"clips": [clip.0], "db": db}), &format!("clip_gain:{}", clip.0));
+    }
+    true
+}
+
+/// While a clip-gain gesture is dragged, the fader is shown. It follows the pointer from the frame that starts the drag.
 fn drag_clip_gain(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Response) {
-    let (track, s, mods, p) = (c.inp.track, c.inp.s, c.mods, c.p);
-    if let Some(Gesture::ClipGain { clip, track: t, pos, anchor, fine, fader_bottom }) = &mut app.gesture
-        && *t == track.id
+    if resp.drag_started() {
+        drive_clip_gain(app, ui.ctx(), c.inp.s, c.p);
+    }
+    if let Some(Gesture::ClipGain { track, pos, fader_bottom, .. }) = &app.gesture
+        && *track == c.inp.track.id
         && resp.dragged()
     {
-        // The fader follows the pointer from where it was pressed; ⌘ re-anchors for fine moves.
-        if *fine != (mods.command || mods.ctrl) {
-            *fine = !*fine;
-            *anchor = (p.y, *pos);
-        }
-        let scale = if *fine { 0.1 } else { 1.0 };
-        *pos = (anchor.1 + (anchor.0 - p.y) / CLIP_FADER_TRAVEL * scale).clamp(0.0, 1.0);
-        let db = crate::widgets::clip_gain_from_pos(*pos);
-        if s.find_clip(*clip).is_some_and(|(_, c)| (c.gain_db - db).abs() > 0.001) {
-            let _ = app.engine.execute_merged("clip.gain", &json!({"clips": [clip.0], "db": db}), &format!("clip_gain:{}", clip.0));
-        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         clip_gain_popup(ui.ctx(), *fader_bottom, *pos);
     }
