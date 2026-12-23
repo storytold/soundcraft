@@ -75,10 +75,13 @@ impl Settings {
     }
 
     /// [`Settings::holds`], also for a folder that isn't there yet, and for a Media Folder that
-    /// isn't: each is then placed in the folder it would be made in.
+    /// isn't: each is then placed in the folder it would be made in. A Media Folder that automation
+    /// may not look at counts as holding it, as it might; one on a drive that isn't there doesn't.
     pub(crate) fn would_hold(&self, folder: &Path) -> bool {
         let place = |p: &Path| super::canonical_path(p).ok().or_else(|| Some(super::canonical_path(p.parent()?).ok()?.join(p.file_name()?)));
-        self.enabled && place(folder).is_some_and(|at| self.folders.iter().any(|f| place(f).is_some_and(|f| at.starts_with(f))))
+        self.enabled
+            && place(folder)
+                .is_some_and(|at| self.folders.iter().any(|f| file_access::check_read(f).is_err() || place(f).is_some_and(|f| at.starts_with(f))))
     }
 
     /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked

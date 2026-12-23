@@ -14,7 +14,7 @@ use crate::file_access::{self, AutomationRoots};
 use crate::{Engine, EngineError, Result};
 use soundcraft_mix::BuiltOverview;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 /// The folder of the peak files, in the session's folder.
@@ -22,12 +22,29 @@ pub(super) const FOLDER: &str = "Waveform Cache";
 /// A part file untouched for this long is not being written any more.
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
+/// The Media Folders as they are now, shared with the thread that writes: they can change between
+/// opening a session and writing its last overview.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MediaFolders(Arc<RwLock<super::managed::Settings>>);
+
+impl MediaFolders {
+    pub(crate) fn set(&self, settings: &super::managed::Settings) {
+        self.0.write().unwrap_or_else(PoisonError::into_inner).clone_from(settings);
+    }
+
+    /// Whether the peak file at `path` would be in one.
+    fn hold(&self, path: &Path) -> bool {
+        // The folder itself: it may be a link, or a Media Folder of its own, made or not.
+        let settings = self.0.read().unwrap_or_else(PoisonError::into_inner).clone();
+        path.parent().is_some_and(|folder| settings.would_hold(folder))
+    }
+}
+
 /// The peak files of the session in one folder.
 #[derive(Clone, Debug)]
 pub(crate) struct Overviews {
     dir: PathBuf,
-    /// Whether new ones may be written.
-    save: bool,
+    media: MediaFolders,
 }
 
 impl Overviews {
@@ -35,9 +52,8 @@ impl Overviews {
     pub(crate) fn of_session(session: &Path, e: &Engine) -> Option<Overviews> {
         let full = std::path::absolute(session).ok()?;
         let dir = full.parent()?.to_path_buf();
-        // The folder itself: it may be a link, or a Media Folder of its own, made or not.
-        let save = !e.media_catalog.would_hold(&dir.join(FOLDER));
-        Some(Overviews { dir, save })
+        e.media_folders.set(&e.media_catalog);
+        Some(Overviews { dir, media: e.media_folders.clone() })
     }
 
     /// The peak file of the audio file at `audio`. It is named after the audio file's place in
@@ -52,15 +68,22 @@ impl Overviews {
         }
         let name = name.finalize().to_hex();
         let path = self.dir.join(FOLDER).join(format!("{}.peaks", name.get(..32).unwrap_or(&name)));
-        OverviewFile { path, save: self.save }
+        OverviewFile { path, media: self.media.clone() }
     }
 }
 
 /// One take's peak file.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct OverviewFile {
     path: PathBuf,
-    save: bool,
+    media: MediaFolders,
+}
+
+impl OverviewFile {
+    /// Whether it would be in a Media Folder, by the folders set now.
+    pub(super) fn in_media_folder(&self) -> bool {
+        self.media.hold(&self.path)
+    }
 }
 
 impl soundcraft_mix::OverviewStore for OverviewFile {
@@ -70,12 +93,9 @@ impl soundcraft_mix::OverviewStore for OverviewFile {
 
     /// Hands the overview to a thread that writes it: opening a session never waits for it.
     fn save(&self, built: BuiltOverview) {
-        if !self.save {
-            return not_saved(&"it would be in a Media Folder");
-        }
         let roots = file_access::current();
         match file_access::check_write(&self.path) {
-            Ok(()) => queue(Job::Write { path: self.path.clone(), built, roots }),
+            Ok(()) => queue(Job::Write { file: self.clone(), built, roots }),
             Err(why) => not_saved(&why),
         }
     }
@@ -87,7 +107,7 @@ fn not_saved(why: &dyn std::fmt::Display) {
 
 enum Job {
     /// `roots`: the automation roots in force where the take was opened.
-    Write { path: PathBuf, built: BuiltOverview, roots: Option<Arc<AutomationRoots>> },
+    Write { file: OverviewFile, built: BuiltOverview, roots: Option<Arc<AutomationRoots>> },
     /// Answers once the jobs before it are done.
     Settle(Sender<()>),
 }
@@ -101,8 +121,8 @@ fn queue(job: Job) {
         let run = move || {
             for job in rx {
                 match job {
-                    Job::Write { path, built, roots } => {
-                        if let Err(why) = file_access::confine(roots.as_ref(), || write(&path, &built)) {
+                    Job::Write { file, built, roots } => {
+                        if let Err(why) = file_access::confine(roots.as_ref(), || write(&file, &built)) {
                             not_saved(&why);
                         }
                     }
@@ -119,7 +139,11 @@ fn queue(job: Job) {
 
 /// Writes the peak file beside its place and moves it there, so a crash part-way leaves the
 /// file as it was.
-fn write(path: &Path, built: &BuiltOverview) -> Result<()> {
+fn write(file: &OverviewFile, built: &BuiltOverview) -> Result<()> {
+    if file.in_media_folder() {
+        return Err(EngineError::Io("it would be in a Media Folder".into()));
+    }
+    let path = file.path.as_path();
     let dir = path.parent().unwrap_or(Path::new(""));
     // The session's own folder is not made: a session deleted meanwhile does not come back.
     super::make_folder_in_place(dir)?;

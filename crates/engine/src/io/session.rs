@@ -571,6 +571,35 @@ mod save_tests {
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn media_folders_set_after_opening_or_hidden_from_automation_count_too() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = Scratch::new("overviews-media-later");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let song = dir.0.join("Long");
+        let _threshold = StreamThreshold::set(1 << 10);
+        // Another drive's folder that isn't there doesn't stop them.
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled": true, "folders": [dir.0.join("Unplugged").join("Media")]})).unwrap();
+        open_session(&mut e, &path).unwrap();
+        assert_eq!(loaded(&e), [false]);
+        assert_eq!(peak_files(&song).len(), 1);
+
+        // The writer asks when it writes, so a Media Folder set after the session opened counts.
+        let waiting = super::Overviews::of_session(Path::new(&path), &e).unwrap().file_of(&song.join("Take.wav"));
+        assert!(!waiting.in_media_folder());
+        e.execute("media.configure", &json!({"enabled": true, "folders": [dir.0]})).unwrap();
+        assert!(waiting.in_media_folder());
+
+        // Automation that may only see the session can't look at the Media Folder around it.
+        std::fs::remove_file(peak_files(&song).remove(0)).unwrap();
+        let inside = AutomationRoots::new(&[&song], &[&song]).unwrap();
+        confine(inside.as_ref(), || open_session(&mut e, &path)).unwrap();
+        assert_eq!(loaded(&e), [false]);
+        assert_eq!(peak_files(&song), Vec::<PathBuf>::new());
+    }
+
     #[test]
     fn only_an_old_part_of_an_overview_is_cleaned_up() {
         // Another SoundCraft that has the session open may still be writing a recent one.

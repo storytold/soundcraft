@@ -22,6 +22,8 @@ mod overviews;
 #[cfg(target_arch = "wasm32")]
 #[path = "io/overviews_wasm.rs"]
 mod overviews;
+#[cfg(any(unix, windows))]
+pub(crate) use overviews::MediaFolders;
 pub use overviews::finish_overviews;
 mod record;
 mod render;

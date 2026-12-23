@@ -263,6 +263,9 @@ pub struct Engine {
     /// This computer's Media Folders, from its preferences.
     #[cfg(any(unix, windows))]
     pub media_catalog: managed::Settings,
+    /// `media_catalog` for the thread that writes waveform overviews.
+    #[cfg(any(unix, windows))]
+    media_folders: io::MediaFolders,
     /// The file that keeps what the last search of the Media Folders found. Without one (the CLI),
     /// they are searched whenever they are needed.
     #[cfg(any(unix, windows))]
@@ -433,6 +436,8 @@ impl Engine {
         Engine {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
+            #[cfg(any(unix, windows))]
+            media_folders: Default::default(),
             #[cfg(any(unix, windows))]
             catalog_index: None,
             #[cfg(any(unix, windows))]
