@@ -6372,7 +6372,10 @@ mod tests {
             app.engine.transport_requests.push(TransportRequest::Record);
             app.handle_transport(0.0);
             assert!(app.engine.transport.recording, "{from} -> {to}: recording: {}", app.ui.status);
-            assert_eq!(app.record_start, to, "{from} -> {to}: the punch-in is the Locate");
+            // The punch-in is the Locate, or a little after it when the audio engine took the
+            // Locate and rendered on before the pass began: never where it played before.
+            let now = app.player.as_ref().unwrap().position();
+            assert!((to..=now).contains(&app.record_start), "{from} -> {to}: the punch-in is the Locate: {} (now {now})", app.record_start);
             wait_for(&mut app, "the Locate", &|a| a.player.as_ref().is_some_and(|p| p.position() > to + 4_800));
             let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
             feed.receive(0, &[0x90, 60, 100]);
