@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(view "view.waveform_zoom", "Waveform Zoom", [], Some("Cmd+Alt+[ / ]"), "{factor?: 2 | value}", always, |e, p| {
             let z = e.zoom_mut();
             let w = if let Some(v) = p.get("value").and_then(Value::as_f64) { v as f32 } else { z.waveform_zoom * f32_or(p, "factor", 2.0) };
-            z.waveform_zoom = if w.is_finite() { w.clamp(0.25, 64.0) } else { 1.0 };
+            z.waveform_zoom = if w.is_finite() { w.clamp(MIN_WAVEFORM_ZOOM, MAX_WAVEFORM_ZOOM) } else { 1.0 };
             Ok(json!({"waveform_zoom": z.waveform_zoom}))
         }),
         cmd!(noundo "view.ruler", "Rulers", ["View", "Rulers"], None, "{ruler: bars_beats|min_secs|timecode|feet_frames|samples|tempo|meter|markers|key|chords, visible?: bool}", always, ruler),
@@ -140,8 +140,10 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-const MIN_SPP: f64 = 0.25;
-const MAX_SPP: f64 = 1_000_000.0;
+pub(crate) const MIN_SPP: f64 = 0.25;
+pub(crate) const MAX_SPP: f64 = 1_000_000.0;
+pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
+pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
 /// Pixel column the edit cursor is brought to when zooming and the caller gives no `width_px` (half a 1000 px timeline).
 const CURSOR_PX: f64 = 500.0;
 

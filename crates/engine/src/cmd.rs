@@ -45,7 +45,7 @@ pub(crate) mod track_more;
 mod track_paths;
 mod transport;
 mod video;
-mod view;
+pub(crate) mod view;
 mod view_more;
 mod vst3;
 mod zoom_toggle;
