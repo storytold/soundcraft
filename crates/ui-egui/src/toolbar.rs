@@ -814,7 +814,9 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
     let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), mono(11.0), t.counter_text).size().x;
-    let rect = Rect::from_min_max(pos2(right - w - 4.0, y - 8.0), pos2(right + 4.0, y + 8.0));
+    // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
+    // and a selection often starts right of the last digit.
+    let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 8.0), pos2(right + 8.0, y + 8.0));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     c.style_mut().override_font_id = Some(mono(11.0));
     let v = c.visuals_mut();
