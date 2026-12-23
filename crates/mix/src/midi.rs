@@ -59,11 +59,12 @@ pub(crate) fn schedule_notes(
     let offset = midi_offset(s, t);
     let pos = pos.saturating_sub(offset);
     let end = pos.saturating_add(frames as i64);
-    // Three passes over all the clips on one sample, so overlapping clips keep the order too:
+    // Passes over all the clips on one sample, so overlapping clips keep the order too:
     // note-offs, then controllers and Program Change, then note-ons. An instrument reads a
     // controller when a note starts, so it must come first; before a note-off it would be applied
-    // to the note it is about to release (a pedal down would sustain it).
-    for pass in 0..3 {
+    // to the note it is about to release (a pedal down would sustain it). A last pass sends the
+    // pedal down that falls on the end tick of a note struck and released on one sample.
+    for pass in 0..4 {
         for clip in t.clips() {
             if clip.muted {
                 continue;
@@ -90,11 +91,33 @@ pub(crate) fn schedule_notes(
             // The block in clip ticks, one tick wider on each side so rounding never drops an event.
             let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
                 ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
-            if pass == 1 {
+            if pass == 1 || pass == 3 {
+                // Whether the clips of the track have a note struck and released on one sample
+                // (see `instant` below) that ends at the tick `abs` (ticks from the session start).
+                let ends_instant_note = |abs: i64| {
+                    t.clips().iter().filter(|c| !c.muted).any(|c| {
+                        let ClipContent::Midi { sequence } = &c.content else { return false };
+                        let cbase = s.tempo.samples_to_ticks(c.start, sr);
+                        sequence.notes.iter().any(|n| {
+                            let start = cbase.saturating_add(delayed_tick(n.start, delay));
+                            let stop = start.saturating_add(((n.length as f64 * dur) as i64).max(1));
+                            start < abs
+                                && abs <= stop
+                                && s.tempo.tick_to_samples(start, sr) < c.end()
+                                && s.tempo.tick_to_samples(stop, sr).min(c.end()) <= s.tempo.tick_to_samples(start, sr)
+                        })
+                    })
+                };
                 // Events before tick 0 are what a start trim hid: they don't play.
                 for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
                     let tick = delayed_tick(c.tick, delay);
                     if !near.contains(&tick) {
+                        continue;
+                    }
+                    // A pedal down on the tick where such a note ends comes after the note's
+                    // note-off (pass 3), not before its note-on: the pedal must not sustain it.
+                    let pedal_down = matches!(c.kind, CtrlKind::Cc(64)) && c.value >= 64;
+                    if (pass == 3) != (pedal_down && ends_instant_note(base.saturating_add(tick))) {
                         continue;
                     }
                     let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
