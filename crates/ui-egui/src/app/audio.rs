@@ -45,16 +45,21 @@ impl SoundApp {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
                 }
-                // A take from another microphone than expected is only noticed afterwards: say so.
-                if r.fell_back {
-                    self.ui.status = crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name);
-                }
                 self.recorder = Some(r);
+                self.say_fallback_input();
             }
             Err(e) => {
                 self.recorder_failed = true;
                 self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
             }
+        }
+    }
+
+    /// Says which input is open when it isn't the default one: a take from another microphone than
+    /// expected is only noticed afterwards.
+    pub(super) fn say_fallback_input(&mut self) {
+        if let Some(r) = self.recorder.as_ref().filter(|r| r.fell_back) {
+            self.ui.say(crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name));
         }
     }
 

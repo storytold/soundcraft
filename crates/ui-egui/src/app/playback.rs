@@ -203,6 +203,8 @@ impl SoundApp {
         }
         if audio_tracks {
             self.ensure_input();
+            // The input can be open since long before this take (input monitoring).
+            self.say_fallback_input();
         }
         let takes = if audio_tracks {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
