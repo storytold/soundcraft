@@ -719,6 +719,40 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// New Playlist, Record, and Undo during the pass: the take must not land on the playlist
+    /// before it, over the take that is already there.
+    #[test]
+    fn an_undo_during_a_pass_keeps_the_take_off_the_previous_playlist() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-undo-playlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let (first, second) = (dir.join("Audio Files/Vox_01.wav"), dir.join("Audio Files/Vox_02.wav"));
+        write_take(&first, 4_800);
+        write_take(&second, 4_800);
+        let kept = add_recording(&mut e, 0, vec![(vox, first)], None)[0];
+        e.execute("track.playlist_new", &json!({"tracks": [vox.0]})).unwrap();
+        e.transport.recording = true;
+        let refused = e.execute("edit.undo", &json!({}));
+        assert!(matches!(refused, Err(EngineError::Disabled(_, _))), "undoing New Playlist waits for Stop: {refused:?}");
+        e.transport.recording = false;
+        add_recording(&mut e, 0, vec![(vox, second)], None);
+        let playlists = &e.session().track(vox).unwrap().playlists;
+        let lengths: Vec<i64> = playlists.iter().flat_map(|p| p.clips.iter()).filter(|c| c.id == kept).map(|c| c.length).collect();
+        assert_eq!(lengths, vec![4_800], "the first take is still on its playlist");
+        // Choosing the first playlist again during the next pass, by name or with Toggle Recent
+        // Playlist, waits for Stop too.
+        e.transport.recording = true;
+        for (id, params) in
+            [("track.playlist_select", json!({"tracks": [vox.0], "index": 0})), ("track.toggle_recent_playlist", json!({"tracks": [vox.0]}))]
+        {
+            assert!(matches!(e.execute(id, &params), Err(EngineError::Disabled(_, _))), "{id} waits for Stop");
+        }
+        assert_eq!(e.session().track(vox).unwrap().active_playlist, 1);
+        e.transport.recording = false;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_punch_that_misses_the_take_leaves_the_session_alone() {
         let dir = std::env::temp_dir().join(format!("soundcraft-punch-miss-{}", std::process::id()));
