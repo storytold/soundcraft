@@ -716,9 +716,7 @@ fn separate_on_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut n = 0;
     for t in &tracks {
-        for at in &lines {
-            n += ops::separate_at(s, *t, *at);
-        }
+        n += ops::separate_at_each(s, *t, &lines);
     }
     Ok(json!({"separated": n}))
 }
@@ -732,9 +730,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut n = 0;
     for (t, hits) in tracks.iter().zip(hits) {
-        for at in hits {
-            n += ops::separate_at(s, *t, at);
-        }
+        n += ops::separate_at_each(s, *t, &hits);
     }
     Ok(json!({"separated": n}))
 }

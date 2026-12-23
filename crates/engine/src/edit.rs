@@ -151,15 +151,29 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
 /// `points` are sorted and deduplicated first, so the source offsets of stretched audio can differ
 /// from per-point calls given in another order (each trim rounds its own adjustment).
 pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -> usize {
+    split_at_points(s, track, points, |_| false)
+}
+
+/// [`separate_at`] at each of `points`, in one pass over the playlist: the new pieces take their Auto
+/// Rename names in time order.
+pub fn separate_at_each(s: &mut Session, track: TrackId, points: &[Samples]) -> usize {
+    let old = s.track(track).map(|t| t.clips().iter().map(|c| c.id).collect()).unwrap_or_default();
+    let n = split_at_points(s, track, points, locked);
+    auto_name_new_clips(s, track, &old, |_| true);
+    n
+}
+
+/// [`separate_at_points`], leaving the clips `skip` returns true for whole.
+fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: impl Fn(&Clip) -> bool) -> usize {
     let mut pts = points.to_vec();
     pts.sort_unstable();
     pts.dedup();
     let tc_tempo = s.tempo.clone();
     let t = TimeCtx { tempo: &tc_tempo, sr: s.sample_rate };
-    // The points strictly inside a clip.
+    // The points strictly inside a clip that may be cut.
     let within = |c: &Clip| {
         let (lo, hi) = (pts.partition_point(|p| *p <= c.start), pts.partition_point(|p| *p < c.end()));
-        lo..hi.max(lo)
+        if skip(c) { lo..lo } else { lo..hi.max(lo) }
     };
     let n_split: usize = s.track(track).map_or(0, |tr| tr.clips().iter().map(|c| within(c).len()).sum());
     let mut ids: Vec<ClipId> = (0..n_split).map(|_| s.new_clip_id()).collect();
