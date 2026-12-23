@@ -108,6 +108,7 @@ impl SoundApp {
             pointer_down: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
+            file_drops: Default::default(),
             impulse_drop_targets: Vec::new(),
             sample_drop_fronts: Vec::new(),
             impulse_drop_fronts: Vec::new(),
@@ -422,6 +423,9 @@ impl SoundApp {
         // laid-out pass, and a forced hidden paint handles them like any other.
         let dropped: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)> = ctx.input_mut(|i| {
             let pos = i.pointer.latest_pos();
+            if !i.raw.dropped_files.is_empty() {
+                self.file_drops.released(i);
+            }
             i.raw.dropped_files.drain(..).map(|f| (f, pos)).collect()
         });
         self.pending_drops.extend(dropped);
@@ -507,6 +511,7 @@ impl SoundApp {
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
+        self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
         self.sample_drop_fronts.clear();
         self.impulse_drop_fronts.clear();
@@ -542,7 +547,10 @@ impl SoundApp {
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
-        self.route_dropped_files();
+        // Command/Ctrl held at the release reverses grid snapping, as for other drags.
+        self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
+        // After the drop was routed: a file still hovering shows where it would land.
+        edit_window::file_drop::show(self, &ctx);
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host

@@ -717,6 +717,8 @@ pub struct SoundApp {
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// Where audio files dragged in from outside land in the Edit window, and the one hovering.
+    pub(crate) file_drops: edit_window::file_drop::FileDrops,
     /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
     /// their order: of targets that overlap, the one in front takes a drop.
     pub(crate) sample_drop_fronts: Vec<usize>,
