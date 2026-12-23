@@ -1518,9 +1518,17 @@ mod tests {
         let soundcraft_model::ClipContent::Audio { offset, .. } = &mut other.content else { panic!("not audio") };
         *offset = 0;
         clips.push(other);
-        prime_streams(&pair, at, Some(4 * STREAM_BLOCK as i64));
+        clear_cache(&st);
+        // With the playhead after the last clip, only the loop start is read.
+        prime_streams(&pair, pair.content_end(), Some(4 * STREAM_BLOCK as i64));
         let cued = st.cues.iter().filter(|c| c.load(Ordering::Relaxed) != IDLE).count();
         assert_eq!(cued, 2, "one clip left the other without its loop start");
+        let start = 4 * STREAM_BLOCK as i64;
+        for c in pair.track(t).unwrap().clips().iter().filter(|c| c.start <= start && start < c.end()) {
+            let soundcraft_model::ClipContent::Audio { offset, .. } = c.content else { panic!("not audio") };
+            let block = clip_frame(c, offset, start) / STREAM_BLOCK as u64;
+            assert!(lock(&st.cache).find(block).is_some(), "the loop start in block {block} was not read");
+        }
 
         // So does a clip the playhead is about to reach.
         clear_cache(&st);

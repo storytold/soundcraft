@@ -779,6 +779,65 @@ mod long_render_tests {
         }
     }
 
+    /// A render of the wanted length that holds other audio is read through once, not at every load.
+    #[test]
+    fn a_long_render_that_is_not_the_presets_sample_is_read_once() {
+        let dir = Dir::new("not-it");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let to = e.session().tracks.last().unwrap().id;
+        let channels = render.channels();
+        let path = dir.0.join("preset.json");
+        e.execute("track.save_preset", &json!({"track": to, "path": path})).unwrap();
+        let mut preset: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // At the session's rate only: with the file's own identity too, the render's file is compared as well.
+        preset["sample"] = json!({"name": "Gone", "frames": render.frames(), "channels": channels, "audio": "0123456789abcdef"});
+        preset["instrument"] = json!({"plugin": "sampler", "sample": 1});
+        std::fs::write(&path, preset.to_string()).unwrap();
+        let mut load = || e.execute("track.load_preset", &json!({"tracks": [to], "path": path})).unwrap();
+        assert!(load()["missing_samples"].is_array());
+        let reads = render.whole_reads();
+        assert!(reads > 0, "it was compared");
+        assert!(load()["missing_samples"].is_array());
+        assert_eq!(render.whole_reads(), reads);
+    }
+
+    /// The render's file was compared to find it for a preset from a session at another rate. A
+    /// preset saved from it later names the same file, also once that file is gone.
+    #[test]
+    fn a_sampler_given_a_long_render_keeps_what_its_file_holds() {
+        let dir = Dir::new("kept-identity");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = e.session().sources.last().unwrap().id;
+        let file = soundcraft_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
+        let preset = dir.0.join("preset.json");
+        let mut other = Engine::default();
+        let rate = if e.session().sample_rate.hz() == 44_100 { 48_000 } else { 44_100 };
+        other.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+        for e in [&mut other, &mut e] {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        }
+        let (from, to) = (other.session().tracks.last().unwrap().id, e.session().tracks.last().unwrap().id);
+        other.execute("mix.sampler_load", &json!({"track": from, "path": file})).unwrap();
+        other.execute("track.save_preset", &json!({"track": from, "path": preset})).unwrap();
+        e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render));
+
+        let saved = |path: &std::path::Path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let again = dir.0.join("again.json");
+        std::fs::remove_file(&file).unwrap();
+        e.execute("track.save_preset", &json!({"track": to, "path": again})).unwrap();
+        assert_eq!(saved(&again)["sample"]["file"], saved(&preset)["sample"]["file"]);
+        assert!(saved(&again)["sample"]["file"].is_object());
+    }
+
     /// With nowhere to write it (a session never saved and no autosave folder, or a folder that can't
     /// be written), a long render still works from memory, and the next save writes it.
     #[test]
