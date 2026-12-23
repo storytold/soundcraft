@@ -2919,3 +2919,48 @@ fn a_malformed_copy_flag_moves_and_copies_nothing() {
         assert_eq!(e.undo_history(), undo_before);
     }
 }
+
+#[test]
+fn record_tracks_switch_between_auto_input_and_input_only() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 2})).unwrap();
+    let (armed, other) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    e.execute("mix.record_arm", &json!({"tracks": [armed.0], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [other.0], "value": true})).unwrap();
+    e.mark_clean();
+    let history = e.undo_history();
+    let input_only = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.input_monitor;
+
+    e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert!(input_only(&e, armed), "from Auto Input the toggle goes to Input Only");
+    e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert!(!input_only(&e, armed), "and back to Auto Input");
+
+    e.execute("track.set_record_to_input_only", &json!({})).unwrap();
+    e.execute("track.set_record_to_auto_input", &json!({})).unwrap();
+    assert!(!input_only(&e, armed));
+    assert!(input_only(&e, other), "a track that is not record-enabled keeps its TrackInput");
+    assert!(!e.is_dirty());
+    assert_eq!(e.undo_history(), history);
+}
+
+#[test]
+fn live_toggles_can_leave_mix_groups_out() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 3})).unwrap();
+    let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+    let all: Vec<u64> = ids.iter().map(|t| t.0).collect();
+    e.execute("track.group", &json!({"tracks": all, "attributes": ["record", "input_monitor"]})).unwrap();
+    let on = |e: &Engine, f: fn(&soundcraft_model::Mixer) -> bool| ids.iter().map(|t| f(&e.session().track(*t).unwrap().mixer)).collect::<Vec<_>>();
+    for cmd in ["mix.record_arm", "mix.input_monitor"] {
+        let f: fn(&soundcraft_model::Mixer) -> bool = if cmd == "mix.record_arm" { |m| m.record_arm } else { |m| m.input_monitor };
+        e.execute(cmd, &json!({"tracks": [ids[0].0, ids[1].0], "value": true, "follow_groups": false})).unwrap();
+        assert_eq!(on(&e, f), [true, true, false], "{cmd}: only the listed tracks");
+        e.execute(cmd, &json!({"tracks": [ids[0].0], "value": false})).unwrap();
+        assert_eq!(on(&e, f), [false, false, false], "{cmd}: by default the group follows");
+        for malformed in [json!("false"), json!(0), json!(null)] {
+            assert!(e.execute(cmd, &json!({"tracks": [ids[0].0], "value": true, "follow_groups": malformed})).is_err(), "{cmd}: {malformed}");
+            assert_eq!(on(&e, f), [false, false, false], "{cmd}: refused before any track changed");
+        }
+    }
+}
