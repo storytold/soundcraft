@@ -349,7 +349,10 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         };
         let mut nc = c.clone();
         nc.id = s.new_clip_id();
-        nc.content = ClipContent::Midi { sequence: soundcraft_midi::Sequence { notes: hit, ctrls: Vec::new() } };
+        // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
+        // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
+        // start.)
+        nc.content = ClipContent::Midi { sequence: soundcraft_midi::Sequence { notes: hit, ctrls: Vec::new(), sysex: Vec::new() } };
         crate::edit::place_clip(s, nt, nc);
     }
     Ok(json!({"matched": matched, "split": split, "tracks": new_tracks.values().collect::<Vec<_>>()}))
@@ -625,9 +628,10 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut marks: Vec<(Samples, String)> = Vec::new();
     let mut last = String::new();
     while chords.len() < 2000 && bars < MAX_CHORD_BARS && heard < MAX_CHORD_NOTES {
-        let a = s.tempo.bar_start_tick(bar).max(t0);
-        let b = s.tempo.bar_start_tick(bar + 1).min(t1);
-        if a >= t1 {
+        let (start, end) = (s.tempo.bar_start_tick(bar), s.tempo.bar_start_tick(bar.saturating_add(1)));
+        let (a, b) = (start.max(t0), end.min(t1));
+        // Bars numbered at the end of the range all get the same number: there is no next bar.
+        if a >= t1 || end <= start {
             break;
         }
         while let Some(&n) = notes.get(next).filter(|n| n.0 < b) {
@@ -637,7 +641,7 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
         sounding.retain(|n| n.1 > a);
         if sounding.is_empty() {
             match notes.get(next) {
-                Some(n) => bar = (bar + 1).max(s.tempo.bar_beat_at_tick(n.0).bar),
+                Some(n) => bar = bar.saturating_add(1).max(s.tempo.bar_beat_at_tick(n.0).bar),
                 None => break,
             }
             continue;
@@ -653,7 +657,7 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
                 last = name;
             }
         }
-        bar += 1;
+        bar = bar.saturating_add(1);
     }
     let s = e.session_mut();
     for (at, name) in &marks {
@@ -665,6 +669,8 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"chords": chords, "markers": marks.len()}))
 }
 
+pub const BEAT_ANALYSIS_MAX_MINUTES: u32 = 20;
+
 fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.beat_detective";
     let tracks = tracks_required(e, id, p)?;
@@ -672,7 +678,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     if r.is_empty() {
         return Err(bad(id, "select a range to analyse"));
     }
-    if r.len() > e.session().sample_rate.samples(20.0 * 60.0) {
+    if r.len() > e.session().sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0) {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
@@ -681,7 +687,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut hits: Vec<Samples> = Vec::new();
     for t in &tracks {
         if s.track(*t).is_some_and(|x| x.kind.has_playlist() && !x.kind.is_midi()) {
-            hits.extend(crate::io::transients_in(s, *t, r, sens));
+            hits.extend(crate::io::transients_in(s, *t, r, sens)?);
         }
     }
     hits.sort_unstable();
@@ -957,6 +963,44 @@ mod tests {
         let nt = e.session().tracks.iter().find(|x| x.id != t).unwrap();
         match &nt.clips()[0].content {
             ClipContent::Midi { sequence } => assert_eq!(sequence.notes[0].pitch, 72),
+            _ => panic!(),
+        }
+    }
+
+    /// Note-split copies only the notes in the pitch range. SysEx already on the clip stays there;
+    /// the new clip's sysex list is empty.
+    #[test]
+    fn note_split_leaves_sysex_on_the_source_clip() {
+        let (mut e, t) = midi_engine();
+        let r = e
+            .execute(
+                "event.retrospective_record",
+                &json!({"track": t.0, "notes": [{"pitch": 36, "start_ticks": 0}, {"pitch": 72, "start_ticks": 0}]}),
+            )
+            .unwrap();
+        let cid = r["clip"].as_u64().unwrap();
+        let packet = soundcraft_midi::SysExEvent { tick: 0, status: 0xF0, data: vec![0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7] };
+        if let Some(c) = e.session_mut().find_clip_mut(ClipId(cid))
+            && let ClipContent::Midi { sequence } = &mut c.content
+        {
+            sequence.sysex.push(packet.clone());
+        }
+        e.execute("edit.select", &json!({"clips": [cid]})).unwrap();
+        e.execute("event.select_split_notes", &json!({"pitch_from": 60, "pitch_to": 127, "action": "split"})).unwrap();
+        let source = e.session().find_clip(ClipId(cid)).map(|(_, c)| c.clone()).unwrap();
+        match &source.content {
+            ClipContent::Midi { sequence } => {
+                assert_eq!(sequence.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![36]);
+                assert_eq!(sequence.sysex, vec![packet]);
+            }
+            _ => panic!(),
+        }
+        let nt = e.session().tracks.iter().find(|x| x.id != t).unwrap();
+        match &nt.clips()[0].content {
+            ClipContent::Midi { sequence } => {
+                assert_eq!(sequence.notes[0].pitch, 72);
+                assert!(sequence.sysex.is_empty());
+            }
             _ => panic!(),
         }
     }

@@ -18,8 +18,8 @@ use std::path::Path;
 
 /// How many sessions the menu keeps.
 pub const MAX_RECENT: usize = 10;
-/// Seconds an existence check stays fresh while the menu is open.
-const EXISTS_TTL: f64 = 3.0;
+/// How long an existence check stays fresh while the menu is open.
+const EXISTS_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The same file? On Windows paths are case-insensitive and take either separator.
 fn same(a: &str, b: &str) -> bool {
@@ -72,9 +72,15 @@ impl SoundApp {
         std::mem::take(&mut self.recent_changed)
     }
 
-    /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`] seconds.
-    fn recent_exists(&mut self, now: f64) -> Vec<bool> {
-        let stale = self.recent_checked.as_ref().is_none_or(|(at, list, _)| now - at > EXISTS_TTL || *list != self.ui.recent_sessions);
+    /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`]. Timed by
+    /// the app's monotonic clock, not egui's input time, which stands still on the logic-only
+    /// ticks of a hidden window, when the macOS menu bar still reads this.
+    fn recent_exists(&mut self) -> Vec<bool> {
+        let now = self.clock_now();
+        let stale = self
+            .recent_checked
+            .as_ref()
+            .is_none_or(|(at, list, _)| now.saturating_duration_since(*at) > EXISTS_TTL || *list != self.ui.recent_sessions);
         if stale {
             let exists = self.ui.recent_sessions.iter().map(|p| Path::new(p).is_file()).collect();
             self.recent_checked = Some((now, self.ui.recent_sessions.clone(), exists));
@@ -85,37 +91,72 @@ impl SoundApp {
 
 /// The File › Open Recent submenu.
 pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
-    ui.menu_button("Open Recent", |ui| {
+    ui.menu_button(crate::localization::text("Open Recent"), |ui| {
         if app.ui.recent_sessions.is_empty() {
-            ui.add_enabled(false, egui::Button::new("No Recent Sessions"));
+            ui.add_enabled(false, egui::Button::new(crate::localization::text("No Recent Sessions")));
             return;
         }
-        let now = ui.ctx().input(|i| i.time);
-        let exists = app.recent_exists(now);
+        let exists = app.recent_exists();
         let mut open = None;
         for (i, path) in app.ui.recent_sessions.iter().enumerate() {
             let here = exists.get(i).copied().unwrap_or(true);
-            let text = if here { label(path) } else { format!("{}  (missing)", label(path)) };
-            let r = ui.add_enabled(here, egui::Button::new(text)).on_hover_text(path.as_str()).on_disabled_hover_text(format!("{path}\nnot found"));
+            let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
+            let r = ui
+                .add_enabled(here, egui::Button::new(text))
+                .on_hover_text(path.as_str())
+                .on_disabled_hover_text(crate::localized_format!("{path}\nnot found", path = path));
             if r.clicked() {
                 open = Some(path.clone());
             }
         }
         ui.separator();
-        if ui.button("Clear Recent").clicked() {
-            app.ui.recent_sessions.clear();
-            app.recent_changed = true;
+        if ui.button(crate::localization::text("Clear Recent")).clicked() {
+            clear(app);
             ui.close();
         }
         if let Some(path) = open {
             ui.close();
-            // Through the dialog layer, so unsaved changes are asked about first.
-            if let Err(e) = crate::dialogs::run_or_ask(app, "session.open", json!({"path": path})) {
-                log::warn!("{path}: {e}");
-                app.ui.status = format!("Could not open {path}: {e}");
-            }
+            open_session(app, &path);
         }
     });
+}
+
+/// File › Open Recent as data, for a menu bar the host draws (see `menus::dynamic`): the same
+/// entries as [`menu`].
+pub(crate) fn entries(app: &mut SoundApp) -> Vec<crate::menus::dynamic::Entry> {
+    use crate::menus::dynamic::{Action, Entry};
+    if app.ui.recent_sessions.is_empty() {
+        return vec![Entry::disabled(crate::localization::text("No Recent Sessions"))];
+    }
+    let exists = app.recent_exists();
+    let mut out: Vec<Entry> = app
+        .ui
+        .recent_sessions
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let here = exists.get(i).copied().unwrap_or(true);
+            let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
+            Entry::Item { label: text, enabled: here, checked: false, action: Some(Action::OpenRecent(path.clone())) }
+        })
+        .collect();
+    out.push(Entry::Separator);
+    out.push(Entry::item(crate::localization::text("Clear Recent"), Action::ClearRecent));
+    out
+}
+
+/// Empties the recent-sessions list.
+pub(crate) fn clear(app: &mut SoundApp) {
+    app.ui.recent_sessions.clear();
+    app.recent_changed = true;
+}
+
+/// Opens a recent session through the dialog layer, so unsaved changes are asked about first.
+pub(crate) fn open_session(app: &mut SoundApp, path: &str) {
+    if let Err(e) = crate::dialogs::run_or_ask(app, "session.open", json!({"path": path})) {
+        log::warn!("{path}: {e}");
+        app.ui.status = crate::localized_format!("Could not open {path}: {e}", path = path, e = e);
+    }
 }
 
 #[cfg(test)]
@@ -155,5 +196,20 @@ mod tests {
     fn older_ui_json_without_the_list_still_loads() {
         let ui: crate::UiState = serde_json::from_str("{}").unwrap();
         assert!(ui.recent_sessions.is_empty());
+    }
+
+    /// A saved state with more entries than the menu keeps (a hand-edited `ui.json`) is cut to
+    /// the newest [`MAX_RECENT`] on the first frame, and a list within the limit is left alone.
+    /// Cutting it tells the host to save, so the file is corrected without waiting for a clean exit.
+    #[test]
+    fn an_oversized_saved_list_is_capped_on_the_first_frame() {
+        let paths = |count: usize| (0..count).map(|i| format!("{i}.scraft")).collect::<Vec<_>>();
+        for (saved, kept) in [(1000, MAX_RECENT), (MAX_RECENT + 1, MAX_RECENT), (MAX_RECENT, MAX_RECENT), (3, 3), (0, 0)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.ui = serde_json::from_value(json!({"recent_sessions": paths(saved)})).unwrap();
+            let mut harness = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut SoundApp| app.logic(&ui.ctx().clone()), app);
+            assert_eq!(harness.state().ui.recent_sessions, paths(kept), "{saved} saved entries");
+            assert_eq!(harness.state_mut().take_recent_changed(), saved > kept, "{saved} saved entries: save only when entries were cut");
+        }
     }
 }

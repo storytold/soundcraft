@@ -8,6 +8,22 @@ const MAX_TRACKS: usize = 128;
 const NAME_WIDTH: f32 = 260.0;
 const ROW_BUTTON_WIDTH: f32 = 22.0;
 
+/// Track kinds in the order the picker lists them, one slice per separated group: folders,
+/// then the tracks that carry audio and MIDI, then the special kinds.
+const KIND_GROUPS: [&[TrackKind]; 3] = [
+    &[TrackKind::Folder],
+    &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
+    &[TrackKind::Vca, TrackKind::Video],
+];
+
+/// Every track kind in picker order, each with its group; kinds missing from `KIND_GROUPS`
+/// form a last group so a newly added kind still appears.
+fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
+    let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
+    let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
+    listed.chain(rest)
+}
+
 #[derive(Debug, Clone)]
 /// One independently configured row in the New Tracks dialog.
 pub struct NewTrackRow {
@@ -127,8 +143,9 @@ impl NewTracks {
                         }
                     }
                     Key::ArrowUp | Key::ArrowDown => {
-                        let index = TrackKind::ALL.iter().position(|k| k.id() == row.kind).unwrap_or(0);
-                        if let Some(next) = TrackKind::ALL.get(cycle_index(index, TrackKind::ALL.len(), forward)) {
+                        let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
+                        let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
+                        if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
                             set_new_track_kind(&mut row.kind, &mut row.name, *next);
                         }
                     }
@@ -162,7 +179,7 @@ impl NewTracks {
                 let id = egui::Id::unique(("new_tracks_row", row.key));
                 let rect = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, vec2(ui.available_width(), ui.spacing().interact_size.y));
                 ui.scope_builder(egui::UiBuilder::new().scope_id(id).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    let label = ui.label("Create");
+                    let label = ui.label(crate::localization::text("Create"));
                     let counter = ui
                         .scope_builder(egui::UiBuilder::new().scope_id(id.with("count")), |ui| {
                             ui.spacing_mut().interact_size.x = widths.count;
@@ -180,67 +197,80 @@ impl NewTracks {
                     if counter.gained_focus() {
                         counter.scroll_to_me(Some(egui::Align::Center));
                     }
-                    ui.label("new");
+                    ui.label(crate::localization::text("new"));
                     let format = if has_format(&row.kind) {
                         Some(
-                            craft_ui::ComboBox::from_id_salt("nt_fmt")
+                            egui::ComboBox::from_id_salt("nt_fmt")
                                 .width(widths.format)
-                                .selected_text(&row.format)
+                                .selected_text(crate::localization::text(&row.format))
                                 .show_ui(ui, |ui| {
                                     for f in ChannelFormat::ALL {
-                                        ui.selectable_value(&mut row.format, f.label().to_string(), f.label());
+                                        ui.selectable_value(&mut row.format, f.label().to_string(), crate::localization::text(f.label()));
                                     }
                                 })
                                 .response
-                                .accessible_name("Channel format"),
+                                .accessible_name(crate::localization::text("Channel format")),
                         )
                     } else {
                         ui.allocate_space(vec2(widths.format, ui.spacing().interact_size.y));
                         None
                     };
-                    let kind = craft_ui::ComboBox::from_id_salt("nt_kind")
+                    let kind = egui::ComboBox::from_id_salt("nt_kind")
                         .width(widths.kind)
-                        .selected_text(TrackKind::from_id(&row.kind).map_or("Audio Track", |k| k.label()))
+                        .selected_text(crate::localization::text(TrackKind::from_id(&row.kind).map_or("Audio Track", |k| k.label())))
                         .show_ui(ui, |ui| {
-                            for k in TrackKind::ALL {
-                                if ui.selectable_label(row.kind == k.id(), k.label()).clicked() {
+                            let mut previous = None;
+                            for (group, k) in picker_kinds() {
+                                if previous.is_some_and(|p| p != group) {
+                                    ui.separator();
+                                }
+                                previous = Some(group);
+                                if ui.selectable_label(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
                                     set_new_track_kind(&mut row.kind, &mut row.name, k);
                                 }
                             }
                         })
                         .response
-                        .accessible_name("Track kind");
+                        .accessible_name(crate::localization::text("Track kind"));
                     let timebase = if has_timebase(&row.kind) {
-                        ui.label("in");
+                        ui.label(crate::localization::text("in"));
                         Some(
-                            craft_ui::ComboBox::from_id_salt("nt_tb")
+                            egui::ComboBox::from_id_salt("nt_tb")
                                 .width(widths.timebase)
-                                .selected_text(if row.timebase == "ticks" { "Ticks" } else { "Samples" })
+                                .selected_text(crate::localization::text(if row.timebase == "ticks" { "Ticks" } else { "Samples" }))
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut row.timebase, "samples".to_string(), "Samples");
-                                    ui.selectable_value(&mut row.timebase, "ticks".to_string(), "Ticks");
+                                    ui.selectable_value(&mut row.timebase, "samples".to_string(), crate::localization::text("Samples"));
+                                    ui.selectable_value(&mut row.timebase, "ticks".to_string(), crate::localization::text("Ticks"));
                                 })
                                 .response
-                                .accessible_name("Timebase"),
+                                .accessible_name(crate::localization::text("Timebase")),
                         )
                     } else {
-                        ui.allocate_space(vec2(text_width(ui, "in"), ui.spacing().interact_size.y));
+                        ui.allocate_space(vec2(text_width(ui, crate::localization::text("in")), ui.spacing().interact_size.y));
                         ui.allocate_space(vec2(widths.timebase, ui.spacing().interact_size.y));
                         None
                     };
-                    let label = ui.label("Name:");
+                    let label = ui.label(crate::localization::text("Name:"));
                     let name = crate::widgets::named_text_field(
                         ui.add(egui::TextEdit::singleline(&mut row.name).id(id.with("name")).desired_width(NAME_WIDTH)).labelled_by(label.id),
-                        "Name:",
+                        crate::localization::text("Name:"),
                     );
                     if format.iter().chain(timebase.iter()).chain([&kind, &name]).any(|r| r.clicked() || r.has_focus()) {
                         self.active = index;
                     }
                     let size = vec2(ROW_BUTTON_WIDTH, ui.spacing().interact_size.y);
-                    if ui.add_enabled(len > 1, egui::Button::new("−").min_size(size)).on_hover_text("Remove this row").clicked() {
+                    if ui
+                        .add_enabled(len > 1, egui::Button::new(crate::localization::text("−")).min_size(size))
+                        .on_hover_text(crate::localization::text("Remove this row"))
+                        .clicked()
+                    {
                         remove = Some(index);
                     }
-                    if ui.add_enabled(len < MAX_TRACKS, egui::Button::new("+").min_size(size)).on_hover_text("Add a row below").clicked() {
+                    if ui
+                        .add_enabled(len < MAX_TRACKS, egui::Button::new(crate::localization::text("+")).min_size(size))
+                        .on_hover_text(crate::localization::text("Add a row below"))
+                        .clicked()
+                    {
                         insert = Some(index);
                     }
                 });
@@ -258,7 +288,7 @@ impl NewTracks {
         let total = self.rows.iter().fold(0_u32, |total, row| total.saturating_add(row.count));
         let can_create = !self.rows.is_empty() && total <= MAX_TRACKS as u32;
         if !can_create {
-            ui.colored_label(ui.visuals().error_fg_color, "Create up to 128 tracks at a time.");
+            ui.colored_label(ui.visuals().error_fg_color, crate::localization::text("Create up to 128 tracks at a time."));
         }
         // Enter on a focused row button changes that row only; it must not also submit the dialog.
         if crate::dialogs::buttons_enabled(ui, "Create", enter && !row_action, can_create) && !row_action {
@@ -352,7 +382,7 @@ mod tests {
     fn harness() -> Harness<'static, SoundApp> {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         assert!(app.dialogs.open_for_command(&app.engine, "track.new"));
-        let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -381,6 +411,80 @@ mod tests {
         h.key_press_modifiers(m, key);
         // A centered window needs another frame to settle after its row count changes.
         h.run_steps(4);
+    }
+
+    /// The order and groups #2203 asks for, written out apart from `KIND_GROUPS`.
+    const EXPECTED_GROUPS: [&[TrackKind]; 3] = [
+        &[TrackKind::Folder],
+        &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
+        &[TrackKind::Vca, TrackKind::Video],
+    ];
+
+    /// Every kind in the expected order: the named groups, then any kind they leave out.
+    fn expected_order() -> Vec<TrackKind> {
+        let named = EXPECTED_GROUPS.concat();
+        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k));
+        named.iter().copied().chain(rest).collect()
+    }
+
+    /// The kind picker lists every kind exactly once, in the issue's order and groups.
+    #[test]
+    fn kind_picker_lists_every_kind_once_in_the_issue_order_and_groups() {
+        let listed: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
+        for k in TrackKind::ALL {
+            assert_eq!(listed.iter().filter(|other| **other == k).count(), 1, "{}", k.label());
+        }
+        assert_eq!(listed, expected_order());
+
+        // A new group starts exactly where the issue puts a separator.
+        let groups: Vec<usize> = picker_kinds().map(|(g, _)| g).collect();
+        let named = EXPECTED_GROUPS.iter().map(|g| g.len()).sum::<usize>();
+        let starts: Vec<usize> = (1..named).filter(|&i| groups[i] != groups[i - 1]).collect();
+        let expected_starts: Vec<usize> = EXPECTED_GROUPS
+            .iter()
+            .scan(0, |at, g| {
+                *at += g.len();
+                Some(*at)
+            })
+            .take(EXPECTED_GROUPS.len() - 1)
+            .collect();
+        assert_eq!(starts, expected_starts, "{groups:?}");
+    }
+
+    /// The open list draws the kinds top to bottom in the issue's order, with a separator's extra
+    /// space at each group boundary and none inside a group.
+    #[test]
+    fn open_kind_list_follows_the_order_with_separators_between_groups() {
+        let mut h = harness();
+        h.get_by_value("Audio Track").click();
+        h.run_steps(2);
+        let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::Button, k.label()).rect().min.y).collect();
+        let gaps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.iter().all(|g| *g > 0.0), "the list follows the order: {tops:?}");
+        let boundaries = [EXPECTED_GROUPS[0].len() - 1, EXPECTED_GROUPS[0].len() + EXPECTED_GROUPS[1].len() - 1];
+        let widest_inside = gaps.iter().enumerate().filter(|(i, _)| !boundaries.contains(i)).map(|(_, g)| *g).fold(0.0, f32::max);
+        for b in boundaries {
+            assert!(gaps[b] > widest_inside + 1.0, "a separator after {:?}: {gaps:?}", EXPECTED_GROUPS.concat()[b]);
+        }
+    }
+
+    /// The kind shortcut steps through every kind in the issue's order, both ways, wrapping at the
+    /// ends, and each step gives the row that kind's default name.
+    #[test]
+    fn kind_shortcut_cycles_every_kind_in_order_both_ways() {
+        let mut h = harness();
+        let order = expected_order();
+        let n = order.len();
+        let start = order.iter().position(|k| *k == TrackKind::Audio).unwrap();
+        let cmd = Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        for (key, step) in [(Key::ArrowDown, 1), (Key::ArrowUp, n - 1)] {
+            for i in 1..=n {
+                chord(&mut h, cmd, key);
+                let want = order[(start + i * step) % n];
+                let row = &tracks(&h).rows[0];
+                assert_eq!((row.kind.as_str(), row.name.as_str()), (want.id(), want.default_name()), "{key:?} step {i}");
+            }
+        }
     }
 
     /// Every selectable label retains its column's maximum measured width.
