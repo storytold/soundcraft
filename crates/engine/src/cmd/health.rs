@@ -3,7 +3,7 @@ use super::{CommandSpec, always};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::ClipContent;
+use soundcraft_model::{ClipContent, TrackKind};
 use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -51,6 +51,12 @@ fn check_audio_clip(
     if soundcraft_mix::streamed(audio).is_none() && audio.buffer.channels.iter().any(|channel| channel.len() != frames) {
         add("uneven_channels", "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel.");
     }
+    let (channels, width) = (audio.buffer.channels.len(), ctx.track.channels());
+    if ctx.track.kind == TrackKind::Audio && width < channels {
+        let message =
+            format!("The file has {channels} channels, but the track plays {width}. Move the clip to a wider track or change the track's width.");
+        add("channels_not_played", &message);
+    }
     if !clip.stretch.is_finite() || clip.stretch <= 0.0 || clip.length <= 0 {
         add("invalid_clip", "Clip length or stretch is invalid. Replace this clip.");
     }
@@ -90,7 +96,7 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(json!({"audio_clips": clips, "active_audio_end_samples": active_end,
         "active_audio_end_seconds": (s.sample_rate.hz() != 0).then(|| active_end as f64 / f64::from(s.sample_rate.hz())),
         "issue_count": issues.len(), "healthy": issues.is_empty(), "issues": issues,
-        "scope": "All playlists; loaded audio availability and clip bounds only. Does not check files on disk, signal levels, plugins or routing."}))
+        "scope": "All playlists; loaded audio availability, clip bounds and track widths only. Does not check files on disk, signal levels, plugins or routing."}))
 }
 
 #[cfg(test)]
@@ -184,5 +190,30 @@ mod tests {
         let r = check(&mut e);
         assert!(r["active_audio_end_seconds"].is_null());
         assert_eq!(r["issues"][0]["code"], "invalid_sample_rate");
+    }
+
+    /// #3302: such clips stay as they are (a session from before the check opens and plays the same), so the report
+    /// has to name them, on every playlist.
+    #[test]
+    fn names_clips_whose_track_plays_fewer_channels() {
+        use soundcraft_model::{ChannelFormat, FileFormat, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("FX"));
+        for (name, channels) in [("Wide", 2), ("Narrow", 1)] {
+            let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]; channels] };
+            let src = crate::io::add_source(&mut s, name, buf, None, FileFormat::Wav);
+            let mut take = soundcraft_model::Playlist::new(name);
+            take.clips.push(Clip::audio(s.new_clip_id(), name, src, 0, 0, 100));
+            s.track_mut(t).unwrap().playlists.push(take);
+        }
+        let mut e = Engine::new(s);
+        assert_eq!(check(&mut e)["healthy"], true, "a mono clip on a stereo track loses nothing");
+        e.execute("track.change_width", &json!({"tracks": [t.0], "format": "mono"})).unwrap();
+        let r = check(&mut e);
+        assert_eq!(r["issue_count"], 1, "{r}");
+        let issue = &r["issues"][0];
+        assert_eq!((&issue["code"], &issue["clip"], &issue["active"]), (&json!("channels_not_played"), &json!("Wide"), &json!(false)));
+        let message = issue["message"].as_str().unwrap();
+        assert!(message.contains("2 channels") && message.contains("plays 1"), "both widths are named: {message}");
     }
 }

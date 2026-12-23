@@ -3,6 +3,7 @@
 mod armed_input_monitoring;
 mod bounce;
 mod clap_e2e;
+mod clip_width;
 mod commit_multichannel;
 mod consolidate_selection;
 mod crossfade_handles;

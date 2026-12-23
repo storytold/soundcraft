@@ -261,10 +261,11 @@ variables, man pages and completions), [`docs/control-protocol.md`](docs/control
 one's parameters and details, as JSON).
 
 Open **SoundCraft › Session Audio Health** to check loaded audio availability, sample-rate
-mismatches and clip source bounds across all playlists, including alternate takes. The report
-offers a refresh button and suggests how to resolve each issue. Scripts can obtain the same JSON
-report with `soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media,
-not files on disk, signal levels, plugins or routing.
+mismatches, clip source bounds and clips whose track plays only some of their channels, across all
+playlists, including alternate takes. The report offers a refresh button and suggests how to
+resolve each issue. Scripts can obtain the same JSON report with
+`soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media, not files on
+disk, signal levels, plugins or routing.
 
 ## How it's built
 
