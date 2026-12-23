@@ -259,6 +259,11 @@ pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) 
     if !automated {
         return (here, frames);
     }
+    // Up to this frame the clock stands still, so all of them share the pan.
+    let still = clock.frame(Samples::MIN);
+    if start < still {
+        return (here, still.min(frames));
+    }
     let at = here.div_euclid(PAN_STEP).saturating_mul(PAN_STEP);
     let left = usize::try_from(at.saturating_add(PAN_STEP).saturating_sub(here)).unwrap_or(1).max(1);
     // Playback need not start on the grid.
