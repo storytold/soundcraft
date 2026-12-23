@@ -784,8 +784,13 @@ impl Claim {
         // Without its session no other process recovers the folder once the lock is released, which
         // Windows needs before the folder can go.
         let _ = std::fs::remove_file(dir.join(SESSION));
+        // Its lock file goes while it is still held: a new session waiting for the lock of this folder
+        // then finds the file gone and takes another folder, instead of writing into this one.
         #[cfg(windows)]
-        drop(lock);
+        {
+            let _ = std::fs::remove_file(dir.join(LOCK));
+            drop(lock);
+        }
         let _ = std::fs::remove_dir_all(&dir);
         #[cfg(not(windows))]
         drop(lock);
