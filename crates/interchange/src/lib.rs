@@ -55,6 +55,10 @@ pub struct TimecodeRate {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Media {
+    /// The file package and source slot of an MXF recording, which is linked and may be offline.
+    /// `path` is then only where to look first, and may be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_reference: Option<soundcraft_model::MediaIdentity>,
     pub key: String,
     pub name: String,
     pub path: String,
@@ -140,7 +144,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     for m in &plan.sources {
         name(&m.name)?;
         layout(m.channels)?;
-        if m.sample_rate != sr.hz() || m.frames == 0 || m.frames > MAX_POSITION as u64 || m.path.is_empty() {
+        if m.sample_rate != sr.hz() || m.frames == 0 || m.frames > MAX_POSITION as u64 || (m.path.is_empty() && m.file_reference.is_none()) {
             return Err(invalid("invalid media metadata or mixed sample rates (resampling unsupported)"));
         }
         let id = SourceId(s.alloc());
@@ -154,8 +158,8 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             channels: m.channels,
             frames: m.frames,
             sample_rate: m.sample_rate,
-            format: soundcraft_model::FileFormat::Wav,
-            media_identity: None,
+            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { soundcraft_model::FileFormat::Wav },
+            media_identity: m.file_reference.clone(),
             original_media_identity: None,
             reference: Default::default(),
             time_reference: 0,
@@ -209,7 +213,15 @@ mod tests {
             timecode_start: Rational(3600, 1),
             frame_rate: Some(TimecodeRate { rate: Rational(25, 1), drop: false }),
             warnings: vec![],
-            sources: vec![Media { key: "s".into(), name: "src".into(), path: "a.wav".into(), channels: 1, frames: 480000, sample_rate: 48000 }],
+            sources: vec![Media {
+                file_reference: None,
+                key: "s".into(),
+                name: "src".into(),
+                path: "a.wav".into(),
+                channels: 1,
+                frames: 480000,
+                sample_rate: 48000,
+            }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),
                 channels: 1,
