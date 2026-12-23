@@ -130,7 +130,8 @@ pub(crate) struct Strip {
     pub(crate) fader_db: Option<f32>,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
-    /// A block was rendered since the strip was made, reset or given another number of channels.
+    /// A block went by since the strip was made, reset or given another number of channels, also when
+    /// its track was inactive and had no part in it.
     pub(crate) running: bool,
     clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
