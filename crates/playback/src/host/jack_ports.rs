@@ -106,18 +106,15 @@ pub(super) fn port_count(direction: Direction, id: &str) -> Option<usize> {
 }
 
 /// Whether the ports cpal connects a new stream of `direction` to are there: without them the
-/// stream opens and stays unconnected.
+/// stream opens and stays unconnected. The question is the one cpal asks: PipeWire's JACK
+/// library answers it with the ports of the desktop's default device, though a list of all ports
+/// has none of that name.
 pub(super) fn default_route(direction: Direction) -> bool {
-    client().is_ok_and(|client| system_route(direction, &client.ports(None, Some("audio"), PortFlags::empty())))
-}
-
-/// Whether `ports` has one of the server's own ports for `direction`, which cpal connects to.
-fn system_route(direction: Direction, ports: &[String]) -> bool {
-    let prefix = match direction {
-        Direction::Input => "system:capture_",
-        Direction::Output => "system:playback_",
+    let pattern = match direction {
+        Direction::Input => "system:capture_.*",
+        Direction::Output => "system:playback_.*",
     };
-    ports.iter().any(|port| port.starts_with(prefix))
+    client().is_ok_and(|client| !client.ports(Some(pattern), None, PortFlags::empty()).is_empty())
 }
 
 /// The channel a stream port carries: cpal names them `in_0`, `in_1`, … / `out_0`, `out_1`, ….
@@ -341,10 +338,6 @@ mod tests {
         let hardware = names(&CAPTURE);
         let mine = names(&["cpal_client_1_in:in_0", "cpal_client_1_in:in_1"]);
         assert_eq!(
-        // What cpal connects a stream to when nobody wires it: the server's own ports.
-        assert!(system_route(Direction::Output, &names(&["system:capture_1", "system:playback_1"])));
-        assert!(!system_route(Direction::Output, &names(&["system:capture_1", "usb:playback_1"])));
-        assert!(system_route(Direction::Input, &names(&["system:capture_1"])) && !system_route(Direction::Input, &[]));
             plan(Direction::Input, &mine, &hardware, "Scarlett 2i2 USB").unwrap(),
             wires(&[("Scarlett 2i2 USB:capture_FL", "cpal_client_1_in:in_0"), ("Scarlett 2i2 USB:capture_FR", "cpal_client_1_in:in_1")])
         );
