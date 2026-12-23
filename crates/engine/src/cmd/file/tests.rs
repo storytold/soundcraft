@@ -87,6 +87,73 @@ fn export_session_text_needs_replace_to_overwrite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The exports and a track preset write over an existing file only with `replace: true`.
+#[test]
+fn exports_need_replace_to_overwrite() {
+    let dir = std::env::temp_dir().join(format!("sc-export-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    for (id, written) in [
+        ("file.export_midi", "midi"),
+        ("file.export_sibelius", "score"),
+        ("file.send_to_sibelius", "sent"),
+        ("file.print_score", "page"),
+        // This one adds its extension to a name that has none.
+        ("file.export_clip_groups", "clips.scgrp"),
+        ("track.save_preset", "preset"),
+    ] {
+        let file = dir.join(written);
+        let path = file.with_extension("");
+        e.execute(id, &json!({"path": path})).unwrap();
+        std::fs::write(&file, "keep me").unwrap();
+        let err = e.execute(id, &json!({"path": path})).unwrap_err();
+        assert!(err.to_string().contains("replace: true"), "{id}: {err}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep me", "{id}");
+        e.execute(id, &json!({"path": path, "replace": true})).unwrap();
+        assert_ne!(std::fs::read(&file).unwrap(), b"keep me", "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clip group's audio goes to a folder that another group can share, where the same source has the same file
+/// name. What is there stays, and audio that is there already isn't written again.
+#[test]
+fn exporting_a_clip_group_leaves_the_audio_of_another_alone() {
+    let dir = std::env::temp_dir().join(format!("sc-export-group-audio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    let mut export = |name: &str, replace: bool| {
+        e.execute("file.export_clip_groups", &json!({"path": dir.join(name), "clips": [clip.0], "replace": replace})).unwrap()
+    };
+    let audio = || std::fs::read_dir(dir.join("Take Audio")).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    export("Take.scgrp", false);
+    let [wav] = audio().try_into().unwrap();
+    export("Take.scgrp", true);
+    assert_eq!(audio(), std::slice::from_ref(&wav));
+    std::fs::write(&wav, "another group's audio").unwrap();
+    export("Take.out", false);
+    assert_eq!(std::fs::read(&wav).unwrap(), b"another group's audio");
+    let import = |name: &str| Engine::default().execute("file.import_clip_groups", &json!({"path": dir.join(name), "at": 0}));
+    assert!(import("Take.out").is_ok(), "the group doesn't name the audio it wrote");
+    assert!(import("Take.scgrp").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a path a score goes to a temporary file of the session's name, which the next one replaces.
+#[test]
+fn a_score_sent_without_a_path_goes_to_the_same_file_again() {
+    let mut e = crate::demo::demo_engine();
+    e.session_mut().name = format!("sc-send-score-{}", std::process::id());
+    let first = e.execute("file.send_to_sibelius", &json!({})).unwrap();
+    assert_eq!(e.execute("file.send_to_sibelius", &json!({})).unwrap(), first);
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+}
+
 #[test]
 fn import_audio_honours_new_tracks() {
     let dir = std::env::temp_dir().join(format!("sc-import-new-tracks-{}", std::process::id()));
@@ -440,6 +507,20 @@ fn import_surround_creates_a_matching_track() {
                 assert!(actual.iter().zip(expected).all(|(actual, expected)| (actual - expected).abs() < 1e-3));
             }
         }
+    }
+}
+
+#[test]
+fn a_file_placed_on_a_new_track_gets_the_format_an_import_gives_it() {
+    for channel_count in [1, 2, 6, 12] {
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channel_count] };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
+        let mut e = Engine::default();
+        let imported = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
+        e.execute("clip.place_source", &json!({"source": imported["source"]})).unwrap();
+        let [first, placed] = e.session().tracks.as_slice() else { panic!("{channel_count} channels: expected a second track") };
+        assert_eq!(placed.format, first.format, "{channel_count} channels");
+        assert_eq!(placed.format.channels(), channel_count, "every channel has a place on the track");
     }
 }
 
@@ -1311,4 +1392,45 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
     assert!(empty(opened.session()), "the new session kept them");
     assert!(opened.session().tracks[0].instrument.is_some(), "the Sampler itself is part of the template");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Copying a file too long for memory into a Media Folder is refused with a message that offers
+/// the session import instead, and leaves nothing in the folder.
+#[test]
+fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy() {
+    let dir = fresh_dir("import-long-media-folder");
+    let flac = tone_flac(&dir, "long.flac");
+    let media = dir.join("Media");
+    std::fs::create_dir(&media).unwrap();
+    let mut e = Engine { catalog_index: Some(dir.join("index.sqlite")), ..Engine::default() };
+    e.execute("media.configure", &json!({"enabled": true, "folders": [media]})).unwrap();
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let err = e.execute("file.import_audio", &json!({"path": flac, "media_folder": media})).unwrap_err().to_string();
+    assert!(err.contains("too long to copy into a Media Folder") && err.contains("into the session"), "{err}");
+    assert_eq!(files_in(&media), 0);
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
+    let mut e = crate::demo::demo_engine();
+    let ids: Vec<_> = e.session().tracks.iter().map(|t| t.id).take(2).collect();
+    let (kept, left) = (ids[0], ids[1]);
+    e.execute("markers.add", &json!({"name": "Kept", "at": 1000, "track": kept.0})).unwrap();
+    e.execute("markers.add", &json!({"name": "Left", "at": 2000, "track": left.0})).unwrap();
+    e.execute("markers.add", &json!({"name": "Song", "at": 3000})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Part.scraft");
+    e.execute("file.export_selected_tracks_as_session", &json!({"path": path.to_string_lossy(), "tracks": [kept.0]})).unwrap();
+    for name in ["Kept", "Left", "Song"] {
+        assert!(e.session().markers.iter().any(|m| m.name == name), "the open session keeps every marker: {name}");
+    }
+
+    let mut part = Engine::default();
+    part.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let markers = &part.session().markers;
+    assert!(markers.iter().all(|m| m.name != "Left"), "a left-out track's marker is dropped");
+    assert!(markers.iter().any(|m| m.name == "Kept" && m.track == Some(kept)), "a kept track's marker stays on it");
+    assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
 }
