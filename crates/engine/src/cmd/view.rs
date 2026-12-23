@@ -156,9 +156,10 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     } else {
         // Without a pointer the edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
         // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
-        // middle (within a sample: scroll is in whole ones).
+        // middle (within a sample: scroll is in whole ones). An end left of the view's start is never "in" the view,
+        // however narrow the timeline.
         let to_end = selection.end.saturating_sub(z.scroll);
-        let end_is_centred = selection.start < z.scroll && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
+        let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
         let centre = if end_is_centred { selection.end } else { selection.start };
         z.scroll = soundcraft_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
@@ -365,6 +366,17 @@ mod tests {
                 assert!((x - width / 2.0).abs() < 1.0, "{id}, step {step}: selection end at {x}px");
             }
         }
+    }
+
+    #[test]
+    fn zooming_does_not_centre_a_selection_end_left_of_the_view() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 1.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 10, "end": 5_000})).unwrap();
+        e.execute("view.scroll", &json!({"to": 5_001})).unwrap();
+        // A 1 px timeline: its middle is under a sample, so an end one sample left of the view is "within a sample" of it.
+        e.execute("view.zoom_in", &json!({"width_px": 1.0})).unwrap();
+        assert_eq!(view(&e).1, 10);
     }
 
     #[test]
