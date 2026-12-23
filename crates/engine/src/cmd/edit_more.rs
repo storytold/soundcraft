@@ -951,7 +951,8 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, cur: f32, r: R
     }
 }
 
-fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+/// Trims or glides the lanes `params` picks on each track.
+fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: impl Fn(&soundcraft_model::Track) -> Vec<AutoParam>) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
     // A plugin parameter the insert doesn't store has no current value to go to (see
@@ -959,7 +960,7 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     let (mut lanes, mut skipped) = (Vec::new(), 0);
     for t in &tracks {
         let Some(tr) = e.session().track(*t) else { continue };
-        for param in trim_params(tr, pan_only) {
+        for param in params(tr) {
             match super::mix::stored_current(tr, &param) {
                 Some(cur) => lanes.push((*t, cur, param)),
                 None => skipped += 1,
@@ -977,21 +978,16 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
 }
 
+fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+    trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, pan_only))
+}
+
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
 fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
-    let tracks = tracks_required(e, id, p)?;
-    let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
-    for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
+    trim_glide_lanes(e, p, glide, id, |tr| {
         let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
-        if trim_params(tr, false).contains(&shown) {
-            trim_lane(tr, &shown, r, glide);
-            lanes += 1;
-        }
-    }
-    Ok(json!({"lanes": lanes}))
+        trim_params(tr, false).into_iter().filter(|param| *param == shown).collect()
+    })
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {

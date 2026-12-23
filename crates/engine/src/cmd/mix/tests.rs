@@ -2915,6 +2915,13 @@ fn an_unstored_plugin_param_anchors_a_write_at_its_reported_default() {
 /// (#2917). A stored value is still written.
 #[test]
 fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
+    const TO_CURRENT: [&str; 5] = [
+        "automation.write_to_current",
+        "edit.automation_trim_to_current",
+        "edit.automation_glide_to_current",
+        "edit.automation_trim_to_all",
+        "edit.automation_glide_to_all",
+    ];
     let stored = 0.3;
     let hosted = "clap:test.not.installed";
     let mut s = Session::default();
@@ -2945,7 +2952,7 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
     e.execute("mix.mute", &json!({"track": open.0})).unwrap();
     assert!(e.undo());
     let steps = e.undo_history().len();
-    for id in ["automation.write_to_current", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+    for id in TO_CURRENT {
         let r = e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
         assert_eq!((&r["lanes"], &r["skipped"]), (&json!(0), &json!(1)), "{id} counts it as skipped");
         assert_eq!(lane(&e, open), drawn, "{id} leaves the lane alone");
@@ -2955,7 +2962,7 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
 
     // A lane left on an empty slot has no current value either: no zeroes are written into it.
     e.session_mut().track_mut(open).unwrap().mixer.inserts[0] = None;
-    for id in ["automation.write_to_current", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+    for id in TO_CURRENT {
         e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
         assert_eq!(lane(&e, open), drawn, "{id} leaves the lane of an empty slot alone");
     }
