@@ -117,9 +117,9 @@ impl Job {
         }
     }
 
-    fn ask_reopen(&mut self) {
+    fn set_reopen(&mut self, on: bool) {
         match self {
-            Job::Frame { reopen, .. } | Job::Thumb { reopen, .. } => *reopen = true,
+            Job::Frame { reopen, .. } | Job::Thumb { reopen, .. } => *reopen = on,
         }
     }
 
@@ -148,12 +148,28 @@ impl Job {
 fn submit_frame(frames: &mut VecDeque<Job>, mut job: Job) {
     let scope = job.scope();
     if frames.iter().any(|queued| queued.scope() == scope && queued.reopen() && queued.movie() == job.movie()) {
-        job.ask_reopen();
+        job.set_reopen(true);
     }
     frames.retain(|queued| queued.scope() != scope);
     frames.push_back(job);
     while frames.len() > MAX_FRAME_SCOPES {
         frames.pop_front();
+    }
+}
+
+/// A retry of an open that `job` asks for takes over from a retry of the same movie and read scope
+/// that still waits in the `queued` jobs of the other queue, which then run as they are: the first
+/// of the two to run would otherwise fail, and the second open the file again at once, less than
+/// `REOPEN_SECS` after it.
+fn supersede_retries<'a>(queued: impl IntoIterator<Item = &'a mut Job>, job: &Job) {
+    if !job.reopen() {
+        return;
+    }
+    let (movie, scope) = (job.movie(), job.scope());
+    for waiting in queued {
+        if waiting.reopen() && waiting.movie() == movie && waiting.scope() == scope {
+            waiting.set_reopen(false);
+        }
     }
 }
 
@@ -313,8 +329,14 @@ mod backend {
             let (lock, cv) = &*self.shared;
             if let Ok(mut q) = lock.lock() {
                 match job {
-                    Job::Frame { .. } => super::submit_frame(&mut q.frames, job),
-                    Job::Thumb { .. } => super::submit_thumb(&mut q.thumbs, job),
+                    Job::Frame { .. } => {
+                        super::supersede_retries(q.thumbs.iter_mut(), &job);
+                        super::submit_frame(&mut q.frames, job);
+                    }
+                    Job::Thumb { .. } => {
+                        super::supersede_retries(q.frames.iter_mut(), &job);
+                        super::submit_thumb(&mut q.thumbs, job);
+                    }
                 }
                 cv.notify_one();
             }
@@ -452,8 +474,14 @@ mod backend {
         }
         pub fn submit(&mut self, job: Job) {
             match job {
-                Job::Frame { .. } => super::submit_frame(&mut self.frames, job),
-                Job::Thumb { .. } => super::submit_thumb(&mut self.thumbs, job),
+                Job::Frame { .. } => {
+                    super::supersede_retries(self.thumbs.iter_mut(), &job);
+                    super::submit_frame(&mut self.frames, job);
+                }
+                Job::Thumb { .. } => {
+                    super::supersede_retries(self.frames.iter_mut(), &job);
+                    super::submit_thumb(&mut self.thumbs, job);
+                }
             }
         }
         /// Run at most one frame and two thumbnails per UI frame.
@@ -506,6 +534,9 @@ struct FrameRequest {
     bucket: i64,
     secs: f64,
     in_leading_gap: Option<bool>,
+    /// The movie was opened since, so the request is asked for again, though it still identifies
+    /// what the completions that arrive are for.
+    outdated: bool,
 }
 
 /// The UI's movie cache: decoded pictures as textures (never serialised; rebuilt from paths).
@@ -577,8 +608,8 @@ impl VideoPool {
             // What failed while the movie couldn't be opened is asked for again.
             let scope = &opened.1;
             self.thumbs.retain(|(thumb, of), slot| !matches!(slot, ThumbSlot::Failed) || thumb.0 != movie || of != scope);
-            if self.last_req.get(scope).is_some_and(|request| request.movie == movie) {
-                self.last_req.remove(scope);
+            if let Some(request) = self.last_req.get_mut(scope).filter(|request| request.movie == movie) {
+                request.outdated = true;
             }
             self.clear_frame_error(movie, scope);
         }
@@ -725,7 +756,7 @@ impl VideoPool {
         let roots = soundcraft_engine::file_access::current();
         let scope = read_scope(roots.as_ref());
         let in_leading_gap = self.leading_gap(key, &scope, secs);
-        let request = FrameRequest { movie: key, bucket, secs, in_leading_gap };
+        let request = FrameRequest { movie: key, bucket, secs, in_leading_gap, outdated: false };
         let reopen = self.reopen_due(key, &scope, ctx.input(|i| i.time));
         if !reopen && self.frame_request_is_cached(&scope, &request) {
             return;
@@ -813,7 +844,8 @@ impl VideoPool {
 
     fn frame_request_is_cached(&self, scope: &ReadScope, request: &FrameRequest) -> bool {
         self.last_req.get(scope).is_some_and(|cached| {
-            cached.movie == request.movie
+            !cached.outdated
+                && cached.movie == request.movie
                 && cached.bucket == request.bucket
                 && cached.in_leading_gap == request.in_leading_gap
                 && (request.in_leading_gap.is_some() || cached.secs == request.secs)
@@ -1050,7 +1082,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 mod tests {
     use super::{
         AccessDenial, Arc, Color32, Done, Frame, FrameRequest, Job, MAX_THUMBS, MovieKey, PlayheadFrame, REOPEN_SECS, ReadScope, SourceId,
-        ThumbAdmission, ThumbSlot, VideoPool, Worker, open_movie, read_scope, submit_frame, submit_thumb, thumb_cleanup_due,
+        ThumbAdmission, ThumbSlot, VideoPool, Worker, open_movie, read_scope, submit_frame, submit_thumb, supersede_retries, thumb_cleanup_due,
     };
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
@@ -1063,7 +1095,7 @@ mod tests {
     }
 
     fn frame_request(movie: MovieKey, bucket: i64) -> FrameRequest {
-        FrameRequest { movie, bucket, secs: bucket as f64, in_leading_gap: Some(false) }
+        FrameRequest { movie, bucket, secs: bucket as f64, in_leading_gap: Some(false), outdated: false }
     }
 
     fn submitted_request_id(admission: ThumbAdmission) -> Result<u64, &'static str> {
@@ -1766,7 +1798,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_of_an_open_reaches_the_worker_after_a_refusal() -> Result<(), &'static str> {
+    fn a_retry_of_an_open_is_asked_for_again_after_a_refusal() -> Result<(), &'static str> {
         let ctx = egui::Context::default();
         let key = MovieKey::new(SourceId(2), "movie.mp4");
         let scope = ReadScope(None);
@@ -1796,6 +1828,73 @@ mod tests {
         assert!(matches!(video.thumbs.get(&retry), Some(ThumbSlot::Pending { .. })));
         assert!(!video.thumb_denials.contains(&retry));
         assert_eq!(video.access_denial_error_for(key, &scope), Some("read authority is absent"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_of_an_open_waits_in_one_queue_only() {
+        let (movie, other) = (MovieKey::new(SourceId(2), "movie.mp4"), MovieKey::new(SourceId(3), "other.mp4"));
+        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
+        let frame = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| Job::Frame {
+            key,
+            path: "movie.mp4".into(),
+            secs: 0.0,
+            reopen: true,
+            roots,
+        };
+        let thumb = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| Job::Thumb {
+            key,
+            path: "movie.mp4".into(),
+            secs: 0.0,
+            h: 16,
+            tk: (key, 0, 16),
+            request_id: 1,
+            reopen: true,
+            roots,
+        };
+        let retries = |queue: &std::collections::VecDeque<Job>| queue.iter().map(Job::reopen).collect::<Vec<_>>();
+
+        // A thumbnail's retry waits; the frame's retry of the same movie and scope takes it over.
+        let mut thumbs = std::collections::VecDeque::from([thumb(movie, None), thumb(movie, Some(agent_roots.clone())), thumb(other, None)]);
+        supersede_retries(thumbs.iter_mut(), &frame(movie, None));
+        assert_eq!(retries(&thumbs), [false, true, true], "only the retry of the same movie and scope is taken over");
+
+        // And the other way round.
+        let mut frames = std::collections::VecDeque::from([frame(movie, None)]);
+        supersede_retries(frames.iter_mut(), &thumb(movie, None));
+        assert_eq!(retries(&frames), [false]);
+
+        // A request that is no retry takes nothing over.
+        let mut frames = std::collections::VecDeque::from([frame(movie, None)]);
+        let mut plain = thumb(movie, None);
+        plain.set_reopen(false);
+        supersede_retries(frames.iter_mut(), &plain);
+        assert_eq!(retries(&frames), [true]);
+    }
+
+    #[test]
+    fn a_movie_that_opens_again_keeps_the_request_that_its_completions_belong_to() -> Result<(), &'static str> {
+        let ctx = egui::Context::default();
+        let mut video = VideoPool { backend_failed: true, ..VideoPool::default() };
+        let key = MovieKey::new(SourceId(1), "gap.mkv");
+        let scope = ReadScope(None);
+        let mut movie = soundcraft_video::Movie::open(soundcraft_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
+        let (gap, after, fps) = (0.004, 0.026, 25.0);
+        // A picture is presented; the movie was closed, and its next open failed.
+        complete_in_ui_frame(&ctx, &mut video, key, Ok(movie.frame_at(after).unwrap()))?;
+        video.failed_opens.insert((key, scope.clone()), 0.0);
+        video.request_frame(&ctx, key, "gap.mkv", gap, fps);
+        let request = last_request(&video)?;
+        let (bucket, secs) = (request.bucket, request.secs);
+
+        // The file can be read again: the metadata comes before the blank of the leading gap.
+        video.complete_open(key, scope.clone(), Ok(movie.info().clone()), 1.0);
+        assert!(
+            !video.frame_request_is_cached(&scope, &FrameRequest { movie: key, bucket, secs, in_leading_gap: Some(true), outdated: false }),
+            "the request is asked for again"
+        );
+        video.complete_requested_frame(&ctx, key, &scope, secs, Ok(PlayheadFrame::LeadingGap));
+        assert!(video.current(key).is_none(), "the blank of the leading gap replaces the earlier picture");
         Ok(())
     }
 
