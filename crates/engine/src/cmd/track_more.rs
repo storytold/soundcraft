@@ -539,15 +539,20 @@ pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u
 
 /// Keeps `identity` ([`file_identity`]) for source `id`'s file: that of the audio a sampler decoded
 /// from it before resampling it to the session's rate into the pool, as the pool holds it now. A
-/// preset saved later needs no second decode of the file.
+/// preset saved later needs no second decode of the file. What was kept for audio that Undo can
+/// still bring back stays.
 pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, identity: (String, u64, u32)) {
     let Some(played) = e.session().pool.get(id) else { return };
-    e.file_audio.borrow_mut().insert(id, Known::new(played, identity));
+    let mut kept = e.file_audio.borrow_mut();
+    let kept = kept.entry(id).or_default();
+    kept.retain(|k| k.played.strong_count() > 0 && k.of(played).is_none());
+    kept.push(Known::new(played, identity));
 }
 
 /// The identity kept for source `id`'s file, if it is about the audio the pool holds now.
 fn known_file_audio(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
-    e.file_audio.borrow().get(&id)?.of(e.session().pool.get(id)?).cloned()
+    let played = e.session().pool.get(id)?;
+    e.file_audio.borrow().get(&id)?.iter().find_map(|k| k.of(played)).cloned()
 }
 
 /// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not

@@ -836,6 +836,12 @@ mod long_render_tests {
         e.execute("track.save_preset", &json!({"track": to, "path": again})).unwrap();
         assert_eq!(saved(&again)["sample"]["file"], saved(&preset)["sample"]["file"]);
         assert!(saved(&again)["sample"]["file"].is_object());
+
+        // Undo brings the render that plays from disk back: the same preset still finds it there.
+        e.undo();
+        assert!(soundcraft_mix::streamed(&audio(&e, render)).is_some());
+        let r = e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render), "{r}");
     }
 
     /// With nowhere to write it (a session never saved and no autosave folder, or a folder that can't
