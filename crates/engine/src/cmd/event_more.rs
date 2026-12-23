@@ -140,8 +140,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Identify Beat...",
             ["Event"],
             Some("Cmd+I"),
-            "{start?, end?, bars?: 1, beats?: 0} — sets the tempo so the selection lasts that many bars",
-            has_range,
+            "{start?, end?, bars?: 1, beats?: 0} — sets the tempo so the selection lasts that many bars; with only a cursor, so the time from the previous tempo change (or sample 0) to the cursor does; a span that would cross a later tempo change is rejected",
+            always,
             identify_beat
         ),
         cmd!(
@@ -760,9 +760,27 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"beats": shown, "count": beats.len(), "bpm": bpm, "separated": separated}))
 }
 
+/// The span Identify Beat measures and its first tick: the selection, or with only a cursor, from the
+/// last tempo change before the cursor (or sample 0) to the cursor.
+fn identify_span(e: &Engine, p: &Value, id: &str) -> Result<(Range, i64)> {
+    let cursor = range_param(e, id, p)?;
+    if !cursor.is_empty() {
+        let (r, t0, _) = selection_ticks(e, p, id)?;
+        return Ok((r, t0));
+    }
+    let s = e.session();
+    let at = s.tempo.samples_to_ticks(cursor.start, s.sample_rate);
+    let t0 = s.tempo.tempos().iter().filter(|x| s.tempo.tick_to_samples(x.tick, s.sample_rate) <= cursor.start).map(|x| x.tick).max().unwrap_or(0);
+    let r = Range::new(s.tempo.tick_to_samples(t0, s.sample_rate), cursor.start);
+    if t0 >= at || r.is_empty() {
+        return Err(bad(id, "select a range, or put the cursor after sample 0 or the last tempo change"));
+    }
+    Ok((r, t0))
+}
+
 fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.identify_beat";
-    let (r, t0, _) = selection_ticks(e, p, id)?;
+    let (r, t0) = identify_span(e, p, id)?;
     let s = e.session();
     let m = s.tempo.meter_at_tick(t0);
     let bars = f64_or(p, "bars", 1.0).max(0.0);
@@ -772,6 +790,11 @@ fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "`bars`/`beats` must describe a positive length"));
     }
     let quarters = total_beats * 4.0 / f64::from(m.denominator.max(1));
+    let span_ticks = quarters * (TICKS_PER_QUARTER as f64);
+    let end_tick = t0 as f64 + span_ticks;
+    if s.tempo.tempos().iter().any(|x| x.tick > t0 && (x.tick as f64) < end_tick) {
+        return Err(bad(id, "the identified span would cross a later tempo change"));
+    }
     let secs = s.sample_rate.seconds(r.len());
     let bpm = quarters * 60.0 / secs;
     let s = e.session_mut();
@@ -1030,6 +1053,67 @@ mod tests {
         assert!((e.session().tempo.tempo_at_tick(0) - 120.0).abs() < 1e-9);
         e.execute("event.identify_beat", &json!({"start": 0, "end": 192_000, "bars": 1})).unwrap();
         assert!((e.session().tempo.tempo_at_tick(0) - 60.0).abs() < 1e-9);
+    }
+
+    /// #1384: with only a cursor, Identify Beat measures from sample 0 to the cursor.
+    #[test]
+    fn identify_beat_with_only_a_cursor() {
+        let mut e = Engine::default();
+        e.session_mut().edit.selection = Range::point(96_000);
+        e.execute("event.identify_beat", &json!({"bars": 1})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+        e.session_mut().edit.selection = Range::point(0);
+        assert!(e.execute("event.identify_beat", &json!({"bars": 1})).is_err(), "no span before the cursor");
+    }
+
+    /// #1384: the cursor span starts at the last tempo change before it, which takes the new tempo.
+    #[test]
+    fn identify_beat_cursor_measures_from_the_last_tempo_change() {
+        let mut e = Engine::default();
+        let bar2 = 4 * TICKS_PER_QUARTER;
+        let s = e.session_mut();
+        s.tempo.set_tempo(0, 120.0).unwrap();
+        s.tempo.set_tempo(bar2, 90.0).unwrap();
+        let from = s.tempo.tick_to_samples(bar2, s.sample_rate);
+        e.execute("event.identify_beat", &json!({"start": from + 192_000, "bars": 1})).unwrap();
+        let t = &e.session().tempo;
+        assert!((t.tempo_at_tick(bar2) - 60.0).abs() < 1e-9, "{}", t.tempo_at_tick(bar2));
+        assert!((t.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+    }
+
+    /// A cursor rounding back onto a tempo change must not rewrite the tempo before that change.
+    #[test]
+    fn identify_beat_cursor_one_sample_after_a_tempo_change_is_rejected() {
+        let mut e = Engine::default();
+        let bar2 = 4 * TICKS_PER_QUARTER;
+        let s = e.session_mut();
+        s.tempo.set_tempo(0, 120.0).unwrap();
+        s.tempo.set_tempo(bar2, 90.0).unwrap();
+        let from = s.tempo.tick_to_samples(bar2, s.sample_rate);
+        assert!(e.execute("event.identify_beat", &json!({"start": from + 1, "bars": 1})).is_err());
+        let t = &e.session().tempo;
+        assert!((t.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+        assert!((t.tempo_at_tick(bar2) - 90.0).abs() < 1e-9);
+    }
+
+    /// A single new tempo cannot measure across a later tempo change: speeding up the first segment
+    /// would pull that change into the span and change the answer. Reject both selection and cursor forms.
+    #[test]
+    fn identify_beat_rejects_a_span_that_would_cross_a_later_tempo_change() {
+        for selection in [true, false] {
+            let mut e = Engine::default();
+            let beat3 = 2 * TICKS_PER_QUARTER;
+            let s = e.session_mut();
+            let sample_rate = s.sample_rate;
+            s.tempo.set_tempo(0, 60.0).unwrap();
+            s.tempo.set_tempo(beat3, 120.0).unwrap();
+            let cursor = sample_rate.samples(1.0);
+            let params = if selection { json!({"start": 0, "end": cursor, "bars": 1}) } else { json!({"start": cursor, "bars": 1}) };
+            assert!(e.execute("event.identify_beat", &params).is_err(), "selection={selection}");
+            let t = &e.session().tempo;
+            assert!((t.tempo_at_tick(0) - 60.0).abs() < 1e-9);
+            assert!((t.tempo_at_tick(beat3) - 120.0).abs() < 1e-9);
+        }
     }
 
     #[test]

@@ -267,8 +267,8 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         if ui.button(crate::localization::text("Duplicate...")).clicked() {
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
-        if ui.button(crate::localization::text("Delete Unused...")).clicked() {
-            let _ = app.run("track.playlist_delete_unused", json!({"track": id.0}));
+        if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
+            crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
         for (i, p) in track.playlists.iter().enumerate() {
@@ -1013,11 +1013,11 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
     let mut ui = column_ui(ui, col, r);
     if col == "instruments" {
-        if rows > 0 && track.kind == TrackKind::Instrument {
-            crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
+        if rows > 0 {
+            crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
         }
         // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
-        if rows > 1 && track.kind == TrackKind::Instrument {
+        if rows > 1 && track.kind.is_midi() {
             let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
             let name = crate::localized_format!("MIDI input for {}", track.name);
             let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);

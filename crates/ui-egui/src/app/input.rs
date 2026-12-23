@@ -28,6 +28,7 @@ impl SoundApp {
             // Calling it from the UI instead could turn cancellation into a track reorder/drop.
             ctx.input_mut(|i| i.pointer = Default::default());
             ctx.stop_dragging();
+            crate::panels::escape::drag_cancelled(ctx);
             egui::DragAndDrop::clear_payload(ctx);
             self.pointer_down = false;
         }
