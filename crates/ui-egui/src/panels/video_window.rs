@@ -31,6 +31,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !(app.ui.show_video && app.ui.video_separate) {
         app.video_window.start = None;
         app.video_window.seen_fullscreen = None;
+        app.video_window.on_screen = false;
     }
     if app.ui.show_video_universe {
         universe(app, ctx);
@@ -87,6 +88,10 @@ pub struct SeparateState {
     /// This backend draws every window inside the main one, as the last frame found it: the picture cannot have an
     /// OS window of its own. `None` before the first frame.
     embedded: Option<bool>,
+    /// The window was seen on a connected monitor, or brought back to one, since it opened or left full screen.
+    on_screen: bool,
+    /// The connected monitors ([`monitor`]), when the desktop app has just been asked for them.
+    monitors: Option<Vec<Rect>>,
 }
 
 /// What to take the backend for before the first frame has asked it. The browser build is the one that draws every
@@ -305,8 +310,10 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
         let main_focus = (app.dialogs.focus_elsewhere, app.dialogs.focus_before);
         crate::shortcuts::handle(app, ui.ctx());
         (app.dialogs.focus_elsewhere, app.dialogs.focus_before) = main_focus;
-        if !app.ui.video_fullscreen
-            && fullscreen != Some(true)
+        let as_window = !app.ui.video_fullscreen && fullscreen != Some(true);
+        let moved = bring_on_screen(app, ui.ctx(), as_window, outer);
+        if as_window
+            && !moved
             && let (Some(outer), Some(inner)) = (outer, inner)
             && let Some(rect) = remembered_rect(outer, inner)
         {
@@ -338,6 +345,77 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
             separate_closed(app);
         }
     });
+}
+
+/// Whether the desktop app should hand over the connected monitors ([`set_monitors`]): the separate window has just
+/// opened or left full screen, and is still to be found on one of them. The Video window can't ask for them itself,
+/// egui knows no more than the size of the monitor a window is on.
+pub fn wants_monitors(app: &SoundApp) -> bool {
+    app.ui.show_video && app.ui.video_separate && !app.ui.video_fullscreen && !app.video_window.on_screen
+}
+
+/// The connected monitors, each as [`monitor`] gives it.
+pub fn set_monitors(app: &mut SoundApp, monitors: Vec<Rect>) {
+    app.video_window.monitors = Some(monitors);
+}
+
+/// The place of a monitor that winit reports at `position` with `size` and `scale`, in the units the OS places
+/// windows by: points on macOS, where a pixel means a different length on each monitor, and pixels elsewhere.
+pub fn monitor(position: [f32; 2], size: [f32; 2], scale: f32) -> Rect {
+    let px = Rect::from_min_size(position.into(), size.into());
+    if cfg!(target_os = "macos") { px / scale } else { px }
+}
+
+/// How many of those units a point of the window `v` is, so that its place can be compared with a monitor's.
+fn placing_scale(v: &egui::ViewportInfo, zoom: f32) -> f32 {
+    if cfg!(target_os = "macos") { zoom } else { zoom * v.native_pixels_per_point.unwrap_or(1.0) }
+}
+
+/// Moves the separate window beside the main one when it is on no connected monitor, and says whether it did. The
+/// place it was left in can be on a monitor that is gone, or, with monitors of different scale, stand for another one
+/// now, and not every OS brings such a window back. Looked at once after the window opened or left full screen, where
+/// it really is and not where it was asked for: from then on it stays where the user puts it.
+fn bring_on_screen(app: &mut SoundApp, ctx: &egui::Context, as_window: bool, outer: Option<Rect>) -> bool {
+    let state = &mut app.video_window;
+    if !as_window {
+        state.on_screen = false;
+        return false;
+    }
+    if state.on_screen {
+        return false;
+    }
+    let Some(monitors) = state.monitors.take() else { return false };
+    state.on_screen = true;
+    // No place: the OS doesn't tell where windows are (Wayland), and doesn't let them be put anywhere either.
+    let Some(outer) = outer else { return false };
+    let zoom = ctx.zoom_factor();
+    let (scale, main) = ctx.input(|i| {
+        let main = i.raw.viewports.get(&egui::ViewportId::ROOT).and_then(|v| Some((v.outer_rect?.min, placing_scale(v, zoom))));
+        (placing_scale(i.viewport(), zoom), main)
+    });
+    let beside = main.map(|(at, scale)| (at + egui::Vec2::splat(BESIDE)) * scale);
+    let Some(to) = reachable_place(outer * scale, scale, &monitors, beside) else { return false };
+    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(to / scale));
+    true
+}
+
+/// How far right of and below the main window's corner a window that was brought back is put, in points: clear of the
+/// main window's title bar, and of the menu bar on macOS.
+const BESIDE: f32 = 40.0;
+
+/// Where to move a window at `outer` whose points are `scale` units, or `None` when it can stay: enough of its title
+/// bar to drag it by is on one of the `monitors`. It goes to `beside` if a monitor shows it there, else to the first one.
+fn reachable_place(outer: Rect, scale: f32, monitors: &[Rect], beside: Option<egui::Pos2>) -> Option<egui::Pos2> {
+    let reachable = |at: egui::Pos2| {
+        let bar = Rect::from_min_size(at, vec2(outer.width(), 28.0 * scale));
+        let enough = vec2(bar.width().min(48.0 * scale), 10.0 * scale);
+        monitors.iter().any(|m| {
+            let seen = m.intersect(bar);
+            seen.width() >= enough.x && seen.height() >= enough.y
+        })
+    };
+    let first = monitors.first()?.min + egui::Vec2::splat(BESIDE * scale);
+    (!reachable(outer.min)).then(|| beside.filter(|at| reachable(*at)).unwrap_or(first))
 }
 
 /// What to remember of a window at `outer` whose content is `inner`: `[x, y, width, height]`, or nothing while
@@ -452,7 +530,32 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_position, thumb_xs};
+    use super::{reachable_place, strip_position, thumb_xs};
+    use egui::{Rect, pos2, vec2};
+
+    /// A 1920 x 1080 monitor and a larger one to its left, whose places are negative.
+    #[test]
+    fn a_window_stays_while_its_title_bar_is_on_a_monitor() {
+        let monitors = [Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(-2560.0, -300.0), vec2(2560.0, 1440.0))];
+        let to = |x, y| reachable_place(Rect::from_min_size(pos2(x, y), vec2(800.0, 500.0)), 1.0, &monitors, Some(pos2(140.0, 90.0)));
+        for (x, y) in [(100.0, 100.0), (-2500.0, -300.0), (1860.0, 1000.0), (-3300.0, 0.0), (-400.0, 200.0)] {
+            assert_eq!(to(x, y), None, "{x}, {y}: enough of it is there to drag it by");
+        }
+        // Right of all, only a sliver left, below all, and its title bar above the monitor that shows the rest of it.
+        for (x, y) in [(2000.0, 80.0), (1900.0, 80.0), (100.0, 1200.0), (500.0, -200.0)] {
+            assert_eq!(to(x, y), Some(pos2(140.0, 90.0)), "{x}, {y}: beside the main window");
+        }
+    }
+
+    #[test]
+    fn a_window_without_a_main_window_to_go_to_opens_on_the_first_monitor() {
+        let one = [Rect::from_min_size(pos2(0.0, 0.0), vec2(3840.0, 2160.0))];
+        let gone = Rect::from_min_size(pos2(5850.0, 120.0), vec2(1600.0, 1000.0));
+        assert_eq!(reachable_place(gone, 2.0, &one, None), Some(pos2(80.0, 80.0)));
+        assert_eq!(reachable_place(gone, 2.0, &one, Some(pos2(-32000.0, -32000.0))), Some(pos2(80.0, 80.0)), "the main window is minimised");
+        // Not knowing the monitors is no reason to move anything.
+        assert_eq!(reachable_place(gone, 2.0, &[], Some(pos2(40.0, 40.0))), None);
+    }
 
     #[test]
     fn thumbnails_of_a_clip_far_left_of_the_strip_are_evenly_spaced() {

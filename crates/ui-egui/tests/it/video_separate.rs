@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportBuilder, ViewportId, ViewportInfo, pos2, vec2};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, UiState};
+use soundcraft_ui_egui::{Services, SoundApp, UiState, video_window};
 
 thread_local! {
     /// What the OS says of the Video window, and the keys pressed in it.
@@ -16,7 +16,15 @@ thread_local! {
     static MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether anything in the Video window had the keyboard when it was last drawn.
     static FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The connected monitors the desktop app hands over when it is asked, and where the main window is.
+    static MONITORS: RefCell<Option<Vec<Rect>>> = const { RefCell::new(None) };
+    static MAIN: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// Where the Video window was told to go since this was last read.
+    static MOVED: RefCell<Vec<Pos2>> = const { RefCell::new(Vec::new()) };
 }
+
+/// The scale of the monitors in these tests.
+const SCALE: f32 = 1.5;
 
 fn video_id() -> ViewportId {
     ViewportId::from_hash_of("soundcraft.video")
@@ -24,7 +32,8 @@ fn video_id() -> ViewportId {
 
 fn windows() -> egui::ViewportIdMap<ViewportInfo> {
     let video = WINDOW.with(|w| ViewportInfo { parent: Some(ViewportId::ROOT), ..w.borrow().clone() });
-    [(ViewportId::ROOT, ViewportInfo::default()), (video_id(), video)].into_iter().collect()
+    let main = ViewportInfo { outer_rect: MAIN.get(), native_pixels_per_point: Some(SCALE), ..Default::default() };
+    [(ViewportId::ROOT, main), (video_id(), video)].into_iter().collect()
 }
 
 /// Draws the Video window as a native one: its pass runs inside the main window's, as eframe's does.
@@ -39,19 +48,28 @@ fn render(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
         events: EVENTS.take(),
         ..Default::default()
     };
-    ctx.run_ui(input, |ui| {
+    let mut out = ctx.run_ui(input, |ui| {
         show(ui);
         MENU.set(egui::Popup::is_any_open(ui.ctx()));
         FOCUS.set(ui.ctx().memory(|m| m.focused().is_some()));
-    })
-    .textures_delta
-    .clear();
+    });
+    for cmd in out.viewport_output.get(&video_id()).into_iter().flat_map(|v| &v.commands) {
+        if let egui::ViewportCommand::OuterPosition(to) = cmd {
+            MOVED.with(|m| m.borrow_mut().push(*to));
+        }
+    }
+    out.textures_delta.clear();
 }
 
 fn frames(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) -> Option<ViewportBuilder> {
     EVENTS.set(events);
     ASKED.set(None);
     for _ in 0..3 {
+        if video_window::wants_monitors(app)
+            && let Some(monitors) = MONITORS.with(|m| m.borrow().clone())
+        {
+            video_window::set_monitors(app, monitors);
+        }
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
         ctx.run_ui(RawInput { viewports: windows(), screen_rect, ..Default::default() }, |ui| {
             app.logic(ui.ctx());
@@ -69,6 +87,7 @@ fn place(outer: Rect, inner: Rect, fullscreen: bool) {
         w.outer_rect = Some(outer);
         w.inner_rect = Some(inner);
         w.fullscreen = Some(fullscreen);
+        w.native_pixels_per_point = Some(SCALE);
     });
 }
 
@@ -184,6 +203,53 @@ fn a_video_window_hidden_from_the_menu_reopens_where_it_was_moved_to() {
     app.run("window.video", json!({"value": true})).unwrap();
     let asked = frames(&ctx, &mut app, Vec::new()).unwrap();
     assert_eq!((asked.position, asked.inner_size), (Some(pos2(2000.0, 80.0)), Some(vec2(800.0, 472.0))));
+}
+
+/// The place it was left in can be on a monitor that is not there any more, where nobody could see or move it.
+#[test]
+fn a_video_window_on_a_monitor_that_is_gone_comes_back_beside_the_main_window() {
+    let connected = |all: &[[f32; 4]]| {
+        MONITORS.set(Some(all.iter().map(|[x, y, w, h]| video_window::monitor([*x, *y], [*w, *h], SCALE)).collect()));
+    };
+    let at = |x: f32, y: f32| {
+        place(Rect::from_min_size(pos2(x, y), vec2(800.0, 500.0)), Rect::from_min_size(pos2(x, y + 28.0), vec2(800.0, 472.0)), false)
+    };
+    let (ctx, mut app) = native();
+    // Two monitors of 1920 x 1080 points; the window was left on the second.
+    MAIN.set(Some(Rect::from_min_size(pos2(100.0, 50.0), vec2(1600.0, 1000.0))));
+    connected(&[[0.0, 0.0, 2880.0, 1620.0], [2880.0, 0.0, 2880.0, 1620.0]]);
+    app.ui.video_window_rect = Some([2000.0, 80.0, 800.0, 472.0]);
+    at(2000.0, 80.0);
+    app.run("window.video_separate", json!({"value": true})).unwrap();
+    assert_eq!(frames(&ctx, &mut app, Vec::new()).unwrap().position, Some(pos2(2000.0, 80.0)));
+    assert!(MOVED.take().is_empty(), "both monitors are there: it stays");
+
+    // The second is unplugged while the window is closed.
+    app.run("window.video", json!({"value": false})).unwrap();
+    frames(&ctx, &mut app, Vec::new());
+    connected(&[[0.0, 0.0, 2880.0, 1620.0]]);
+    app.run("window.video", json!({"value": true})).unwrap();
+    frames(&ctx, &mut app, Vec::new());
+    assert_eq!(MOVED.take(), [pos2(140.0, 90.0)], "moved once, beside the main window");
+    at(140.0, 90.0);
+    frames(&ctx, &mut app, Vec::new());
+    assert_eq!(app.ui.video_window_rect, Some([140.0, 90.0, 800.0, 472.0]), "and found there the next time");
+
+    // Dragged nearly off the screen, it is left where the user put it.
+    at(1915.0, 80.0);
+    frames(&ctx, &mut app, Vec::new());
+    assert!(MOVED.take().is_empty());
+
+    // Full screen is on a monitor by itself. The place it goes back to is looked at when it ends.
+    app.run("window.video_fullscreen", json!({"value": true})).unwrap();
+    place(Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), true);
+    frames(&ctx, &mut app, Vec::new());
+    assert!(!video_window::wants_monitors(&app) && MOVED.take().is_empty());
+    app.run("window.video_fullscreen", json!({"value": false})).unwrap();
+    at(2000.0, 80.0);
+    frames(&ctx, &mut app, Vec::new());
+    assert_eq!(MOVED.take(), [pos2(140.0, 90.0)]);
+    assert!(!video_window::wants_monitors(&app), "asked for no longer than needed");
 }
 
 /// Where the backend cannot open a second OS window the picture stays the floating panel in the main one, and the
