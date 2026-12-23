@@ -840,6 +840,16 @@ fn a_render_names_the_plugins_that_dropped_out_of_it() {
     assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Vox"}, {"plugin": "Gain", "track": "Bass"}]));
     assert_eq!(r["warning"], "2 plugins put out invalid audio, so the rest was rendered without them: Gain on Vox, Gain on Bass");
 
+    // A bus has only what reaches it, and two tracks of one name are two.
+    let bus = e.session_mut().add_bus("Stem", soundcraft_model::ChannelFormat::Stereo);
+    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "source": "Stem"})).unwrap();
+    assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Bass"}]));
+    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Main;
+    e.session_mut().track_mut(bass).unwrap().name = "Vox".into();
+    let r = e.execute("file.bounce_mix", &json!({"path": path})).unwrap();
+    assert_eq!(r["failed_plugins"].as_array().map(Vec::len), Some(2));
+
     // What nobody hears isn't missing.
     e.session_mut().track_mut(bass).unwrap().mixer.mute = true;
     let r = e.execute("file.bounce_mix", &json!({"path": path})).unwrap();

@@ -1177,7 +1177,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     }
     // (an aux is in every stem that feeds it)
     let mut seen = std::collections::HashSet::new();
-    failed.retain(|f: &FailedPlugin| seen.insert((f.plugin.clone(), f.track.clone())));
+    failed.retain(|f: &FailedPlugin| seen.insert(f.place));
     Ok((out, failed))
 }
 

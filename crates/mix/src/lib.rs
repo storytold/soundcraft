@@ -593,17 +593,22 @@ impl MixEngine {
     }
 
     /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
-    /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Those of a
-    /// muted or soloed-out track that sends nothing before its fader aren't heard, so not named.
-    pub fn failed_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
-        let heard = |t: &&Track, strip: &Strip| !strip.muted || t.mixer.sends.iter().flatten().any(|x| x.pre_fader);
+    /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Only those
+    /// that are heard in the main mix, or in `bus` when one is named.
+    pub fn failed_plugins(&self, s: &Session, bus: Option<BusId>) -> Vec<(TrackId, usize)> {
+        let failed = |p: &Option<strip::PluginSlot>| p.as_ref().is_some_and(|p| p.failed);
+        if !self.strips.values().any(|strip| failed(&strip.instrument) || strip.plugins.iter().any(failed)) {
+            return Vec::new();
+        }
+        let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
+        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), muted);
         let mut out = Vec::new();
-        for t in &s.tracks {
-            let Some(strip) = self.strips.get(&t.id).filter(|strip| heard(&t, strip)) else { continue };
-            if strip.instrument.as_ref().is_some_and(|i| i.failed) {
+        for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+            let Some(strip) = self.strips.get(&t.id) else { continue };
+            if failed(&strip.instrument) {
                 out.push((t.id, INSTRUMENT_SLOT));
             }
-            out.extend(strip.plugins.iter().enumerate().filter(|(_, p)| p.as_ref().is_some_and(|p| p.failed)).map(|(i, _)| (t.id, i)));
+            out.extend(strip.plugins.iter().enumerate().filter(|(_, p)| failed(p)).map(|(i, _)| (t.id, i)));
         }
         out
     }

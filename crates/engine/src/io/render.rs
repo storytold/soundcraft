@@ -25,6 +25,9 @@ pub(crate) fn render_track_checked(
 pub struct FailedPlugin {
     pub plugin: String,
     pub track: String,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, usize),
 }
 
 /// Adds the plugins `slots` names in `s` to `failed`, each once.
@@ -35,7 +38,7 @@ pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, s
             if *slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
         let Some(insert) = insert else { continue };
         let plugin = crate::cmd::clap::plugin_info(&insert.plugin).map_or(insert.plugin.as_str(), |p| p.name);
-        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone() };
+        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone(), place: (*track, *slot) };
         if !failed.contains(&one) {
             failed.push(one);
         }

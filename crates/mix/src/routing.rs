@@ -1,5 +1,6 @@
-use super::{BusId, Route, Session, Track, TrackKind};
-use std::collections::HashMap;
+use super::{AutoParam, BusId, Route, Session, Track, TrackId, TrackKind};
+use soundcraft_model::SendSlot;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
@@ -158,6 +159,39 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
         }
     }
     depths
+}
+
+/// The tracks whose sound reaches `to` (the main mix or a bus) by their output or a send, straight
+/// or through auxes and folders. `muted` tells which tracks are silent after their fader.
+pub(crate) fn tracks_heard_in(s: &Session, to: Route, muted: impl Fn(&Track) -> bool) -> HashSet<TrackId> {
+    let mut heard: HashSet<TrackId> = HashSet::new();
+    if to == Route::Main {
+        heard.extend(s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive).map(|t| t.id));
+    }
+    let mut routes = vec![to];
+    loop {
+        let before = heard.len();
+        for t in s.tracks.iter().filter(|t| !t.inactive && !matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
+            if heard.contains(&t.id) {
+                continue;
+            }
+            let muted = muted(t);
+            let sent = |(slot, send): (usize, &SendSlot)| {
+                let sends = !send.mute || t.automation.iter().any(|l| matches!(l.param, AutoParam::SendMute(i) if usize::from(i) == slot));
+                sends && (!muted || send.pre_fader) && routes.contains(&send.target)
+            };
+            if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
+            {
+                heard.insert(t.id);
+                if reads_bus(t) && matches!(t.mixer.input, Route::Bus(_)) {
+                    routes.push(t.mixer.input.clone());
+                }
+            }
+        }
+        if heard.len() == before {
+            return heard;
+        }
+    }
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
