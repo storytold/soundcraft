@@ -710,6 +710,8 @@ fn preset_menu(
             };
             if let Ok(clean) = saved {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
+                // Saving again updates this preset, also when the name typed had to be changed.
+                name = clean;
                 // The open pickers (Browser, Slot panel) list the new preset too.
                 app.plugin_browser.stale = true;
             }

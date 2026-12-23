@@ -86,3 +86,44 @@ fn a_space_chord_that_runs_no_command_reaches_the_focused_plugin_window_button()
     assert!(!h.state().is_playing(), "Alt+Space runs no transport command");
     assert_ne!(bypassed(&h), before, "the focused Bypass button takes the Alt+Space press");
 }
+
+/// A preset named `AUX` is saved as `_AUX`, and the field then shows that name: pressing Save again updates the
+/// preset instead of finding it in the way.
+#[test]
+fn saving_a_preset_again_updates_it_when_its_name_had_to_be_changed() {
+    use egui::accesskit::Role;
+    let dir = std::env::temp_dir().join(format!("soundcraft-preset-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.ui.plugin_windows = vec![(kick, 0)];
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    for first in [true, false] {
+        if h.query_by_role_and_label(Role::TextInput, "Preset name").is_none() {
+            h.get_by_label("Presets v").click();
+            h.run_steps(3);
+        }
+        if first {
+            h.get_by_role_and_label(Role::TextInput, "Preset name").focus();
+            h.run_steps(2);
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.event(egui::Event::Text("AUX".into()));
+            h.run_steps(2);
+        }
+        let field = h.get_by_role_and_label(Role::TextInput, "Preset name").rect();
+        let beside = h.query_all_by_role_and_label(Role::Button, "Save").find(|b| (b.rect().center().y - field.center().y).abs() < 8.0);
+        beside.expect("Save beside the name").click();
+        h.run_steps(3);
+        assert_eq!(h.state().ui.status, "Saved preset _AUX");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
