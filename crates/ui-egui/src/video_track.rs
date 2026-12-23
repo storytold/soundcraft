@@ -117,6 +117,12 @@ impl Job {
         }
     }
 
+    fn ask_reopen(&mut self) {
+        match self {
+            Job::Frame { reopen, .. } | Job::Thumb { reopen, .. } => *reopen = true,
+        }
+    }
+
     fn path(&self) -> &str {
         match self {
             Job::Frame { path, .. } | Job::Thumb { path, .. } => path,
@@ -136,13 +142,33 @@ impl Job {
 }
 
 /// Queue a playhead frame job: it replaces the queued job of its own read scope only, so a request
-/// under another scope (even one that will be refused) never displaces it.
-fn submit_frame(frames: &mut VecDeque<Job>, job: Job) {
+/// under another scope (even one that will be refused) never displaces it. A retry of the open of
+/// the same movie that the replaced job carried passes on to its replacement: the retry was
+/// counted when it was asked for, so it must not be lost.
+fn submit_frame(frames: &mut VecDeque<Job>, mut job: Job) {
     let scope = job.scope();
+    if frames.iter().any(|queued| queued.scope() == scope && queued.reopen() && queued.movie() == job.movie()) {
+        job.ask_reopen();
+    }
     frames.retain(|queued| queued.scope() != scope);
     frames.push_back(job);
     while frames.len() > MAX_FRAME_SCOPES {
         frames.pop_front();
+    }
+}
+
+/// Queue a thumbnail job. A retry of an open replaces a retry of the same movie and read scope
+/// that still waits: the worker would otherwise open a file that failed twice in a row, less than
+/// `REOPEN_SECS` apart.
+fn submit_thumb(thumbs: &mut VecDeque<Job>, job: Job) {
+    if job.reopen() {
+        let (movie, scope) = (job.movie(), job.scope());
+        thumbs.retain(|queued| !(queued.reopen() && queued.movie() == movie && queued.scope() == scope));
+    }
+    thumbs.push_back(job);
+    // Stale requests (scrolled away) are dropped; their slots are freed so they can be asked again.
+    while thumbs.len() > 96 {
+        thumbs.pop_front();
     }
 }
 
@@ -288,14 +314,7 @@ mod backend {
             if let Ok(mut q) = lock.lock() {
                 match job {
                     Job::Frame { .. } => super::submit_frame(&mut q.frames, job),
-                    Job::Thumb { .. } => {
-                        q.thumbs.push_back(job);
-                        // Stale requests (scrolled away) are dropped; their slots are freed so
-                        // they can be asked again.
-                        while q.thumbs.len() > 96 {
-                            q.thumbs.pop_front();
-                        }
-                    }
+                    Job::Thumb { .. } => super::submit_thumb(&mut q.thumbs, job),
                 }
                 cv.notify_one();
             }
@@ -434,12 +453,7 @@ mod backend {
         pub fn submit(&mut self, job: Job) {
             match job {
                 Job::Frame { .. } => super::submit_frame(&mut self.frames, job),
-                Job::Thumb { .. } => {
-                    self.thumbs.push_back(job);
-                    while self.thumbs.len() > 96 {
-                        self.thumbs.pop_front();
-                    }
-                }
+                Job::Thumb { .. } => super::submit_thumb(&mut self.thumbs, job),
             }
         }
         /// Run at most one frame and two thumbnails per UI frame.
@@ -848,7 +862,11 @@ impl VideoPool {
         if self.reopen_due(key, &scope, ctx.input(|i| i.time)) {
             // Any picture opens the movie. A thumbnail doesn't displace the playhead's request.
             let (secs, h) = (0.0, 16);
-            self.thumbs.remove(&((key, 0, h), scope));
+            let thumb = ((key, 0, h), scope);
+            self.thumbs.remove(&thumb);
+            // A refusal of the last retry doesn't block this one: the worker checks the access again,
+            // and the refusal shown stays until it has.
+            self.thumb_denials.remove(&thumb);
             self.request_thumb(ctx, key, path, secs, h, true);
         }
     }
@@ -1032,7 +1050,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 mod tests {
     use super::{
         AccessDenial, Arc, Color32, Done, Frame, FrameRequest, Job, MAX_THUMBS, MovieKey, PlayheadFrame, REOPEN_SECS, ReadScope, SourceId,
-        ThumbAdmission, ThumbSlot, VideoPool, Worker, open_movie, read_scope, submit_frame, thumb_cleanup_due,
+        ThumbAdmission, ThumbSlot, VideoPool, Worker, open_movie, read_scope, submit_frame, submit_thumb, thumb_cleanup_due,
     };
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
@@ -1297,7 +1315,7 @@ mod tests {
             error: "other movie read authority is absent".into(),
         });
         video.remember_frame_request(denied_scope.clone(), frame_request(key, 0));
-        assert!(!video.infos.contains_key(&(key, ReadScope(None))), "access denial is not a cached media failure");
+        assert!(video.infos.is_empty(), "access denial is not a cached media failure");
         assert!(video.frame_errors.is_empty(), "access denial is not a decode failure");
         assert!(video.frame_request_is_cached(&denied_scope, &frame_request(key, 0)));
         assert!(!video.frame_request_is_cached(&allowed_scope, &frame_request(key, 0)), "a later local request may retry the same frame");
@@ -1342,7 +1360,7 @@ mod tests {
         soundcraft_engine::file_access::confine(denied_scope.0.as_ref(), || {
             assert_eq!(video.status_error(key), Some("read authority is absent"));
         });
-        assert!(!video.infos.contains_key(&(key, ReadScope(None))), "thumbnail access denial must not populate movie info");
+        assert!(video.infos.is_empty(), "thumbnail access denial must not populate movie info");
         Ok(())
     }
 
@@ -1370,7 +1388,7 @@ mod tests {
         assert!(matches!(video.thumbs.get(&allowed), Some(ThumbSlot::Ready(_))), "denial in another scope retains the ready texture");
         assert!(matches!(video.admit_thumb(ready_thumb, &denied_scope, 3.0), ThumbAdmission::Denied));
         assert!(matches!(video.admit_thumb(ready_thumb, &allowed_scope, 3.0), ThumbAdmission::Ready(_)));
-        assert!(!video.infos.contains_key(&(key, ReadScope(None))), "thumbnail access denial must not populate movie info");
+        assert!(video.infos.is_empty(), "thumbnail access denial must not populate movie info");
         Ok(())
     }
 
@@ -1692,6 +1710,93 @@ mod tests {
             assert!(video.current_error(key).is_none(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_queued_retry_of_an_open_is_not_lost_when_its_job_is_replaced() {
+        let (movie, other) = (MovieKey::new(SourceId(2), "movie.mp4"), MovieKey::new(SourceId(3), "other.mp4"));
+        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
+        let job = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>, secs: f64, reopen: bool| Job::Frame {
+            key,
+            path: "movie.mp4".into(),
+            secs,
+            reopen,
+            roots,
+        };
+        let queued_reopen =
+            |frames: &std::collections::VecDeque<Job>, scope: ReadScope| frames.iter().any(|queued| queued.scope() == scope && queued.reopen());
+
+        let mut frames = std::collections::VecDeque::new();
+        submit_frame(&mut frames, job(movie, None, 1.0, true));
+        submit_frame(&mut frames, job(movie, None, 2.0, false));
+        assert!(queued_reopen(&frames, ReadScope(None)), "the newer request of the same movie takes the retry over");
+        // Another scope's request is not a replacement.
+        submit_frame(&mut frames, job(movie, Some(agent_roots.clone()), 2.0, false));
+        assert!(!queued_reopen(&frames, ReadScope(Some(agent_roots))));
+        // Another movie asks for nothing of the first one's retry.
+        submit_frame(&mut frames, job(other, None, 3.0, false));
+        assert!(!queued_reopen(&frames, ReadScope(None)));
+    }
+
+    #[test]
+    fn only_the_newest_queued_retry_of_an_open_stays() {
+        let (movie, other) = (MovieKey::new(SourceId(2), "movie.mp4"), MovieKey::new(SourceId(3), "other.mp4"));
+        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
+        let job = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>, request_id: u64, reopen: bool| Job::Thumb {
+            key,
+            path: "movie.mp4".into(),
+            secs: 0.0,
+            h: 16,
+            tk: (key, 0, 16),
+            request_id,
+            reopen,
+            roots,
+        };
+        let ids = |thumbs: &std::collections::VecDeque<Job>| {
+            thumbs.iter().filter_map(|queued| if let Job::Thumb { request_id, .. } = queued { Some(*request_id) } else { None }).collect::<Vec<_>>()
+        };
+
+        let mut thumbs = std::collections::VecDeque::new();
+        submit_thumb(&mut thumbs, job(movie, None, 1, true));
+        submit_thumb(&mut thumbs, job(movie, Some(agent_roots.clone()), 2, true));
+        submit_thumb(&mut thumbs, job(other, None, 3, true));
+        submit_thumb(&mut thumbs, job(movie, None, 4, false));
+        submit_thumb(&mut thumbs, job(movie, None, 5, true));
+        assert_eq!(ids(&thumbs), [2, 3, 4, 5], "a retry of the same movie and scope replaces the older one only");
+    }
+
+    #[test]
+    fn a_retry_of_an_open_reaches_the_worker_after_a_refusal() -> Result<(), &'static str> {
+        let ctx = egui::Context::default();
+        let key = MovieKey::new(SourceId(2), "movie.mp4");
+        let scope = ReadScope(None);
+        let retry = ((key, 0, 16), scope.clone());
+        let mut video = VideoPool { backend_failed: true, ..VideoPool::default() };
+        video.failed_opens.insert((key, scope.clone()), 0.0);
+        let retry_at = |video: &mut VideoPool, time: f64| {
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| video.retry_open(ui.ctx(), key, "movie.mp4"));
+            output.textures_delta.clear();
+        };
+
+        // The first retry is refused: the path is outside the roots for the moment.
+        retry_at(&mut video, REOPEN_SECS);
+        let request_id = match video.thumbs.get(&retry) {
+            Some(ThumbSlot::Pending { request_id, .. }) => *request_id,
+            _ => return Err("the retry was not asked for"),
+        };
+        video.record_access_denial(AccessDenial::Thumb { key: retry.0, request_id, scope: scope.clone(), error: "read authority is absent".into() });
+        assert!(video.thumb_denials.contains(&retry));
+
+        // Not yet due: nothing is asked for, and the denial stands.
+        retry_at(&mut video, REOPEN_SECS + 1.0);
+        assert!(video.thumb_denials.contains(&retry) && !video.thumbs.contains_key(&retry));
+        // Due: the retry is asked for again, though the refusal is still shown until the worker has checked.
+        retry_at(&mut video, REOPEN_SECS * 2.0);
+        assert!(matches!(video.thumbs.get(&retry), Some(ThumbSlot::Pending { .. })));
+        assert!(!video.thumb_denials.contains(&retry));
+        assert_eq!(video.access_denial_error_for(key, &scope), Some("read authority is absent"));
+        Ok(())
     }
 
     #[test]
