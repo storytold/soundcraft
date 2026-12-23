@@ -353,6 +353,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Movies prepared off the UI thread and offered for the next `file.import_video` ([`Engine::offer_movie`]).
+    movies: Vec<io::PreparedMovie>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
     /// Whether a command may load a temporary plugin instance to read parameter text (see
@@ -462,6 +464,16 @@ pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
 }
 
+/// What the engine holds for a movie `file.import_video` names ([`Engine::take_movie`]).
+pub(crate) enum OfferedMovie {
+    /// Prepared off the UI thread from the file as it still is.
+    Ready(Box<io::PreparedMovie>),
+    /// Offered, but for another rate or from a version of the file that is gone.
+    Stale,
+    /// Nothing was offered: the command reads the file itself.
+    None,
+}
+
 impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
@@ -508,6 +520,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            movies: Vec::new(),
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
@@ -590,9 +603,45 @@ impl Engine {
         self.refreshed.take()
     }
 
-    /// Drops audio offered for imports that never ran (the command failed or was not sent).
+    /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
+        self.movies.clear();
+    }
+
+    /// Hands over a movie [`io::prepare_movie`] read off the UI thread: the next `file.import_video` of the same
+    /// file at the session's rate places it instead of reading the file again, unless the file was written in
+    /// between. The command still checks the path may be read. Only the few newest are kept.
+    pub fn offer_movie(&mut self, m: io::PreparedMovie) {
+        self.movies.retain(|x| x.key != m.key);
+        self.movies.push(m);
+        let extra = self.movies.len().saturating_sub(MAX_OFFERED_IMPORTS);
+        self.movies.drain(..extra);
+    }
+
+    /// The movie offered for the file at `path`, taken out of the offers: ready to place if it was prepared for
+    /// the session's current rate and the file has not been written since.
+    pub(crate) fn take_movie(&mut self, path: &std::path::Path) -> OfferedMovie {
+        let key = io::file_key(path);
+        let Some(i) = self.movies.iter().position(|m| m.key == key) else { return OfferedMovie::None };
+        let movie = self.movies.remove(i);
+        // The clip plays the picture from the file: an offer read from an earlier version of it is not placed.
+        if self.fits(&movie, path) { OfferedMovie::Ready(Box::new(movie)) } else { OfferedMovie::Stale }
+    }
+
+    fn fits(&self, movie: &io::PreparedMovie, path: &std::path::Path) -> bool {
+        movie.rate == self.session().sample_rate.hz() && movie.read_from_the_file_as_it_is(path)
+    }
+
+    /// Whether `file.import_video` would place a movie offered for the file at `path`, reading nothing. It would
+    /// not when the offer was prepared for another rate, when the file was written or closed to reading since, or
+    /// when `path` now names another file than the one that was read (a link pointed elsewhere), so that nothing
+    /// is offered for it. The app asks before it places a movie from its import queue, and reads the file again
+    /// on its worker when the answer is no.
+    pub fn offered_movie_is_ready(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        let key = io::file_key(path);
+        self.movies.iter().any(|m| m.key == key && self.fits(m, path))
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate

@@ -77,6 +77,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | 2026-12-14 | minor | Drag an instrument track's instrument onto another instrument track to move it, Option/Alt-drag to copy it, with its settings and plugin state; an instrument dropped on an insert slot, or an insert on the instrument slot, is refused with the reason under the slot (#2000). Readiness estimate unchanged |
 | 2026-12-14 | minor | Drag a send by its letter to move it, Option/Alt-drag to copy it, across slots and tracks, with its bus, level, pan, pre/post, mute and automation; a drop that would feed a track back into itself is refused, with the reason in a notice under the slot (#2000). Readiness estimate unchanged |
 | 2026-12-14 | minor | Drag an insert to move it, Option/Alt-drag to copy it, across slots and tracks, with its settings, plugin state and automation (#2000, carrying #659). Readiness estimate unchanged |
+| 2026-12-09 | minor | Import Video reads the movie and decodes its soundtrack in the background, in the same queue as Import Audio. Readiness estimate unchanged |
 | 2026-10-27 | minor | Clip Effects gain supports Alt/Option-click reset to 0 dB and Ctrl/Cmd fine adjustment. Readiness estimate unchanged |
 | 2026-10-25 | minor | Zoom Toggle row: Alt+Shift+E and Alt-click cancel Zoom Toggle and keep the view. Readiness estimate unchanged |
 | 2026-10-25 | minor | Edit and Mix windows: Tracks and Groups and Clips in full-height dock columns. Readiness estimate unchanged |
