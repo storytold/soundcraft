@@ -365,6 +365,29 @@ fn script_bounce_without_range_covers_the_session() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// One of `--start` and `--end` leaves the other at the session's own start or end, whatever edit selection the
+/// commands left.
+#[test]
+fn a_bounce_with_only_a_start_or_only_an_end_takes_the_rest_from_the_session() {
+    let base = tmpdir("bounce-one-end");
+    let commands = [
+        r#"track.new={"kind":"instrument","name":"Keys"}"#,
+        r#"midi.new_clip={"track":"Keys","start":0,"end":{"seconds":4}}"#,
+        r#"edit.select={"start":{"seconds":1},"end":{"seconds":2}}"#,
+    ];
+    for (flag, at, seconds, name) in [("--start", "3", 1.0, "start.wav"), ("--end", "3", 3.0, "end.wav")] {
+        let out = base.join(name);
+        let mut args = vec!["run"];
+        args.extend(commands.iter().flat_map(|c| ["--cmd", *c]));
+        args.extend(["--bounce", out.to_str().unwrap(), flag, at]);
+        let o = run(&args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let last: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
+        assert_eq!(last["seconds"], seconds, "{flag} {at}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `commands --json` lists every command with the details `describe` prints for one (#744).
 #[test]
 fn commands_json_lists_what_describe_prints() {

@@ -51,6 +51,7 @@ pub(crate) use instance::{Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDE
 #[cfg(test)]
 use instance::{apply_transport, split_state};
 pub(crate) use module::{Bundle, exit_modules, hex};
+use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
 #[cfg(test)]
 pub(crate) use process::{EventList, MemoryStream, ParamChanges};
@@ -66,7 +67,8 @@ const MAX_BUSES: i32 = 64;
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
 pub(crate) const EVENT_CAP: usize = 1024;
-/// Most parameter queues per block (preallocated). Matches [`MAX_PARAMS`] so `requeue_all_values`
+/// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
+/// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
 /// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
 pub(crate) const PARAM_QUEUE_CAP: usize = MAX_PARAMS as usize;
 const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);
@@ -278,12 +280,51 @@ mod tests {
     }
 
     #[test]
+    fn param_queues_keep_points_in_offset_order_and_the_later_call_at_one_offset() {
+        let points = |pc: &ParamChanges, queue: usize| {
+            let q = pc.queues[queue].as_com_ref::<sv::IParamValueQueue>().unwrap();
+            // SAFETY: test calls through our own implementation.
+            let n = unsafe { q.getPointCount() };
+            (0..n)
+                .map(|i| {
+                    let (mut o, mut v) = (0, 0.0);
+                    // SAFETY: as above.
+                    assert_eq!(unsafe { q.getPoint(i, &mut o, &mut v) }, sb::kResultOk);
+                    (o, v)
+                })
+                .collect::<Vec<_>>()
+        };
+        let pc = ParamChanges::new(2, QUEUE_POINTS);
+        pc.set(5, 40, 0.4, 3);
+        pc.set(6, 7, 0.7, 5);
+        pc.set(5, 0, 0.1, 2);
+        pc.set(5, 0, 0.9, 1);
+        pc.set(5, 63, 0.6, 4);
+        assert_eq!(points(&pc, 0), [(0, 0.1), (40, 0.4), (63, 0.6)], "the earlier call at offset 0 lost");
+        assert_eq!(points(&pc, 1), [(7, 0.7)], "each queue has its own part of the storage");
+        // Full: a new point takes the place of the one just before it; an earliest one is dropped.
+        pc.clear();
+        pc.set(5, 0, 0.0, 0);
+        pc.clear();
+        for i in 0..QUEUE_POINTS {
+            pc.set(5, 10 + i as i32, i as f64, i as u64);
+        }
+        pc.set(6, 1, 0.5, 0);
+        pc.set(5, 1000, 0.5, 100);
+        pc.set(5, 0, 0.25, 101);
+        let mut want: Vec<(i32, f64)> = (0..QUEUE_POINTS).map(|i| (10 + i as i32, i as f64)).collect();
+        want[QUEUE_POINTS - 1] = (1000, 0.5);
+        assert_eq!(points(&pc, 0), want);
+        assert_eq!(points(&pc, 1), [(1, 0.5)], "a full queue leaves its neighbour alone");
+    }
+
+    #[test]
     fn host_objects_behave() {
-        let pc = ParamChanges::new(2);
-        pc.set(5, 0, 0.25);
-        pc.set(5, 0, 0.5);
-        pc.set(6, 0, 1.0);
-        pc.set(7, 0, 1.0);
+        let pc = ParamChanges::new(2, 1);
+        pc.set(5, 0, 0.25, 1);
+        pc.set(5, 0, 0.5, 2);
+        pc.set(6, 0, 1.0, 3);
+        pc.set(7, 0, 1.0, 4);
         // SAFETY: test calls through our own implementation.
         unsafe {
             assert_eq!(pc.getParameterCount(), 2, "full pool drops extra params");
@@ -339,9 +380,9 @@ mod tests {
 
     #[test]
     fn param_queue_cap_holds_max_params() {
-        let pc = ParamChanges::new(PARAM_QUEUE_CAP);
+        let pc = ParamChanges::new(PARAM_QUEUE_CAP, 1);
         for id in 0..MAX_PARAMS as u32 {
-            pc.set(id, 0, f64::from(id) / f64::from(MAX_PARAMS));
+            pc.set(id, 0, f64::from(id) / f64::from(MAX_PARAMS), 0);
         }
         // SAFETY: test calls through our own implementation.
         unsafe {
