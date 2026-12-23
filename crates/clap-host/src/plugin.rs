@@ -42,8 +42,6 @@ pub struct ClapPlugin {
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
     held: [bool; 128],
-    /// The plugin was off in the last block that could look: a note played now is dropped.
-    off: bool,
     channels: usize,
     max_block: usize,
     /// The latency of the last block played, read during its turn: a restart right after the block
@@ -72,7 +70,6 @@ impl ClapPlugin {
             notes: NoteMode::None,
             midi_in: false,
             held: [false; 128],
-            off: false,
             channels: 2,
             max_block: 0,
             latency: 0,
@@ -93,8 +90,12 @@ impl ClapPlugin {
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
     }
 
-    /// Queues an event other than a note release; see [`push_event`].
+    /// Queues an event other than a note release; see [`push_event`]. A note played while the plugin is off
+    /// is dropped here: it is not to sound once the plugin is back.
     fn push(&mut self, e: Event) {
+        if starts_note(&e) && self.inst.is_off() {
+            return;
+        }
         push_event(&mut self.queue, e, false);
     }
 }
@@ -356,19 +357,17 @@ impl Plugin for ClapPlugin {
             for c in io.iter_mut().take(ch) {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
-            if self.off {
-                self.queue.retain(|e| !starts_note(e));
-            }
             self.queue.iter_mut().for_each(|e| e.set_time(0));
             self.steady = self.steady.saturating_add(i64::try_from(frames).unwrap_or(0));
             return;
         };
         self.latency = self.inst.latency() as usize;
         // Only with the turn: a plugin that is being restarted is inactive too.
-        self.off = !self.inst.is_active();
-        if self.off {
-            // After a restart that failed: a note played now is not to sound once it is back.
+        if !self.inst.is_active() {
+            // After a restart that failed: a note queued before it did is not to sound once the plugin is
+            // back, and the rest comes at the start of the first block then.
             self.queue.retain(|e| !starts_note(e));
+            self.queue.iter_mut().for_each(|e| e.set_time(0));
             return;
         }
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
