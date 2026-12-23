@@ -155,3 +155,18 @@ fn a_letter_right_after_a_change_of_window_leaves_the_hidden_list_alone() {
     assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
     assert_eq!(selected(&h), Vec::<String>::new());
 }
+
+/// The Mix window shows the groups too, so a letter right after the change of window still turns its group on or off.
+#[test]
+fn a_group_letter_right_after_a_change_of_window_reaches_the_group() {
+    let mut h = harness();
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "groups"})).unwrap();
+    h.run_steps(2);
+    let before = drums(&h);
+    for (key, modifiers) in [(Key::Equals, Modifiers::COMMAND), (Key::A, Modifiers::NONE)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(drums(&h), !before);
+}
