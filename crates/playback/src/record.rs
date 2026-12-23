@@ -150,6 +150,8 @@ pub struct Recorder {
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
     pub device_name: String,
+    /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
+    pub device_id: String,
     pub sample_rate: u32,
     pub channels: usize,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
@@ -299,6 +301,7 @@ impl Recorder {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
         };
+        let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
         Ok(Recorder {
             monitor,
             shared,
@@ -307,10 +310,11 @@ impl Recorder {
             buffer_running: crate::stream::running_buffer(&stream),
             _stream: Some(stream),
             device_name: name,
+            device_id,
             sample_rate: config.sample_rate,
             channels,
             writer: None,
-            seen: (0, Instant::now()),
+            seen,
         })
     }
 
@@ -661,6 +665,7 @@ mod tests {
             monitor: InputRing::new(1, 48_000),
             _stream: None,
             device_name: "Mic In".into(),
+            device_id: "mic".into(),
             sample_rate: 48_000,
             channels: 1,
             buffer: None,
