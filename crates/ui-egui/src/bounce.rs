@@ -11,6 +11,16 @@ pub fn start(app: &mut SoundApp, params: &Value) {
         app.ui.status = crate::localization::text("A bounce is already running").into();
         return;
     }
+    // Existing asynchronous import or relink work must settle before taking the render snapshot.
+    if app.imports.busy() || app.engine.transport.recording {
+        app.ui.say(crate::localization::text("Finish importing or recording before bouncing").to_owned());
+        return;
+    }
+    #[cfg(any(unix, windows))]
+    if app.media.scanning() {
+        app.ui.say(crate::localization::text("Wait for the Media Folders search to finish").to_owned());
+        return;
+    }
     // Third-party plugins keep state the session can't see: store it first.
     app.capture_plugin_states();
     match soundcraft_engine::cmd::bounce_job(&app.engine, params) {
@@ -24,7 +34,15 @@ pub fn start(app: &mut SoundApp, params: &Value) {
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &mut app.bounce else { return };
     let publishing = job.is_publishing();
-    let status = match job.step(slice()) {
+    // Control commands run before this slice, but their transport requests are applied later
+    // in the frame. Do not start a publication while a new take is about to be recorded.
+    if !publishing && app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Record)) {
+        app.bounce = None;
+        app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
+        return;
+    }
+    let mut succeeded = false;
+    let status = match job.step_for_live_session(slice(), &app.engine) {
         Ok(None) => {
             if !publishing && job.is_publishing() {
                 let name = job.path().file_name().unwrap_or_default().to_string_lossy();
@@ -34,6 +52,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
         Ok(Some(done)) => {
+            succeeded = true;
             crate::localized_format!(
                 "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)",
                 job.path().file_name().unwrap_or_default().to_string_lossy(),
@@ -45,6 +64,42 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     };
     app.ui.say(status);
     app.bounce = None;
+    // A held native close was canceled by the window host. Request it again only on success,
+    // through the normal unsaved-changes path. On failure keep the window open to show the error.
+    if std::mem::take(&mut app.bounce_close_pending) && succeeded {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+/// Is a desktop publication holding the destination? The progress modal itself cannot admit
+/// another edit, but control requests and menu invocations bypass that modal.
+pub(crate) fn publishing(app: &SoundApp) -> bool {
+    app.bounce.as_ref().is_some_and(|job| job.is_publishing())
+}
+
+pub(crate) fn refuse_during_publication(app: &mut SoundApp) -> bool {
+    if !publishing(app) {
+        return false;
+    }
+    app.ui.say(crate::localization::text("Wait for the bounce to finish publishing").to_owned());
+    true
+}
+
+pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
+    if !refuse_during_publication(app) {
+        return false;
+    }
+    app.bounce_close_pending = true;
+    app.quit_requested = false;
+    true
+}
+
+/// Apply the same publication hold to programmatic commands and menu invocations.
+pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
+    if id == "app.quit" && defer_close(app) {
+        return Some(Ok(serde_json::json!({"waiting": "bounce"})));
+    }
+    refuse_during_publication(app).then(|| Err(app.ui.status.clone()))
 }
 
 /// Refuses to replace the session while a bounce holds its own copy: two large sessions could run

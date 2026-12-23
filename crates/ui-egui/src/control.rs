@@ -658,6 +658,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
+                    if let Some(result) = crate::bounce::publication_command(app, &id) {
+                        return Some(match result {
+                            Ok(v) => ok(v),
+                            Err(e) => err(e),
+                        });
+                    }
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
@@ -756,8 +762,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            app.quit_requested = true;
-            ok(json!({}))
+            if crate::bounce::defer_close(app) {
+                ok(json!({"waiting": "bounce"}))
+            } else {
+                app.quit_requested = true;
+                ok(json!({}))
+            }
         }
         other => err(format!("unknown method `{other}`")),
     })
@@ -769,6 +779,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 /// failure. Admission is rejected before a capture is issued when the queue, the per-image bound or
 /// the aggregate bound would be exceeded; a rejected request writes no file.
 fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Result<(), String> {
+    // A file-backed screenshot is another writer; a memory-only screenshot remains available
+    // during the publication modal for status inspection.
+    if req.params.get("path").and_then(Value::as_str).is_some() && crate::bounce::refuse_during_publication(app) {
+        return Err(app.ui.status.clone());
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if app.pending_shots.len() >= MAX_PENDING_SHOTS {
         return Err("screenshot queue full".into());
@@ -959,6 +974,10 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if let Some(ImageProblem::Malformed(why)) = problem {
             shot.fail(why);
+            continue;
+        }
+        if shot.path.is_some() && crate::bounce::publishing(app) {
+            shot.fail("Wait for the bounce to finish publishing");
             continue;
         }
         let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));

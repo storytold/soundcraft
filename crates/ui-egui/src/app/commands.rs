@@ -126,6 +126,11 @@ impl SoundApp {
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        // Every direct control command takes this path. Do not let one adopt media or open
+        // another writer onto the reserved destination while the modal's worker is publishing.
+        if let Some(result) = bounce::publication_command(self, id) {
+            return result;
+        }
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());

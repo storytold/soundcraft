@@ -803,6 +803,16 @@ impl Bounce {
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
     /// bounce once its file is complete. After an error every later call returns that error.
     pub fn step(&mut self, more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        self.step_inner(more, None)
+    }
+
+    /// The desktop passes the live document at the publication boundary, not just the render
+    /// snapshot. The host must keep media adoption and competing writes out until publication ends.
+    pub fn step_for_live_session(&mut self, more: impl FnMut() -> bool, live: &Engine) -> Result<Option<Bounced>> {
+        self.step_inner(more, Some(live))
+    }
+
+    fn step_inner(&mut self, more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         if let Some(err) = &self.failed {
             return Err(err.clone());
         }
@@ -818,14 +828,14 @@ impl Bounce {
                 Ok(None)
             };
         }
-        let out = self.render_blocks(more);
+        let out = self.render_blocks(more, live);
         if let Err(err) = &out {
             self.failed = Some(err.clone());
         }
         out
     }
 
-    fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+    fn render_blocks(&mut self, mut more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
@@ -852,7 +862,7 @@ impl Bounce {
                         }
                     }
                     if !self.measuring {
-                        return self.finish();
+                        return self.finish(live);
                     }
                     self.gain = match self.loudness {
                         Some(t) => self.loudness_gain(t),
@@ -938,6 +948,11 @@ impl Bounce {
             if let Some(done) = self.step(|| true)? {
                 return Ok(done);
             }
+            if self.is_publishing()
+                && let Some(done) = self.wait_for_publication()?
+            {
+                return Ok(done);
+            }
         }
     }
 
@@ -996,7 +1011,15 @@ impl Bounce {
     pub fn wait_for_publication(&mut self) -> Result<Option<Bounced>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.publication.take().map(|worker| worker.join().map_err(|_| bounce_error("bounce publication worker failed"))?).transpose()
+            let result = self
+                .publication
+                .take()
+                .map(|worker| worker.join().map_err(|_| bounce_error("bounce publication worker failed")).and_then(|result| result))
+                .transpose();
+            if let Err(err) = &result {
+                self.failed = Some(err.clone());
+            }
+            result
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1004,7 +1027,7 @@ impl Bounce {
         }
     }
 
-    fn finish(&mut self) -> Result<Option<Bounced>> {
+    fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -1032,6 +1055,12 @@ impl Bounce {
         crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
         let staged = crate::file_access::confine(self.write_roots.as_ref(), || {
             crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+            if let Some(live) = live {
+                if live.transport.recording {
+                    return Err(EngineError::Disabled("file.bounce_mix".into(), "stop recording first".into()));
+                }
+                preflight_bounce_destination(live, &self.destination, self.replace)?;
+            }
             if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
                 return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
             }
@@ -1335,6 +1364,34 @@ mod bounce_publication_tests {
         let err = job.step(|| true).unwrap_err();
         assert_eq!(job.step(|| true).unwrap_err().to_string(), err.to_string());
         assert_eq!(std::fs::read(path).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn explicit_wait_preserves_publication_failure_for_later_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let mut job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        std::fs::write(&path, b"other writer").unwrap();
+        assert!(job.step(|| true).unwrap().is_none());
+        let err = job.wait_for_publication().unwrap_err();
+        assert_eq!(job.step(|| true).unwrap_err().to_string(), err.to_string());
+        assert_eq!(std::fs::read(path).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn run_with_background_publication_waits_for_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        let done = job.run().unwrap();
+        assert!(done.bytes > 0);
+        assert_eq!(done.bytes, std::fs::metadata(path).unwrap().len());
     }
 
     #[test]

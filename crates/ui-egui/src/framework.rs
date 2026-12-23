@@ -138,8 +138,7 @@ impl SoundApp {
     /// its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
-            if self.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
-                self.ui.status = crate::localization::text("Wait for the bounce to finish publishing").into();
+            if crate::bounce::defer_close(self) {
                 return CloseDecision::Hold;
             }
             if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {

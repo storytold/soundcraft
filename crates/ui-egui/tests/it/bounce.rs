@@ -10,7 +10,10 @@ use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    harness_with_app(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()))
+}
+
+fn harness_with_app(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
         .with_context_setup(soundcraft_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
@@ -132,6 +135,137 @@ fn publication_has_its_own_frame_and_escape_does_not_cancel_it() {
     assert!(h.state().ui.status.starts_with("Bounced Mix.wav"));
     assert!(path.exists());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn enter_publication(app: &mut SoundApp) {
+    // A render slice is time based: on a loaded machine the first slice need not finish,
+    // even for a short range. Stop at the first worker handle, before polling it.
+    let ctx = egui::Context::default();
+    for _ in 0..MAX_FRAMES {
+        assert!(app.bounce.is_some(), "{}", app.ui.status);
+        if app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+            return;
+        }
+        soundcraft_ui_egui::bounce::step(app, &ctx);
+    }
+    panic!("bounce did not reach publication");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn publishing_refuses_link_import_and_competing_export_until_the_worker_is_joined() {
+    let dir = scratch("bounce-publish-reservation");
+    let path = dir.join("Mix.wav");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = harness_with_app(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()).with_control(rx));
+    let app = h.state_mut();
+    let source_count = app.engine.session().sources.len();
+    let params = json!({"path": path, "start": 0, "end": 1024, "format": "wav"});
+    soundcraft_ui_egui::bounce::start(app, &params);
+    // Launch the real publication worker but do not poll/join it yet.
+    enter_publication(app);
+    let request = |app: &mut SoundApp, method: &str, params: serde_json::Value| {
+        let (req, reply) = soundcraft_ui_egui::ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        soundcraft_ui_egui::control::drain(app, &egui::Context::default());
+        reply.try_recv().unwrap()
+    };
+    for (command, params) in [
+        ("file.import_audio", json!({"path": path, "link": true})),
+        ("file.bounce_mix", json!({"path": path, "replace": true, "start": 0, "end": 1024})),
+    ] {
+        let result = request(app, "engine.execute", json!({"command": command, "params": params}));
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result["error"].as_str().unwrap().contains("finish publishing"));
+    }
+    let screenshot = request(app, "ui.screenshot", json!({"path": path}));
+    assert_eq!(screenshot["ok"], false, "{screenshot}");
+    assert!(screenshot["error"].as_str().unwrap().contains("finish publishing"));
+    assert_eq!(request(app, "session.inspect", json!({}))["ok"], true);
+    assert_eq!(app.engine.session().sources.len(), source_count);
+    soundcraft_ui_egui::import::start(app, json!({"path": path, "link": true}));
+    assert!(!app.imports.busy());
+    finish_bounce(&mut h);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(h.state_mut().run("file.import_audio", json!({"path": path, "link": true})).is_ok());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn replacement_rechecks_live_session_when_rendering_finishes() {
+    let dir = scratch("bounce-live-media");
+    let path = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    // Make a valid existing WAV without adding it to the session.
+    app.run("file.bounce_mix", json!({"path": path, "start": 0, "end": 1024})).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "replace": true, "start": 0, "end": 2048}));
+    assert!(app.bounce.is_some());
+    // While rendering is still cancellable, the live session adopts the old file.
+    app.run("file.import_audio", json!({"path": path, "link": true})).unwrap();
+    let ctx = egui::Context::default();
+    for _ in 0..MAX_FRAMES {
+        if app.bounce.is_none() {
+            break;
+        }
+        assert!(!app.bounce.as_ref().unwrap().is_publishing(), "linked media must not be published");
+        soundcraft_ui_egui::bounce::step(app, &ctx);
+    }
+    assert!(app.bounce.is_none());
+    assert!(app.ui.status.contains("session media"), "{}", app.ui.status);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
+    let dir = scratch("bounce-record-race");
+    let path = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    assert!(app.bounce.is_some());
+    app.run("transport.record", json!({})).unwrap();
+    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    assert!(app.bounce.is_none());
+    assert!(!path.exists());
+    assert!(app.ui.status.contains("before recording"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quit_during_publication_reissues_close_without_approving_unsaved_changes() {
+    let dir = scratch("bounce-publish-quit");
+    let path = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    app.run("track.new", json!({})).unwrap();
+    assert!(app.engine.is_dirty());
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    enter_publication(app);
+    assert_eq!(app.run("app.quit", json!({})).unwrap()["waiting"], "bounce");
+    assert!(!app.quit_requested);
+    let ctx = h.ctx.clone();
+    let mut closed = false;
+    for _ in 0..MAX_FRAMES {
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| soundcraft_ui_egui::bounce::step(h.state_mut(), ctx));
+        closed |=
+            output.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|v| v.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
+        if h.state().bounce.is_none() {
+            break;
+        }
+    }
+    assert!(closed, "publication did not reissue the deferred close");
+    assert!(!h.state().quit_requested, "must go through normal unsaved-changes decision");
+    assert!(h.state().engine.is_dirty());
+    assert!(path.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

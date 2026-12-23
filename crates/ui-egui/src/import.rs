@@ -128,6 +128,9 @@ impl Imports {
 /// Imports the audio file `params["path"]` names (the `file.import_audio` params) in the
 /// background; several `paths` queue one import each. Anything else (no path, the browser) runs the command now.
 pub fn start(app: &mut SoundApp, params: Value) {
+    if crate::bounce::refuses_session_switch(app) {
+        return;
+    }
     // Several picked files: one queue entry each, so they decode one at a time and the app stays responsive.
     if !cfg!(target_arch = "wasm32")
         && params.get("path").is_none()
@@ -159,6 +162,9 @@ pub fn start(app: &mut SoundApp, params: Value) {
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.bounce.is_some() {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         finish(app);

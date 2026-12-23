@@ -754,6 +754,9 @@ pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if crate::bounce::publication_command(app, id).is_some() {
+        return;
+    }
     if let Some((item, why)) = unavailable_parts(id, path) {
         app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
         return;

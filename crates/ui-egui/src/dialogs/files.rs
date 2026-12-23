@@ -20,6 +20,9 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
 
 /// Runs `id`, unless it asks to save first (`ask_to_save`).
 pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    if let Some(result) = crate::bounce::publication_command(app, id) {
+        return result;
+    }
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
