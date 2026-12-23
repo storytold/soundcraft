@@ -1024,10 +1024,15 @@ fn a_value_set_from_here_can_move_others_of_a_closed_editor() {
     assert_eq!(side.editor_edits(), vec![(k.0, k.1, "7".to_string(), 0.5)]);
     side.heard.get_mut(&k).unwrap().set = std::time::Instant::now().checked_sub(OPENING * 2);
     assert!(side.editor_edits().is_empty(), "a while later it speaks for itself again");
+    side.value_set(k);
+    assert_eq!(side.editor_edits().len(), 1, "also when the value goes another way, as an instrument's does");
+    side.value_set((TrackId(2), 0));
+    assert_eq!(side.heard.len(), 1, "a slot without an editor has nothing to report");
 }
 
 fn opened_a_while_ago(side: &mut Side, k: (TrackId, usize)) {
     side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
+    side.editor_edits();
 }
 
 #[test]
@@ -3596,4 +3601,34 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let first = pass(&mut st, 96_000).unwrap();
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
+}
+
+/// Reports once, from what happens while its window is first drawn.
+struct Burst(bool, Vec<(String, f32)>);
+
+impl PluginEditor for Burst {
+    fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
+        self.1 = vec![("7".into(), 1.0)];
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0 = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut self.1)
+    }
+}
+
+#[test]
+fn reports_from_a_slow_first_frame_of_a_window_are_not_edits() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.add_editor(k, Box::new(Burst(false, Vec::new())));
+    side.open_editor(k).unwrap();
+    side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
+    assert!(side.editor_edits().is_empty(), "reported while its window opened, read late");
 }

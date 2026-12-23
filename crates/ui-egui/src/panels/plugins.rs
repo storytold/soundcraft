@@ -326,6 +326,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let moved = fence || (x - v).abs() > f32::EPSILON;
                         if moved {
                             let applied = if instrument {
+                                if let Some(player) = app.player() {
+                                    player.value_set(tid, slot);
+                                }
                                 app.engine
                                     .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
                                     .ok()

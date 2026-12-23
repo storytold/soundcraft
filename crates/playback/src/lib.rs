@@ -642,6 +642,12 @@ impl Player {
         self.side().editor_set_param((track, slot), id, value)
     }
 
+    /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,
+    /// so the others it moves count as edits. [`Player::editor_set_param`] does this by itself.
+    pub fn value_set(&self, track: TrackId, slot: usize) {
+        self.side().value_set((track, slot));
+    }
+
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {

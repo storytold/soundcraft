@@ -1302,6 +1302,7 @@ const AFTER_SET: std::time::Duration = std::time::Duration::from_millis(500);
 pub(crate) struct Heard {
     pub(crate) opened: Option<std::time::Instant>,
     was_open: bool,
+    was_settled: bool,
     pub(crate) set: Option<std::time::Instant>,
 }
 
@@ -1413,6 +1414,8 @@ impl Side {
             let edits = e.idle();
             let heard = self.heard.entry(key).or_default();
             let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
+            // A slow first frame of the window can end after `OPENING`: what is read then came during it.
+            let settled = std::mem::replace(&mut heard.was_settled, settled) && settled;
             let is_open = e.is_open();
             let set_here = heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
             if ((is_open || heard.was_open) && settled) || set_here {
@@ -1447,8 +1450,16 @@ impl Side {
     pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
         let Some(e) = self.editors.get_mut(&key) else { return false };
         e.set_param(id, value);
-        self.heard.entry(key).or_default().set = Some(std::time::Instant::now());
-        e.shows_host_values()
+        let shows = e.shows_host_values();
+        self.value_set(key);
+        shows
+    }
+
+    /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.
+    pub(crate) fn value_set(&mut self, key: (TrackId, usize)) {
+        if self.editors.contains_key(&key) {
+            self.heard.entry(key).or_default().set = Some(std::time::Instant::now());
+        }
     }
 
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
@@ -1456,7 +1467,8 @@ impl Side {
         let was_open = e.is_open();
         e.open()?;
         if !was_open {
-            self.heard.entry(key).or_default().opened = Some(std::time::Instant::now());
+            let heard = self.heard.entry(key).or_default();
+            (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
         }
         self.refused.remove(&key);
         Ok(())
