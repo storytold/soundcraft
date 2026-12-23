@@ -431,6 +431,8 @@ impl StreamedAudio {
     /// the audio thread never frees one. [`ESSENTIAL`] blocks stay, also when there are more of them
     /// than the cache holds for the moment after a jump: evicting one would only have it read again.
     fn store(&self, idx: u64, block: Block, room: Room<'_>) {
+        // Whoever read it, the block can be read again: a wait from an earlier failure is over.
+        lock(&self.read_failed).retain(|f| f.0 != idx);
         let mut cache = lock(&self.cache);
         if let Some(at) = cache.find(idx) {
             cache.touch(at, self.budget.tick());
@@ -1078,7 +1080,6 @@ fn worker_step() {
                 continue;
             };
             if let Some(b) = st.read_block(idx) {
-                lock(&st.read_failed).retain(|f| f.0 != idx);
                 st.store(idx, b, room);
             } else {
                 st.playback_error.store(true, Ordering::Relaxed);
@@ -2001,6 +2002,10 @@ mod tests {
         }
         assert!(!waits.is_empty() && waits.iter().all(|&w| w < RETRY_AFTER / 4), "{waits:?}");
         assert!(!lock(&st.read_failed).iter().any(|f| f.0 == 10), "a read that works starts over");
+        // An offline read that works ends the wait too, not only the worker's.
+        st.note_failed(20);
+        assert!(st.load(20).is_some());
+        assert!(!lock(&st.read_failed).iter().any(|f| f.0 == 20), "so does one made for an export");
     }
 
     /// After a jump with many clips on one source, the blocks that play now can be more than the
