@@ -7,6 +7,43 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
+#[test]
+fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
+    let scope = AgentScope { roots: AutomationRoots::none(), folders: json!({}) };
+    let requests = [
+        ("ui.set", json!({"show_about": true})),
+        ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
+        ("ui.menu.invoke", json!({"id": "ui.set"})),
+    ];
+    for (method, params) in requests {
+        let error = agent_refuses(method, &params, &scope).expect_err(method);
+        assert!(error.contains("only the person"), "{method}: {error}");
+    }
+    assert!(agent_refuses("engine.execute", &json!({"command": "mix.volume"}), &scope).is_ok(), "unrelated agent commands remain available");
+}
+
+#[test]
+fn direct_agent_ui_set_is_refused_before_mutation() {
+    let mut app = app();
+    let show_about_before = app.ui.show_about;
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let req = ControlRequest::for_agent("ui.set".into(), json!({"show_about": true}), reply, scope);
+    let result = handle(&mut app, &ctx, &req).expect("direct method replies immediately");
+    assert_eq!(result["ok"], false);
+    assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
+}
+
+#[test]
+fn local_ui_state_command_remains_available() {
+    let mut app = app();
+    let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
+    assert!(result.is_some_and(|result| result.is_ok()));
+    assert!(app.ui.show_about);
+}
+
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
 fn raw_input(width: f32, height: f32, max_texture_side: usize) -> RawInput {
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
@@ -447,6 +484,60 @@ fn an_undelivered_gesture_is_canceled_without_wedging_the_next_request() {
     assert!(reply.try_recv().is_err(), "handle returns the reply for drain to send");
 }
 
+/// A request whose sender gave up on it before it started does not run, also when it waited behind a scripted
+/// gesture, and the request after it does.
+#[test]
+fn a_request_its_sender_gave_up_on_is_skipped() {
+    for behind_a_gesture in [false, true] {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        crate::framework::install_headless(&ctx);
+        warm(&mut a, &ctx);
+        let session = soundcraft_engine::inspect::session(&a.engine, true);
+        let undo = a.engine.undo_history();
+        let (tx, rx) = channel();
+        a.control_rx = Some(rx);
+        if behind_a_gesture {
+            tx.send(ControlRequest::new("ui.move", json!({"x": 10.0, "y": 10.0})).0).unwrap();
+            drain(&mut a, &ctx);
+            assert!(gesture_pending(&a), "the move waits for a UI pass");
+        }
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "track.new", "params": {"count": 1}}));
+        let dispatch = req.dispatch.clone();
+        tx.send(req).unwrap();
+        let (req, next) = ControlRequest::new("session.inspect", json!({"detail": "full"}));
+        tx.send(req).unwrap();
+        if behind_a_gesture {
+            drain(&mut a, &ctx);
+        }
+        let told = dispatch.give_up();
+        assert!(told.contains("not run"), "behind a gesture: {behind_a_gesture}: {told}");
+        drop(reply);
+
+        deliver_gestures(&mut a, &ctx);
+        drain(&mut a, &ctx);
+        let v = next.try_recv().expect("the next request runs");
+        assert!(v["result"] == session, "behind a gesture: {behind_a_gesture}: the abandoned request changed the session");
+        assert_eq!(a.engine.undo_history(), undo, "behind a gesture: {behind_a_gesture}: Undo gained the abandoned request");
+    }
+}
+
+/// A gesture that started and is answered after a later UI pass can still apply, so a sender that stops waiting for
+/// it is not told that it did not run.
+#[test]
+fn a_started_gesture_given_up_on_may_still_apply() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    let (tx, rx) = channel();
+    a.control_rx = Some(rx);
+    let (req, reply) = ControlRequest::new("ui.move", json!({"x": 10.0, "y": 10.0}));
+    let dispatch = req.dispatch.clone();
+    tx.send(req).unwrap();
+    drain(&mut a, &ctx);
+    assert!(reply.try_recv().is_err(), "the move is answered after a UI pass");
+    let told = dispatch.give_up();
+    assert!(told.contains("may still apply"), "{told}");
+}
+
 /// An expired scripted click sends no synthetic release, so it cannot click or drop, and a fresh click still
 /// works.
 #[test]
@@ -498,6 +589,61 @@ fn a_timed_out_consumed_press_cancels_without_clicking_and_the_next_click_works(
         assert!(a.engine.session().track(kick).unwrap().mixer.mute, "a completed click still works normally");
         assert!(!a.synthetic_pointer_active && !a.cancel_synthetic_pointer);
     }
+}
+
+#[test]
+fn a_scripted_click_holds_its_modifiers_until_its_release_and_no_longer() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let row = a.edit_layout.rows[0].1;
+    let pos = pos2(row[0] + 109.0, row[1] + 28.0);
+    let click = json!({"x": pos.x, "y": pos.y, "alt": true});
+    let muted = |a: &SoundApp| a.engine.session().tracks.iter().filter(|t| t.mixer.mute).count();
+
+    let mut held = raw_input(800.0, 600.0, 8192);
+    held.events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+    let _ = frame(&mut a, &ctx, held);
+    let (req, reply) = ControlRequest::new("ui.click", click.clone());
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    deliver_gestures(&mut a, &ctx);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(muted(&a) > 1, "Alt-click on Mute mutes every track, a plain click one");
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let (now, told) = ctx.input(|i| (i.modifiers, i.events.contains(&egui::Event::ModifiersChanged(egui::Modifiers::SHIFT))));
+    assert_eq!((now, told), (egui::Modifiers::SHIFT, true), "after the click, as an event for those who follow events");
+
+    let (req, reply) = ControlRequest::new("ui.click", click);
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(ctx.input(|i| i.pointer.primary_down() && i.modifiers.alt), "the press holds Alt");
+    a.advance_test_clock(Duration::from_secs(16));
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert_eq!(reply.try_recv().unwrap()["ok"], false, "the click expired before its release");
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert_eq!(ctx.input(|i| i.modifiers), egui::Modifiers::SHIFT, "after the expired click");
+}
+
+#[test]
+fn a_scripted_drag_holds_its_modifiers_while_it_moves() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let (req, _reply) = ControlRequest::new("ui.drag", json!({"x": 300.0, "y": 300.0, "to_x": 400.0, "to_y": 320.0, "steps": 4, "shift": true}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let mut down = 0;
+    while gesture_pending(&a) {
+        let mut raw = raw_input(800.0, 600.0, 8192);
+        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        let _ = frame(&mut a, &ctx, raw);
+        if ctx.input(|i| i.pointer.primary_down()) {
+            down += 1;
+            assert!(ctx.input(|i| i.modifiers.shift), "pass {down} of the drag");
+        }
+    }
+    assert!(down > 1, "the drag spans passes");
 }
 
 /// An expired scripted shortcut never reaches widgets or end-of-pass handling, while a simultaneous host shortcut
@@ -956,6 +1102,42 @@ fn shared_base64_retains_control_wire_bytes() {
         assert!(!encoded.contains(['\r', '\n']));
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
+}
+
+/// `ui.menu.invoke` refuses a command whose feature isn't implemented, as Search and the menus
+/// leave it out, and changes nothing.
+#[test]
+fn menu_invoke_refuses_the_object_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let flags = |app: &SoundApp| {
+        let s = app.engine.session();
+        s.tracks.iter().map(|t| s.edit.flag(&format!("object.{}", t.id.0))).collect::<Vec<_>>()
+    };
+    let before = flags(&app);
+    let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "track.object"}));
+    let v = handle(&mut app, &ctx, &req).expect("answered at once");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    assert_eq!(flags(&app), before, "no track's object flag changed");
+}
+
+/// The disabled Object view leaf is refused even when the caller names the command it sits under,
+/// while that command's other leaves still run.
+#[test]
+fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "view.mix_section", "path": format!("View > Mix Window Views > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let v = invoke(&mut app, "Object");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    let v = invoke(&mut app, "Comments");
+    assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
 }
 
 /// A request on the person's own channel may write anywhere on this computer, but a path on

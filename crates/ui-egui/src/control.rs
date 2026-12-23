@@ -6,10 +6,11 @@
 //! - `engine.execute {command, params}` (alias `command`): run any command programmatically (no dialogs)
 //! - `engine.commands {filter?}`, `engine.parity`, `session.inspect {detail?}`, `ui.inspect`
 //! - `ui.menu.list`, `ui.menu.invoke {path: "Track > New..." | id}` (menu-style: may open dialogs)
-//! - `ui.click {x,y,button?,count?,mods?}`, `ui.move {x,y}`, `ui.drag {x,y,to_x,to_y,steps?}`
+//! - `ui.click {x,y,button?,count?,cmd?,shift?,alt?,ctrl?}`, `ui.move {x,y}`
+//! - `ui.drag {x,y,to_x,to_y,steps?,cmd?,shift?,alt?,ctrl?}`
 //! - `ui.scroll {x,y,dx?,dy?,unit?,steps?,mods?}` (trackpad swipe or wheel), `ui.zoom {x,y,factor,steps?}` (pinch)
 //! - `ui.key {key, cmd?, shift?, alt?, ctrl?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}` (PNG; base64 when no path), `ui.set {...UiState fields}`
+//! - `ui.screenshot {path?}` (PNG; base64 when no path), `ui.set {...UiState fields}` (person-only)
 //! - `app.quit`
 //! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
 //!
@@ -25,6 +26,7 @@
 
 use crate::SoundApp;
 use crate::capture::CaptureSlot;
+pub use craft_automation::control::{Dispatch, expired_error};
 use craft_ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use soundcraft_engine::file_access::{self, AutomationRoots};
@@ -39,6 +41,9 @@ pub struct ControlRequest {
     /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
+    /// Shared with the sender: [`drain`] starts the request through it, unless the sender gave up
+    /// on the reply first.
+    pub dispatch: Dispatch,
 }
 
 /// What an agent's requests may do in the open window: the files they, and the input they queue
@@ -53,18 +58,19 @@ pub struct AgentScope {
 /// The control method `soundcraft-cli mcp`'s `agent_folders` tool calls.
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
-/// The UI commands an agent's request may not run: the agent settings choose the agent folders.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings"];
+/// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
+/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
         let (tx, rx) = channel();
-        (ControlRequest { method: method.into(), params, reply: tx, agent: None }, rx)
+        (ControlRequest { method: method.into(), params, reply: tx, agent: None, dispatch: Dispatch::default() }, rx)
     }
 
     /// An agent's request answered on `reply`, which may do what `scope` allows.
     pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
-        ControlRequest { method, params, reply, agent: Some(scope) }
+        ControlRequest { method, params, reply, agent: Some(scope), dispatch: Dispatch::default() }
     }
 }
 
@@ -82,11 +88,22 @@ fn unrestricted_folders() -> Value {
 /// `ui.screenshot` writes its file after the frame, outside the request, so its path is checked
 /// here; the other methods' files go through the engine's checks while the request runs.
 fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), String> {
-    let command = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str);
-    if matches!(method, "engine.execute" | "command" | "ui.menu.invoke")
-        && let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(id))
-    {
-        return Err(format!("`{id}` changes what agents may do; only the person can change it, in Preferences › AI Agents"));
+    let command = match method {
+        "ui.set" => Some("ui.set".to_string()),
+        "engine.execute" | "command" => p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).map(str::to_string),
+        "ui.menu.invoke" => p.get("id").and_then(Value::as_str).map(str::to_string).or_else(|| {
+            let path = p.get("path").and_then(Value::as_str)?;
+            soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases())
+        }),
+        _ => None,
+    };
+    if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
+        let reason = if id == "ui.set" {
+            "can change UI paths outside the agent's folder confinement; only the person may set UI state"
+        } else {
+            "changes what agents may do; only the person can change it, in Preferences › AI Agents"
+        };
+        return Err(format!("`{id}` {reason}"));
     }
     if method == "ui.screenshot"
         && let Some(path) = p.get("path").and_then(Value::as_str)
@@ -458,7 +475,8 @@ fn err(e: impl std::fmt::Display) -> Value {
 }
 
 /// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered so later
-/// requests observe its result. A panicking handler still gets one error reply.
+/// requests observe its result. A request its sender gave up on is dropped without running. A panicking handler still
+/// gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
@@ -481,7 +499,10 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
             },
         };
         n += 1;
-        run_request(app, ctx, &req);
+        // A sender that gave up while the request waited was told it did not run.
+        if req.dispatch.start() {
+            run_request(app, ctx, &req);
+        }
         if n > 64 {
             break;
         }
@@ -635,8 +656,15 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
-                    crate::menus::invoke_menu(app, &id, path);
+                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                        if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
+                            return Some(err(message));
+                        }
+                    } else {
+                        crate::menus::invoke_menu(app, &id, path);
+                    }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 None => err(format!("menu item `{path}` is not implemented yet")),

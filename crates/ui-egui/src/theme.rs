@@ -127,6 +127,8 @@ pub struct Tokens {
     pub counter_label: Color32,
     pub accent: Color32,
     pub accent_dark: Color32,
+    /// Text and marks on a selected item filled with `accent`: a picked row, chip, tile or list line.
+    pub on_selection: Color32,
     pub mode_on: Color32,
     pub mode_on_text: Color32,
     pub mode_off_text: Color32,
@@ -235,9 +237,32 @@ pub struct Tokens {
     pub slot_pre_fader: Color32,
     pub slot_bypassed: [Color32; 2],
     pub slot_mark: Color32,
+    /// The MIDI Editor's Fretboard view: the neck's wood, its metal fret wires, the strings, the
+    /// pearl inlays and nut, the marker of a note written in the clip with its label, and the
+    /// cursor's marker with its label.
+    pub fretboard: Color32,
+    pub fret_wire: Color32,
+    pub fret_string: Color32,
+    pub fret_inlay: Color32,
+    pub fret_note: Color32,
+    pub fret_note_text: Color32,
+    pub fret_cursor: Color32,
+    pub fret_cursor_text: Color32,
 }
 
 impl Tokens {
+    /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
+    /// reads best on it.
+    pub fn text_on(&self, fill: Color32) -> Color32 {
+        let mut best = self.text;
+        for c in [self.text_dark, self.mode_on_text] {
+            if contrast_ratio(c, fill) > contrast_ratio(best, fill) {
+                best = c;
+            }
+        }
+        best
+    }
+
     pub const DARK: Tokens = Tokens {
         window_bg: Color32::from_rgb(30, 30, 30),
         panel_bg: Color32::from_rgb(37, 37, 38),
@@ -256,6 +281,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(200, 200, 200),
         accent: Color32::from_rgb(64, 132, 196),
         accent_dark: Color32::from_rgb(40, 92, 146),
+        on_selection: Color32::from_rgb(16, 16, 16),
         mode_on: Color32::from_rgb(92, 196, 108),
         mode_on_text: Color32::from_rgb(10, 30, 12),
         mode_off_text: Color32::from_rgb(98, 196, 112),
@@ -330,6 +356,14 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
+        fretboard: Color32::from_rgb(160, 112, 70),
+        fret_wire: Color32::from_rgb(205, 207, 212),
+        fret_string: Color32::from_rgb(232, 230, 222),
+        fret_inlay: Color32::from_rgb(240, 236, 224),
+        fret_note: Color32::from_rgb(24, 26, 32),
+        fret_note_text: Color32::from_rgb(255, 255, 255),
+        fret_cursor: Color32::from_rgb(236, 186, 40),
+        fret_cursor_text: Color32::from_rgb(20, 20, 20),
     };
 
     pub const LIGHT: Tokens = Tokens {
@@ -350,6 +384,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
+        on_selection: Color32::from_rgb(255, 255, 255),
         mode_on: Color32::from_rgb(75, 158, 88),
         mode_on_text: Color32::from_rgb(255, 255, 255),
         mode_off_text: Color32::from_rgb(38, 106, 52),
@@ -424,6 +459,14 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
+        fretboard: Color32::from_rgb(120, 80, 48),
+        fret_wire: Color32::from_rgb(200, 202, 206),
+        fret_string: Color32::from_rgb(232, 230, 222),
+        fret_inlay: Color32::from_rgb(240, 236, 224),
+        fret_note: Color32::from_rgb(24, 26, 32),
+        fret_note_text: Color32::from_rgb(255, 255, 255),
+        fret_cursor: Color32::from_rgb(236, 186, 40),
+        fret_cursor_text: Color32::from_rgb(20, 20, 20),
     };
 
     /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
@@ -701,6 +744,19 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
+}
+
+/// The WCAG contrast ratio of two colours.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let l = |c: Color32| {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (x, y) = (l(a), l(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 #[cfg(test)]
@@ -1112,19 +1168,36 @@ mod tests {
     }
 
     #[test]
+    fn the_fretboard_reads_against_the_panel_and_its_markers_against_the_wood() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            assert!(contrast(t.fretboard, t.panel_bg) >= 3.0, "{name}: the neck against the panel");
+            for (part, c) in [("strings", t.fret_string), ("inlays", t.fret_inlay)] {
+                assert!(contrast(c, t.fretboard) >= 3.0, "{name}: {part} against the wood");
+            }
+            // Markers are ringed in the note colour and the string colour: one of them stands out on the wood.
+            assert!(contrast(t.fret_note, t.fretboard).max(contrast(t.fret_string, t.fretboard)) >= 3.0, "{name}: marker rings");
+            assert!(contrast(t.fret_note_text, t.fret_note) >= 4.5, "{name}: a written note's name");
+            assert!(contrast(t.fret_cursor_text, t.fret_cursor) >= 4.5, "{name}: the cursor's note name");
+        }
+    }
+
+    /// WCAG relative luminance.
+    fn lum(c: Color32) -> f64 {
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    /// WCAG contrast ratio.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
     fn each_edit_mode_has_its_own_readable_active_colour() {
-        // WCAG relative luminance and contrast ratio.
-        fn lum(c: Color32) -> f64 {
-            let lin = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        }
-        fn contrast(a: Color32, b: Color32) -> f64 {
-            let (a, b) = (lum(a), lum(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        }
         let modes = [EditMode::Shuffle, EditMode::Spot, EditMode::Slip, EditMode::Grid, EditMode::GridRelative];
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             for (i, a) in modes.into_iter().enumerate() {
@@ -1141,5 +1214,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A selected item's text reads on the accent fill in both themes, and in Light it is the light text, not the dark.
+    #[test]
+    fn selected_item_text_reads_on_the_accent() {
+        for t in [Tokens::DARK, Tokens::LIGHT] {
+            let ratio = contrast_ratio(t.on_selection, t.accent);
+            assert!(ratio >= 4.5, "selected text on the accent: {ratio:.2}");
+        }
+        let light = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        assert!(light(Tokens::LIGHT.on_selection) > light(Tokens::LIGHT.accent), "Light puts light text on the accent, not dark");
     }
 }

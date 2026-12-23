@@ -797,6 +797,18 @@ pub fn heal(s: &mut Session, track: TrackId, range: Range) -> usize {
     healed
 }
 
+/// Whether Heal Separation would join any clips of `tracks` inside `range`, without changing the
+/// session: the plan the command makes, so the clip menu and the command can't disagree.
+pub fn can_heal(s: &Session, tracks: &[TrackId], range: Range) -> bool {
+    plan_heal(s, tracks, range).report.healed > 0
+}
+
+/// The range Heal Separation acts on for an edit selection: an insertion point widens to cover a
+/// seam that sits exactly on it.
+pub fn heal_range(r: Range) -> Range {
+    if r.is_empty() { Range::new(r.start.saturating_sub(1), r.start.saturating_add(1)) } else { r }
+}
+
 /// Give `l` the gain envelope of `l` followed by `r`, which starts at or after where `l` ends, so
 /// every sample keeps its gain. Call it before `l.length` grows to cover `r`.
 fn join_gain_env(l: &mut Clip, r: &Clip) {
@@ -846,6 +858,104 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     });
     put_clips(s, placed.collect());
     n
+}
+
+/// The movable clips of `ids` (see [`first_movable`]), each with the track its copy goes to.
+fn copy_sources(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec<(TrackId, TrackId, Clip)> {
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    s.tracks
+        .iter()
+        .flat_map(|t| t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)).map(move |c| (t.id, lands(dest, t.id), c.clone())))
+        .collect()
+}
+
+/// Copy clips to where [`move_clips`] would move them, leaving the originals in place: each copy
+/// keeps its clip's gain, fades and other settings and plays the same material, and overwrites
+/// what it lands on (an original included) but not the other copies. With Automation Follows
+/// Edit the automation under each clip is copied too, replacing what was under the copy, as a
+/// paste does. Returns the copies' ids; none when they would land on the originals.
+pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Vec<ClipId> {
+    let mut placed = copy_sources(s, ids, dest);
+    let limit = placed.iter().map(|(_, _, c)| c.start.saturating_neg()).max();
+    let delta = delta.max(limit.unwrap_or(0));
+    if delta == 0 && dest.iter().all(|(from, to)| from == to) {
+        return Vec::new();
+    }
+    // Read every point before any lands, so one copy's automation never picks up another's.
+    let points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
+    let mut out = Vec::with_capacity(placed.len());
+    for (_, _, c) in &mut placed {
+        c.id = s.new_clip_id();
+        c.start = c.start.saturating_add(delta);
+        out.push(c.id);
+    }
+    for ((_, d, c), pts) in placed.iter().zip(&points) {
+        if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
+            let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
+            for param in params {
+                t.lane_mut(param).clear_range(c.start, c.end());
+            }
+        }
+        put_automation(s, *d, c.start, pts);
+    }
+    put_clips(s, placed.into_iter().map(|(_, d, c)| (d, c)).collect());
+    out
+}
+
+/// With Automation Follows Edit, the points under `range` on a track, timed from its start, left
+/// where they are.
+fn copy_automation(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam, AutomationPoint)> {
+    if !s.edit.automation_follows_edit || range.is_empty() {
+        return Vec::new();
+    }
+    let Some(t) = s.track(track) else { return Vec::new() };
+    t.automation
+        .iter()
+        .flat_map(|l| {
+            l.points
+                .iter()
+                .filter(|p| range.contains(p.at))
+                .map(|p| (l.param.clone(), AutomationPoint { at: p.at.saturating_sub(range.start), value: p.value }))
+        })
+        .collect()
+}
+
+/// Copy clips in Shuffle mode, leaving the originals in place: the copies bound for each track
+/// land together, the earliest on the [`shuffle_slot`] nearest `delta` away (the originals stay,
+/// so they keep their slots), pushing later clips right. A track whose copies would land back on
+/// their own clips gets none, so its originals stay where they are. With Automation Follows Edit
+/// the automation under each clip is copied with it. Refused, with the reason, where a move would
+/// be: a locked clip or a crossfade leaves no room. Returns the copies' ids.
+pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Result<Vec<ClipId>, &'static str> {
+    let groups: Vec<(TrackId, Samples, Samples)> =
+        shuffle_groups(s, ids, dest).into_iter().map(|(d, first)| (d, first, shuffle_slot(s, d, first.saturating_add(delta), &[]))).collect();
+    // Each copy with the track its clip is on and the one it lands on.
+    type Copy = (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>);
+    let copies: Vec<Copy> = copy_sources(s, ids, dest).into_iter().map(|(t, d, c)| (t, d, c.clone(), copy_automation(s, t, c.range()))).collect();
+    let mut out = Vec::with_capacity(copies.len());
+    for (d, first, at) in groups {
+        let block: Vec<&Copy> = copies.iter().filter(|l| l.1 == d).collect();
+        // Copies landing on their own clips, on their own track, would only push them right.
+        if at == first && block.iter().all(|l| l.0 == d) {
+            continue;
+        }
+        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
+        make_room(s, d, at, len)?;
+        let mut placed = Vec::with_capacity(block.len());
+        for (_, _, c, points) in block {
+            let mut c = c.clone();
+            c.id = s.new_clip_id();
+            c.start = at.saturating_add(c.start.saturating_sub(first));
+            put_automation(s, d, c.start, points);
+            out.push(c.id);
+            placed.push(c);
+        }
+        if let Some(pl) = s.track_mut(d).and_then(|t| t.playlist_mut()) {
+            pl.clips.extend(placed);
+            pl.sort();
+        }
+    }
+    Ok(out)
 }
 
 /// Place moved clips, overwriting what they cover but not each other, so a crossfaded pair
