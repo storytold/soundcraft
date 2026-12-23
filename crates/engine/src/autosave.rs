@@ -400,6 +400,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
+    e.renew_state_generations();
     e.path = origin;
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
@@ -784,6 +785,29 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The session open before, or another one recovered, can have the same plugin in the same slot of the same track.
+    #[test]
+    fn a_recovered_session_gives_each_of_its_plugin_slots_a_generation_not_seen_before() {
+        let root = folder("plugin-slot-recovery");
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("mix.instrument", &json!({"track": "Keys", "plugin": "sampler"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Keys", "plugin": "gain", "slot": 2})).unwrap();
+        let track = e.session().tracks[0].id;
+        let mut autosave = Autosave::create(&root, "Plugins").unwrap();
+        autosave.write(e.session(), None, None).unwrap();
+        drop(autosave);
+        let left = leftovers(&root);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            for slot in [2, soundcraft_mix::INSTRUMENT_SLOT] {
+                assert!(seen.insert((slot, e.state_generation(track, slot))), "slot {slot} goes on with the last session's instance");
+            }
+            recover(&mut e, &left[0]).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -972,6 +996,48 @@ mod tests {
         assert_eq!(opened.execute("session.open", &json!({"path":song})).unwrap()["missing"], json!([]));
         assert_eq!(Path::new(&opened.session().sources[0].path), wav);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovered_bounce_preserves_the_original_relative_recording() {
+        use serde_json::json;
+        use soundcraft_model::FileFormat;
+
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("Project");
+        let dir = project.join("Audio Files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let origin = project.join("Song.scraft");
+        let take = dir.join("Take.wav");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
+        let original = craft_audio::encode(&audio, &EncodeOptions::default()).unwrap();
+        std::fs::write(&take, &original).unwrap();
+        let mut e = Engine::default();
+        e.session_mut().folder = Some(project);
+        crate::io::add_source(e.session_mut(), "Take", audio, Some("Audio Files/Take.wav"), FileFormat::Wav);
+        e.session_mut().sources[0].unsaved = false;
+        let mut autosave = Autosave::create(&root.path().join("Autosave"), "Song").unwrap();
+        std::fs::write(&origin, e.session().to_json().unwrap()).unwrap();
+        autosave.write(e.session(), origin.to_str(), None).unwrap();
+        let mut recovered = Engine::default();
+        let left = Leftover {
+            dir: autosave.dir.clone(),
+            name: "Song".into(),
+            origin: origin.to_str().map(str::to_owned),
+            saved: SystemTime::now(),
+            recording: false,
+        };
+        assert!(recover(&mut recovered, &left).unwrap().is_empty());
+        assert_eq!(recovered.session().sources[0].path, "Audio Files/Take.wav");
+        let source = &recovered.session().sources[0];
+        assert!(!crate::io::linked(source));
+        assert!(soundcraft_mix::streamed(recovered.session().pool.get(source.id).unwrap()).is_none());
+        let args = |path: &Path| json!({"path": path, "start": 0, "end": 1024, "replace": true});
+        let error = recovered.execute("file.bounce_mix", &args(&take)).unwrap_err();
+        assert!(error.to_string().contains("used by session media"), "{error}");
+        assert_eq!(std::fs::read(&take).unwrap(), original);
+        recovered.execute("file.bounce_mix", &args(&root.path().join("Mix.wav"))).unwrap();
     }
 
     #[test]
@@ -1173,7 +1239,7 @@ mod tests {
         drop(w);
         // Stop places the punch; the session it gives is never autosaved.
         let placed = crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
-        assert_eq!(placed.len(), 1);
+        assert_eq!(placed.clips.len(), 1);
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
@@ -1347,7 +1413,7 @@ mod tests {
         let takes = vec![(vox, vox_take.clone()), (vox, part.clone()), (gtr, gtr_take.clone())];
         let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
         std::fs::rename(&aside, &part).unwrap();
-        assert_eq!(placed.len(), 2);
+        assert_eq!(placed.clips.len(), 2);
         assert_eq!((clips(&e, vox), clips(&e, gtr)), (vec![(120, 1_200)], vec![(120, 500)]));
         assert_eq!(kept, Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() }), "only the take Stop couldn't finish");
 
@@ -1387,7 +1453,7 @@ mod tests {
             let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
             let plan = Recording { start: 120, pass: None, punch, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
-            assert_eq!((placed.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
+            assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
             assert!(!take.exists(), "{punch:?}: removed or published");
         }
     }
