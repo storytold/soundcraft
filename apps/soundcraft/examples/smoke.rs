@@ -4,11 +4,11 @@
 //!
 //! ```sh
 //! cargo build --release -p soundcraft
-//! cargo run --release -p soundcraft --example smoke -- target/release/soundcraft <out-dir>
+//! cargo run --release -p soundcraft --example smoke -- target/release/soundcraft target/smoke
 //! ```
 //!
 //! The window needs a display (`xvfb-run -a` gives it one on a Linux machine without). No audio
-//! device is opened. The picture, the bounce and the app's log stay in `<out-dir>`, to look at after a failure.
+//! device is opened. The picture, the bounce and the app's log stay in `target/smoke`, to look at after a failure.
 //! The picture is what the app rendered, so it can't tell whether a person would see the window.
 //! A Nightly build can't be checked this way: it starts no control server.
 
@@ -25,6 +25,9 @@ use soundcraft_automation::{ControlTarget, Remote};
 /// How long the app may take to open its window or to quit. A first start on a busy CI machine
 /// is slow; only a hang should reach this.
 const PATIENCE: Duration = Duration::from_secs(180);
+
+/// How long the app may take to end when it gave no answer to being asked to quit.
+const UNANSWERED: Duration = Duration::from_secs(20);
 
 /// Below this peak the bounce counts as silent (-60 dBFS). The demo song peaks far above it.
 const SILENCE: f32 = 0.001;
@@ -53,6 +56,9 @@ fn main() -> ExitCode {
 fn smoke(app: &Path, out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let out = std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if out.to_str().is_none() {
+        return Err(format!("{}: the folder's name must be plain text, to send it to the app", out.display()));
+    }
     let (picture, song) = (out.join("window.png"), out.join("demo.wav"));
     // Files of an earlier run must not pass for this one's, and each run is a first start.
     let settings = out.join("smoke-settings");
@@ -84,6 +90,9 @@ impl App {
         let mut process = Command::new(binary)
             .args(["--demo", "--no-audio", "--control", "0"])
             .env("SOUNDCRAFT_CONFIG_DIR", settings)
+            // Either could keep a panic out of the log that `no_panic` reads.
+            .env_remove("SOUNDCRAFT_NO_PREFS")
+            .env_remove("RUST_LOG")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -121,7 +130,8 @@ impl App {
 
     /// Asks the app to quit and waits until it has, with success.
     fn quit(mut self) -> Result<(), String> {
-        self.request("app.quit", json!({}))?;
+        // The app may be gone before its answer is read: what counts is how it ends.
+        let unanswered = self.request("app.quit", json!({})).err();
         let asked = Instant::now();
         while asked.elapsed() < PATIENCE {
             match self.process.try_wait().map_err(|e| e.to_string())? {
@@ -130,10 +140,11 @@ impl App {
                     return Ok(());
                 }
                 Some(status) => return Err(format!("the app quit with {status}")),
+                None if unanswered.is_some() && asked.elapsed() > UNANSWERED => break,
                 None => std::thread::sleep(Duration::from_millis(100)),
             }
         }
-        Err("the app didn't quit".into())
+        Err(unanswered.unwrap_or_else(|| "the app didn't quit".into()))
     }
 }
 
