@@ -127,3 +127,25 @@ fn a_save_can_use_the_last_free_name() {
     save(&mut e, &dir.0.join("Song.scraft"));
     assert!(audio.join("Vox_9999.wav").is_file());
 }
+
+/// A take or a long import saved into another folder than the one a missing file is looked for in:
+/// the name is free in the new `Audio Files`, and still taken in the folder the file belongs to.
+#[test]
+fn a_take_and_a_long_import_keep_off_only_the_missing_names_of_their_own_folder() {
+    let dir = Folder::new("missing-name-new-folder");
+    let mut e = with_a_missing_file(&dir.0.join("Old/Song.scraft"), "Vox_02");
+    let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("track.rename", &json!({"track": track.0, "name": "Vox"})).unwrap();
+    e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+    let new = dir.0.join("New");
+    save(&mut e, &new.join("Song.scraft"));
+    let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
+    assert_eq!(take, new.join("Audio Files/Vox_02.wav"), "free in the new folder");
+    let large = io::LargeImport::for_session(&e, None).unwrap();
+    assert!(!large.named.contains("vox_02.wav"));
+    // Beside the file it is missing from, the name is still taken.
+    let mut again = Engine::default();
+    io::open_session(&mut again, dir.0.join("Old/Song.scraft")).unwrap();
+    let large = io::LargeImport::for_session(&again, None).unwrap();
+    assert!(large.named.contains("vox_02.wav"));
+}

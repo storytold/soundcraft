@@ -3015,7 +3015,7 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 /// A name whose first file or any later part is already there, or is played by a source whose file
-/// is missing, is skipped; an error names the track
+/// is missing from that folder, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
@@ -3024,7 +3024,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let mut existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
         .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         .unwrap_or_default();
-    let named = named_files(s);
+    let named = named_files(s, dir);
     existing.extend(named.iter().cloned());
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
@@ -3053,10 +3053,14 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     Ok(plan)
 }
 
-/// The names of the files the sources of `s` play from its own folders, as [`fold_case`] gives them.
-/// One that isn't on disk is missing, not free: a new file of that name would play in its place.
-fn named_files(s: &Session) -> std::collections::HashSet<String> {
-    let own = s.sources.iter().filter(|src| !linked(src));
+/// The names of the files the sources of `s` play from the `Audio Files` folder of `dir` (the
+/// session's folder), as [`fold_case`] gives them. One that isn't on disk is missing, not free: a new
+/// file of that name there would play in its place. A source whose file is in another folder (a
+/// missing one still looked for in the folder the session was saved from) keeps no name here.
+fn named_files(s: &Session, dir: &Path) -> std::collections::HashSet<String> {
+    let audio_dir = dir.join("Audio Files");
+    let here = |src: &Source| dir.join(&src.path).parent().is_some_and(|d| same_path(d, &audio_dir));
+    let own = s.sources.iter().filter(|src| !linked(src) && here(src));
     own.filter_map(file_name).collect()
 }
 

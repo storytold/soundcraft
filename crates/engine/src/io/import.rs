@@ -341,7 +341,7 @@ pub struct LargeImport {
     /// Set (from any thread) to stop a conversion: it stops within a block, removes the part
     /// written and fails as cancelled.
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// The files the session names, on disk or missing: none of them is a name for the new file.
+    /// The files the session names in that folder, on disk or missing: none of them is a name for the new file.
     pub named: std::collections::HashSet<String>,
 }
 
@@ -354,7 +354,8 @@ impl LargeImport {
             Some(d) => (d.to_path_buf(), false),
             None => (unsaved_dir?.to_path_buf(), true),
         };
-        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default(), named: super::named_files(e.session()) })
+        let named = super::named_files(e.session(), &dir);
+        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default(), named })
     }
 }
 
