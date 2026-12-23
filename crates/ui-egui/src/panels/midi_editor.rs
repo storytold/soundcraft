@@ -732,7 +732,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
     // The playhead, over the roll and the velocity lane, while it is inside the clip.
     if app.is_playing()
-        && let Some(tick) = playhead_tick(s.tempo.samples_to_ticks(app.position(), sr), base_tick, len_ticks)
+        && let Some(tick) = playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr))
     {
         let x = g.x_of(tick);
         let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
@@ -741,10 +741,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 }
 
 /// The playhead's tick from the start of the clip shown, or `None` while it is outside the clip.
-/// `position` and `base` are ticks from the session start; `len` is the clip's length in ticks.
-fn playhead_tick(position: i64, base: i64, len: i64) -> Option<i64> {
-    let tick = position.checked_sub(base)?;
-    (0..=len).contains(&tick).then_some(tick)
+/// `position` and the clip's `start` and `end` are samples, compared before `ticks` converts them:
+/// the clip plays from its start up to, not including, its end, and a sample just outside it can
+/// round to the clip's first or last tick.
+fn playhead_tick<S: PartialOrd + Copy>(position: S, (start, end): (S, S), ticks: impl Fn(S) -> i64) -> Option<i64> {
+    (start <= position && position < end).then(|| ticks(position) - ticks(start))
 }
 
 /// The reference tracks shown behind `edited_track`'s clip.
@@ -2242,11 +2243,14 @@ mod tests {
 
     #[test]
     fn the_playhead_shows_only_inside_the_clip() {
-        let (base, len) = (1_920, 960);
-        assert!(playhead_tick(base - 1, base, len).is_none(), "before the clip");
-        let mid = playhead_tick(base + len / 2, base, len).expect("inside the clip");
-        assert!(mid > 0 && mid < len);
-        assert!(playhead_tick(base + len + 1, base, len).is_none(), "after the clip");
+        // Two samples a tick: the clip runs from tick 1920 up to, not including, tick 2880.
+        let (clip, ticks) = ((3_840_i64, 5_760_i64), |at: i64| at / 2);
+        assert!(playhead_tick(clip.0 - 1, clip, ticks).is_none(), "before the clip");
+        assert_eq!(playhead_tick(clip.0, clip, ticks), Some(0));
+        let mid = playhead_tick(4_800, clip, ticks).expect("inside the clip");
+        assert!(mid > 0 && mid < 960);
+        assert_eq!(playhead_tick(clip.1 - 1, clip, ticks), Some(959), "the last sample the clip plays");
+        assert!(playhead_tick(clip.1, clip, ticks).is_none(), "at the clip's end, which it does not play");
     }
 
     #[test]
