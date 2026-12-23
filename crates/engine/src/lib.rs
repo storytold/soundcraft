@@ -154,7 +154,8 @@ pub enum TransportRequest {
     /// transport is stopped once it reaches this request also brings the timeline start into view.
     ReturnToZero,
     PlaySelection,
-    /// Play this range the way `Play` plays the edit selection.
+    /// Play this range the way `Play` plays the edit selection, also while playing: a running transport starts over with
+    /// the range's end or loop.
     PlayRange(soundcraft_time::Range),
     Pause,
     HalfSpeed,
