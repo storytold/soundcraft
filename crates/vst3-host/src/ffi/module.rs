@@ -306,6 +306,20 @@ fn register_exit_hook() {
 }
 
 impl Bundle {
+    /// Lets the plugin handle what it posted to itself, before one of its instances goes (see
+    /// [`super::window::deliver_waiting`]). A bounce can make, run and drop an instance without the
+    /// app's message loop running in between.
+    #[cfg(windows)]
+    pub fn deliver_waiting_messages(&self) {
+        if !on_main_thread() {
+            return;
+        }
+        // SAFETY: every VST3 binary exports `GetPluginFactory` with this signature; only its address is used.
+        if let Ok(f) = unsafe { self._lib.get::<GetFactory>(b"GetPluginFactory\0") } {
+            super::window::deliver_waiting(*f as *const c_void);
+        }
+    }
+
     /// Whether `path` is loaded (and so kept loaded for the rest of the process).
     pub fn is_loaded(path: &Path) -> bool {
         loaded().lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(p, _)| p == path)

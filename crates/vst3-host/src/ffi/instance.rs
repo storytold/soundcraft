@@ -546,11 +546,16 @@ pub(crate) struct ProcessInput<'a> {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
         // Close any editor and cut its handles off before the controller goes away.
         if self.editor.kill() {
             self.bundle.mark_leaked();
         }
         self.shutdown();
+        // Stopping can make it post more; it is still whole here.
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
         if let Some((a, b)) = self.connections.take() {
             // SAFETY: the pair was connected in `instantiate`; disconnect before terminating.
             unsafe {
