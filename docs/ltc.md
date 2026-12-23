@@ -38,8 +38,9 @@ and noise produce no frames.
 
 ## Limits
 
-- A file that decodes to more than 2^30 samples (all channels together, the same limit as an
-  import) is refused rather than scanned.
+- A file larger than 512 MiB is refused without being read whole, and one that decodes to more
+  than 2^30 samples (all channels together, the same limit as an import) is refused rather than
+  scanned.
 - Reverse and shuttle decoding need the `speed` option; the decoder does not infer the speed.
 - The reader reports parity errors but does not reject a frame on parity alone; field validation
   and the sync word decide.

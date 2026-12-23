@@ -300,6 +300,19 @@ fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallbac
     best
 }
 
+/// The most bytes `file.read_ltc` reads from a file: 512 MiB, about an hour of 48 kHz mono 24-bit audio.
+const MAX_LTC_FILE_BYTES: u64 = 512 << 20;
+
+/// The bytes of the file at `path`, read no further than one byte past `limit`: a file of exactly
+/// `limit` bytes is read, a longer one (however it grew while being read) is refused.
+fn read_ltc_bytes(path: &str, limit: u64) -> Result<Vec<u8>> {
+    let bytes = crate::io::read_file_capped(path, limit)?;
+    if bytes.len() as u64 > limit {
+        return Err(EngineError::Io(format!("{path}: too large to read (at most {limit} bytes)")));
+    }
+    Ok(bytes)
+}
+
 fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.read_ltc";
     let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
@@ -317,9 +330,10 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let explicit_rate = if p.get("rate").is_some() { Some(ltc_rate(e, p, id)?) } else { None };
     let max_frames = i64_or(p, "max_frames", 4096).clamp(1, 65_536) as usize;
 
-    let bytes = crate::io::read_file(&path)?;
+    let bytes = read_ltc_bytes(&path, MAX_LTC_FILE_BYTES)?;
     let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str);
-    // Decoding stops at the import limit, so a huge capture is refused instead of scanned.
+    // Decoding stops at the import limit, so a capture that is short on bytes but long in samples
+    // (a compressed one) is refused instead of scanned.
     let opts = craft_audio::DecodeOptions::default().with_max_samples(crate::io::MAX_IMPORT_SAMPLES as u64);
     let (info, buffer) = craft_audio::decode_with(&bytes, ext, &opts).map_err(|err| match err {
         craft_audio::AudioError::TooLarge(_) => {

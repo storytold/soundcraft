@@ -1466,6 +1466,22 @@ fn read_ltc_checks_its_parameters_before_reading_the_file() {
 }
 
 #[test]
+fn read_ltc_bytes_refuses_a_file_past_the_byte_limit() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("data.bin");
+    std::fs::write(&file, [0u8; 16]).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    assert_eq!(super::read_ltc_bytes(&path, 16).unwrap().len(), 16, "a file of exactly the limit is read");
+    assert_eq!(super::read_ltc_bytes(&path, 17).unwrap().len(), 16);
+    let err = super::read_ltc_bytes(&path, 15).unwrap_err();
+    assert!(format!("{err}").contains("too large"), "{err}");
+    assert!(super::read_ltc_bytes(&dir.join("missing.wav").to_string_lossy(), 16).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn read_ltc_finds_no_frames_in_plain_audio() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-tone-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
