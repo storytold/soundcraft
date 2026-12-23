@@ -268,7 +268,9 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     // Explicit ids: egui's automatic ones count the widgets before them, so a warning that comes or goes under an
     // earlier colour would close this one's open picker and drop the keyboard focus.
     let row = egui::Id::unique(("look_color", token.path()));
-    let swatch = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("swatch")), |ui| color_swatch(ui, &mut picked)).inner;
+    // No additive colors: a look is saved as `#rrggbbaa`, which can't hold one, so the color would vanish.
+    let alpha = if crate::look::can_be_translucent(token) { egui::color_picker::Alpha::OnlyBlend } else { egui::color_picker::Alpha::Opaque };
+    let swatch = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("swatch")), |ui| color_swatch(ui, &mut picked, alpha)).inner;
     let swatch_name = crate::localized_format!("{} color", name);
     let _ = swatch.ctx.accesskit_node_builder(swatch.id, |node| node.set_label(swatch_name.as_str()));
     // Only a change the user made: showing a translucent colour can round-trip it through the picker's own colour
@@ -336,7 +338,7 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
 /// egui's colour button, with a picker that stays where it opened. egui's own hangs from its button, and a warning that
 /// comes or goes above moves the button: the picker would slide under the pointer that is dragging in it, and pick
 /// another colour.
-fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32) -> egui::Response {
+fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32, alpha: egui::color_picker::Alpha) -> egui::Response {
     let (rect, mut swatch) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
     let popup = swatch.id.with("picker");
     let open = egui::Popup::is_id_open(ui.ctx(), popup);
@@ -360,7 +362,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32) -> egui::Response 
     ui.data_mut(|d| d.insert_temp(opened_at, anchor));
     let shown = egui::Popup::menu(&swatch).id(popup).anchor(anchor).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().slider_width = 275.0;
-        egui::color_picker::color_picker_color32(ui, color, egui::color_picker::Alpha::BlendOrAdditive)
+        egui::color_picker::color_picker_color32(ui, color, alpha)
     });
     if shown.is_some_and(|s| s.inner) {
         swatch.mark_changed();
@@ -632,9 +634,9 @@ mod tests {
         h.run_steps(3);
         h.get_by_label("Text color").click();
         h.run_steps(3);
-        // The field of shades starts under the Blending choices.
-        let blending = |h: &Harness<'_, SoundApp>| h.get_by_label("Normal").rect();
-        let opened_at = blending(&h);
+        // The field of shades starts under the copy button's row and the color itself.
+        let copy = |h: &Harness<'_, SoundApp>| h.get_by_label("📋").rect();
+        let opened_at = copy(&h);
         let x = opened_at.left();
         let (from, to) = (opened_at.bottom() + 40.0, opened_at.bottom() + 240.0);
         h.drag_at(pos2(x, from));
@@ -647,7 +649,7 @@ mod tests {
         for i in 1..=40 {
             h.hover_at(pos2(x, from + (to - from) * i as f32 / 40.0));
             h.run_steps(2);
-            assert_eq!(blending(&h), opened_at, "step {i}: the picker must not move under the pointer");
+            assert_eq!(copy(&h), opened_at, "step {i}: the picker must not move under the pointer");
             let now = brightness(&h);
             assert!(last.is_none() || now < last, "step {i}: moving down must darken the color ({last:?} to {now:?})");
             last = now;
@@ -656,6 +658,27 @@ mod tests {
         h.drop_at(pos2(x, to));
         h.run_steps(2);
         assert!(egui::Popup::is_any_open(&h.ctx), "letting go keeps the picker open");
+    }
+
+    #[test]
+    fn the_picker_offers_no_color_the_look_cannot_hold() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        for (section, color, translucent) in [("general", "Text", true), ("general", "Panels", false), ("edit", "Grid lines", true)] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            app.run("window.ui_customization", json!({"section": section})).unwrap();
+            let mut h = customization_window(app);
+            let swatch = format!("{color} color");
+            h.get_by_label(&swatch).scroll_to_me();
+            h.run_steps(3);
+            h.get_by_label(&swatch).click();
+            h.run_steps(3);
+            let picker = h.get_by_label("📋").rect();
+            assert!(h.query_by_label("Additive").is_none(), "{color}: an additive color can't be saved");
+            // The numbers beside the copy button: red, green, blue, and how opaque only where that can change.
+            let numbers = h.query_all_by_role(Role::SpinButton).filter(|n| n.rect().y_range().contains(picker.center().y)).count();
+            assert_eq!(numbers, if translucent { 4 } else { 3 }, "{color}");
+        }
     }
 
     /// The color the text `words` is painted in inside `within`, and the fill of the smallest filled box around it.

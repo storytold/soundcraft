@@ -153,8 +153,21 @@ fn resolve(theme: &ThemeDef, mode: Mode) -> craft_theme::Resolved {
 /// it makes them worse.
 static BUILTIN_WARNINGS: std::sync::LazyLock<[Vec<ContrastCheck>; 2]> = std::sync::LazyLock::new(|| {
     let builtin = crate::theme::builtin_theme();
-    [Mode::Dark, Mode::Light].map(|mode| resolve(&builtin, mode).warnings)
+    [Mode::Dark, Mode::Light].map(|mode| failing_pairs(&resolve(&builtin, mode)))
 });
+
+/// The pairs below their minimum in `resolved`: the ones craft-theme checks, and the names in the Tracks, Groups and
+/// Clips lists on a selected row. craft-theme only checks its own text for selected rows there; SoundCraft's lists
+/// keep the ordinary text colours.
+pub(crate) fn failing_pairs(resolved: &craft_theme::Resolved) -> Vec<ContrastCheck> {
+    let color = |token| to_color32(resolved.tokens.color.get(token));
+    let row = crate::theme::composite(color(ColorToken::StateSelected), color(ColorToken::SurfacePanel));
+    let on_row = [ColorToken::TextNormal, ColorToken::TextMuted].map(|fg| {
+        let ratio = crate::theme::contrast_ratio(crate::theme::composite(color(fg), row), row);
+        ContrastCheck { fg, bg: ColorToken::StateSelected, ratio: f64::from(ratio), minimum: 4.5 }
+    });
+    resolved.warnings.iter().copied().chain(on_row).filter(|w| !w.passes()).collect()
+}
 
 /// The share of the built-in ratio a pair SoundCraft's own theme fails has to drop below before a custom look is told
 /// about it, so rounding a colour or nudging it a step stays quiet.
@@ -262,9 +275,31 @@ pub(crate) fn mode_id(mode: Mode) -> &'static str {
     }
 }
 
-/// The mode on screen, which the window edits and `ui.theme.color` defaults to.
+/// The mode on screen, which the window edits.
 pub(crate) fn showing() -> Mode {
     if crate::theme::is_light() { Mode::Light } else { Mode::Dark }
+}
+
+/// The mode a command means when it names none: the one chosen in Appearance, which a `ui.theme` just before it may
+/// have changed without a frame in between. Follow System is the mode on screen.
+fn chosen(app: &SoundApp) -> Mode {
+    match app.ui.theme {
+        crate::theme::ThemeMode::Dark => Mode::Dark,
+        crate::theme::ThemeMode::Light => Mode::Light,
+        crate::theme::ThemeMode::System => showing(),
+    }
+}
+
+/// The editable colours that can be translucent: the theme refuses a surface that isn't opaque.
+static TRANSLUCENT: std::sync::LazyLock<Vec<ColorToken>> = std::sync::LazyLock::new(|| {
+    let builtin = crate::theme::builtin_theme();
+    let half = Color32::from_rgba_unmultiplied(128, 128, 128, 128);
+    editable().filter(|token| pinned(&builtin, Mode::Dark, *token, half).is_ok()).collect()
+});
+
+/// Whether `token` can be translucent; see [`TRANSLUCENT`].
+pub(crate) fn can_be_translucent(token: ColorToken) -> bool {
+    TRANSLUCENT.contains(&token)
 }
 
 /// The colour `token` of the palette `t`, for the tokens SoundCraft reads back from the theme.
@@ -347,13 +382,13 @@ fn colors(app: &SoundApp) -> Value {
             json!({"id": s.id, "label": s.label, "colors": colors})
         })
         .collect();
-    json!({"mode": mode_id(showing()), "sections": sections})
+    json!({"mode": mode_id(chosen(app)), "sections": sections})
 }
 
 fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let path = p.get("token").and_then(Value::as_str).ok_or("ui.theme.color needs a `token`, such as \"surface.panel\"")?;
     let token = editable_token(path).ok_or_else(|| format!("`{path}` is not a colour the look can change; ui.theme.colors lists them"))?;
-    let mode = mode_param(p)?.unwrap_or_else(showing);
+    let mode = mode_param(p)?.unwrap_or_else(|| chosen(app));
     if let Some(value) = p.get("color") {
         let color = match value {
             Value::Null => None,
@@ -368,7 +403,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
     let theme = theme_with(crate::theme::builtin_theme(), look);
-    let warnings = new_warnings(mode, resolve(&theme, mode).warnings);
+    let warnings = new_warnings(mode, failing_pairs(&resolve(&theme, mode)));
     let warnings: Vec<Value> = warnings_for(token, &warnings)
         .map(|(other, w)| json!({"with": other.path(), "ratio": (w.ratio * 100.0).round() / 100.0, "minimum": w.minimum}))
         .collect();
@@ -640,6 +675,39 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_row_the_list_names_do_not_read_on_is_said() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = app();
+        for (mode, row) in [("dark", "#e0e0e0"), ("light", "#202020")] {
+            let reply = app.run("ui.theme.color", json!({"token": "state.selected", "color": row, "mode": mode})).unwrap();
+            let with: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(|w| w["with"].as_str()).collect();
+            assert!(with.contains(&"text.normal") && with.contains(&"text.muted"), "{mode}: {with:?}");
+        }
+        // The window shows it under the text as well.
+        app.sync_look();
+        for mode in [Mode::Dark, Mode::Light] {
+            let in_force = crate::theme::look_warnings(mode);
+            assert!(warnings_for(ColorToken::TextNormal, &in_force).any(|(other, _)| other == ColorToken::StateSelected), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_colour_set_right_after_a_mode_change_goes_to_the_new_mode() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = app();
+        for (mode, color) in [("light", "#d0e0f0"), ("dark", "#203040")] {
+            app.run("ui.theme", json!({"mode": mode})).unwrap();
+            // No frame in between, as with two requests the control channel delivers together.
+            let reply = app.run("ui.theme.color", json!({"token": "surface.panel", "color": color})).unwrap();
+            assert_eq!((&reply["mode"], &reply["color"]), (&json!(mode), &json!(color)));
+            assert_eq!(app.run("ui.theme.colors", json!({})).unwrap()["mode"], mode);
+        }
+        assert_ne!(app.ui.custom_look.dark, app.ui.custom_look.light, "each mode has its own");
+    }
+
+    #[test]
     fn a_pair_the_builtin_theme_fails_is_said_only_when_the_look_makes_it_worse() {
         let mut worsened = 0;
         for mode in [Mode::Dark, Mode::Light] {
@@ -686,7 +754,7 @@ mod tests {
                 let mut look = CustomLook::default();
                 look.set(mode, token, Some(grey));
                 let theme = theme_with(crate::theme::builtin_theme(), &look);
-                let warnings = new_warnings(mode, resolve(&theme, mode).warnings);
+                let warnings = new_warnings(mode, failing_pairs(&resolve(&theme, mode)));
                 for (other, _) in warnings_for(token, &warnings) {
                     assert_ne!(label_of(other), OTHER_COLOR, "{} needs a plain label", other.path());
                     unlisted += usize::from(editable_token(other.path()).is_none());

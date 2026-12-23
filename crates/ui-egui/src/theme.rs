@@ -629,7 +629,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
 }
 
 /// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens, and
-/// the contrast pairs the resolver reports below their minimum.
+/// the contrast pairs below their minimum ([`crate::look::failing_pairs`]).
 fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::ContrastCheck>) {
     // Only colours are read, so size and text size do not matter.
     let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
@@ -644,7 +644,8 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if t.playlist_bg != table.playlist_bg {
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
     }
-    (t, resolved.warnings)
+    let failing = crate::look::failing_pairs(&resolved);
+    (t, failing)
 }
 
 /// The contrast ratio between a custom lane colour and the selected lane made from it.
