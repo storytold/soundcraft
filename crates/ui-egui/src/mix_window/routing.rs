@@ -302,6 +302,8 @@ struct Reached {
     unfit: usize,
     /// Selected tracks above the clicked one, which counting up leaves alone.
     above: usize,
+    /// Tracks out of view (hidden, or in a closed folder), which take no number when inputs count up.
+    out_of_view: usize,
 }
 
 /// The tracks a pick reaches. The clicked track always takes the pick and comes first, as a new bus
@@ -310,7 +312,8 @@ struct Reached {
 ///   "none" goes to both. An output also goes to instrument tracks and routing folders. A folder's
 ///   input stays: it is the bus its members play into, and another would silence them;
 /// - a bus skips the tracks it would feed back into, directly or through other tracks;
-/// - inputs counting up go on from the clicked track to the audio tracks below it; those above keep theirs.
+/// - inputs counting up go on from the clicked track to the audio tracks below it; those above keep theirs,
+///   and so do those out of view, so that the next track in view gets the next input.
 fn route_targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value: &str, count_up: bool) -> Reached {
     let hardware = is_hardware_input(s, input, value);
     let from_bus = input && !hardware && !value.eq_ignore_ascii_case("none");
@@ -332,6 +335,8 @@ fn route_targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value
         };
         if !takes {
             reached.unfit += usize::from(reach == Reach::Selected);
+        } else if count_up && !s.track_shown(t) {
+            reached.out_of_view += 1;
         } else if looped.contains(&t.id) {
             reached.loops += 1;
         } else {
@@ -378,7 +383,12 @@ fn route_summary(input: bool, reached: &Reached, counted: Option<(String, String
         line = crate::localized_format!("{head}: {first} to {last}", head = line, first = first, last = last);
     }
     let unfit = if input { "these tracks can't play that input" } else { "these tracks have no such output" };
-    for (n, why) in [(reached.loops, "the bus would feed back into itself"), (reached.unfit, unfit), (reached.above, "above the clicked track")] {
+    for (n, why) in [
+        (reached.loops, "the bus would feed back into itself"),
+        (reached.unfit, unfit),
+        (reached.above, "above the clicked track"),
+        (reached.out_of_view, "hidden or in a closed folder"),
+    ] {
         if n > 0 {
             line = crate::localized_format!("{head}; {n} skipped: {why}", head = line, n = n, why = crate::localization::text(why));
         }

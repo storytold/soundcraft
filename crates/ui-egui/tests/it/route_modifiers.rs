@@ -54,6 +54,30 @@ fn alt_click_routes_every_track_and_cmd_alt_counts_the_inputs_up() {
     assert!(h.state().engine.session().tracks.iter().all(|t| t.mixer.output == Route::None), "Alt sets every track");
 }
 
+/// A track out of view takes no number, so the next track in view gets the next input. Without counting, Alt reaches it.
+#[test]
+fn inputs_count_up_past_a_track_out_of_view() {
+    let mut h = harness();
+    let gtr = h.state().engine.session().track_by_name("Gtr").unwrap().id;
+    let before = inputs(&h)[1].clone();
+    h.state_mut().run("track.hide", json!({"tracks": [gtr.0], "hidden": true})).unwrap();
+    h.run_steps(3);
+    pick(&mut h, "Input for Vox", "In 1", Modifiers::ALT | Modifiers::COMMAND);
+    assert_eq!(inputs(&h), [Route::Hardware("In 1".into()), before, Route::Hardware("In 2".into())]);
+    assert_eq!(h.state().ui.status, "Set the input of 2 tracks: In 1 to In 2; 1 skipped: hidden or in a closed folder");
+
+    pick(&mut h, "Input for Vox", "In 5", Modifiers::ALT);
+    assert_eq!(inputs(&h), vec![Route::Hardware("In 5".into()); 3], "the same input for all goes to every track");
+
+    h.state_mut().run("track.hide", json!({"tracks": [gtr.0], "hidden": false})).unwrap();
+    h.state_mut().run("track.move_to_new_folder", json!({"tracks": ["Gtr"], "name": "Band"})).unwrap();
+    h.state_mut().run("track.folder_toggle", json!({"track": "Band", "open": false})).unwrap();
+    h.run_steps(3);
+    pick(&mut h, "Input for Vox", "In 3", Modifiers::ALT | Modifiers::COMMAND);
+    let input = |name: &str| h.state().engine.session().track_by_name(name).unwrap().mixer.input.clone();
+    assert_eq!([input("Vox"), input("Gtr"), input("Bass")], ["In 3", "In 5", "In 4"].map(|n| Route::Hardware(n.into())));
+}
+
 /// The search field picks with Enter, and the keys held then count as they do on a click.
 #[test]
 fn enter_in_the_search_field_reads_the_same_keys_and_undoes_in_one_step() {
