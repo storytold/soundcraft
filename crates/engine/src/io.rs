@@ -29,7 +29,7 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, fits_whole, new_track_format, place_decoded};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
@@ -3477,7 +3477,7 @@ impl AafStamp {
 /// are opened; every referenced WAV must be named in that folder (exact name, no search). MXF
 /// recordings are only named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
+pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>, session_rate: Option<u32>) -> Result<Value> {
     use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
     use std::io::Seek;
     let (mut file, aaf) = open_aaf(path, media_dir)?;
@@ -3487,7 +3487,7 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let options = AafOptions { composition, base_dir: &base, default_name: &stem };
+    let options = AafOptions { composition, base_dir: &base, default_name: &stem, session_rate };
     let mut media = LocalMedia { media_dir: Some(media_dir) };
     let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover_from(reader, &options, &mut media) {
@@ -3922,7 +3922,7 @@ fn lenient_canonical(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> {
+pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>, _: Option<u32>) -> Result<Value> {
     Err(EngineError::Io("AAF import needs the desktop app: its media files are read from a local folder".into()))
 }
 

@@ -158,6 +158,9 @@ pub struct AafOptions<'a> {
     pub base_dir: &'a Path,
     /// Session name when the composition has none (usually the AAF file stem).
     pub default_name: &'a str,
+    /// The sample rate of the session the song goes into, when that has one already: the song gets
+    /// it if one of its files has it.
+    pub session_rate: Option<u32>,
 }
 
 /// Readable names for classes that commonly appear in rejected structures.
@@ -975,25 +978,22 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     if b.sources.is_empty() {
         return Err(no_audio_sources(b.missing.iter().map(|m| m.path.as_str())));
     }
-    let mut rates: Vec<u32> = b.sources.iter().map(|s| s.sample_rate).collect();
-    rates.sort_unstable();
-    rates.dedup();
-    let [sample_rate] = rates.as_slice() else {
-        return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));
-    };
+    let sample_rate = b.sources.first().map_or(0, |s| s.sample_rate);
     if frame_rate.is_none() {
         b.warnings.push("No composition timecode: start=0, frame rate defaults to 30".into());
     }
-    Ok(Plan {
+    let mut plan = Plan {
         schema_version: 1,
         name: comp.string(PID_MOB_NAME).unwrap_or_else(|| options.default_name.to_string()),
-        sample_rate: *sample_rate,
+        sample_rate,
         timecode_start,
         frame_rate,
         sources: b.sources,
         tracks: plan_tracks,
         warnings: b.warnings,
-    })
+    };
+    plan.settle_rate(options.session_rate);
+    Ok(plan)
 }
 
 /// Read linked WAV and OP-Atom edits from an open AAF. Leave the file handle and
@@ -1086,9 +1086,6 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
         return Err(no_audio_sources(missing.iter().map(|(_, path, _)| path.as_str())));
     };
-    if sources.iter().any(|s| s.sample_rate != sample_rate) {
-        return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));
-    }
     let rational = |r: turnover::Ratio| Rational(r.0, r.1);
     let mut skipped = vec![0usize; cut.sources.len()];
     let mut tracks = Vec::new();
@@ -1120,7 +1117,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             (Rational(0, 1), None)
         }
     };
-    Ok(Plan {
+    let mut plan = Plan {
         schema_version: 1,
         name: cut.name.unwrap_or_else(|| options.default_name.into()),
         sample_rate,
@@ -1129,7 +1126,9 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         sources,
         tracks,
         warnings,
-    })
+    };
+    plan.settle_rate(options.session_rate);
+    Ok(plan)
 }
 
 /// PCM WAV header properties. Reads chunk headers only; sample data is not loaded.
@@ -1141,15 +1140,17 @@ pub struct WavInfo {
 }
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
 
-/// Integer PCM RIFF/WAVE only (format 1, or WAVE_FORMAT_EXTENSIBLE with the PCM subtype).
+/// Integer and floating-point PCM RIFF/WAVE only (formats 1 and 3, or WAVE_FORMAT_EXTENSIBLE with
+/// either subtype).
 pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String> {
     let mut head = [0u8; 12];
     r.read_exact(&mut head).map_err(|_| "not a RIFF/WAVE file".to_string())?;
     if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
         return Err("Only mono/stereo PCM WAV supported (not RIFF/WAVE)".into());
     }
-    let mut fmt: Option<(u16, u32, u16, u16)> = None;
+    let mut fmt: Option<(u32, u16, u16)> = None;
     for _ in 0..4096 {
         let mut ch = [0u8; 8];
         if r.read_exact(&mut ch).is_err() {
@@ -1166,15 +1167,16 @@ pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String
                 let channels = u16_at(2).ok_or("truncated WAV fmt chunk")?;
                 let rate = f.get(4..8).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("truncated WAV fmt chunk")?;
                 let bits = u16_at(14).ok_or("truncated WAV fmt chunk")?;
-                let pcm = tag == 1 || (tag == 0xfffe && f.get(24..40) == Some(&KSDATAFORMAT_SUBTYPE_PCM[..]));
-                if !pcm {
+                let is = |format: u16, subtype: &[u8; 16]| tag == format || (tag == 0xfffe && f.get(24..40) == Some(&subtype[..]));
+                let float = is(3, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) && matches!(bits, 32 | 64);
+                if !float && !is(1, &KSDATAFORMAT_SUBTYPE_PCM) {
                     return Err("Only mono/stereo PCM WAV supported".into());
                 }
-                fmt = Some((tag, rate, channels, bits));
+                fmt = Some((rate, channels, bits));
                 r.seek(SeekFrom::Current(i64::try_from(padded).unwrap_or(i64::MAX) - f.len() as i64)).map_err(|e| e.to_string())?;
             }
             b"data" => {
-                let (_, sample_rate, channels, bits) = fmt.ok_or("WAV data before fmt chunk")?;
+                let (sample_rate, channels, bits) = fmt.ok_or("WAV data before fmt chunk")?;
                 let frame = u64::from(channels) * u64::from(bits.div_ceil(8));
                 if frame == 0 || sample_rate == 0 {
                     return Err("invalid WAV format".into());
@@ -1297,7 +1299,11 @@ mod tests {
     fn wav_headers_are_read_without_sample_data() {
         let info = wav_info(std::io::Cursor::new(wav(1, 2, 24, 6 * 1000, 3))).unwrap();
         assert_eq!(info, WavInfo { channels: 2, sample_rate: 48000, frames: 1000 });
-        assert!(wav_info(std::io::Cursor::new(wav(3, 1, 32, 400, 0))).is_err());
+        let info = wav_info(std::io::Cursor::new(wav(3, 1, 32, 400, 0))).unwrap();
+        assert_eq!(info, WavInfo { channels: 1, sample_rate: 48000, frames: 100 });
+        assert_eq!(wav_info(std::io::Cursor::new(wav(3, 1, 64, 800, 0))).unwrap().frames, 100);
+        assert!(wav_info(std::io::Cursor::new(wav(3, 1, 16, 400, 0))).is_err(), "there is no 16-bit float");
+        assert!(wav_info(std::io::Cursor::new(wav(17, 1, 4, 400, 0))).is_err(), "ADPCM");
         assert!(wav_info(std::io::Cursor::new(b"RIFX\0\0\0\0WAVE".to_vec())).is_err());
     }
 }

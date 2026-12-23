@@ -236,7 +236,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.radio_value(&mut state.absolute,false,"Relative to session start");
                         ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
-                        ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");
+                        ui.small("An empty destination adopts the source rate and timecode. Files at another rate are converted.");
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());

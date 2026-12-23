@@ -525,7 +525,7 @@ pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> 
 }
 
 /// [`load_source`] for a WAV of an AAF import, which must have this sample rate, channel count and
-/// length in frames.
+/// length in frames. One at another rate than the session's is read whole and converted.
 pub(crate) fn load_described(src: &Source, path: &Path, rate: u32, described: (u32, u16, u64)) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
     let how = How { described: Some(described), ..How::default() };

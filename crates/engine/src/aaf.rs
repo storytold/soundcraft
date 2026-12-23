@@ -6,7 +6,7 @@ mod embedded;
 mod linked;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
-use soundcraft_interchange::{Imported, Plan, build_session};
+use soundcraft_interchange::{Imported, Media, Plan, build_session};
 use soundcraft_model::{ClipContent, ClipId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
@@ -27,13 +27,27 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
     };
     #[cfg(not(target_arch = "wasm32"))]
     let composition = chosen.as_deref().or(composition);
-    let plan = crate::io::read_aaf_plan(path, media_dir, composition)?;
+    let session = engine.session();
+    let session_rate = (!is_empty(session)).then(|| session.sample_rate.hz());
+    let plan = crate::io::read_aaf_plan(path, media_dir, composition, session_rate)?;
     let mut parsed: Plan = serde_json::from_value(plan).map_err(|e| bad(e.to_string()))?;
     #[cfg(any(unix, windows))]
     let (linked, offline) = linked::locate(engine, &mut parsed, media_dir).map(|l| (l.linked, l.offline))?;
     #[cfg(not(any(unix, windows)))]
     let (linked, offline) = (0, Vec::<String>::new());
     let _ = engine;
+    // A WAV too long to be read whole, as converting it needs, is left out, not the whole song.
+    let rate = parsed.sample_rate;
+    let too_long: HashMap<String, String> = parsed
+        .sources
+        .iter()
+        .filter(|m| m.file_reference.is_none() && m.sample_rate != rate && !crate::io::fits_whole(m.frames, m.channels, m.sample_rate, rate))
+        .map(|m| (m.key.clone(), "it is too long to convert".to_owned()))
+        .collect();
+    parsed.leave_out(&too_long);
+    if parsed.sources.is_empty() {
+        return Err(bad(parsed.warnings.join("; ")));
+    }
     let plan = json!(parsed);
     let built = build_session(parsed).map_err(|e| bad(e.to_string()))?;
     let s = built.session;
@@ -82,13 +96,22 @@ pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> 
     finish(destination, mapping, offset, media, built, decode)
 }
 
+/// Whether nothing is in the session yet, so that it takes the song's sample rate and timecode.
+fn is_empty(session: &Session) -> bool {
+    session.tracks.is_empty() && session.sources.is_empty()
+}
+
 /// Checks the built tracks against the destination, maps their positions, then reads their audio
 /// with `decode` and merges them into a copy of the destination.
 fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built: Imported, decode: Decode) -> Result<(Session, Value)> {
     let mut incoming = built.session;
-    let empty = destination.tracks.is_empty() && destination.sources.is_empty();
+    let empty = is_empty(destination);
     if !empty && incoming.sample_rate != destination.sample_rate {
-        return Err(bad("sample rates differ; sample-rate conversion is not implemented"));
+        return Err(bad(format!(
+            "sample rates differ: the song is {} Hz and this session {} Hz; import it into a new session",
+            incoming.sample_rate.hz(),
+            destination.sample_rate.hz()
+        )));
     }
     let origin = if empty { incoming.timecode_start } else { destination.timecode_start };
     let shift = if mapping == "absolute" { incoming.timecode_start.checked_sub(origin) } else { Some(0) }
@@ -173,11 +196,15 @@ fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {
     Ok(selected)
 }
 
-/// How many f32 samples an imported source keeps in memory; `None` for one too long to import.
-fn held_cost(src: &soundcraft_model::Source) -> Option<u64> {
+/// How many f32 samples an imported source keeps in memory; `None` for one too long to import. One
+/// `converted` to the song's rate is held whole.
+fn held_cost(src: &soundcraft_model::Source, converted: bool) -> Option<u64> {
     #[cfg(any(unix, windows))]
-    return crate::io::managed::linked_cost(src.frames, src.channels);
+    if !converted {
+        return crate::io::managed::linked_cost(src.frames, src.channels);
+    }
     #[cfg(not(any(unix, windows)))]
+    let _ = converted;
     src.frames.checked_mul(u64::from(src.channels))
 }
 
@@ -209,14 +236,22 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     for media in plan.sources.iter_mut().filter(|m| m.file_reference.is_some()) {
         media.path = linked::hint(engine, media, Path::new(media_dir))?;
     }
+    // What the plan says each file holds, to check it against: a converted source, made from it
+    // below, is described at the song's rate.
+    let files: Vec<Media> = plan.sources.clone();
+    let rate = plan.sample_rate;
     let built = build_session(plan).map_err(|e| bad(e.to_string()))?;
     let mut held_samples = 0u64;
-    for src in &built.session.sources {
+    for (src, file) in built.session.sources.iter().zip(&files) {
         #[cfg(not(any(unix, windows)))]
         if src.media_identity.is_some() {
             return Err(bad("MXF recordings need the desktop app"));
         }
-        held_samples = held_cost(src)
+        let converted = file.sample_rate != rate;
+        if converted && !crate::io::fits_whole(file.frames, file.channels, file.sample_rate, rate) {
+            return Err(bad(format!("too long to convert: {}", src.path)));
+        }
+        held_samples = held_cost(src, converted)
             .and_then(|cost| held_samples.checked_add(cost))
             .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
             .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
@@ -232,9 +267,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     let mut finder = crate::io::managed::Finder::for_import(engine, Path::new(&media_dir));
     let _ = engine;
     let decode: Decode = Box::new(move |incoming: &mut Session| {
-        #[cfg(any(unix, windows))]
-        let rate = incoming.sample_rate.hz();
-        for src in &mut incoming.sources {
+        for (src, file) in incoming.sources.iter_mut().zip(&files) {
             #[cfg(any(unix, windows))]
             if src.media_identity.is_some() {
                 if let Some(audio) = linked::load(&mut finder, src, rate) {
@@ -244,27 +277,34 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             }
             // Confined again right before the read, in case the folder changed since the check above.
             crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir))?;
-            // A long WAV plays from where it is until the session is saved, which copies it.
+            let changed = || bad(format!("media changed since analysis: {}", src.path));
+            // A long WAV plays from where it is until the session is saved, which copies it. One
+            // that has to be converted is read whole.
             #[cfg(any(unix, windows))]
-            if crate::io::managed::plays_from_disk(src.frames, src.channels) {
-                let described = (src.sample_rate, src.channels, src.frames);
+            if crate::io::managed::plays_from_disk(file.frames, file.channels) {
+                let described = (file.sample_rate, file.channels, file.frames);
                 let loaded = crate::io::managed::load_described(src, Path::new(&src.path), rate, described)?;
-                // It was counted as playing from disk, not as held whole.
-                if loaded.metadata.0 != soundcraft_model::FileFormat::Wav || soundcraft_mix::streamed(&loaded.audio).is_none() {
-                    return Err(bad(format!("media changed since analysis: {}", src.path)));
+                let streamed = soundcraft_mix::streamed(&loaded.audio).is_some();
+                // Only a converted one was counted as held whole.
+                if loaded.metadata.0 != soundcraft_model::FileFormat::Wav || streamed == (file.sample_rate != rate) {
+                    return Err(changed());
                 }
-                src.reference.digest = Some(loaded.digest);
+                if streamed {
+                    src.reference.digest = Some(loaded.digest);
+                }
                 incoming.pool.insert(src.id, loaded.audio);
                 continue;
             }
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
             let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
-            if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
+            if (info.sample_rate, info.channels, info.frames) != (file.sample_rate, file.channels, file.frames)
                 || soundcraft_model::FileFormat::of(&info) != soundcraft_model::FileFormat::Wav
             {
-                return Err(bad(format!("media changed since analysis: {}", src.path)));
+                return Err(changed());
             }
             let (_, buffer) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
+            let buffer = crate::io::at_rate(buffer, rate, crate::io::MAX_IMPORT_SAMPLES)
+                .map_err(|e| bad(format!("{}: {}", src.path, e.message("too long to convert"))))?;
             incoming.pool.insert(src.id, Arc::new(SourceAudio::new(buffer)));
         }
         Ok(())
