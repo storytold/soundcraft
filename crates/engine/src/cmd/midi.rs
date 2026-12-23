@@ -1,10 +1,10 @@
 //! MIDI note editing (MIDI Editor, pencil on MIDI tracks).
-use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, tracks_required};
+use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, track_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{Clip, ClipContent, ClipId, Session};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -19,10 +19,34 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             new_clip
         ),
-        cmd!("midi.note_add", "Add Note", [], None, "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0}", always, note_add),
-        cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
+        cmd!(
+            "midi.note_add",
+            "Add Note",
+            [],
+            None,
+            "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0} — 960 ticks per quarter note",
+            always,
+            note_add
+        ),
+        cmd!(
+            "midi.note_edit",
+            "Edit Note",
+            [],
+            None,
+            "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?} — 960 ticks per quarter note",
+            always,
+            note_edit
+        ),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
-        cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!(
+            "midi.notes_move",
+            "Move Notes",
+            [],
+            None,
+            "{clip, indices: [n], ticks?: 0, semitones?: 0} — 960 ticks per quarter note",
+            always,
+            notes_move
+        ),
         cmd!(
             "midi.notes_velocity",
             "Change Note Velocity",
@@ -32,14 +56,40 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             notes_velocity
         ),
+        cmd!(
+            "midi.fret_write",
+            "Write Fret Note",
+            [],
+            None,
+            "{clip, string: 1-6 (1 = high E, standard tuning), fret: 0-24, start_ticks? (default: the insertion point, which then moves on by the length; playback goes on where it is), length_ticks? (default: the grid), velocity?: 100}",
+            always,
+            fret_write
+        ),
+        cmd!(
+            noundo "midi.audition",
+            "Audition Note",
+            [],
+            None,
+            "{track, on: bool, note: 0-127 (required with on: true; without it, on: false releases every auditioned note on the track), velocity?: 1-127 (default 100)}",
+            always,
+            audition
+        ),
         cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
+        cmd!(
+            noundo "midi.reference_tracks",
+            "Show Notes in MIDI Editor",
+            [],
+            None,
+            "{tracks?, shown?: bool} (toggles when omitted) — MIDI tracks whose notes the MIDI Editor shows, read-only, behind the edited clip",
+            has_tracks,
+            reference_tracks
+        ),
     ]
 }
 
-/// How the MIDI Editor shows the clip it edits: the piano roll, or the Step Sequencer (#2394, which
-/// edits through `midi.step_grid` and `midi.step_set`). The fretboard is named so the editor's view
-/// switch can show it as not available yet.
+/// How the MIDI Editor shows the clip it edits: the piano roll, the Step Sequencer (#2394, which
+/// edits through `midi.step_grid` and `midi.step_set`) or the fretboard (`midi.fret_write`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiEditorView {
     PianoRoll,
@@ -63,16 +113,11 @@ impl MidiEditorView {
         Self::ALL.into_iter().find(|v| v.id() == id)
     }
 
-    /// Whether the editor can show this view yet.
-    pub fn available(self) -> bool {
-        self != MidiEditorView::Fretboard
-    }
-
-    /// The view the MIDI Editor shows in `s`. A saved value naming a view that is not available
+    /// The view the MIDI Editor shows in `s`. A saved value naming no view known here
     /// (from a newer version, say) shows the piano roll.
     pub fn current(s: &Session) -> Self {
         let code = s.edit.value(VIEW_KEY, 0.0);
-        Self::ALL.into_iter().find(|v| f64::from(*v as u8) == code && v.available()).unwrap_or(MidiEditorView::PianoRoll)
+        Self::ALL.into_iter().find(|v| f64::from(*v as u8) == code).unwrap_or(MidiEditorView::PianoRoll)
     }
 }
 
@@ -113,6 +158,12 @@ impl MidiEditorTool {
         let code = s.edit.value(TOOL_KEY, 0.0);
         Self::ALL.into_iter().find(|t| f64::from(*t as u8) == code).unwrap_or(MidiEditorTool::Select)
     }
+
+    /// Whether the tool does anything in `view`. The Fretboard view writes the note of the fret
+    /// clicked, with Select as with Draw; it has nothing for Erase to do.
+    pub fn works_in(self, view: MidiEditorView) -> bool {
+        !(self == MidiEditorTool::Erase && view == MidiEditorView::Fretboard)
+    }
 }
 
 /// The key in the session's view settings that keeps the MIDI Editor's tool.
@@ -131,14 +182,17 @@ fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("midi.editor_tool", "tool must be a string: select, draw or erase"));
     };
     let tool = MidiEditorTool::from_id(id).ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw or erase"))?;
+    if !tool.works_in(MidiEditorView::current(e.session())) {
+        return Err(bad("midi.editor_tool", "the Erase tool does nothing in the Fretboard view: use Select or Draw there"));
+    }
     if MidiEditorTool::current(e.session()) != tool {
         e.session_mut().edit.values.insert(TOOL_KEY.to_string(), f64::from(tool as u8));
     }
     Ok(json!({"tool": tool.id()}))
 }
 
-/// Set (or, without `view`, report) the MIDI Editor's view. A view that is not available yet is
-/// refused and the current one kept, so no caller lands on an empty editor.
+/// Set (or, without `view`, report) the MIDI Editor's view. An unknown view is refused
+/// and the current one kept, so no caller lands on an empty editor.
 fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
     if p.get("view").is_none() {
         return Ok(json!({"view": MidiEditorView::current(e.session()).id()}));
@@ -147,13 +201,221 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("midi.editor_view", "view must be a string: piano_roll, step_grid or fretboard"));
     };
     let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
-    if !view.available() {
-        return Err(bad("midi.editor_view", "the fretboard view is not available yet"));
-    }
     if MidiEditorView::current(e.session()) != view {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
     }
     Ok(json!({"view": view.id()}))
+}
+
+/// Sound or release a note on a track's instrument, the way the MIDI Editor's piano keys and frets
+/// do, whether or not the track is armed or monitored. The host plays it on the audio output; the
+/// reply says `sent: false`, with a `reason`, when nothing can sound it (no audio output, as in
+/// the CLI and headless MCP, no instrument on the track, or an inactive track), so a caller never
+/// takes a silent note for a played one. Releases follow the same path: whoever sounds a note
+/// releases it, or releases them all with `{track, on: false}`.
+fn audition(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.audition";
+    let track = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
+    let on = p.get("on").ok_or_else(|| bad(CMD, "`on` required: true sounds the note, false releases it"))?;
+    let on = on.as_bool().ok_or_else(|| bad(CMD, "`on` must be true or false"))?;
+    let note = match p.get("note") {
+        None if on => return Err(bad(CMD, "`note` required: a MIDI pitch, 0-127")),
+        None => None,
+        Some(v) => {
+            Some(v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 127).ok_or_else(|| bad(CMD, "`note` must be a MIDI pitch, 0-127"))?)
+        }
+    };
+    let velocity = match p.get("velocity") {
+        None => 100,
+        Some(v) => {
+            v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| (1..=127).contains(n)).ok_or_else(|| bad(CMD, "`velocity` must be 1-127"))?
+        }
+    };
+    let t = e.session().track(track).ok_or_else(|| bad(CMD, "no such track"))?;
+    if !t.kind.is_midi() {
+        return Err(bad(CMD, format!("`{}` is not a MIDI or instrument track", t.name)));
+    }
+    let why = if t.inactive {
+        Some(("inactive", "the track is inactive"))
+    } else if t.instrument.is_none() {
+        Some(("no_instrument", "the track has no instrument to play the note"))
+    } else if !e.live_audio {
+        Some(("no_audio_output", "there is no audio output to play the note on (the CLI and headless MCP have none)"))
+    } else {
+        None
+    };
+    // A release goes out even when nothing could sound now: the note may have been sounded
+    // before the track or the output changed.
+    let send = why.is_none() || (!on && e.live_audio);
+    if send {
+        e.transport_requests.push(crate::TransportRequest::Audition { track, note, velocity: if on { velocity } else { 0 } });
+    }
+    let mut reply = json!({"track": track.0, "note": note, "on": on, "sent": send});
+    if let Some((code, message)) = why.filter(|_| !send) {
+        reply["reason"] = json!(code);
+        reply["message"] = json!(message);
+    }
+    Ok(reply)
+}
+
+/// The open strings of a six-string guitar in standard tuning, as MIDI pitches, from string 1 (the
+/// high E) to string 6 (the low E).
+pub const STANDARD_TUNING: [u8; 6] = [64, 59, 55, 50, 45, 40];
+
+/// The highest fret `midi.fret_write` takes.
+pub const MAX_FRET: u8 = 24;
+
+/// The pitch of `fret` on `string` (1 = high E) in standard tuning, or `None` off the neck.
+pub fn fret_pitch(string: u8, fret: u8) -> Option<u8> {
+    let open = STANDARD_TUNING.get(usize::from(string).checked_sub(1)?)?;
+    (fret <= MAX_FRET).then(|| open + fret)
+}
+
+/// A pitch's name in scientific pitch notation, the one guitarists use: middle C (60) is C4, so a
+/// guitar's open strings read E2 A2 D3 G3 B3 E4. The piano roll keeps the app's own naming, where
+/// middle C is C3 ([`soundcraft_midi::note_name`]).
+pub fn scientific_note_name(pitch: u8) -> String {
+    const CLASSES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let class = CLASSES.get(usize::from(pitch % 12)).copied().unwrap_or("?");
+    format!("{class}{}", i32::from(pitch / 12) - 1)
+}
+
+/// The grid step in ticks at session tick `at`, from the session's grid value (a sixteenth for a
+/// non-musical grid). A bar grid follows the meter there, so a bar in 3/4 is three quarter notes.
+fn grid_ticks(s: &Session, at: i64) -> i64 {
+    match s.edit.grid {
+        soundcraft_time::GridValue::Note { value, dotted, triplet } => {
+            let mut g = if value == soundcraft_time::NoteValue::Bar { s.tempo.meter_at_tick(at).ticks_per_bar() } else { value.ticks() };
+            if dotted {
+                g = g * 3 / 2;
+            }
+            if triplet {
+                g = g * 2 / 3;
+            }
+            g.max(1)
+        }
+        _ => TICKS_PER_QUARTER / 4,
+    }
+}
+
+/// Whether the transport plays once the requests already waiting for the host have run.
+fn plays_on(e: &Engine) -> bool {
+    use crate::TransportRequest as R;
+    e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
+        R::Play | R::PlayFrom(_) | R::PlaySelection => true,
+        R::Stop | R::Pause | R::ResetSession => false,
+        R::TogglePlay => !playing,
+        _ => playing,
+    })
+}
+
+/// Write the note a fret plays into a MIDI clip. Without `start_ticks` the note goes at the
+/// insertion point, which must be inside the clip, and the insertion point then moves on by the
+/// note's length, so successive frets write a line of notes. While playing, only the insertion point
+/// moves and playback goes on where it is; stopped, the transport goes with it. While recording, the
+/// insertion point stays where it is, so only a write with `start_ticks` is taken then.
+fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.fret_write";
+    let id = clip_id(p, CMD)?;
+    let string = p.get("string").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "`string` required: 1 (high E) to 6 (low E)"))?;
+    let fret = p.get("fret").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "`fret` required: 0 to 24"))?;
+    let pitch = u8::try_from(string)
+        .ok()
+        .zip(u8::try_from(fret).ok())
+        .and_then(|(s, f)| fret_pitch(s, f))
+        .ok_or_else(|| bad(CMD, "no such fret: strings are 1 (high E) to 6 (low E), frets 0 to 24"))?;
+    let s = e.session();
+    let Some((_, clip)) = s.find_clip(id) else { return Err(bad(CMD, "no such clip")) };
+    let (sr, clip_start, clip_end) = (s.sample_rate, clip.start, clip.end());
+    let base = s.tempo.samples_to_ticks(clip_start, sr);
+    let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
+    let at_insertion = p.get("start_ticks").is_none();
+    let start = if at_insertion {
+        // Also a Record still waiting in this pass: it starts the take before this write is done.
+        if e.transport.recording || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record)) {
+            return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
+        }
+        // Check the sample position first: rounding to ticks can pull a point just outside an
+        // off-grid clip edge onto the clip's first or last tick.
+        let insertion = s.edit.selection.start;
+        let at = s.tempo.samples_to_ticks(insertion, sr) - base;
+        if !(clip_start..clip_end).contains(&insertion) || !(0..len_ticks).contains(&at) {
+            return Err(bad(CMD, "the insertion point is outside the clip: place it inside the clip, or pass start_ticks"));
+        }
+        at
+    } else {
+        // An explicit start has to be inside the clip too, as the insertion point does: a note
+        // written past the clip's end would be stored where nothing plays or shows it.
+        let at = p.get("start_ticks").and_then(Value::as_i64).ok_or_else(|| bad(CMD, "start_ticks must be a whole number of ticks"))?;
+        if !(0..len_ticks).contains(&at) {
+            return Err(bad(CMD, format!("start_ticks {at} is outside the clip: use 0 to {}", len_ticks - 1)));
+        }
+        at
+    };
+    let length = i64_or(p, "length_ticks", grid_ticks(s, base.saturating_add(start))).max(1);
+    let velocity = i64_or(p, "velocity", 100);
+    let added = note_add(e, &json!({"clip": id.0, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))?;
+    let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": scientific_note_name(pitch), "start_ticks": start, "length_ticks": length});
+    if at_insertion {
+        let playing = plays_on(e);
+        let s = e.session_mut();
+        let next = s.tempo.tick_to_samples(base.saturating_add(start).saturating_add(length), sr);
+        s.edit.selection = soundcraft_time::Range::point(next);
+        if !playing {
+            s.edit.playhead = next;
+            e.transport_requests.push(crate::TransportRequest::Locate(next));
+        }
+        reply["next"] = json!(next);
+    }
+    Ok(reply)
+}
+
+/// `edit.flags` key that marks a track as a MIDI Editor reference track.
+fn reference_flag(t: TrackId) -> String {
+    format!("midi_editor.reference.{}", t.0)
+}
+
+/// The MIDI tracks whose notes the MIDI Editor shows behind the edited clip, in track order.
+/// A flag left by a deleted track is ignored, and no later track gets its id: only Undo rewinds the
+/// ID counter, and [`reference_kept_by_undo`] leaves out the tracks it removes.
+pub fn midi_reference_tracks(s: &Session) -> Vec<TrackId> {
+    s.tracks.iter().filter(|t| t.kind.is_midi() && s.edit.flag(&reference_flag(t.id))).map(|t| t.id).collect()
+}
+
+/// The reference flags `to` needs changed, with their new values, to show the tracks `from` shows:
+/// Undo and Redo keep them, like [`KEPT_BY_UNDO`]. Only tracks in both sessions count. Undo rewinds
+/// the ID counter, so a flag kept for a track it removed would show the next track made, and a track
+/// it brings back comes with its own flag.
+pub(crate) fn reference_kept_by_undo(from: &Session, to: &Session) -> Vec<(String, bool)> {
+    let changed = |id| {
+        let flag = reference_flag(id);
+        let shown = from.edit.flag(&flag);
+        (to.edit.flag(&flag) != shown && to.track(id).is_some()).then_some((flag, shown))
+    };
+    from.tracks.iter().filter(|t| t.kind.is_midi()).filter_map(|t| changed(t.id)).collect()
+}
+
+fn reference_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.reference_tracks";
+    // `tracks_param` reads only a list, so a name or number there would fall through to the
+    // selected tracks and change the wrong ones.
+    if p.get("tracks").is_some_and(|v| !v.is_null() && !v.is_array()) {
+        return Err(bad(CMD, "`tracks` must be a list of track ids or names"));
+    }
+    let tracks = tracks_required(e, CMD, p)?;
+    let s = e.session();
+    if let Some(t) = tracks.iter().find_map(|id| s.track(*id).filter(|t| !t.kind.is_midi())) {
+        return Err(bad(CMD, format!("{} is not a MIDI track", t.name)));
+    }
+    let shown = match p.get("shown") {
+        None => !tracks.iter().all(|t| s.edit.flag(&reference_flag(*t))),
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`shown` must be true or false"))?,
+    };
+    let s = e.session_mut();
+    for t in &tracks {
+        s.edit.set_flag(&reference_flag(*t), shown);
+    }
+    Ok(json!({"shown": shown, "tracks": tracks, "reference": midi_reference_tracks(e.session())}))
 }
 
 pub(super) fn seq_ref<'a>(e: &'a Engine, id: ClipId, cmd: &str) -> Result<&'a Sequence> {
@@ -375,6 +637,7 @@ fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TransportRequest;
     use soundcraft_model::{ChannelFormat, TrackKind};
 
     #[test]
@@ -409,17 +672,244 @@ mod tests {
     }
 
     #[test]
-    fn editor_view_switches_to_the_step_sequencer_and_refuses_views_not_built_yet() {
+    fn editor_view_switches_to_the_step_sequencer_and_refuses_unknown_views() {
         let mut e = Engine::default();
         assert_eq!(e.execute("midi.editor_view", &json!({"view": "step_grid"})).unwrap()["view"], "step_grid");
         assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "step_grid", "the view is kept");
         assert_eq!(e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap()["view"], "piano_roll");
-        for view in [json!("fretboard"), json!("score"), json!(1), Value::Null] {
+        for view in [json!("score"), json!(1), Value::Null] {
             let before = e.session().edit.values.clone();
             assert!(e.execute("midi.editor_view", &json!({"view": view})).is_err(), "{view} should be refused");
             assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");
             assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "piano_roll");
         }
+    }
+
+    #[test]
+    fn the_fretboard_view_can_be_chosen_and_kept() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_view", &json!({"view": "fretboard"})).unwrap()["view"], "fretboard");
+        assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "fretboard");
+        assert_eq!(MidiEditorView::current(e.session()), MidiEditorView::Fretboard);
+    }
+
+    /// A one-bar MIDI clip at the start of a new instrument track, with the insertion point at 0.
+    fn guitar_clip(e: &mut Engine) -> u64 {
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Guitar"));
+        e.execute("midi.new_clip", &json!({"track": t.0, "start": 0})).unwrap()["clip"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn a_fret_writes_its_pitch_at_the_insertion_point_and_moves_on() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        let open = e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": 0})).unwrap();
+        assert_eq!(open["name"], "B3", "the reply names the note as guitarists do, middle C being C4");
+        let fifth = e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": 5})).unwrap();
+        let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].clone();
+        let (a, b) = (&notes[0], &notes[1]);
+        assert!(b["pitch"].as_i64() > a["pitch"].as_i64(), "a higher fret plays a higher note: {notes}");
+        assert_eq!(b["pitch"].as_i64().unwrap() - a["pitch"].as_i64().unwrap(), 5, "each fret is a semitone");
+        assert!(b["start"].as_i64() > a["start"].as_i64(), "the second fret is written after the first: {notes}");
+        assert_eq!(a["start"].as_i64().unwrap() + a["length"].as_i64().unwrap(), b["start"].as_i64().unwrap(), "with no gap");
+        assert!(fifth["next"].as_i64() > open["next"].as_i64(), "the insertion point moves on each time");
+        // The open B string sounds lower than the open high E and higher than the open G.
+        assert!(fret_pitch(1, 0) > fret_pitch(2, 0) && fret_pitch(2, 0) > fret_pitch(3, 0));
+        // Writing two notes is two undo steps, and undoing one takes back its insertion point too.
+        let before = e.session().edit.selection;
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().edit.selection.start < before.start);
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_fret_write_during_a_take_leaves_the_take_where_it_is() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        e.transport.recording = true;
+        e.transport_requests.clear();
+        let (at, playhead) = (e.session().edit.selection, e.session().edit.playhead);
+        let refused = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0}));
+        assert!(refused.as_ref().is_err_and(|m| m.to_string().contains("recording")), "the refusal says why: {refused:?}");
+        // An explicit start still writes, as it never moves the insertion point.
+        e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0, "start_ticks": 0})).unwrap();
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+        assert_eq!((e.session().edit.selection, e.session().edit.playhead), (at, playhead));
+        assert!(!e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_))), "nothing seeks the take");
+    }
+
+    #[test]
+    fn a_fret_write_while_playing_moves_only_the_insertion_point() {
+        let locates = |e: &Engine| e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_)));
+        // Playing, or about to play once the requests before the write have run.
+        for pending in [false, true] {
+            let mut e = Engine::default();
+            let clip = guitar_clip(&mut e);
+            e.transport_requests.clear();
+            if pending {
+                e.execute("transport.play", &json!({})).unwrap();
+            } else {
+                e.transport.playing = true;
+            }
+            for _ in 0..2 {
+                let before = e.session().edit.selection.start;
+                let wrote = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
+                assert!(e.session().edit.selection.start > before, "the insertion point moves on: {wrote}");
+                assert!(!locates(&e), "pending {pending}: playback goes on where it is");
+            }
+            // Stopped, the transport goes with the insertion point, as after a click in the timeline.
+            e.transport.playing = false;
+            e.transport_requests.clear();
+            e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
+            assert!(locates(&e));
+        }
+    }
+
+    #[test]
+    fn a_fret_write_after_a_record_in_the_same_pass_is_refused_too() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        e.transport_requests.clear();
+        e.execute("transport.record", &json!({})).unwrap();
+        let refused = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0}));
+        assert!(refused.as_ref().is_err_and(|m| m.to_string().contains("recording")), "a Record waiting in this pass counts: {refused:?}");
+        assert!(!e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_))), "nothing will seek the take");
+    }
+
+    #[test]
+    fn a_bar_grid_writes_a_bar_of_the_meter() {
+        let mut e = Engine::default();
+        e.session_mut().tempo = soundcraft_time::TempoMap::new(120.0, 3, 4).unwrap();
+        e.session_mut().edit.grid = soundcraft_time::GridValue::Note { value: soundcraft_time::NoteValue::Bar, dotted: false, triplet: false };
+        let clip = guitar_clip(&mut e);
+        let end = e.session().find_clip(ClipId(clip)).map(|(_, c)| c.end()).unwrap();
+        let wrote = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
+        assert!(wrote["length_ticks"].as_i64() < Some(soundcraft_time::NoteValue::Whole.ticks()), "a 3/4 bar is shorter than a whole note: {wrote}");
+        assert_eq!(wrote["next"].as_i64(), Some(end), "the insertion point moves on to the next bar line");
+    }
+
+    #[test]
+    fn a_fret_off_the_neck_or_outside_the_clip_writes_nothing() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        for bad in [json!({"string": 0, "fret": 0}), json!({"string": 7, "fret": 0}), json!({"string": 1, "fret": 99}), json!({"string": 1})] {
+            let mut p = bad.clone();
+            p["clip"] = json!(clip);
+            assert!(e.execute("midi.fret_write", &p).is_err(), "{bad} should be refused");
+        }
+        e.execute("transport.locate", &json!({"at": 10_000_000})).unwrap();
+        assert!(e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).is_err(), "the insertion point is past the clip");
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(0));
+        // An explicit start writes there and leaves the insertion point alone.
+        let at = e.session().edit.selection;
+        e.execute("midi.fret_write", &json!({"clip": clip, "string": 6, "fret": 3, "start_ticks": 240})).unwrap();
+        assert_eq!(e.session().edit.selection, at);
+    }
+
+    #[test]
+    fn an_audition_goes_to_an_unarmed_track_and_its_release_follows() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        assert!(!e.session().track(t).unwrap().mixer.record_arm);
+        // No audio output (the CLI, headless MCP): the reply says so, and nothing is queued.
+        let r = e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": true})).unwrap();
+        assert_eq!((r["sent"].clone(), r["reason"].clone()), (json!(false), json!("no_audio_output")));
+        assert!(e.transport_requests.is_empty());
+        // With one, the note goes to the host, then its release, then a release of them all.
+        e.live_audio = true;
+        let r = e.execute("midi.audition", &json!({"track": "Keys", "note": 60, "velocity": 90, "on": true})).unwrap();
+        assert_eq!(r["sent"], true);
+        e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": false})).unwrap();
+        e.execute("midi.audition", &json!({"track": t.0, "on": false})).unwrap();
+        assert_eq!(
+            e.transport_requests,
+            [
+                TransportRequest::Audition { track: t, note: Some(60), velocity: 90 },
+                TransportRequest::Audition { track: t, note: Some(60), velocity: 0 },
+                TransportRequest::Audition { track: t, note: None, velocity: 0 },
+            ]
+        );
+        assert!(!e.can_undo(), "auditioning changes nothing in the session");
+        // A track without an instrument says why it is silent, and still lets a release through.
+        e.transport_requests.clear();
+        e.session_mut().track_mut(t).unwrap().instrument = None;
+        let r = e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": true})).unwrap();
+        assert_eq!((r["sent"].clone(), r["reason"].clone()), (json!(false), json!("no_instrument")));
+        assert_eq!(e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": false})).unwrap()["sent"], true);
+    }
+
+    #[test]
+    fn a_hostile_audition_is_refused_and_queues_nothing() {
+        let mut e = Engine { live_audio: true, ..Default::default() };
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        let audio = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        for p in [
+            json!({"track": 999_999, "note": 60, "on": true}),
+            json!({"track": "nobody", "note": 60, "on": true}),
+            json!({"track": audio.0, "note": 60, "on": true}),
+            json!({"note": 60, "on": true}),
+            json!({"track": t.0, "note": 128, "on": true}),
+            json!({"track": t.0, "note": -1, "on": true}),
+            json!({"track": t.0, "note": "C3", "on": true}),
+            json!({"track": t.0, "note": 60.5, "on": true}),
+            json!({"track": t.0, "on": true}),
+            json!({"track": t.0, "note": 60}),
+            json!({"track": t.0, "note": 60, "on": "yes"}),
+            json!({"track": t.0, "note": 60, "on": true, "velocity": 0}),
+            json!({"track": t.0, "note": 60, "on": true, "velocity": 300}),
+        ] {
+            assert!(e.execute("midi.audition", &p).is_err(), "{p} should be refused");
+        }
+        assert!(e.transport_requests.is_empty());
+    }
+
+    #[test]
+    fn erase_is_refused_in_the_fretboard_view() {
+        let mut e = Engine::default();
+        e.execute("midi.editor_view", &json!({"view": "fretboard"})).unwrap();
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "erase"})).is_err(), "Erase has nothing to do on the neck");
+        assert_eq!(MidiEditorTool::current(e.session()), MidiEditorTool::Select, "the tool is kept");
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "draw"})).is_ok());
+        e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap();
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "erase"})).is_ok(), "the piano roll takes Erase");
+    }
+
+    #[test]
+    fn an_explicit_start_outside_the_clip_writes_nothing() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        let s = e.session();
+        let (_, c) = s.find_clip(ClipId(clip)).unwrap();
+        let len = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        for start in [len, len + 1160, -1] {
+            let r = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0, "start_ticks": start}));
+            assert!(r.is_err(), "start_ticks {start} is outside a clip of {len} ticks");
+        }
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(0));
+        assert!(
+            e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0, "start_ticks": len - 1})).is_ok(),
+            "the clip's last tick is inside it"
+        );
+    }
+
+    #[test]
+    fn an_insertion_point_just_before_an_off_grid_clip_writes_nothing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Guitar"));
+        // A clip that starts between two ticks.
+        let r = e.execute("midi.new_clip", &json!({"track": t.0, "start": 48_010, "length": 96_000})).unwrap();
+        let (clip, start) = (r["clip"].as_u64().unwrap(), r["start"].as_i64().unwrap());
+        let s = e.session();
+        let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+        // A point before the clip that rounds to the clip's first tick.
+        let before = (start - 100..start).find(|at| tick(*at) == tick(start)).expect("a point before the clip on its first tick");
+        e.execute("transport.locate", &json!({"at": before})).unwrap();
+        assert!(e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).is_err(), "the insertion point is before the clip");
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(0));
+        e.execute("transport.locate", &json!({"at": start})).unwrap();
+        assert!(e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).is_ok(), "the clip's own start is inside it");
     }
 
     #[test]
@@ -586,6 +1076,81 @@ mod tests {
         assert_eq!(r["indices"], json!([1]));
         let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
         assert_eq!(notes["notes"][1]["start"], 720);
+    }
+
+    #[test]
+    fn reference_tracks_toggle_and_are_saved_with_the_session() {
+        let mut e = Engine::default();
+        let keys = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let pad = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Pad"]})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [pad]);
+        let back = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(midi_reference_tracks(&back), [pad], "the choice is saved with the session");
+        // Toggling a mix of on and off turns them all on; toggling again turns them all off.
+        e.execute("midi.reference_tracks", &json!({"tracks": [keys.0, pad.0]})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [keys, pad]);
+        e.execute("midi.reference_tracks", &json!({"tracks": [keys.0, pad.0]})).unwrap();
+        assert!(midi_reference_tracks(e.session()).is_empty());
+    }
+
+    #[test]
+    fn reference_tracks_refuse_audio_tracks_and_change_nothing() {
+        let mut e = Engine::default();
+        e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
+        let bass = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Bass"));
+        let before = e.session().edit.flags.clone();
+        assert!(e.execute("midi.reference_tracks", &json!({"tracks": ["Pad", bass.0]})).is_err());
+        assert_eq!(e.session().edit.flags, before);
+    }
+
+    #[test]
+    fn reference_tracks_refuse_a_tracks_value_that_is_not_a_list() {
+        let mut e = Engine::default();
+        let keys = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Keys"));
+        e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
+        e.execute("edit.select", &json!({"tracks": ["Keys"]})).unwrap();
+        let before = e.session().edit.flags.clone();
+        for tracks in [json!("Pad"), json!(keys.0), json!({"a": 1}), json!(true)] {
+            assert!(e.execute("midi.reference_tracks", &json!({"tracks": tracks})).is_err(), "{tracks}");
+            assert_eq!(e.session().edit.flags, before, "{tracks} changed the selected tracks");
+        }
+        // A null means the same as leaving it out: the selected tracks.
+        e.execute("midi.reference_tracks", &json!({"tracks": null})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [keys]);
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_reference_tracks() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi", "name": "Keys"})).unwrap();
+        e.execute("track.new", &json!({"kind": "midi", "name": "Lead"})).unwrap();
+        let lead = e.session().track_by_name("Lead").unwrap().id;
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60})).unwrap();
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Lead"], "shown": true})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [lead], "undoing a note must not hide Lead");
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Lead"], "shown": false})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert!(midi_reference_tracks(e.session()).is_empty(), "nor redoing it show Lead again");
+    }
+
+    #[test]
+    fn a_track_made_after_undo_does_not_take_over_a_reference_flag() {
+        let mut e = Engine::default();
+        let new_track = |e: &mut Engine, name: &str| {
+            e.execute("track.new", &json!({"kind": "midi", "name": name})).unwrap();
+            e.session().track_by_name(name).unwrap().id
+        };
+        let pad = new_track(&mut e, "Pad");
+        e.execute("midi.reference_tracks", &json!({"tracks": ["Pad"], "shown": true})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(midi_reference_tracks(e.session()), [pad], "Pad comes back as it was");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(new_track(&mut e, "Bells"), pad, "Undo rewound the ID counter");
+        assert!(midi_reference_tracks(e.session()).is_empty(), "nobody chose to show Bells");
     }
 
     #[test]
