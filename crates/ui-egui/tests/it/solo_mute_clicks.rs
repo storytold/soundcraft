@@ -45,6 +45,10 @@ fn harness_in(xor: bool, mix: bool) -> Harness<'static, SoundApp> {
     }
     app.run("track.height", json!({"tracks": ["Kick", "Snare", "Bass"], "height": "medium"})).unwrap();
     app.run("options.solo_mode", json!({"mode": "sip", "xor": xor})).unwrap();
+    harness_with(app)
+}
+
+fn harness_with(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -171,5 +175,40 @@ fn alt_shift_click_keeps_to_the_selected_tracks_of_a_mix_group() {
         click(&mut h, &format!("{button} for Kick"), ALT_SHIFT);
         let pick: fn(&soundcraft_model::Track) -> bool = if button == "Record enable" { |t| t.mixer.record_arm } else { |t| t.mixer.input_monitor };
         assert_eq!(on(&h, pick), ["Kick", "Snare"], "{button}: Bass, grouped but not selected, stays off");
+    }
+}
+
+#[test]
+fn alt_and_alt_shift_clicks_leave_video_tracks_alone() {
+    for (button, pick) in [
+        ("Record enable", (|t: &soundcraft_model::Track| t.mixer.record_arm) as fn(&soundcraft_model::Track) -> bool),
+        ("Input monitoring", |t: &soundcraft_model::Track| t.mixer.input_monitor),
+    ] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for (kind, name) in [("video", "Movie"), ("midi", "Keys"), ("instrument", "Synth")] {
+            app.run("track.new", json!({"kind": kind, "name": name})).unwrap();
+        }
+        app.run("edit.select", json!({"tracks": ["Movie", "Keys", "Synth"]})).unwrap();
+        let mut h = harness_with(app);
+        let at = |track: &str| format!("{button} for {track}");
+        for modifiers in [ALT, ALT_SHIFT] {
+            click(&mut h, &at("Keys"), modifiers);
+            assert_eq!(on(&h, pick), ["Keys", "Synth"], "{button}: the Video track stays off");
+            click(&mut h, &at("Movie"), modifiers);
+            assert_eq!(on(&h, pick), ["Movie", "Keys", "Synth"], "{button}: its own button is a plain click");
+            click(&mut h, &at("Movie"), modifiers);
+            click(&mut h, &at("Keys"), modifiers);
+            assert!(on(&h, pick).is_empty(), "{button}: and both turn off again");
+        }
+
+        click(&mut h, &at("Movie"), Modifiers::NONE);
+        click(&mut h, &at("Keys"), Modifiers::NONE);
+        assert_eq!(on(&h, pick), ["Movie", "Keys"], "{button}: a Video track armed by hand");
+        click(&mut h, &at("Keys"), ALT);
+        assert!(on(&h, pick).is_empty(), "{button}: Alt-click on a lit button clears the Video track too: {:?}", on(&h, pick));
+        click(&mut h, &at("Movie"), Modifiers::NONE);
+        click(&mut h, &at("Keys"), Modifiers::NONE);
+        click(&mut h, &at("Keys"), ALT_SHIFT);
+        assert!(on(&h, pick).is_empty(), "{button}: Alt-Shift-click on a lit selected track clears the selected ones, Video included");
     }
 }
