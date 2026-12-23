@@ -189,15 +189,18 @@ pub(super) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAud
     id
 }
 
-/// The files [`add_rendered`] wrote for the commands running on a thread.
+/// What the commands running on a thread have rendered.
 struct Rendered {
     /// How many commands are running, one inside the other.
     running: usize,
+    /// The files written for them.
     files: Vec<PathBuf>,
+    /// Samples kept in memory because there was no file to write them to ([`keep_in_memory`]).
+    in_memory: usize,
 }
 
 thread_local! {
-    static RENDERED: std::cell::RefCell<Rendered> = const { std::cell::RefCell::new(Rendered { running: 0, files: Vec::new() }) };
+    static RENDERED: std::cell::RefCell<Rendered> = const { std::cell::RefCell::new(Rendered { running: 0, files: Vec::new(), in_memory: 0 }) };
 }
 
 /// Begins a command, and gives the mark to end it with ([`end_rendered`]).
@@ -217,11 +220,12 @@ pub(crate) fn end_rendered(mark: usize, failed: bool) {
         let mark = if failed { mark.min(r.files.len()) } else { r.files.len() };
         let files = r.files.split_off(mark);
         if r.running == 0 {
+            r.in_memory = 0;
             r.files.clear();
         }
         files
     });
-    files.iter().for_each(|f| super::remove_written(f));
+    files.iter().for_each(|f| remove_converted(f));
 }
 
 /// Audio a command renders for the session, at the session's rate.
@@ -247,12 +251,13 @@ pub(crate) enum RenderedAudio {
 /// Renders audio for `s`. Audio long enough for a saved session to play from disk is written into
 /// the session's `Audio Files` folder as it is made (`folder`, from [`RenderFolder::for_session`])
 /// and plays from there, as a long take does, so it is never in memory as a whole. Shorter audio, a
-/// session never saved, and audio that can't be written there are kept in memory, for the next save
-/// to write. A render that fails leaves no file.
+/// session with no folder, and audio that can't be written there are kept in memory, for the next save
+/// to write, as far as [`keep_in_memory`] allows. A render that fails leaves no file.
 pub(crate) fn render_audio(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<RenderedAudio> {
     if let Some(audio) = render_to_file(s, folder, r)? {
         return Ok(audio);
     }
+    keep_in_memory(folder, r)?;
     let mut channels: Vec<Vec<f32>> = (0..r.channels).map(|_| Vec::with_capacity(r.frames)).collect();
     (r.run)(&mut |block, n| {
         for (c, b) in channels.iter_mut().zip(block) {
@@ -264,6 +269,48 @@ pub(crate) fn render_audio(s: &Session, folder: Option<&RenderFolder>, r: &Rende
         return Err(wrong_length(r));
     }
     Ok(RenderedAudio::Memory(AudioBuffer { sample_rate: s.sample_rate.hz(), channels }))
+}
+
+/// Counts `r`, which no file was written for, towards what the running command keeps in memory, and
+/// refuses it when that comes to more than one render may hold: many long tracks at once would use
+/// all the memory there is. Short audio stays in memory by design where there is a folder, so only
+/// audio that should have gone there counts.
+fn keep_in_memory(folder: Option<&RenderFolder>, r: &Render) -> Result<()> {
+    let samples = r.frames.saturating_mul(r.channels);
+    if folder.is_some() && (samples as u64) < super::session::stream_min_samples() {
+        return Ok(());
+    }
+    let total = RENDERED.with_borrow_mut(|done| {
+        if done.running > 0 {
+            done.in_memory = done.in_memory.saturating_add(samples);
+        }
+        done.in_memory
+    });
+    if total <= memory_budget() {
+        return Ok(());
+    }
+    let instead = if cfg!(target_arch = "wasm32") {
+        "do less at a time"
+    } else if folder.is_some() {
+        "it could not be written to disk. Check that the folder can be written and has free space, or save the session to another disk first"
+    } else {
+        "save the session first"
+    };
+    Err(EngineError::Io(format!("{}: too much audio to keep in memory at once: {instead}", r.name)))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEMORY_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The samples one command may keep in memory for want of a file.
+fn memory_budget() -> usize {
+    #[cfg(test)]
+    if let Some(n) = MEMORY_BUDGET.get() {
+        return n;
+    }
+    soundcraft_mix::MAX_RENDER_SAMPLES
 }
 
 /// [`render_audio`] when the result belongs in a file. `None` when it doesn't, or when the file
@@ -310,9 +357,14 @@ pub(crate) struct RenderFolder {
 }
 
 impl RenderFolder {
-    /// The `Audio Files` folder of `e`'s session. None when it was never saved.
+    /// The `Audio Files` folder of `e`'s session. For one never saved it is the one in the autosave
+    /// folder that its takes go to: None without one, or where the automation roots don't allow it.
     pub(crate) fn for_session(e: &Engine) -> Option<RenderFolder> {
-        let files = LargeImport::for_session(e, None)?;
+        let unsaved = e.autosave_dir.as_ref().map(|root| root.join(super::sanitize_name(&e.session().name)));
+        let files = LargeImport::for_session(e, unsaved.as_deref())?;
+        if files.owner_only {
+            crate::file_access::check_write(&files.dir).and_then(|()| crate::file_access::check_read(&files.dir)).ok()?;
+        }
         Some(RenderFolder { files, kept: e.kept_doc_arcs().map(Arc::clone).collect() })
     }
 }
@@ -342,11 +394,17 @@ pub(crate) fn add_rendered(s: &mut Session, name: &str, audio: RenderedAudio) ->
 }
 
 /// [`render_audio`] and [`add_rendered`] for audio that had to be made in memory as a whole.
-pub(crate) fn add_whole(s: &mut Session, folder: Option<&RenderFolder>, name: &str, buf: AudioBuffer) -> SourceId {
+pub(crate) fn add_whole(s: &mut Session, folder: Option<&RenderFolder>, name: &str, buf: AudioBuffer) -> Result<SourceId> {
     let run = |out: &mut RenderOut| copy_blocks(&buf.channels, out);
-    let stored = render_to_file(s, folder, &Render { name, channels: buf.channels.len(), frames: buf.frames(), run: &run });
-    let audio = stored.ok().flatten().unwrap_or(RenderedAudio::Memory(buf));
-    add_rendered(s, name, audio)
+    let render = Render { name, channels: buf.channels.len(), frames: buf.frames(), run: &run };
+    let audio = match render_to_file(s, folder, &render).ok().flatten() {
+        Some(audio) => audio,
+        None => {
+            keep_in_memory(folder, &render)?;
+            RenderedAudio::Memory(buf)
+        }
+    };
+    Ok(add_rendered(s, name, audio))
 }
 
 /// Why a render is not in a file.
@@ -400,7 +458,9 @@ fn store_rendered(
         _ => return Err(io("the file written can't be played from disk".into())),
     };
     unfinished.0 = None;
-    // The next save finds the file written already, and syncs only the folders it writes to.
+    // The next save of a saved session finds the file written already, and syncs only the folders
+    // it writes to. (that of a session never saved is in a new folder of its own)
+    path.parent().filter(|dir| *dir != folder.dir).into_iter().for_each(super::sync_dir);
     super::sync_dir(&folder.dir);
     Ok((stored, audio))
 }
@@ -413,7 +473,7 @@ struct Unfinished(Option<PathBuf>);
 impl Drop for Unfinished {
     fn drop(&mut self) {
         if let Some(path) = &self.0 {
-            super::remove_written(path);
+            remove_converted(path);
         }
     }
 }
@@ -545,7 +605,7 @@ impl Link {
     }
 }
 
-/// Removes a file an import was converted into that nothing plays.
+/// Removes a file an import was converted into, or audio was rendered into, that nothing plays.
 fn remove_converted(path: &Path) {
     #[cfg(not(target_arch = "wasm32"))]
     super::unsaved::discard(path);
@@ -982,7 +1042,7 @@ impl WavSink {
         let (path, f) = if large.owner_only {
             // In a folder of its own, which is removed once nothing needs it any more.
             let folder = super::unsaved::new_folder(&large.dir)?;
-            new_wav(&folder, stem, taken).inspect_err(|_| super::unsaved::discard(&folder.join(name)))?
+            new_wav(&folder, stem, taken).inspect_err(|_| super::unsaved::discard(&folder.join("none")))?
         } else {
             new_wav(&large.dir, stem, taken)?
         };

@@ -196,8 +196,10 @@ launch #142; Linux #45, #107.
   Long compressed files, and files at another sample rate, are converted to a WAV file on disk as
   they are imported, and play from it.
 - **Missing:** a session never saved has a folder to convert into only when the import is made in
-  the app; by command (command line, automation) those are held in memory. The converted file of a
-  session never saved is removed when the app starts, once no session, autosave or running
+  the app; by command (command line, automation) those are held in memory. Its long renders have
+  one in the app only; elsewhere they stay in memory, and a command that would keep more than 2 GB
+  of them is refused. The converted files and long renders of a session never saved are beside its
+  autosaves, and each is removed when the app starts, once no session, autosave or running
   SoundCraft has needed it for two weeks (its recordings are never removed); in a saved session it
   stays in `Audio Files` after an undo or closing without saving. A movie's soundtrack is still
   decoded whole. A copy into a Media Folder is still decoded whole, and so is a link to a

@@ -738,8 +738,49 @@ mod long_render_tests {
         assert!(audio(&e, render).buffer.frames() > 0, "the sampler has nothing to play");
     }
 
-    /// With nowhere to write it (a session never saved, or a folder that can't be written), a long
-    /// render still works from memory, and the next save writes it.
+    /// Renders with nowhere to go use all the memory when there are enough of them, so a command
+    /// stops at a total: in a session with no folder, and where the folder can't be written.
+    #[test]
+    fn long_renders_with_nowhere_to_go_stop_at_a_total() {
+        use super::super::import::MEMORY_BUDGET;
+        struct Unset;
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                MEMORY_BUDGET.set(None);
+            }
+        }
+        let dir = Dir::new("budget");
+        let _unset = Unset;
+        for blocked in [false, true] {
+            let (mut e, t, _) = session_with_a_clip();
+            e.execute("track.duplicate", &json!({"tracks": [t]})).unwrap();
+            let tracks: Vec<u64> = e.session().tracks.iter().filter(|t| !t.clips().is_empty()).map(|t| t.id.0).collect();
+            assert!(tracks.len() > 1);
+            if blocked {
+                // A file where the folder of its long renders has to be.
+                let root = dir.0.join("Autosave");
+                std::fs::write(&root, b"in the way").unwrap();
+                e.autosave_dir = Some(root);
+            }
+            let _threshold = StreamThreshold::set(1_000);
+            let sound = mix(&e);
+            let sources = e.session().sources.len();
+            let one = LEN as usize * e.session().track(TrackId(t)).unwrap().channels();
+            let all = |e: &mut Engine, tracks: &[u64]| e.execute("edit.consolidate", &json!({"tracks": tracks, "start": 0, "end": LEN}));
+            MEMORY_BUDGET.set(Some(one * tracks.len() - 1));
+            let err = all(&mut e, &tracks).unwrap_err().to_string();
+            assert!(err.contains("save the session"), "{err}");
+            assert!(mix(&e) == sound && e.session().sources.len() == sources, "blocked: {blocked}");
+            // Each command counts for itself.
+            for t in &tracks {
+                all(&mut e, &[*t]).unwrap();
+            }
+            MEMORY_BUDGET.set(None);
+        }
+    }
+
+    /// With nowhere to write it (a session never saved and no autosave folder, or a folder that can't
+    /// be written), a long render still works from memory, and the next save writes it.
     #[test]
     fn a_long_render_with_nowhere_to_go_is_kept_until_the_save() {
         let dir = Dir::new("nowhere");

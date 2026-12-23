@@ -315,6 +315,9 @@ pub struct Engine {
     pub journal: std::collections::VecDeque<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// The autosave folder, when the host keeps one: a session never saved writes its long renders
+    /// under it, beside its takes and converted imports. Without it they stay in memory.
+    pub autosave_dir: Option<std::path::PathBuf>,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -495,6 +498,7 @@ impl Engine {
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
+            autosave_dir: None,
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),

@@ -1,5 +1,6 @@
 //! The folders long imports are converted into in a session never saved, marked for
-//! [`crate::autosave::remove_unused_imports`] to delete once nothing can need them any more.
+//! [`crate::autosave::remove_unused_imports`] to delete once nothing can need them any more. Its long
+//! renders (Consolidate, say) are kept the same way: here they count as imports.
 //!
 //! Each such import gets a folder of its own under a name never used twice, so nothing else is
 //! ever in it (a recording, say) and no later file can be taken for it. The folder holds a mark,
@@ -514,5 +515,137 @@ mod tests {
         e.execute("file.import_audio", &json!({"path": s.original})).unwrap();
         let own = std::fs::read_dir(s.dir.join("Song").join("Audio Files")).unwrap().map(|f| f.unwrap().path());
         assert!(own.into_iter().all(|f| f.is_file() && f.extension().is_some_and(|x| x == "wav")));
+    }
+
+    /// A session never saved with one track, whose two short clips are consolidated into audio long
+    /// enough to go to disk.
+    fn consolidated(s: &Setup) -> (Engine, PathBuf) {
+        let mut e = Engine { autosave_dir: Some(s.root.clone()), ..Engine::default() };
+        let doc = e.session_mut();
+        let tone = (0..4_000).map(|i| (i as f32 * 0.03).sin() * 1.5).collect();
+        let src =
+            crate::io::add_source(doc, "Vox", AudioBuffer { sample_rate: 48_000, channels: vec![tone] }, None, soundcraft_model::FileFormat::Wav);
+        let t = doc.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Vox"));
+        for at in [0, 20_000] {
+            let id = doc.new_clip_id();
+            crate::edit::place_clip(doc, t, soundcraft_model::Clip::audio(id, "Vox", src, 0, at, 4_000));
+        }
+        let before = sound(&e);
+        e.execute("edit.consolidate", &json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+        let id = e.session().sources.last().unwrap().id;
+        let file = soundcraft_mix::streamed(e.session().pool.get(id).unwrap()).expect("plays from disk").path().to_owned();
+        assert!(file.starts_with(&s.root) && folder_of(&file).is_some(), "{}", file.display());
+        assert!(sound(&e) == before, "it sounds different");
+        (e, file)
+    }
+
+    fn sound(e: &Engine) -> Vec<Vec<f32>> {
+        soundcraft_mix::render_clips(e.session(), e.session().tracks[0].id, soundcraft_time::Range::new(0, 30_000))
+    }
+
+    #[test]
+    fn a_long_render_of_a_discarded_session_goes() {
+        let s = Setup::new("render-discarded");
+        let (mut e, file) = consolidated(&s);
+        assert!(e.undo());
+        assert_eq!(s.clean(), 0, "Redo still needs it");
+        assert!(e.redo());
+        s.autosave(&e).close(false);
+        drop(e);
+        s.exit();
+        assert_eq!(s.clean(), 1);
+        assert!(!file.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn a_saved_session_keeps_its_long_render() {
+        let s = Setup::new("render-saved");
+        let (mut e, file) = consolidated(&s);
+        let before = sound(&e);
+        save_session(&mut e, &s.song()).unwrap();
+        assert!(sound(&e) == before && e.undo() && e.redo() && sound(&e) == before);
+        save_session(&mut e, &s.song()).unwrap();
+        drop(e);
+        s.exit();
+        assert_eq!(s.clean(), 1);
+        assert!(!file.exists());
+        let mut back = Engine::default();
+        assert!(open_session(&mut back, s.song()).unwrap().is_empty());
+        assert!(sound(&back) == before);
+    }
+
+    #[test]
+    fn a_long_render_comes_back_after_a_crash() {
+        let s = Setup::new("render-crashed");
+        let (e, file) = consolidated(&s);
+        let before = sound(&e);
+        drop((s.autosave(&e), e));
+        s.exit();
+        assert_eq!(s.clean(), 0);
+        let left = leftovers(&s.root).remove(0);
+        let mut back = Engine::default();
+        assert!(recover(&mut back, &left).unwrap().is_empty());
+        discard(&left);
+        assert_eq!(s.clean(), 0, "the recovered session plays it");
+        assert!(sound(&back) == before);
+        save_session(&mut back, &s.song()).unwrap();
+        drop(back);
+        s.exit();
+        assert_eq!(s.clean(), 1);
+        assert!(!file.exists());
+        let mut again = Engine::default();
+        assert!(open_session(&mut again, s.song()).unwrap().is_empty() && sound(&again) == before);
+    }
+
+    /// Nothing plays what a command rendered before it failed.
+    #[test]
+    fn a_failed_long_render_leaves_no_folder() {
+        let s = Setup::new("render-failed");
+        let (mut e, file) = consolidated(&s);
+        let doc = e.session_mut();
+        let long = doc.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Too long"));
+        let id = doc.new_clip_id();
+        let clip = soundcraft_model::Clip::audio(id, "Too long", doc.sources[0].id, 0, i64::MAX / 4, 4_000);
+        doc.track_mut(long).unwrap().playlist_mut().unwrap().clips.push(clip);
+        let tracks = [e.session().tracks[0].id.0, long.0];
+        assert!(e.execute("track.commit", &json!({"tracks": tracks})).is_err());
+        let folder = file.parent().unwrap().parent().unwrap();
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "only the first render is left");
+        assert!(file.exists());
+    }
+
+    /// A file name the disk refuses: the folder made for the file goes again, also when the track's
+    /// name reads as a path, and the render is kept in memory.
+    #[test]
+    fn a_long_render_whose_file_cant_be_made_leaves_no_folder() {
+        let s = Setup::new("render-name");
+        let (mut e, file) = consolidated(&s);
+        let folder = file.parent().unwrap().parent().unwrap().to_owned();
+        // (names are cut to a number of characters, and these take three bytes each)
+        let name = format!("Lead/{}", "\u{97f3}".repeat(120));
+        let t = e.session().tracks[0].id;
+        e.session_mut().track_mut(t).unwrap().name = name;
+        e.execute("edit.consolidate", &json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+        let id = e.session().sources.last().unwrap().id;
+        let streamed = soundcraft_mix::streamed(e.session().pool.get(id).unwrap()).is_some();
+        // (elsewhere the limit is in characters, and the file is made)
+        assert!(!streamed || !cfg!(target_os = "linux"));
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), if streamed { 2 } else { 1 });
+    }
+
+    /// An agent that may not write to the autosave folder still gets its render, in memory.
+    #[test]
+    fn a_long_render_outside_an_agents_folders_stays_in_memory() {
+        let s = Setup::new("render-agent");
+        let (mut e, file) = consolidated(&s);
+        let folder = file.parent().unwrap().parent().unwrap().to_owned();
+        let own = s.dir.join("agent");
+        std::fs::create_dir_all(&own).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&own], &[&own]).unwrap();
+        let t = e.session().tracks[0].id.0;
+        crate::file_access::confine(roots.as_ref(), || e.execute("track.commit", &json!({"tracks": [t]}))).unwrap();
+        let id = e.session().sources.last().unwrap().id;
+        assert!(soundcraft_mix::streamed(e.session().pool.get(id).unwrap()).is_none());
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
     }
 }

@@ -165,7 +165,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
                 continue;
             }
             let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
-            (crate::io::add_whole(e.session_mut(), folder.as_ref(), &new_name, buf), frames)
+            (crate::io::add_whole(e.session_mut(), folder.as_ref(), &new_name, buf)?, frames)
         } else {
             let frames = usize::try_from(clip.range().len()).unwrap_or(0);
             if frames == 0 {

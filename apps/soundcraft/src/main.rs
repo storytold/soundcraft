@@ -505,10 +505,10 @@ fn main() -> eframe::Result {
             // Nightly is updated by ArtCraft Launcher only, never from inside the app.
             app.set_startup_update_check(!launch_profile::current().is_nightly());
             app.set_system_fonts(env.system_fonts());
-            app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+            app.set_autosave_dir(env.config_dir.as_ref().map(|d| d.join("Autosave")));
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
-            // Converted imports of sessions never saved that nothing needs any more. Off this thread:
-            // it reads the autosaves left there.
+            // Converted imports and long renders of sessions never saved that nothing needs any more.
+            // Off this thread: it reads the autosaves left there.
             if let Some(root) = app.autosave_dir.clone() {
                 let cleanup = std::thread::Builder::new().name("soundcraft-cleanup".into());
                 if let Err(e) = cleanup.spawn(move || soundcraft_engine::autosave::remove_unused_imports(&root)) {

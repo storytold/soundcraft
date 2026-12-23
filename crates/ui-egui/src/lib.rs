@@ -577,7 +577,7 @@ pub struct SoundApp {
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
     pub native_menu_bar: bool,
-    /// Folder for crash-recovery autosaves (native apps set it).
+    /// Folder for crash-recovery autosaves (native apps set it, with [`SoundApp::set_autosave_dir`]).
     pub autosave_dir: Option<std::path::PathBuf>,
     /// Where the takes of a session never saved go without an autosave folder: made once per run, under the temporary folder.
     fallback_take_dir: Option<std::path::PathBuf>,

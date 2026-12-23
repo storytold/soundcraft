@@ -202,7 +202,7 @@ pub(crate) fn render_stretched(
         o.resize(want, 0.0);
     }
     let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
-    Ok(Some(crate::io::add_whole(s, folder, &format!("{}-TCE", c.name), buf)))
+    crate::io::add_whole(s, folder, &format!("{}-TCE", c.name), buf).map(Some)
 }
 
 /// Replace clip `old` on track `t` with `new`, overwriting whatever `new` covers, except a clip that
