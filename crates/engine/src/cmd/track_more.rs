@@ -6,6 +6,7 @@ use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
+use soundcraft_midi::CtrlKind;
 use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
 
@@ -653,19 +654,27 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut notes = 0;
     for t in &tracks {
         let r = rtp_of(s, *t);
-        let Some(pl) = s.track_mut(*t).and_then(Track::playlist_mut) else { continue };
-        for c in &mut pl.clips {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        let transposed = |key: u8| (i64::from(key) + r.transpose).clamp(0, 127) as u8;
+        // The settings are the track's: they go away for all its playlists, so all get them written.
+        for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
-                n.pitch = (i64::from(n.pitch) + r.transpose).clamp(0, 127) as u8;
-                n.length = ((n.length as f64 * r.duration_pct / 100.0).round() as i64).max(1);
+                n.pitch = transposed(n.pitch);
+                // Cut off, not rounded, as the note was played.
+                n.length = ((n.length as f64 * (r.duration_pct / 100.0)) as i64).max(1);
                 n.start = n.start.saturating_add(r.delay_ticks).max(0);
                 notes += 1;
             }
-            // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
-            for c in sequence.ctrls.iter_mut().filter(|c| c.tick >= 0) {
-                c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+            for c in &mut sequence.ctrls {
+                if let CtrlKind::PolyPressure(key) = &mut c.kind {
+                    *key = transposed(*key);
+                }
+                // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
+                if c.tick >= 0 {
+                    c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+                }
             }
             sequence.sort();
         }
@@ -1135,9 +1144,52 @@ mod tests {
         assert!(!e.session().edit.values.keys().any(|k| k.starts_with(&format!("rtp.{}.", keys.0))));
     }
 
+    /// Playback applies them to whichever playlist is shown. The notes last 920 ticks, at 38 % that is 349.6: it plays 349.
+    #[test]
+    fn written_real_time_properties_leave_every_playlist_sounding_as_before() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let start = e.session().track(keys).unwrap().clips()[0].start;
+        e.execute("edit.select", &json!({"tracks": [keys.0]})).unwrap();
+        e.execute("track.playlist_duplicate", &json!({})).unwrap();
+        let sound = |e: &Engine, playlist: usize| {
+            let mut s = e.session().clone();
+            s.track_mut(keys).unwrap().active_playlist = playlist;
+            soundcraft_mix::render_range(&s, soundcraft_time::Range::new(start, start + 96_000), 512)
+        };
+        let plain = sound(&e, 0);
+        e.execute("event.midi_rtp", &json!({"transpose": 7, "velocity": -20, "duration": 38, "delay": 100})).unwrap();
+        let before = [sound(&e, 0), sound(&e, 1)];
+        assert!(before[0] != plain && before[0] == before[1], "the properties are heard, in both playlists");
+        e.execute("track.write_midi_rtp", &json!({})).unwrap();
+        assert!([sound(&e, 0), sound(&e, 1)] == before);
+    }
+
+    /// Playback transposes the pressure of a key along with the note.
+    #[test]
+    fn a_written_transposition_moves_the_pressure_of_a_key_with_its_note() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let pressure = |tick, key| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::PolyPressure(key), value: 90 };
+        let clip = &mut e.session_mut().track_mut(keys).unwrap().playlist_mut().unwrap().clips[0];
+        let ClipContent::Midi { sequence } = &mut clip.content else { panic!() };
+        // One that a start trim has hidden is there too: its note may come back.
+        sequence.ctrls = vec![pressure(-30, 64), pressure(100, 60), pressure(200, 126)];
+        // A copy of the playlist keeps its own pressure events: the other playlists are written too.
+        e.execute("track.playlist_duplicate", &json!({"track": keys})).unwrap();
+        e.execute("event.midi_rtp", &json!({"tracks": [keys], "transpose": 7})).unwrap();
+        e.execute("track.write_midi_rtp", &json!({"tracks": [keys]})).unwrap();
+        let playlists = &e.session().track(keys).unwrap().playlists;
+        assert_eq!(playlists.len(), 2);
+        for playlist in playlists {
+            let ClipContent::Midi { sequence } = &playlist.clips[0].content else { panic!() };
+            assert_eq!(sequence.ctrls, [pressure(-30, 71), pressure(100, 67), pressure(200, 127)]);
+        }
+    }
+
     #[test]
     fn rtp_delay_shifts_controller_events() {
-        use soundcraft_midi::{CtrlEvent, CtrlKind};
+        use soundcraft_midi::CtrlEvent;
         let mut e = crate::demo::demo_engine();
         let keys = e.session().track_by_name("Keys").unwrap().id;
         let s = e.session_mut();
