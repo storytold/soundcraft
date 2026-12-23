@@ -1765,7 +1765,7 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
-    let cascade = bool_or(p, "cascade", false);
+    let cascade = crate::cmd::flag_param(p, if input { "track.input" } else { "track.output" }, "cascade")?;
     let mut r = parse_route(e.session(), &v);
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
@@ -1774,17 +1774,20 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     if cascade {
         // Checked before anything changes: a bus or "none" has no next channel.
         let first = match &r {
-            Route::Hardware(name) if input => hardware_input_channel(name),
+            Route::Hardware(name) if input => crate::no_input::first_input_channel(name),
             _ => None,
         };
         let mut next = first.ok_or_else(|| {
-            bad("track.input", "`cascade` needs a hardware input such as `In 3`: the first track gets it, each next track the channels after it")
+            bad(
+                if input { "track.input" } else { "track.output" },
+                "`cascade` needs a hardware input such as `In 3`: the first track gets it, each next track the channels after it",
+            )
         })?;
         let mut assigned = Vec::new();
         for t in &tracks {
             if let Some(tr) = s.track_mut(*t) {
                 let channels = tr.channels().max(1);
-                tr.mixer.input = Route::Hardware(hardware_input_name(next, channels));
+                tr.mixer.input = Route::Hardware(crate::no_input::input_name(next, channels));
                 assigned.push(json!({"track": t.0, "input": tr.mixer.input}));
                 next = next.saturating_add(channels);
             }
@@ -1813,29 +1816,6 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         }
     }
     Ok(json!({key: r}))
-}
-
-/// Hardware input paths are named by channel, `In 3` for one channel and `In 3-4` for two, which
-/// is what recording reads (`io::plan_takes`). Channel numbers are capped here.
-const MAX_HARDWARE_INPUT: usize = 1024;
-
-/// The first channel (from 1) a hardware input path names: `In 3` and `In 3-4` → 3; `None` for
-/// anything that isn't `In <number>`. Hostile numbers are clamped to 1..=[`MAX_HARDWARE_INPUT`].
-fn hardware_input_channel(name: &str) -> Option<usize> {
-    let name = name.trim();
-    if !name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("in ")) {
-        return None;
-    }
-    let digits: String = name.get(3..)?.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    Some(digits.parse::<usize>().unwrap_or(MAX_HARDWARE_INPUT).clamp(1, MAX_HARDWARE_INPUT))
-}
-
-/// The path name for `channels` hardware inputs starting at `first`: `In 3`, or `In 3-4`.
-fn hardware_input_name(first: usize, channels: usize) -> String {
-    if channels <= 1 { format!("In {first}") } else { format!("In {first}-{}", first.saturating_add(channels).saturating_sub(1)) }
 }
 
 #[cfg(test)]
@@ -2494,14 +2474,14 @@ mod route_tests {
     fn cascading_inputs_follow_each_tracks_channel_count_in_one_undo_step() {
         let mut e = Engine::default();
         let (vox, gtr, bass) = (new(&mut e, "Vox", "mono"), new(&mut e, "Gtr", "stereo"), new(&mut e, "Bass", "mono"));
-        let before = input(&e, bass);
+        let before = [vox, gtr, bass].map(|t| input(&e, t));
         let out = e.execute("track.input", &json!({"tracks": [vox, gtr, bass], "input": "In 3", "cascade": true})).unwrap();
         assert_eq!(out["tracks"].as_array().map(Vec::len), Some(3));
         assert_eq!(input(&e, vox), Route::Hardware("In 3".into()));
         assert_eq!(input(&e, gtr), Route::Hardware("In 4-5".into()), "a stereo track takes two channels");
         assert_eq!(input(&e, bass), Route::Hardware("In 6".into()));
         assert!(e.undo());
-        assert_eq!((input(&e, vox), input(&e, bass)), (before.clone(), before), "one step undoes all three");
+        assert_eq!([vox, gtr, bass].map(|t| input(&e, t)), before, "one step undoes all three");
     }
 
     #[test]
@@ -2513,14 +2493,19 @@ mod route_tests {
         assert_eq!(e.session().busses.len(), busses, "and the refused cascade made no bus");
         assert!(e.execute("track.input", &json!({"tracks": [a, b], "input": "none", "cascade": true})).is_err());
         assert!(e.execute("track.output", &json!({"tracks": [a, b], "output": "main", "cascade": true})).is_err(), "outputs don't cascade");
-        e.execute("track.input", &json!({"tracks": [a, b], "input": "In 99999999999999999999999", "cascade": true})).unwrap();
+        e.execute("track.input", &json!({"tracks": [a, b], "input": "In 999999999", "cascade": true})).unwrap();
         assert_eq!(input(&e, a), Route::Hardware("In 1024".into()));
         assert_eq!(input(&e, b), Route::Hardware("In 1025-1026".into()));
         e.execute("track.input", &json!({"tracks": [a, b], "input": " in 0 ", "cascade": true})).unwrap();
         assert_eq!(input(&e, a), Route::Hardware("In 1".into()));
         assert_eq!(input(&e, b), Route::Hardware("In 2-3".into()));
-        assert_eq!(hardware_input_channel("In 7-8"), Some(7));
-        assert_eq!(hardware_input_channel("Input"), None);
-        assert_eq!(hardware_input_channel("In "), None);
+        for (name, first) in [("In 7-8", Some(7)), ("Input", None), ("In ", None), ("In 99999999999999999999999", None)] {
+            assert_eq!(crate::no_input::first_input_channel(name), first, "{name}");
+        }
+        let before = input(&e, a);
+        for loose in [json!("true"), json!(1), json!(null)] {
+            assert!(e.execute("track.input", &json!({"tracks": [a, b], "input": "In 3", "cascade": loose})).is_err(), "{loose}");
+        }
+        assert_eq!(input(&e, a), before, "a malformed `cascade` changes nothing");
     }
 }
