@@ -301,8 +301,10 @@ fn io_state(s: &Session) -> Value {
     json!({"busses": s.busses, "outputs": s.outputs})
 }
 
-/// Disconnect every track input, output and send that used bus `bid`.
-fn unroute_bus(s: &mut Session, bid: BusId) {
+/// Disconnect every track input, output and send that used bus `bid`. Returns the send slots it emptied, for the caller
+/// to mark with [`Engine::replace_send`].
+fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, usize)> {
+    let mut emptied = Vec::new();
     for t in &mut s.tracks {
         if t.mixer.input == Route::Bus(bid) {
             t.mixer.input = Route::None;
@@ -310,12 +312,14 @@ fn unroute_bus(s: &mut Session, bid: BusId) {
         if t.mixer.output == Route::Bus(bid) {
             t.mixer.output = Route::None;
         }
-        for slot in &mut t.mixer.sends {
-            if slot.as_ref().is_some_and(|x| x.target == Route::Bus(bid)) {
-                *slot = None;
+        for slot in 0..t.mixer.sends.len() {
+            let uses = t.mixer.sends.get(slot).and_then(Option::as_ref).is_some_and(|x| x.target == Route::Bus(bid));
+            if uses && super::mix::empty_send_slot(t, slot) {
+                emptied.push((t.id, slot));
             }
         }
     }
+    emptied
 }
 
 fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -357,6 +361,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Ok(io_state(e.session()));
     }
+    let mut emptied = Vec::new();
     let s = e.session_mut();
     match action {
         "create_bus" => {
@@ -381,7 +386,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         "delete_bus" => {
             let bid: BusId = s.bus_by_name(&name).map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
             s.busses.retain(|b| b.id != bid);
-            unroute_bus(s, bid);
+            emptied = unroute_bus(s, bid);
         }
         "create_output" => {
             if s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
@@ -415,7 +420,11 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
-    Ok(io_state(s))
+    let state = io_state(s);
+    for (t, slot) in emptied {
+        e.replace_send(t, slot);
+    }
+    Ok(state)
 }
 
 /// Whether `rename_bus` or `rename_output` would give the path the name it has, with no other
@@ -685,7 +694,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         match read {
             Ok(audio) => {
-                ns.frames = soundcraft_mix::source_frames(&audio) as u64;
+                missing.extend(crate::io::cut_short(&ns, &audio));
+                ns.frames = crate::io::frames_to_save(&ns, &audio);
                 ns.sample_rate = sr;
                 // A linked file stays linked; other audio is copied into this session on Save.
                 ns.unsaved = !crate::io::linked(&ns);
@@ -1124,6 +1134,66 @@ mod tests {
         assert_eq!(e.session().track_by_name("Keys").unwrap().clips().len(), 1);
         assert!(e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Nope"]})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.
+    #[test]
+    fn import_session_data_names_a_file_that_was_cut_off() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        // A linked file at a rate of its own, whose length is rounded one way at 48 kHz and another at 96.
+        let take = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 4_416]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let kick = donor.session().track_by_name("Kick").unwrap().clips()[0].source().unwrap();
+        let wav = dir.join(&donor.session().source(kick).unwrap().path);
+        let rates = [44_100, 48_000, 96_000];
+        // The files named by the import, and by opening the session it went into, which is saved in a folder of its own.
+        let named = |folder: &str, rate: u32| {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            let missing = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "take"]})).unwrap()["missing"].clone();
+            let saved = dir.join(format!("{folder} {rate}/Song.scraft")).to_string_lossy().into_owned();
+            crate::io::save_session(&mut e, &saved).unwrap();
+            [missing, json!(crate::io::open_session(&mut Engine::default(), saved).unwrap())]
+        };
+        for rate in rates {
+            assert_eq!(named("whole", rate), [json!([]), json!([])], "a whole file is as long as expected at {rate} Hz");
+        }
+        let whole = std::fs::metadata(&wav).unwrap().len();
+        std::fs::File::options().write(true).open(&wav).unwrap().set_len(whole / 2).unwrap();
+        for named in rates.into_iter().flat_map(|rate| named("cut off", rate)) {
+            let [named] = named.as_array().unwrap().as_slice() else { panic!("one file was cut off: {named}") };
+            assert!(named.as_str().unwrap().contains("Kick.wav: its audio is shorter than the session expects"), "{named}");
+        }
+    }
+
+    /// A linked recording with a digest opens only at exactly its saved length, so the session it is imported into saves
+    /// the length it plays, not a longer one that the session it came from expected.
+    #[test]
+    fn a_verified_recording_imported_at_another_rate_still_opens() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let take = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut donor = Engine::default();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        donor.session_mut().sources[0].frames *= 2;
+        let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        let mut e = Engine::default();
+        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        let reply = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
+        let saved = dir.join("Mix/Song.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut e, &saved).unwrap();
+        let mut again = Engine::default();
+        assert_eq!(crate::io::open_session(&mut again, saved).unwrap(), Vec::<String>::new());
+        assert!(again.session().pool.get(again.session().sources[0].id).is_some());
     }
 
     #[test]
