@@ -105,18 +105,19 @@ fn hidden_is_not_closed(ed: &mut dyn soundcraft_dsp::PluginEditor) {
         return;
     }
     objc2::rc::autoreleasepool(|_| {
-        let window = || NSApplication::sharedApplication(mtm).windows().iter().find(|w| w.isVisible() && w.title().to_string() == "Fixture Gain");
+        // By title only: this process may never be the active app, and AppKit then keeps the window hidden.
+        let window = || NSApplication::sharedApplication(mtm).windows().iter().find(|w| w.title().to_string() == "Fixture Gain");
         ed.open().expect("open");
         let w = window().expect("the editor window");
         w.orderOut(None);
         let _ = ed.idle();
         assert!(ed.is_open(), "a hidden editor stays open");
         ed.open().expect("raise");
-        assert!(window().is_some(), "shown again");
+        assert!(ed.is_open(), "raised");
         w.performClose(None);
         assert!(!ed.is_open(), "closed by the user");
         let _ = ed.idle();
-        assert!(window().is_none());
+        assert!(!w.isVisible());
         ed.open().expect("reopen");
         assert!(ed.is_open());
         ed.close();

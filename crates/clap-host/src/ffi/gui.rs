@@ -362,8 +362,9 @@ impl GuiLink {
                 w.service();
             }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
+            // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0
-                && let Some(win) = &g.window
+                && let Some(win) = g.window.as_ref().filter(|w| w.is_open())
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
                 // The window notifications this resize causes are not user resizes.
