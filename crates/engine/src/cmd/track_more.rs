@@ -401,12 +401,26 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
     // live instance must take them, as for any plugin given to a slot on purpose.
     let mut replaced = Vec::new();
+    // The send slots the preset empties: a send that comes into one later is another send.
+    let mut emptied_sends = Vec::new();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
             let at = |m: &soundcraft_model::Mixer, i: usize| m.inserts.get(i).cloned().flatten();
             replaced.extend((0..slots).filter(|&i| at(&tr.mixer, i) != at(&mixer, i)).map(|i| (*t, i)));
+            // What the preset takes out of a slot takes its automation along, as when it is removed or replaced there.
+            for i in 0..slots {
+                if at(&tr.mixer, i).is_some_and(|old| at(&mixer, i).is_none_or(|new| new.plugin != old.plugin)) {
+                    super::mix::empty_insert_slot(tr, i);
+                }
+            }
+            for i in 0..tr.mixer.sends.len() {
+                let used = |m: &soundcraft_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
+                if used(&tr.mixer) && !used(&mixer) && super::mix::empty_send_slot(tr, i) {
+                    emptied_sends.push((*t, i));
+                }
+            }
             // Routing and live input state are track-specific: a preset must not replace them.
             let keep =
                 (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.input_monitor, tr.mixer.pan.clone());
@@ -424,12 +438,15 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
                 if tr.instrument != instrument {
                     replaced.push((*t, soundcraft_mix::INSTRUMENT_SLOT));
                 }
-                tr.instrument = instrument.clone();
+                super::instrument::fill_slot(tr, instrument.clone());
             }
         }
     }
     for (t, slot) in replaced {
         e.replace_plugin_state(t, slot);
+    }
+    for (t, slot) in emptied_sends {
+        e.replace_send(t, slot);
     }
     if missing.is_empty() {
         return Ok(json!({"tracks": tracks}));
@@ -975,6 +992,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A preset's plugins and sends play as the preset sets them, not along the curves of those that were there before.
+    #[test]
+    fn a_preset_takes_away_the_automation_of_the_plugins_and_sends_it_takes_out() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("strip.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+        let strip = |e: &mut Engine, name: &str, plugins: &[&str], sends: &[&str]| {
+            e.execute("track.new", &json!({"name": name})).unwrap();
+            for (slot, plugin) in ["a", "b", "c"].iter().zip(plugins) {
+                e.execute("mix.insert", &json!({"track": name, "slot": slot, "plugin": plugin})).unwrap();
+            }
+            for slot in sends {
+                e.execute("mix.send", &json!({"track": name, "slot": slot, "bus": "Verb"})).unwrap();
+            }
+        };
+        strip(&mut e, "Vox", &["compressor", "compressor"], &["b"]);
+        strip(&mut e, "Gtr", &["compressor", "expander_gate", "gain"], &["a", "b"]);
+        for param in ["plugin:a:threshold", "plugin:b:threshold", "plugin:c:gain", "send_a_level", "send_b_level", "volume"] {
+            e.execute("automation.set_point", &json!({"track": "Gtr", "param": param, "at": 100, "value": -3.0})).unwrap();
+        }
+        e.execute("track.save_preset", &json!({"path": path, "track": "Vox"})).unwrap();
+        let gtr = e.session().track_by_name("Gtr").unwrap().id;
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [gtr.0]})).unwrap();
+        let lanes: Vec<_> = e.session().track(gtr).unwrap().automation.iter().map(|l| l.param.label()).collect();
+        assert_eq!(lanes, ["insert A threshold", "send B level", "volume"], "the same plugin, the send that stays, and the fader");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A MIDI track's instrument travels in its preset, as an instrument track's does.
     #[test]
     fn preset_carries_a_midi_tracks_instrument() {
@@ -993,6 +1040,32 @@ mod tests {
         e.execute("track.load_preset", &json!({"path": path, "tracks": [fresh.0]})).unwrap();
         let got = e.session().track(fresh).unwrap().instrument.as_ref().map(|i| i.plugin.clone());
         assert_eq!(got.as_deref(), Some("subtractive_synth"), "the fresh MIDI track gets the preset's instrument");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset's instrument plays as the preset sets it, not along the curves of the one that was there before.
+    #[test]
+    fn a_preset_takes_away_the_automation_of_the_instrument_it_takes_out() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-instrument-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::default();
+        for (name, plugin) in
+            [("Empty", None), ("Drums", Some("drum_synth")), ("Synth", Some("subtractive_synth")), ("Seq", Some("subtractive_synth"))]
+        {
+            e.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+            if let Some(plugin) = plugin {
+                e.execute("mix.instrument", &json!({"track": name, "plugin": plugin})).unwrap();
+            }
+        }
+        e.execute("automation.set_point", &json!({"track": "Seq", "param": "plugin:instrument:level", "at": 100, "value": -30.0})).unwrap();
+        let seq = e.session().track_by_name("Seq").unwrap().id;
+        for (from, left) in [("Synth", 1), ("Drums", 0), ("Empty", 0)] {
+            let path = dir.join(format!("{from}.json")).to_string_lossy().into_owned();
+            e.execute("track.save_preset", &json!({"path": path, "track": from})).unwrap();
+            e.execute("track.load_preset", &json!({"path": path, "tracks": [seq.0]})).unwrap();
+            assert_eq!(e.session().track(seq).unwrap().automation.len(), left, "the preset of {from}");
+            assert!(e.undo());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
