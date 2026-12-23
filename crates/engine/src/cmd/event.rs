@@ -298,20 +298,25 @@ fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Sampl
     if map.tempo_at_tick(to) != bpm {
         map.set_tempo(to, bpm)?;
     }
+    // Each change is moved on its own, so two could land on one bar line, and the later one would replace the
+    // earlier: a section of a single bar would be lost. Each change keeps at least one bar after the one before it.
+    let bar_after_last = |map: &TempoMap| map.meters().last().map_or(0, |m| m.tick.saturating_add(m.ticks_per_bar()));
+    // The changes that stay come before `to`, so the meter restored at `to` keeps one bar after the last of them, or
+    // it would replace it. The one at the start of the session is no exception, but a cut from the very start
+    // replaces it on purpose: it is at `to` itself then.
+    let kept = map.meters().last().filter(|m| m.tick < to).map_or(0, |m| m.tick.saturating_add(m.ticks_per_bar()));
     let before = map.meter_at_tick(to);
     if (before.numerator, before.denominator) != (meter.numerator, meter.denominator) {
-        set_meter_near(map, to, 0, meter)?;
+        set_meter_near(map, to, kept, meter)?;
     }
     let by = to.saturating_sub(upto);
     for t in tempos.iter().filter(|t| t.tick > upto) {
         map.set_tempo(t.tick.saturating_add(by), t.bpm)?;
     }
-    // Each change is moved on its own, so two could land on one bar line, and the later one would replace the
-    // earlier: a section of a single bar would be lost. Each change keeps at least one bar after the one before it.
-    let bar_after_last = |map: &TempoMap| map.meters().last().map_or(0, |m| m.tick.saturating_add(m.ticks_per_bar()));
     // A section that starts right at `upto` is whole, so it keeps at least one bar. The first change after a cut
-    // through the middle of a section can go to the nearest bar line: that section is only partly left.
-    let mut earliest = if meter.tick == upto { bar_after_last(map) } else { 0 };
+    // through the middle of a section can go to the nearest bar line: that section is only partly left. It still
+    // doesn't go before the changes that stay or before the meter restored at `to`.
+    let mut earliest = if meter.tick == upto { bar_after_last(map) } else { kept.max(map.meters().last().map_or(0, |m| m.tick)) };
     for m in meters.iter().filter(|m| m.tick > upto) {
         set_meter_near(map, m.tick.saturating_add(by), earliest, *m)?;
         earliest = bar_after_last(map);
@@ -827,6 +832,28 @@ mod tests {
                 assert_eq!(meters.iter().map(|m| (m.numerator, m.denominator)).collect::<Vec<_>>(), [(4, 4), (short, 4), (4, 4)], "{what}");
                 assert!(meters[2].tick - meters[1].tick >= meters[1].ticks_per_bar(), "{what}");
             }
+        }
+    }
+
+    /// A cut that starts inside a bar and ends in another meter puts that meter back at the next bar line after the
+    /// meters that stay, not on the bar line before the cut, where it would replace one of them.
+    #[test]
+    fn a_cut_from_inside_a_bar_keeps_the_meter_changes_before_it() {
+        // (meter changes from bar 3 on: bar and numerator, the cut from bar and ticks to bar, meters after it: tick and numerator)
+        type Case<'a> = (&'a [(i64, u32)], (i64, i64), i64, &'a [(i64, u32)]);
+        let cases: [Case; 2] = [(&[(3, 3)], (1, 960), 4, &[(0, 4), (3840, 3)]), (&[(2, 3), (4, 4)], (2, 960), 5, &[(0, 4), (3840, 3), (6720, 4)])];
+        for (changes, (bar_from, ticks), bar_to, expected) in cases {
+            let mut e = crate::Engine::default();
+            let map = &mut e.session_mut().tempo;
+            for (bar, numerator) in changes {
+                map.set_meter(map.bar_start_tick(*bar), *numerator, 4).unwrap();
+            }
+            let s = e.session();
+            let start = s.tempo.tick_to_samples(s.tempo.bar_start_tick(bar_from) + ticks, s.sample_rate);
+            let end = bar(&e, bar_to);
+            e.execute("event.cut_time", &json!({"start": start, "end": end})).unwrap();
+            let after: Vec<_> = e.session().tempo.meters().iter().map(|m| (m.tick, m.numerator)).collect();
+            assert_eq!(after, expected, "meter changes {changes:?} cut from bar {bar_from} and {ticks} ticks to bar {bar_to}");
         }
     }
 
