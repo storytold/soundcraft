@@ -43,14 +43,15 @@ impl Rig {
 
     /// Centre of the toolbar's tempo, which shows `bpm`.
     fn field(&self, bpm: f64) -> Pos2 {
-        let text = format!("{bpm:.4}");
-        self.shapes
-            .iter()
-            .find_map(|c| match &c.shape {
-                Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
-                _ => None,
-            })
-            .expect("tempo not in the toolbar")
+        self.drawn(&format!("{bpm:.4}")).expect("tempo not in the toolbar")
+    }
+
+    /// Centre of `text` where the last frame drew it.
+    fn drawn(&self, text: &str) -> Option<Pos2> {
+        self.shapes.iter().find_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+            _ => None,
+        })
     }
 
     fn button(&mut self, at: Pos2, pressed: bool) {
@@ -58,6 +59,16 @@ impl Rig {
             Event::PointerMoved(at),
             Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ]);
+    }
+
+    /// Drags up from `at` by thirty points.
+    fn drag_up(&mut self, at: Pos2) {
+        self.button(at, true);
+        for k in 1..=5 {
+            self.frame(vec![Event::PointerMoved(at - vec2(0.0, 6.0 * k as f32))]);
+        }
+        self.button(at - vec2(0.0, 30.0), false);
+        self.frames(2);
     }
 
     fn type_into(&mut self, at: Pos2, text: &str) {
@@ -90,6 +101,71 @@ fn clicking_the_toolbar_tempo_lets_you_type_it() {
     let at = r.field(120.0);
     r.type_into(at, "98.5");
     assert_eq!(r.bpm(0), 98.5);
+}
+
+#[test]
+fn a_tempo_typed_in_the_toolbar_is_one_undo_step_also_with_digits_selected_with_the_mouse() {
+    let mut r = Rig::new();
+    let at = r.field(120.0);
+    // A click opens the field, with its text selected.
+    r.button(at, true);
+    r.button(at, false);
+    r.frames(2);
+    r.frame(vec![Event::Text("96".into())]);
+    assert_eq!(r.bpm(0), 96.0);
+    r.button(at + vec2(30.0, 0.0), true);
+    for k in 1..=5 {
+        r.frame(vec![Event::PointerMoved(at + vec2(30.0 - 12.0 * k as f32, 0.0))]);
+    }
+    r.button(at - vec2(30.0, 0.0), false);
+    r.frames(2);
+    r.frame(vec![Event::Text("88".into())]);
+    r.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    r.frames(2);
+    assert_eq!(r.bpm(0), 88.0, "the text that was selected is replaced");
+    r.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(r.bpm(0), 120.0);
+}
+
+/// A drag in the toolbar leaves a field that is typed in elsewhere open.
+#[test]
+fn each_drag_of_the_toolbar_tempo_is_an_undo_step_while_the_clip_filter_is_open() {
+    let mut r = Rig::new();
+    let filter = r.drawn("🔍 Find clips").expect("the clip list's filter");
+    r.button(filter, true);
+    r.button(filter, false);
+    r.frames(2);
+    let open = r.ctx.memory(|m| m.focused());
+    assert!(open.is_some(), "the filter is open");
+    let mut tempos = Vec::new();
+    for _ in 0..2 {
+        let at = r.field(r.bpm(0));
+        r.drag_up(at);
+        tempos.push(r.bpm(0));
+    }
+    assert!(tempos[0] > 120.0 && tempos[1] > tempos[0], "{tempos:?}");
+    assert_eq!(r.ctx.memory(|m| m.focused()), open, "the filter is still open");
+    r.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(r.bpm(0), tempos[0]);
+}
+
+/// An automation pass and what is dragged during it are one undo step.
+#[test]
+fn the_toolbar_tempo_dragged_during_an_automation_pass_joins_its_undo_step() {
+    let mut r = Rig::new();
+    let track = r.app.engine.session().tracks[0].id.0;
+    r.app.run("mix.automation_mode", json!({"tracks": [track], "mode": "write"})).unwrap();
+    let steps = r.app.engine.undo_history().len();
+    r.app.run("transport.play", json!({})).unwrap();
+    r.frames(5);
+    assert_eq!(r.app.engine.undo_history().len(), steps + 1, "the pass writes automation");
+    let at = r.field(120.0);
+    r.drag_up(at);
+    assert!(r.bpm(0) > 120.0, "bpm {}", r.bpm(0));
+    r.frames(5);
+    r.app.run("transport.stop", json!({})).unwrap();
+    r.frames(2);
+    assert_eq!(r.app.engine.undo_history().len(), steps + 1);
 }
 
 #[test]
