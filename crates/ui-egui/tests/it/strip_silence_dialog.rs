@@ -96,6 +96,19 @@ fn a_clipboard_chord_right_after_a_key_the_window_control_got_stays_off_the_clip
     }
 }
 
+/// Space plays and never reaches the window's focused control, so it holds back no clipboard chord after it.
+#[test]
+fn a_cut_right_after_space_played_still_cuts_the_clips() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Strip Silence").focus();
+    h.run_steps(2);
+    for (key, modifiers) in [(Key::Space, Modifiers::NONE), (Key::X, Modifiers::COMMAND)] {
+        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(2);
+    assert_ne!(clips(&h, track), before);
+}
+
 #[test]
 fn go_to_end_neither_strips_audio_nor_moves_the_transport_behind_strip_silence() {
     use egui::os::OperatingSystem;

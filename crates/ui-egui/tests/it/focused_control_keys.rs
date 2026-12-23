@@ -172,3 +172,19 @@ fn a_cut_right_after_a_key_the_control_got_stays_off_the_clips() {
         assert!(h.state().engine.session().find_clip(clip).is_some(), "{first:?}");
     }
 }
+
+/// The menu of a dock tab is the framework's, not one of egui's popups: it keeps the chords too.
+#[test]
+fn a_dock_tabs_menu_keeps_every_chord() {
+    let mut h = harness();
+    h.state_mut().run("window.edit", json!({})).unwrap();
+    h.run_steps(4);
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    h.get_by_role_and_label(Role::Tab, "Clips").click_secondary();
+    h.run_steps(4);
+    assert!(h.query_all_by_role(Role::MenuItem).any(|n| n.is_focused()), "the tab's menu has the focus");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(volume(&h), before - 7.0);
+}

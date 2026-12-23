@@ -186,7 +186,22 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, t.playlist_bg);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
+    let grab_id = ui.scope_id().with(("sample_marker", tid.0));
+    // Where the primary button went down: `press_origin` is that of the latest press of any button.
+    // Recorded on an empty strip too: a sample can load while the button is down.
+    let press_id = grab_id.with("press");
+    let pressed = ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    if let Some(pos) = pressed {
+        ui.ctx().data_mut(|d| d.insert_temp(press_id, pos));
+    }
     let Some(audio) = audio else {
+        // An empty strip has no marker: forget one grabbed before the sample went away.
+        ui.ctx().data_mut(|d| d.remove::<Option<String>>(grab_id));
         p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an audio file here"), regular(12.0), t.text_dim);
         return;
     };
@@ -215,32 +230,43 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
             (*id, param(ins, id), col, tag)
         })
         .collect();
+    let flag_of = |pct: f32| Rect::from_min_size(pos2(x_of(pct), r.min.y), vec2(12.0, 12.0));
     for (_, pct, col, tag) in &shown {
         let x = x_of(*pct);
         p.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], Stroke::new(1.5, *col));
-        let flag = Rect::from_min_size(pos2(x, r.min.y), vec2(12.0, 12.0));
+        let flag = flag_of(*pct);
         p.rect_filled(flag, 1.0, *col);
         p.text(flag.center(), Align2::CENTER_CENTER, *tag, regular(9.0), t.text_dark);
     }
-    // Dragging the nearest marker sets its parameter.
-    let grab_id = ui.scope_id().with(("sample_marker", tid.0));
-    let nearest = |x: f32| {
-        shown
-            .iter()
-            .map(|(id, pct, ..)| (*id, (x_of(*pct) - x).abs()))
-            .filter(|(_, d)| *d <= 10.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
+    // Dragging a marker by its flag, or the nearest one by its line, sets its parameter.
+    let marker_at = |at: egui::Pos2| {
+        // Of several in one place, the one drawn last, on top of the others.
+        let flag = shown.iter().rev().find(|(_, pct, ..)| flag_of(*pct).contains(at)).map(|(id, ..)| *id);
+        flag.or_else(|| {
+            shown
+                .iter()
+                .rev()
+                .map(|(id, pct, ..)| (*id, (x_of(*pct) - at.x).abs()))
+                .filter(|(_, d)| *d <= 10.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        })
     };
     if let Some(h) = resp.hover_pos()
-        && nearest(h.x).is_some()
+        && marker_at(h).is_some()
     {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
+    // The marker that was pressed on: a quick drag is past it before it counts as one.
     if resp.drag_started()
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(pos) = ui
+            .input(|i| i.pointer.primary_down())
+            .then(|| ui.ctx().data(|d| d.get_temp::<egui::Pos2>(press_id)))
+            .flatten()
+            .or_else(|| ui.input(|i| i.pointer.press_origin()))
+            .or(resp.interact_pointer_pos())
     {
-        let grabbed = nearest(pos.x).map(str::to_string);
+        let grabbed = marker_at(pos).map(str::to_string);
         ui.ctx().data_mut(|d| d.insert_temp(grab_id, grabbed));
     }
     let grabbed = ui.ctx().data(|d| d.get_temp::<Option<String>>(grab_id)).flatten();

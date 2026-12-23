@@ -183,6 +183,12 @@ fn dialog_open(app: &SoundApp) -> bool {
     app.dialogs.open.is_some() || app.ui.show_preferences
 }
 
+/// Whether a menu, a list, a dialog or Search is open over the window: it keeps every chord. The framework's own menus
+/// (a dock tab's, say) are none of egui's popups, so they are asked for too.
+fn covered(app: &SoundApp, ctx: &egui::Context) -> bool {
+    crate::framework::overlay_open(app, ctx) || !craft_ui::runtime::overlay::open_popups(ctx).is_empty()
+}
+
 /// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
 fn shortcuts_held(app: &SoundApp) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
@@ -210,16 +216,16 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
-    // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
-    // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
+    // Space, Shift+Space and Cmd+Space play, stop and record from a control in a plugin window as from the session
+    // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
     let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
-    let transport_only = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
-    // Any other focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
+    let transport = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, a menu and anything over the window keep them all.
-    let chords_only = wants_keys && !transport_only && !text_has_keyboard(ctx) && !crate::framework::overlay_open(app, ctx);
-    if wants_keys && !transport_only && !chords_only {
+    let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
+    if wants_keys && !transport && !chords {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -229,7 +235,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // particular event was injected.
     let scripted = app.scripted_key_press_indices();
     // Widgets run after this, so a press or a key the focused control gets earlier in the pass can start a text edit
-    // that `chords_only` and `typing` cannot see yet. A chord text also uses, coming after one, is not the session's,
+    // that `chords` and `typing` cannot see yet. A chord text also uses, coming after one, is not the session's,
     // whether the control is in the session view or in a floating window. `None` is a press.
     let events: Vec<Option<(Key, Option<Key>, Modifiers, bool)>> = ctx.input(|i| {
         i.events
@@ -247,7 +253,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
-    if transport_only {
+    if transport {
         // A Space chord that runs a command here is taken out of the input (with its auto-repeats), so the focused
         // button doesn't also take it as a press. Any other Space chord, such as Alt+Space, stays the control's.
         ctx.input_mut(|i| {
@@ -255,7 +261,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
                 .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
         });
     }
-    let focused = chords_only || floating && crate::framework::widget_has_keyboard(ctx);
+    let focused = wants_keys || floating && crate::framework::widget_has_keyboard(ctx);
     let typing = in_window && ctx.text_edit_focused();
     let search_before = app.ui.show_search;
     let mut may_edit = false;
@@ -274,8 +280,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // Single keys go to the Clip List or the Groups list while it has the Keyboard Focus. Asked for each key,
         // as the one before may have opened a dialog.
         if let Some(c) = crate::panels::list_focus::typed(key, mods)
-            && !transport_only
-            && !crate::framework::overlay_open(app, ctx)
+            && !transport
+            && !covered(app, ctx)
             && let Some(list) = crate::panels::list_focus::focused_list(app, ctx)
         {
             if !repeat {
@@ -284,14 +290,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             take_key(ctx, key, mods);
             continue;
         }
-        // Not for a letter the list took: no control gets that one.
-        may_edit |= !passes_focus(key, mods);
-        let may_be_text = may_edit && text_chord(key, mods);
         let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
-        if transport_only && key != Key::Space && !history
-            || chords_only && (!passes_focus(key, mods) || crate::framework::overlay_open(app, ctx))
-            || focused && may_be_text
-        {
+        let chord = passes_focus(key, mods);
+        let passes = chord && chords && !covered(app, ctx) || transport && key == Key::Space || history;
+        if wants_keys && !passes || focused && may_edit && text_chord(key, mods) && !history {
+            may_edit |= !chord;
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -299,6 +302,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
         let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
         if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
+            may_edit |= !chord;
             continue;
         }
         let ran = if repeat {
@@ -321,8 +325,10 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // a value box, no repeated press of a focused button.
         let held_play = repeat && key == Key::Space && !mods.command && !mods.alt;
         // Nor may the control act on the auto-repeats of a chord it was not given.
-        if (ran || held_play || chords_only && repeat) && focused {
+        if (ran || held_play || wants_keys && repeat) && focused {
             take_key(ctx, key, mods);
+        } else {
+            may_edit |= !chord;
         }
     }
 }
