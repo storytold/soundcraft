@@ -173,9 +173,57 @@ struct Autosave {
     dir: PathBuf,
     lock: Option<std::fs::File>,
     copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>,
+    /// A pooled buffer can remain unchanged while its on-disk recovery copy is replaced.
+    stamps: BTreeMap<String, CopyStamp>,
     next: u64,
     /// A recording's plan is in the folder.
     recording: bool,
+}
+
+/// Reuse copies whose buffer and file metadata are unchanged. Metadata avoids reading or
+/// re-encoding all of a long take for every edit; this detects missing and normally changed
+/// files, not a byte-for-byte integrity proof against changes that preserve every stamp.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CopyStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl CopyStamp {
+    fn from_metadata(m: &std::fs::Metadata) -> Option<Self> {
+        if !m.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Some(Self {
+            len: m.len(),
+            modified: m.modified().ok()?,
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+
+    fn reads_same(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).ok().and_then(|m| Self::from_metadata(&m)).as_ref() == Some(self)
+    }
+}
+
+/// Pick an unused name, including when another program has created a file at the
+/// next numbered name. The later exclusive create actually reserves it.
+fn fresh_copy_name(audio_dir: &Path, name: &str, next: &mut u64) -> Result<String> {
+    loop {
+        let candidate = format!("{} {}.wav", sanitize_name(name), next);
+        *next = next.checked_add(1).ok_or_else(|| EngineError::Io("no unused autosave copy number".into()))?;
+        let path = audio_dir.join(&candidate);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => return Err(io_error(&path, err)),
+        }
+    }
 }
 
 impl Autosave {
@@ -204,7 +252,7 @@ impl Autosave {
         }
         let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false })
+        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), stamps: BTreeMap::new(), next: 1, recording: false })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -215,6 +263,7 @@ impl Autosave {
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
         let mut copies = BTreeMap::new();
+        let mut stamps = BTreeMap::new();
         // Copies made in this write, by the audio they hold: sources sharing one decoded buffer
         // (a session may name one file under many ids) share one file.
         let mut written: BTreeMap<*const SourceAudio, String> = BTreeMap::new();
@@ -230,15 +279,18 @@ impl Autosave {
                 continue;
             }
             let Some(audio) = audio.filter(|_| !crate::io::linked(src)) else { continue };
-            let name = match self.copies.get(&src.id) {
-                Some((copy, name)) if copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio)) => name.clone(),
-                _ if written.contains_key(&Arc::as_ptr(audio)) => written.get(&Arc::as_ptr(audio)).cloned().unwrap_or_default(),
-                _ => {
-                    let name = format!("{} {}.wav", sanitize_name(&src.name), next);
-                    next += 1;
-                    fresh.push((name.clone(), Arc::clone(audio)));
-                    name
-                }
+            let name = if let Some(name) = written.get(&Arc::as_ptr(audio)) {
+                name.clone()
+            } else if let Some((name, stamp)) = self.copies.get(&src.id).and_then(|(copy, name)| {
+                let stamp = self.stamps.get(name)?;
+                (copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio)) && stamp.reads_same(&audio_dir.join(name))).then_some((name, stamp))
+            }) {
+                stamps.insert(name.clone(), stamp.clone());
+                name.clone()
+            } else {
+                let name = fresh_copy_name(&audio_dir, &src.name, &mut next)?;
+                fresh.push((name.clone(), Arc::clone(audio)));
+                name
             };
             src.path = audio_dir.join(&name).to_string_lossy().into_owned();
             src.unsaved = true;
@@ -249,20 +301,26 @@ impl Autosave {
         // An autosave too large to recover is not written, nor its new copies: the last autosave
         // stays as it was, and the failure is reported (#892).
         crate::io::session_size("the autosave", text.len() as u64, true)?;
-        let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<()> {
+        let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<Option<CopyStamp>> {
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
             let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-            create_folder(&audio_dir).and_then(|()| write_synced(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
+            create_folder(&audio_dir).and_then(|()| write_new_copy(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
         };
         for (k, (name, audio)) in fresh.iter().enumerate() {
-            if let Err(err) = copy(name, audio) {
-                // The copies of a failed autosave are tracked nowhere, so no later cleanup would
-                // find them: remove them now (a streamed source that no longer decodes fails here).
-                for (done, _) in fresh.iter().take(k + 1) {
-                    let _ = std::fs::remove_file(audio_dir.join(done));
+            match copy(name, audio) {
+                Ok(Some(stamp)) => {
+                    stamps.insert(name.clone(), stamp);
                 }
-                return Err(err);
+                Ok(None) => {}
+                Err(err) => {
+                    // Only remove completed copies this write created. A failed exclusive create
+                    // could mean another file already occupies its name; leave that file alone.
+                    for (done, _) in fresh.iter().take(k) {
+                        let _ = std::fs::remove_file(audio_dir.join(done));
+                    }
+                    return Err(err);
+                }
             }
         }
         self.next = next;
@@ -271,10 +329,13 @@ impl Autosave {
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
-            if !self.copies.values().any(|(_, kept)| *kept == name) {
-                let _ = std::fs::remove_file(audio_dir.join(name));
+            // Don't remove a stale candidate that has been replaced outside the autosaver.
+            let path = audio_dir.join(&name);
+            if !self.copies.values().any(|(_, kept)| *kept == name) && self.stamps.get(&name).is_some_and(|stamp| stamp.reads_same(&path)) {
+                let _ = std::fs::remove_file(path);
             }
         }
+        self.stamps = stamps;
         if let Some(r) = recording {
             let plan = serde_json::to_string(r).map_err(|err| EngineError::Io(err.to_string()))?;
             write_atomically(&self.dir.join(RECORDING), plan.as_bytes())?;
@@ -719,6 +780,18 @@ pub fn create_unique_folder(parent: &Path, prefix: &str) -> std::io::Result<Path
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no unused folder name"))
 }
 
+/// Write a new recovery WAV and remember the metadata of the file actually written,
+/// not that of a replacement opened later. Never truncate a file at this name.
+fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<Option<CopyStamp>> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(f.metadata().ok().and_then(|m| CopyStamp::from_metadata(&m)))
+}
+
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = std::fs::File::create(path)?;
     f.write_all(bytes)?;
@@ -862,6 +935,47 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// If a recovery WAV disappears or is replaced before the next autosave, that write must
+    /// name a fresh copy of the original audio, even while the live pooled buffer is unchanged.
+    #[test]
+    fn autosave_rebuilds_an_externally_changed_or_missing_copy() {
+        let dir = Gone(folder("autosave-changed-copy"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        let stored_path = |a: &Autosave| {
+            let mut r = Engine::default();
+            open_session(&mut r, &a.dir.join(SESSION)).unwrap();
+            PathBuf::from(&r.session().sources[0].path)
+        };
+        let first = stored_path(&a);
+        a.write(e.session(), None, None).unwrap();
+        assert_eq!(stored_path(&a), first, "unchanged recovery WAV is still reused");
+        // Even a conflicting newly selected name is not owned by the autosaver.
+        let occupied = first.with_file_name(format!("{} {}.wav", sanitize_name(&e.session().sources[0].name), a.next));
+        std::fs::write(&occupied, b"other file").unwrap();
+        let replacement = craft_audio::encode(
+            &AudioBuffer { sample_rate: 48_000, channels: vec![vec![-0.25; 4_800]] },
+            &EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32),
+        )
+        .unwrap();
+        std::fs::write(&first, replacement).unwrap();
+        backdate(&first);
+        a.write(e.session(), None, None).unwrap();
+        let second = stored_path(&a);
+        assert_ne!(first, second, "changed WAV must not be reused");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"other file");
+        std::fs::remove_file(&second).unwrap();
+        a.write(e.session(), None, None).unwrap();
+        assert_ne!(stored_path(&a), second, "missing WAV must not be reused");
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
     }
 
     /// Recovering again from an autosave whose session was saved since (one kept to place a take
