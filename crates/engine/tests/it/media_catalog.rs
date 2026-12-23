@@ -595,6 +595,44 @@ fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missi
 }
 
 #[test]
+fn recovered_media_remains_online_after_rolling_back_a_merged_zoom_cancel() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let original = media.join("take.wav");
+    fs::write(&original, wave(Some([7; 16]), 0.25)).unwrap();
+    let session = dir.join("mix.scraft");
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &original);
+    run(&mut e, "session.save", json!({"path": session}));
+    let hidden = dir.join("hidden.wav");
+    fs::rename(&original, &hidden).unwrap();
+    run(&mut e, "session.open", json!({"path": session}));
+    assert!(!online(&e));
+
+    let track = e.session().tracks[0].id;
+    let original_height = e.session().track(track).unwrap().height;
+    run(&mut e, "mix.pan", json!({"track": track.0, "pan": 0.5}));
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 3000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    e.execute_merged("mix.volume", &json!({"track": track.0, "db": -2.0}), "fader").unwrap();
+    e.execute_merged("view.zoom_toggle_cancel", &json!({}), "fader").unwrap();
+    assert_ne!(e.session().track(track).unwrap().height, original_height);
+
+    let recovered = media.join("recovered.wav");
+    fs::rename(&hidden, &recovered).unwrap();
+    let found = Refresh::new(&e).unwrap().run(|| false).unwrap();
+    assert_eq!(found.apply(&mut e).len(), 1);
+    assert!(online(&e));
+
+    assert!(e.cancel_merge("fader"));
+    assert_eq!(e.session().track(track).unwrap().height, original_height);
+    assert!(online(&e), "rolling back the gesture must keep the recording online");
+    assert_eq!(location(&e.session().sources[0]), Ok(recovered.as_path()));
+    assert!(e.undo());
+    assert!(online(&e), "the earlier Undo snapshot must keep the recording online too");
+}
+
+#[test]
 fn media_folders_are_checked_before_they_are_used() {
     let (_tmp, dir) = scratch();
     let mut e = Engine::default();
