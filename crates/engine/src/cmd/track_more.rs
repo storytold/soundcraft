@@ -1168,10 +1168,16 @@ mod tests {
         let ClipContent::Midi { sequence } = &mut clip.content else { panic!() };
         // One that a start trim has hidden is there too: its note may come back.
         sequence.ctrls = vec![pressure(-30, 64), pressure(100, 60), pressure(200, 126)];
+        // A copy of the playlist keeps its own pressure events: the other playlists are written too.
+        e.execute("track.playlist_duplicate", &json!({"track": keys})).unwrap();
         e.execute("event.midi_rtp", &json!({"tracks": [keys], "transpose": 7})).unwrap();
         e.execute("track.write_midi_rtp", &json!({"tracks": [keys]})).unwrap();
-        let ClipContent::Midi { sequence } = &e.session().track(keys).unwrap().clips()[0].content else { panic!() };
-        assert_eq!(sequence.ctrls, [pressure(-30, 71), pressure(100, 67), pressure(200, 127)]);
+        let playlists = &e.session().track(keys).unwrap().playlists;
+        assert_eq!(playlists.len(), 2);
+        for playlist in playlists {
+            let ClipContent::Midi { sequence } = &playlist.clips[0].content else { panic!() };
+            assert_eq!(sequence.ctrls, [pressure(-30, 71), pressure(100, 67), pressure(200, 127)]);
+        }
     }
 
     #[test]
