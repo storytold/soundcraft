@@ -22,17 +22,21 @@ mod event;
 mod event_more;
 mod file;
 mod health;
+pub(crate) mod impulse;
 mod instrument;
 mod midi;
 mod mix;
 mod more_util;
 mod options;
+mod param_key;
+mod plugin_params;
 mod plugin_state;
 mod plugins;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
+mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
@@ -78,7 +82,8 @@ pub use clip_more::is_looped;
 pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
-pub use midi::{MidiEditorTool, MidiEditorView};
+pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_reference_tracks, scientific_note_name};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
@@ -167,6 +172,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
         v.extend(track_paths::specs());
@@ -178,10 +184,12 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(clap::specs());
         v.extend(vst3::specs());
         v.extend(surround::specs());
+        v.extend(plugin_params::specs());
         v.extend(plugin_state::specs());
         v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
+        v.extend(impulse::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
@@ -248,6 +256,20 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams(cmd.to_string(), msg.into())
 }
 
+pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
+    for t in tracks {
+        let Some(tr) = e.session().track(*t) else { continue };
+        let Some(ins) = soundcraft_model::TrackPlugins::plugin_at(tr, *slot) else { continue };
+        let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
+        let Some(pi) = info.param(param) else { continue };
+        if !pi.automatable {
+            return Err(bad(cmd, format!("{} parameter `{param}` is not automatable", info.name)));
+        }
+    }
+    Ok(())
+}
+
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d)
 }
@@ -277,6 +299,19 @@ pub fn flag_param(p: &Value, cmd: &str, key: &str) -> Result<bool> {
 
 pub fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
+}
+
+/// A plugin parameter id: a string, or a whole number in `u32` range (hosted plugins' ids are
+/// decimal `u32`s, such as an Audio Unit's `1575`).
+pub fn param_id(cmd: &str, p: &Value, key: &str) -> Result<String> {
+    let Some(v) = p.get(key) else { return Err(bad(cmd, format!("`{key}` required (an id, a whole number, or a name)"))) };
+    if let Some(s) = v.as_str() {
+        return Ok(s.to_string());
+    }
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| n.to_string())
+        .ok_or_else(|| bad(cmd, format!("`{key}` must be a string or a whole number 0..={}, got {v}", u32::MAX)))
 }
 
 /// Resolve a track from `track` (id number or name) params.

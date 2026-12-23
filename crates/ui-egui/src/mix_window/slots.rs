@@ -33,7 +33,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let menu_resp = if used {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
         resp.clone().on_hover_text(crate::localized_format!(
-            "Click: open instrument · right-click: change · drag to another instrument track to move it · {alt}drag to copy it",
+            "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
             alt = alt
         ))
     } else {
@@ -79,7 +79,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         // An Escape the menu kept open (it cleared the search) counts no longer.
         ui.ctx().data_mut(|d| d.remove_temp::<bool>(escape_id));
     }
-    crate::sampler_window::drop_target(app, ui.ctx(), r, id);
+    crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), r, id);
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
@@ -408,17 +408,20 @@ struct BypassGestureState {
     /// The state a set-alike drag gives every slot: the pressed slot's new state.
     value: Option<bool>,
     /// Slots already set or flipped (a bit per slot), so passing one again does nothing.
-    done: u16,
+    done: u32,
     /// Where the track's slots were last seen, clipped to what is visible, and which hold a plugin.
     /// A slot can show twice (an instrument insert also shows in the Instrument row): a drag
     /// across either copy reaches it.
     rects: [Vec<Rect>; INSERT_SLOTS],
-    used: u16,
+    used: u32,
     /// The undo key every step of the gesture shares, so it is one undo step.
     key: String,
     bypassed: usize,
     active: usize,
 }
+
+// A gesture keeps a bit per insert slot in `done` and `used`.
+const _: () = assert!(INSERT_SLOTS <= u32::BITS as usize, "widen the gesture's slot masks");
 
 /// The start of the undo key of a mouse bypass gesture.
 const GESTURE_KEY: &str = "insert_bypass:";
@@ -509,7 +512,7 @@ pub(crate) fn finish_bypass_gesture(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let learn = |s: &mut BypassGestureState| {
         // The slots seen this pass replace what was known of them: every copy drawn, in turn.
-        let mut fresh = 0u16;
+        let mut fresh = 0u32;
         for &(track, slot, r, used) in seen.iter().flat_map(|seen| &seen.slots) {
             if track == s.track && slot < INSERT_SLOTS {
                 if fresh & (1 << slot) == 0 {
