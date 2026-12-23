@@ -1847,6 +1847,28 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     assert_eq!(points(&e, second), [300, 600, 1200]);
 }
 
+/// #1623: only the track changes, also for a clip a paste put partly before the session's start.
+#[test]
+fn moving_to_the_next_track_keeps_a_start_before_zero() {
+    let (mut e, _, ids) = long("slip", &[(-100, 1000, 100), (2000, 1000, 0)]);
+    let second = new_track(&mut e);
+    run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0, ids[1].0]}));
+    let at: Vec<_> = ids.iter().map(|id| e.session().find_clip(*id).map(|(t, c)| (t, c.start)).unwrap()).collect();
+    assert_eq!(at, [(second, -100), (second, 2000)]);
+}
+
+/// A drag straight down, or a copy made by one, keeps the time of a clip that starts before 0 as well.
+#[test]
+fn dragging_straight_to_another_track_keeps_a_start_before_zero() {
+    for copy in [false, true] {
+        let (mut e, _, ids) = long("slip", &[(-100, 1000, 100), (2000, 1000, 0)]);
+        let second = new_track(&mut e);
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[0].0, ids[1].0], "by": 0, "track": second.0, "copy": copy}));
+        let starts: Vec<_> = e.session().track(second).unwrap().clips().iter().map(|c| c.start).collect();
+        assert_eq!(starts, [-100, 2000], "copy: {copy}");
+    }
+}
+
 /// #1623: a locked clip on the track the clips leave keeps its automation too.
 #[test]
 fn moving_to_the_next_track_leaves_the_automation_under_a_locked_clip_on_the_source() {
