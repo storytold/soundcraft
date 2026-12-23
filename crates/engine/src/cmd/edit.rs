@@ -993,21 +993,30 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Shuffle keeps clips from covering each other, so a nudge there carries the later clips on each
 /// track along: from each nudged clip up to the next locked clip, which none may reach (a nudged
-/// clip past that lock starts a run of its own). A nudge back stops at the clip before each run,
-/// or at 0. Adds the carried clips to `ids` and returns the step every run allows, with each run's
-/// track, start and lock (`Samples::MAX` when none).
+/// clip at or past that lock's start starts a run of its own). A nudge back stops at the clip
+/// before each run, or at 0, and a run that starts inside a locked clip can't go back. Adds the
+/// carried clips to `ids` and returns the step every run allows, with each run's track, where its
+/// automation starts to move (past any locked clip it starts in) and lock (`Samples::MAX` when
+/// none).
 fn shuffle_nudge_plan(s: &Session, ids: &mut Vec<ClipId>, step: Samples) -> (Samples, Vec<(TrackId, Samples, Samples)>) {
     let mut step = step;
     let mut carried = Vec::new();
     let mut runs = Vec::new();
     for t in &s.tracks {
-        let clips = t.clips();
+        // By timeline position, not storage order (Bring to Front changes that); a locked clip
+        // goes before a clip with the same start, whose run then starts in it.
+        let mut clips: Vec<&Clip> = t.clips().iter().collect();
+        clips.sort_by_key(|c| (c.start, !ops::locked(c), c.id.0));
         let mut after = Samples::MIN;
         while let Some(first) = clips.iter().filter(|c| c.start >= after && ids.contains(&c.id) && !ops::locked(c)).map(|c| c.start).min() {
             let mut last_end = first;
             let mut lock = Samples::MAX;
             for c in clips.iter().filter(|c| c.start >= first) {
                 if ops::locked(c) {
+                    if c.start == first {
+                        // The run starts in this locked clip, which stays.
+                        continue;
+                    }
                     // The carried clips may not reach a locked clip.
                     step = step.min(c.start.saturating_sub(last_end).max(0));
                     lock = c.start;
@@ -1018,13 +1027,16 @@ fn shuffle_nudge_plan(s: &Session, ids: &mut Vec<ClipId>, step: Samples) -> (Sam
                     carried.push(c.id);
                 }
             }
-            let before = clips.iter().filter(|c| c.start < first).map(|c| c.end()).max().unwrap_or(0).min(first);
+            let spanning = clips.iter().filter(|c| ops::locked(c) && c.start <= first && c.end() > first);
+            let floor = spanning.map(|c| c.end()).max();
+            let before = clips.iter().filter(|c| c.start < first).map(|c| c.end()).max().unwrap_or(0).max(floor.unwrap_or(0)).min(first);
             step = step.max(before.saturating_sub(first));
-            runs.push((t.id, first, lock));
+            // The points under a locked clip the run starts in stay with that clip.
+            runs.push((t.id, floor.unwrap_or(first).min(lock), lock));
             if lock == Samples::MAX {
                 break;
             }
-            after = lock.saturating_add(1);
+            after = lock;
         }
     }
     ids.extend(carried);
@@ -1469,6 +1481,87 @@ mod tests {
         assert_eq!(r["by"], 10_000, "stopped short of the locked clip");
         assert_eq!(bounds(&e, t), [(20_000, 30_000, 0), (30_000, 40_000, 0), (60_000, 70_000, 0), (70_000, 80_000, 0)]);
         assert_eq!(e.session().track(t).unwrap().clips().len(), 4, "no clip covered");
+    }
+
+    /// One track of clips over the 60,000-frame source, placed in order as (start, length, locked), with
+    /// Automation Follows Edit on, Shuffle mode, and a nudge of `nudge`. A clip placed over a
+    /// locked one leaves it whole, so the two overlap.
+    fn locked_overlap_session(clips: &[(Samples, Samples, bool)], nudge: Samples) -> (Engine, TrackId, Vec<ClipId>) {
+        let (mut e, t, _) = trim_session(&[]);
+        let s = e.session_mut();
+        s.edit.automation_follows_edit = true;
+        let src = s.sources[0].id;
+        let mut ids = Vec::new();
+        for &(start, len, locked) in clips {
+            let id = s.new_clip_id();
+            let mut clip = Clip::audio(id, "c", src, 0, start, len);
+            clip.time_locked = locked;
+            ops::place_clip(s, t, clip);
+            ids.push(id);
+        }
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": nudge}})).unwrap();
+        (e, t, ids)
+    }
+
+    fn sorted_bounds(e: &Engine, t: TrackId) -> Vec<(Samples, Samples)> {
+        let mut b: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+        b.sort_unstable();
+        b
+    }
+
+    /// A nudged clip that starts inside a locked clip leaves the points under the locked clip
+    /// where they are, and moves the ones past it.
+    #[test]
+    fn shuffle_nudge_keeps_the_points_under_a_locked_clip_it_starts_in() {
+        use soundcraft_model::AutoParam;
+        let (mut e, t, ids) = locked_overlap_session(&[(0, 10_500, true), (9_500, 10_500, false)], 5_000);
+        for at in [10_000, 15_000] {
+            e.session_mut().track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, 0.5);
+        }
+        e.execute("edit.select", &json!({"clips": [ids[1].0]})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(sorted_bounds(&e, t), [(0, 10_500), (14_500, 25_000)]);
+        let points = e.session().track(t).unwrap().automation[0].points.iter().map(|p| p.at).collect::<Vec<_>>();
+        assert_eq!(points, [10_000, 20_000], "the locked clip's point stays; the one past it moves");
+    }
+
+    /// The nudge goes by where the clips are on the timeline, not by their layer order: a clip
+    /// brought to front still sits between the nudged clip and the lock, so it is carried.
+    #[test]
+    fn shuffle_nudge_carries_a_clip_brought_to_front() {
+        let (mut e, t, ids) =
+            locked_overlap_session(&[(10_000, 10_000, false), (20_000, 10_000, false), (30_000, 10_000, true), (60_000, 10_000, false)], 40_000);
+        e.execute("clip.bring_to_front", &json!({"clips": [ids[1].0]})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        let r = e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(r["by"], 0, "the clip after it already meets the lock");
+        assert_eq!(sorted_bounds(&e, t), [(10_000, 20_000), (20_000, 30_000), (30_000, 40_000), (60_000, 70_000)], "no clip covered");
+    }
+
+    /// A selected clip placed at a locked clip's start, over it, nudges with its own later clips
+    /// whatever the two clips' ids, and never covers an unselected clip.
+    #[test]
+    fn shuffle_nudge_plans_a_clip_at_a_locks_start_as_its_own_run() {
+        for lock_first in [true, false] {
+            let lock = (30_000, 10_000, true);
+            let b = (30_000, 5_000, false);
+            let order = if lock_first { [lock, b] } else { [b, lock] };
+            let (mut e, t, ids) = locked_overlap_session(&[(10_000, 10_000, false), order[0], order[1], (36_000, 14_000, false)], 10_000);
+            let b_id = if lock_first { ids[2] } else { ids[1] };
+            if !lock_first {
+                // Placing the lock over the clip cut it away; put it back over the lock.
+                let src = e.session().sources[0].id;
+                let pl = e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap();
+                pl.clips.retain(|c| c.id != b_id);
+                pl.clips.push(Clip::audio(b_id, "c", src, 0, 30_000, 5_000));
+                pl.sort();
+            }
+            e.execute("edit.select", &json!({"clips": [ids[0].0, b_id.0]})).unwrap();
+            let r = e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+            assert_eq!(r["by"], 10_000, "lock first: {lock_first}");
+            assert_eq!(sorted_bounds(&e, t), [(20_000, 30_000), (30_000, 40_000), (40_000, 45_000), (46_000, 60_000)], "lock first: {lock_first}");
+        }
     }
 
     #[test]
