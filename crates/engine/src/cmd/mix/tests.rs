@@ -1526,6 +1526,8 @@ fn an_empty_slot_rejects_an_oversized_automation_key() {
 
 #[test]
 fn a_missing_plugins_lane_is_edited_by_its_id() {
+    // An unknown hosted id is scanned for: never in the machine's installed plugins.
+    crate::cmd::clap::leave_out_system_plugin_folders();
     let mut e = Engine::default();
     e.execute("track.new", &json!({})).unwrap();
     let t = e.session().tracks[0].id;
@@ -1566,6 +1568,8 @@ fn a_missing_plugins_lane_is_edited_by_its_id() {
 
 #[test]
 fn clear_keeps_an_uppercase_id_when_the_plugin_has_no_metadata() {
+    // An unknown hosted id is scanned for: never in the machine's installed plugins.
+    crate::cmd::clap::leave_out_system_plugin_folders();
     let mut e = Engine::default();
     e.execute("track.new", &json!({})).unwrap();
     let t = e.session().tracks[0].id;
