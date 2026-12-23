@@ -18,7 +18,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "edit.restore_last_selection", "Restore Last Selection", ["Edit"], Some("Cmd+Alt+Z"), "{}", has_last_selection, restore_selection),
         cmd!("edit.cut", "Cut", ["Edit"], Some("Cmd+X"), "{tracks?, start?, end?}", has_range, |e, p| cut_copy(e, p, true, "edit.cut")),
         cmd!(noundo "edit.copy", "Copy", ["Edit"], Some("Cmd+C"), "{tracks?, start?, end?}", has_range, |e, p| cut_copy(e, p, false, "edit.copy")),
-        cmd!("edit.paste", "Paste", ["Edit"], Some("Cmd+V"), "{tracks?, at?}", has_clipboard, paste),
+        cmd!(
+            "edit.paste",
+            "Paste",
+            ["Edit"],
+            Some("Cmd+V"),
+            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated}",
+            has_clipboard,
+            paste
+        ),
         cmd!("edit.clear", "Clear", ["Edit"], Some("Cmd+B"), "{tracks?, start?, end?}", has_range, clear),
         cmd!("edit.cut_clip_gain", "Clip Gain", ["Edit", "Cut Special"], Some("Cmd+Ctrl+X"), "{}", has_range, |e, p| {
             super::edit_more::copy_clip_gain(e, p)?;
@@ -224,7 +232,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none. `skipped_lanes` counts the automation left out, as for `edit.paste`",
             has_selection,
             move_clips
         ),
@@ -410,7 +418,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let follow = s.edit.automation_follows_edit;
     let replace = Some(s.edit.selection).filter(|r| sh && given.is_none() && !r.is_empty());
     let s = e.session_mut();
-    let mut pasted = 0;
+    let (mut pasted, mut skipped_lanes) = (0, 0);
     for (i, t) in tracks.iter().enumerate() {
         let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) else { continue };
         if let Some(r) = replace {
@@ -425,6 +433,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         let from = if curve { &cb.automation_curves } else { &cb.automation };
         if follow && let Some(lanes) = from.get(i % from.len().max(1)) {
             for l in lanes.iter().filter(|l| !l.points.is_empty()) {
+                if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
+                    skipped_lanes += 1;
+                    continue;
+                }
                 if !curve {
                     let Some(tr) = s.track_mut(*t) else { continue };
                     let dst = tr.lane_mut(&l.param);
@@ -446,7 +458,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
-    Ok(json!({"pasted": pasted}))
+    Ok(json!({"pasted": pasted, "skipped_lanes": skipped_lanes}))
 }
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1188,11 +1200,11 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         // Nothing to copy (every clip locked or gone) is no edit, so it leaves the undo and redo
         // history alone.
         if first.is_none() || lands_home && stays {
-            return Ok(json!({"moved": 0, "by": 0, "copy": true, "clips": []}));
+            return Ok(json!({"moved": 0, "by": 0, "copy": true, "clips": [], "skipped_lanes": 0}));
         }
         e.name_undo("Copy Clips");
         let s = e.session_mut();
-        let copies = if mode == EditMode::Shuffle {
+        let (copies, skipped_lanes) = if mode == EditMode::Shuffle {
             ops::shuffle_copy(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
         } else {
             ops::copy_clips(s, &ids, effective_delta, &dest)
@@ -1204,18 +1216,19 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             select_clip_ids(s, &mut ed, copies.clone());
             s.edit = ed;
         }
-        return Ok(json!({"moved": copies.len(), "by": by, "copy": true, "clips": copies.iter().map(|c| c.0).collect::<Vec<_>>()}));
+        let clips: Vec<u64> = copies.iter().map(|c| c.0).collect();
+        return Ok(json!({"moved": copies.len(), "by": by, "copy": true, "clips": clips, "skipped_lanes": skipped_lanes}));
     }
     let s = e.session_mut();
-    let n = if mode == EditMode::Shuffle {
+    let (n, skipped_lanes) = if mode == EditMode::Shuffle {
         ops::shuffle_clips(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
     } else if effective_delta == 0 && stays {
-        0
+        (0, 0)
     } else {
-        ops::move_clips(s, &ids, effective_delta, &dest)
+        ops::move_clips_counted(s, &ids, effective_delta, &dest)
     };
     s.edit.selected_clips = ids;
-    Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle { delta } else { effective_delta }}))
+    Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle { delta } else { effective_delta }, "skipped_lanes": skipped_lanes}))
 }
 
 fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
