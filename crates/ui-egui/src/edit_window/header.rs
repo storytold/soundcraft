@@ -1017,7 +1017,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
             crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
         }
         // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
-        if rows > 1 && track.kind == TrackKind::Instrument {
+        if rows > 1 && track.kind.is_midi() {
             let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
             let name = crate::localized_format!("MIDI input for {}", track.name);
             let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);

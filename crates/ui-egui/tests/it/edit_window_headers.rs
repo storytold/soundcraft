@@ -700,12 +700,18 @@ fn the_instruments_column_has_a_slot_on_every_track_that_can_have_an_instrument(
     assert_eq!(shown, ["Instrument for Keys", "Instrument for Seq", "Insert A for Bass"]);
 }
 
-/// The Instruments column has the MIDI input of an instrument track, the one its Input selector in the I/O column has (#1921).
+/// The Instruments column has the MIDI input of an instrument or MIDI track, the one its Input selector in the I/O column has (#1921).
 #[test]
-fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
+fn a_tracks_midi_input_is_picked_in_the_instruments_column() {
+    for kind in ["instrument", "midi"] {
+        picks_the_midi_input(kind);
+    }
+}
+
+fn picks_the_midi_input(kind: &str) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Pad".into()]));
-    for (name, kind) in [("Keys", "instrument"), ("Vox", "audio")] {
+    for (name, kind) in [("Keys", kind), ("Vox", "audio")] {
         app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
     }
     app.run("view.edit_io", json!({})).unwrap();
@@ -721,6 +727,6 @@ fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
         click(&mut h, at);
     }
     for name in ["MIDI input for Keys", "Input for Keys"] {
-        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{name}");
+        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{kind}: {name}");
     }
 }
