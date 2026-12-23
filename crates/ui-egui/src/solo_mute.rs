@@ -63,13 +63,17 @@ pub(crate) fn record_input_hint() -> String {
 }
 
 /// Alt sets every track that records, Alt-Shift on a selected track the selected ones; mix groups add none.
+/// A Video track records nothing: neither click sets it, and on its own buttons they are plain clicks.
 pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modifiers, cmd: &str, lit: bool) {
     let s = app.engine.session();
-    let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist());
-    let tracks: Option<Vec<u64>> = if mods.alt && mods.shift && s.edit.selected_tracks.contains(&track) {
+    let video = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind == TrackKind::Video);
+    let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist()) && !video(id);
+    let tracks: Option<Vec<u64>> = if !mods.alt || video(&track) {
+        None
+    } else if !mods.shift {
+        Some(s.tracks.iter().map(|t| t.id).filter(records).map(|id| id.0).collect())
+    } else if s.edit.selected_tracks.contains(&track) {
         Some(s.edit.selected_tracks.iter().filter(|id| records(id)).map(|id| id.0).collect())
-    } else if mods.alt && !mods.shift {
-        Some(s.tracks.iter().filter(|t| t.kind.has_playlist()).map(|t| t.id.0).collect())
     } else {
         None
     };
