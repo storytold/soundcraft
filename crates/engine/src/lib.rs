@@ -179,7 +179,7 @@ fn held_in(copied: &CopiedSource, s: &Session) -> bool {
                 && h.frames == c.frames
                 && h.media_identity == c.media_identity
                 && h.reference.digest == c.reference.digest
-                && anchored(h, s, false).path == c.path
+                && anchored(h, s).path == c.path
         }
     })
 }
@@ -195,12 +195,11 @@ impl PartialEq for CopiedSource {
     }
 }
 
-/// `src` of `s` as the clipboard keeps it. A linked or offline file is only known by its path, so a
-/// relative one, which means `s`'s folder, is made absolute.
-fn anchored(src: &soundcraft_model::Source, s: &Session, loaded: bool) -> soundcraft_model::Source {
+/// `src` of `s` as the clipboard keeps it. A saved source's relative path means `s`'s folder, not
+/// the folder of the session a paste goes into, so it is made absolute, loaded or not.
+fn anchored(src: &soundcraft_model::Source, s: &Session) -> soundcraft_model::Source {
     let mut source = src.clone();
-    if (!loaded || crate::io::linked(&source))
-        && std::path::Path::new(&source.path).is_relative()
+    if std::path::Path::new(&source.path).is_relative()
         && let Some(folder) = &s.folder
     {
         // The folder itself is relative when the session was opened by a relative path.
@@ -246,7 +245,7 @@ impl Clipboard {
             }
             let Some(src) = s.source(id) else { continue };
             let audio = s.pool.media(id).cloned();
-            self.sources.push(CopiedSource { source: anchored(src, s, audio.is_some()), audio });
+            self.sources.push(CopiedSource { source: anchored(src, s), audio });
         }
     }
 
@@ -257,18 +256,20 @@ impl Clipboard {
         if n == 0 { Default::default() } else { (0..dest).map(|i| i % n).collect() }
     }
 
-    /// The sources of the audio clips that a paste onto `dest` tracks places.
-    fn placed_sources(&self, dest: usize) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
-        self.placed_tracks(dest).into_iter().flat_map(|i| self.tracks[i].iter().filter_map(Clip::source)).collect()
+    /// The sources of the audio clips that a paste onto `dest` tracks places, of those that start
+    /// less than `until` after the paste point.
+    fn placed_sources(&self, dest: usize, until: Samples) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
+        self.placed_tracks(dest).into_iter().flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::source)).collect()
     }
 
     /// Why the audio that a paste onto `dest` tracks places can't go into `s`, the session of the
     /// file `file`: it was copied at another sample rate (positions count samples, and a paste
     /// doesn't convert them or the audio), or it is a linked file without an identity whose stored
     /// path `s` would refuse to open again ([`crate::io::stored_path`]). Audio on tracks that the
-    /// paste doesn't reach, and sources `s` already holds, don't count.
-    pub fn paste_refusal(&self, s: &Session, file: Option<&str>, dest: usize) -> Option<String> {
-        let placed = self.placed_sources(dest);
+    /// paste doesn't reach, clips that start `until` or later, and sources `s` already holds don't
+    /// count.
+    pub fn paste_refusal(&self, s: &Session, file: Option<&str>, dest: usize, until: Samples) -> Option<String> {
+        let placed = self.placed_sources(dest, until);
         if placed.is_empty() {
             return None;
         }
@@ -289,10 +290,11 @@ impl Clipboard {
     /// holds. A source numbered the same in `s` that has the very same audio (or, offline, names the
     /// same recording) is used as it is; any other goes into `s` under a new number, because a
     /// number only means something in the session it came from. Only the sources of clips that the
-    /// paste places go into `s`; the other clips get numbers `s` doesn't hold, so a later paste of
-    /// them adds their sources then.
-    pub fn adopt_sources(&mut self, s: &mut Session, dest: usize) {
-        let placed = self.placed_sources(dest);
+    /// paste places (those starting less than `until` after the paste point) go into `s`; the other
+    /// clips get numbers `s` doesn't hold, so a later paste of them adds their sources then. A clip
+    /// whose source had no entry to copy gets such a number too, and stays silent.
+    pub fn adopt_sources(&mut self, s: &mut Session, dest: usize, until: Samples) {
+        let placed = self.placed_sources(dest, until);
         let mut ids = std::collections::BTreeMap::new();
         for copied in &mut self.sources {
             let old = copied.source.id;
@@ -312,10 +314,8 @@ impl Clipboard {
             ids.insert(old, copied.source.id);
         }
         for c in self.tracks.iter_mut().flatten() {
-            if let soundcraft_model::ClipContent::Audio { source, .. } = &mut c.content
-                && let Some(new) = ids.get(source)
-            {
-                *source = *new;
+            if let soundcraft_model::ClipContent::Audio { source, .. } = &mut c.content {
+                *source = *ids.entry(*source).or_insert_with(|| soundcraft_model::SourceId(s.alloc()));
             }
         }
     }
