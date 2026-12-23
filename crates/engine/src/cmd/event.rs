@@ -295,22 +295,31 @@ fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Sampl
     }
     let before = map.meter_at_tick(to);
     if (before.numerator, before.denominator) != (meter.numerator, meter.denominator) {
-        set_meter_near(map, to, meter)?;
+        set_meter_near(map, to, 0, meter)?;
     }
     let by = to.saturating_sub(upto);
     for t in tempos.iter().filter(|t| t.tick > upto) {
         map.set_tempo(t.tick.saturating_add(by), t.bpm)?;
     }
+    // Each change is moved on its own, so two could land on one bar line, and the later one would replace the
+    // earlier: a section of a single bar would be lost. Each change keeps at least one bar after the one before it.
+    let bar_after_last = |map: &TempoMap| map.meters().last().map_or(0, |m| m.tick.saturating_add(m.ticks_per_bar()));
+    // A section that starts right at `upto` is whole, so it keeps at least one bar. The first change after a cut
+    // through the middle of a section can go to the nearest bar line: that section is only partly left.
+    let mut earliest = if meter.tick == upto { bar_after_last(map) } else { 0 };
     for m in meters.iter().filter(|m| m.tick > upto) {
-        set_meter_near(map, m.tick.saturating_add(by), *m)?;
+        set_meter_near(map, m.tick.saturating_add(by), earliest, *m)?;
+        earliest = bar_after_last(map);
     }
     Ok(())
 }
 
-/// Sets `meter` at the bar line nearest to `tick`, after the other meter changes of `map`.
-fn set_meter_near(map: &mut TempoMap, tick: i64, meter: MeterEvent) -> std::result::Result<(), TimeError> {
-    let half_a_bar = map.meter_at_tick(tick).ticks_per_bar() / 2;
-    map.set_meter(tick.saturating_add(half_a_bar), meter.numerator, meter.denominator)
+/// Sets `meter` at the bar line nearest to `tick`, but not before `earliest`. The bar is that of the meter in force
+/// where the change goes, so it is the one whose bar lines are there.
+fn set_meter_near(map: &mut TempoMap, tick: i64, earliest: i64, meter: MeterEvent) -> std::result::Result<(), TimeError> {
+    let target = tick.max(earliest);
+    let half_a_bar = map.meter_at_tick(target).ticks_per_bar() / 2;
+    map.set_meter(target.saturating_add(half_a_bar), meter.numerator, meter.denominator)
 }
 
 fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -791,6 +800,28 @@ mod tests {
             let map = &e.session().tempo;
             let at: Vec<_> = map.meters().iter().map(|m| m.tick).collect();
             assert_eq!(at, [1, 7 + bars, 11 + bars].map(|n| map.bar_start_tick(n)), "{beats} beats put in");
+        }
+    }
+
+    /// A section of a single bar is not lost when the time moves it by no whole number of bars: each meter change keeps
+    /// a bar after the one before it, and none of them is replaced.
+    #[test]
+    fn a_one_bar_meter_section_survives_time_that_is_no_whole_number_of_bars() {
+        // 4/4, then a single bar of 2/4 or 3/4 from bar 5, then 4/4 again.
+        for short in [2, 3] {
+            // Two beats are half a 4/4 bar: before the short bar, right at it, and cut out before it.
+            for (command, from) in [("event.insert_time", 3), ("event.insert_time", 5), ("event.cut_time", 3)] {
+                let mut e = crate::Engine::default();
+                let map = &mut e.session_mut().tempo;
+                map.set_meter(map.bar_start_tick(5), short, 4).unwrap();
+                map.set_meter(map.bar_start_tick(6), 4, 4).unwrap();
+                let start = bar(&e, from);
+                e.execute(command, &json!({"start": start, "length": 48_000})).unwrap();
+                let meters = e.session().tempo.meters();
+                let what = format!("{command} at bar {from} with a bar of {short}/4: {meters:?}");
+                assert_eq!(meters.iter().map(|m| (m.numerator, m.denominator)).collect::<Vec<_>>(), [(4, 4), (short, 4), (4, 4)], "{what}");
+                assert!(meters[2].tick - meters[1].tick >= meters[1].ticks_per_bar(), "{what}");
+            }
         }
     }
 
