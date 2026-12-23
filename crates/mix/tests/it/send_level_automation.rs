@@ -85,6 +85,28 @@ fn a_send_has_the_level_of_its_automation_at_every_sample() {
     }
 }
 
+/// Two breakpoints at one timestamp make the level jump there: the samples before it keep the earlier value instead of
+/// ramping towards the later one.
+#[test]
+fn a_send_steps_at_two_breakpoints_on_one_timestamp() {
+    let (mut s, t) = session(Send::Mono);
+    let whole = Range::new(0, LEN);
+    let unity = render_range(&s, whole, 256);
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0));
+    lane.points = points(&[(0, -24.0), (100, -24.0), (100, 0.0), (1000, 0.0)]);
+    let lane = lane.clone();
+    for block in [16, 100, 512, 1024] {
+        let out = render_range(&s, whole, block);
+        for (i, (heard, unity)) in out[0].iter().zip(&unity[0]).enumerate() {
+            let drawn = unity * 10f32.powf(lane.value_at(i as i64, 0.0) / 20.0);
+            assert!((heard - drawn).abs() < 1e-4, "blocks of {block}, sample {i}: {heard}, not {drawn}");
+        }
+    }
+    let out = render_range(&s, whole, 512);
+    let held = unity[0][50] * 10f32.powf(-24.0 / 20.0);
+    assert!((out[0][50] - held).abs() < 1e-4, "{} before the step, not {held}", out[0][50]);
+}
+
 #[test]
 fn a_send_keeps_its_own_level_when_the_track_does_not_read_its_automation() {
     let (mut s, t) = session(Send::Mono);

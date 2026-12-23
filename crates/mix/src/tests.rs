@@ -384,6 +384,21 @@ fn a_send_held_silent_by_breakpoints_is_left_out_like_one_without_automation() {
 }
 
 #[test]
+fn a_send_below_the_silent_floor_all_block_is_left_out_though_its_breakpoints_differ() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    tr.lane_mut(&AutoParam::SendLevel(0)).points = [(100, soundcraft_dsp::MIN_DB - 6.0), (200, soundcraft_dsp::MIN_DB - 56.0)]
+        .iter()
+        .map(|&(at, value)| soundcraft_model::AutomationPoint { at, value })
+        .collect();
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    render_block(&mut mixer, &s, 0);
+    assert_eq!(mixer.busses[&bus].age, send_automation::SignalAge::Empty);
+}
+
+#[test]
 fn render_bus_is_the_bus_not_the_main_mix() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let stem = s.add_bus("Stem", ChannelFormat::Stereo);

@@ -78,7 +78,9 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
 
 /// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block at `pos` over which the sum of
 /// `levels` is linear in dB, with its values at `i` and `j`. Lanes are linear between breakpoints,
-/// so a stretch ends at the next breakpoint or at the block's last frame.
+/// so a stretch ends at the frame before the next breakpoint, or at the block's last frame. The
+/// breakpoint's frame starts the next stretch: two breakpoints at one timestamp make the lane jump
+/// there, and the frames before it hold the earlier value instead of ramping to the later one.
 fn for_each_segment(levels: &[Level<'_>], pos: Samples, frames: usize, mut f: impl FnMut(usize, usize, f32, f32)) {
     let db = |at: Samples| levels.iter().map(|l| l.at(at)).sum::<f32>();
     let last = frames.saturating_sub(1);
@@ -89,7 +91,7 @@ fn for_each_segment(levels: &[Level<'_>], pos: Samples, frames: usize, mut f: im
             .iter()
             .filter_map(|l| l.next_point(at))
             .min()
-            .map_or(last, |k| usize::try_from(k.saturating_sub(pos)).map_or(last, |j| j.min(last)));
+            .map_or(last, |k| usize::try_from(k.saturating_sub(pos).saturating_sub(1)).map_or(last, |j| j.min(last)));
         f(i, j, db(at), db(pos.saturating_add(j as i64)));
         i = j + 1;
     }
@@ -236,9 +238,13 @@ fn send_level_ramp(t: &Track, i: usize, pos: Samples, frames: usize) -> Option<L
     let level = Level::Lane(lane, 0.0);
     let last = pos.saturating_add(i64::try_from(frames.saturating_sub(1)).unwrap_or(i64::MAX));
     let (from, to) = (lane.points.partition_point(|p| p.at <= pos), lane.points.partition_point(|p| p.at <= last));
+    // The level as [`send_level`] holds it: a lane below the silent floor or above the fader's top
+    // is one gain, wherever it goes there.
+    let held_at = |db: f32| db.clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB);
+    let start = held_at(level.at(pos));
     // A recorded fader leaves many breakpoints on one value.
-    let held = lane.points.get(from..to).unwrap_or_default().iter().all(|p| p.value == level.at(pos));
-    (!held || level.at(pos) != level.at(last)).then_some(level)
+    let held = lane.points.get(from..to).unwrap_or_default().iter().all(|p| held_at(p.value) == start);
+    (!held || held_at(level.at(last)) != start).then_some(level)
 }
 
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
