@@ -854,13 +854,18 @@ fn nudge_marker(app: &mut SoundApp, tl: Rect, id: MarkerId, dir: i64) {
     // At the session's start there is no earlier to go: it says where it is and leaves no undo step.
     // A refused move leaves its own message on the status line.
     if at == m.start || app.run("markers.edit", json!({"id": id.0, "at": at})).is_ok() {
-        let x = x_of(&s, tl, at);
-        if !tl.x_range().contains(x) {
-            let _ = app.engine.execute("view.scroll", &json!({"by_px": x - tl.center().x}));
-        }
+        keep_in_view(app, tl, at);
         app.ui.status = super::track_markers::position_line(&s, &MemoryLocation { start: at, ..m.clone() });
     }
     app.ui.announce_status();
+}
+
+/// Centres `at` in the timeline `tl` when it is out of view.
+fn keep_in_view(app: &mut SoundApp, tl: Rect, at: Samples) {
+    let x = x_of(app.engine.session(), tl, at);
+    if !tl.x_range().contains(x) {
+        let _ = app.engine.execute("view.scroll", &json!({"by_px": x - tl.center().x}));
+    }
 }
 
 /// The markers `row` shows as controls for the keyboard and screen readers, in time order, in a
@@ -936,7 +941,12 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
                 match key {
                     MarkerKey::Nudge(dir) => nudge_marker(app, area, m.id, dir),
                     MarkerKey::History(id) => {
-                        let _ = app.run(id, json!({}));
+                        let ran = app.run(id, json!({})).is_ok();
+                        let start = app.engine.session().markers.iter().find(|x| x.id == m.id).map(|x| x.start);
+                        // Undo keeps the view, and the marker may be back out of it: it keeps the focus too.
+                        if let Some(at) = start.filter(|_| ran) {
+                            keep_in_view(app, area, at);
+                        }
                     }
                 }
             }

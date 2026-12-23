@@ -5876,16 +5876,27 @@ fn the_nudge_keys_move_the_focused_marker() {
     // Undo in the same pass as a nudge takes back that nudge, not the edit before it.
     let undo = h.state().engine.undo_history().len();
     for (key, modifiers) in [(egui::Key::Equals, egui::Modifiers::NONE), (egui::Key::Z, egui::Modifiers::COMMAND)] {
-        h.event(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
     }
     h.step();
     assert_eq!((start(&h), h.state().engine.undo_history().len()), (verse, undo));
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    assert_eq!(start(&h), later, "the nudge was made first, then undone");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
 
     h.state_mut().run("view.nudge", json!({"value": {"seconds": 1000.0}})).unwrap();
     h.run_steps(2);
     press(&mut h, egui::Key::Plus);
     assert!(start(&h) > chorus);
     assert!(marker_control(&h, "Verse").is_focused(), "the view follows it, so it keeps the focus");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), verse);
+    assert!(marker_control(&h, "Verse").is_focused(), "also when Undo takes it back out of view");
+    press(&mut h, egui::Key::Plus);
+    assert!(start(&h) > chorus);
     press(&mut h, egui::Key::Minus);
     press(&mut h, egui::Key::Minus);
     assert_eq!(start(&h), 0, "it stops at the session's start");
