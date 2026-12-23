@@ -2252,7 +2252,15 @@ mod tests {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.run("edit.select", json!({"start": 4800, "end": 4800})).unwrap();
         open_path(&mut app, &movie);
-        assert!(!app.imports.busy(), "nothing was queued for the audio import");
+        assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "read in the background (#2252)");
+        let ctx = egui::Context::default();
+        for _ in 0..2_000 {
+            crate::import::step(&mut app, &ctx);
+            if !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let s = app.engine.session();
         let video: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video).collect();
         assert_eq!(video.len(), 1, "status line: {}", app.ui.status);

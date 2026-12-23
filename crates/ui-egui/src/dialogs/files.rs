@@ -50,8 +50,8 @@ const MOVIE_EXTENSIONS: [&str; 3] = [".mp4", ".mov", ".m4v"];
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF opens the Session Data window, MIDI imports, a movie imports as File › Import ›
 /// Video does (its picture on the Video track and its audio, #2237), and anything else imports as
-/// audio, decoded in the background so a long file doesn't freeze the window (#597). A name that
-/// is not valid Unicode goes on the status line.
+/// audio. Movies and audio are read in the background so a long file doesn't freeze the window
+/// (#597, #2252). A name that is not valid Unicode goes on the status line.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
     let p = match unicode(path) {
         Ok(p) => p,
@@ -70,7 +70,8 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         app.run("file.import_midi", json!({"path": p}))
     } else if MOVIE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         let at = app.engine.session().edit.selection.start;
-        app.run("file.import_video", json!({"path": p, "at": at}))
+        crate::import::start_video(app, json!({"path": p, "at": at}));
+        Ok(Value::Null)
     } else {
         let at = app.engine.session().edit.selection.start;
         crate::import::start(app, json!({"path": p, "at": at}));
