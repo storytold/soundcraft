@@ -3,7 +3,8 @@
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
 //!   (plain 0..2, linear, units dB), 3 "Mode" (3 steps: A/B/C), 12 "Freq" (20..20000 Hz, log),
-//!   9 hidden, 11 bypass. Starts at gain 0.5 (its state) although the declared default is 1.0.
+//!   9 hidden, 11 bypass. The gain is sample-accurate, and MIDI CC 5 on channel 1 drives it too
+//!   (`IMidiMapping`). Starts at gain 0.5 (its state) although the declared default is 1.0.
 //!   Reports 3 samples of latency, 16 in mode C (at once, but never announced with
 //!   `restartComponent`, like a plugin that announces it later from a timer). State: the component stores the gain (one LE f64), the
 //!   controller the Freq value (one LE f64). Its controller has an editor view (`IPlugView`,
@@ -260,18 +261,24 @@ impl IAudioProcessorTrait for GainProcessor {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
         assert!(!d.processContext.is_null());
+        // The gain at the start of the block, then each of its points, in queue order.
+        let mut gains = vec![(0, f64::from_bits(self.gain.load(Ordering::Relaxed)))];
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
             for i in 0..unsafe { changes.getParameterCount() } {
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
-                let (mut off, mut v) = (0, 0.0);
-                let n = unsafe { q.getPointCount() };
-                if n == 0 || unsafe { q.getPoint(n - 1, &mut off, &mut v) } != kResultOk {
-                    continue;
-                }
-                match unsafe { q.getParameterId() } {
-                    7 => self.gain.store(v.to_bits(), Ordering::Relaxed),
-                    3 => self.mode.store(v.to_bits(), Ordering::Relaxed),
-                    _ => {}
+                for k in 0..unsafe { q.getPointCount() } {
+                    let (mut off, mut v) = (0, 0.0);
+                    if unsafe { q.getPoint(k, &mut off, &mut v) } != kResultOk {
+                        continue;
+                    }
+                    match unsafe { q.getParameterId() } {
+                        7 => {
+                            self.gain.store(v.to_bits(), Ordering::Relaxed);
+                            gains.push((off.max(0) as usize, v));
+                        }
+                        3 => self.mode.store(v.to_bits(), Ordering::Relaxed),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -279,13 +286,13 @@ impl IAudioProcessorTrait for GainProcessor {
             return kResultOk;
         }
         let frames = d.numSamples.max(0) as usize;
-        let g = 2.0 * f64::from_bits(self.gain.load(Ordering::Relaxed)) as f32;
+        let gain_at = |frame: usize| gains.iter().take_while(|g| g.0 <= frame).last().map_or(0.0, |g| 2.0 * g.1 as f32);
         let echo = ECHO_MEMORY.with(|c| c.get());
         let prev = if echo { f32::from_bits(self.prev_sample.load(Ordering::Relaxed)) } else { 0.0 };
         let (ins, outs) = unsafe { (channels(&*d.inputs, frames), channels(&*d.outputs, frames)) };
         for (i, o) in ins.iter().zip(outs) {
-            for (x, y) in i.iter().zip(o.iter_mut()) {
-                *y = g * x + prev;
+            for (frame, (x, y)) in i.iter().zip(o.iter_mut()).enumerate() {
+                *y = gain_at(frame) * x + prev;
             }
         }
         if echo && let Some(last) = ins.first().and_then(|c| c.last()) {
@@ -365,7 +372,17 @@ impl IPlugViewTrait for View {
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController, IConnectionPoint);
+    type Interfaces = (IEditController, IConnectionPoint, IMidiMapping);
+}
+
+impl IMidiMappingTrait for GainController {
+    unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
+        if bus != 0 || channel != 0 || ctrl != 5 {
+            return kResultFalse;
+        }
+        unsafe { *id = 7 };
+        kResultOk
+    }
 }
 
 impl IPluginBaseTrait for GainController {
@@ -643,13 +660,19 @@ impl IAudioProcessorTrait for Synth {
                 }
             }
         }
-        let mut volume = None;
+        // Every volume point of the block, in queue (offset) order.
+        let mut volume: Vec<(usize, f32)> = Vec::new();
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
             for i in 0..unsafe { changes.getParameterCount() } {
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
-                let (mut at, mut v) = (0i32, 0f64);
-                if unsafe { q.getParameterId() } == VOLUME_PARAM && unsafe { q.getPoint(0, &mut at, &mut v) } == kResultOk {
-                    volume = Some((at.max(0) as usize, v as f32));
+                if unsafe { q.getParameterId() } != VOLUME_PARAM {
+                    continue;
+                }
+                for k in 0..unsafe { q.getPointCount() } {
+                    let (mut at, mut v) = (0i32, 0f64);
+                    if unsafe { q.getPoint(k, &mut at, &mut v) } == kResultOk {
+                        volume.push((at.max(0) as usize, v as f32));
+                    }
                 }
             }
         }
@@ -666,9 +689,7 @@ impl IAudioProcessorTrait for Synth {
                     level = unsafe { e.__field0.polyPressure.pressure };
                 }
             }
-            if let Some((at, v)) = volume
-                && at == i
-            {
+            for &(_, v) in volume.iter().filter(|(at, _)| *at == i) {
                 level = v;
             }
             *o = level;
