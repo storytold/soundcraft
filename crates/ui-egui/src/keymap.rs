@@ -112,29 +112,32 @@ impl Rebinds {
         })
     }
 
-    /// The command, other than `but`, that was given `chord` by a change.
-    fn taker_of(&self, chord: &str, but: &str) -> Option<&str> {
-        self.given().find(|(id, c)| *id != but && same_chord(c, chord)).map(|(id, _)| id)
+    /// The command, other than `but`, that was given `chord` by a change. One this build does not know has a change that
+    /// is kept, but takes no keys: nothing would run by them.
+    fn taker_of(&self, chord: &str, but: &str) -> Option<&'static str> {
+        self.given().filter(|(id, c)| *id != but && same_chord(c, chord)).find_map(|(id, _)| known(id))
     }
 
-    /// Whether `id` still has its default shortcut: it was not changed, or was given another beside it.
+    /// Whether `id` still has its default shortcut: it was not changed, or was given another beside it, and no other
+    /// command was given those keys.
     fn has_default(&self, id: &str) -> bool {
-        self.0.get(id).is_none_or(|chords| default_of(id).is_some_and(|d| chords.iter().any(|c| same_chord(c, d))))
+        let default = default_of(id);
+        let kept = self.0.get(id).is_none_or(|chords| default.is_some_and(|d| chords.iter().any(|c| same_chord(c, d))));
+        kept && default.is_none_or(|d| self.taker_of(d, id).is_none())
     }
 
     /// The command, other than `but`, that `chord` runs now: one that was given it, else the one
     /// whose default it is and that still has it.
     pub fn holder_of(&self, chord: &str, but: &str) -> Option<&'static str> {
         if let Some(id) = self.taker_of(chord, but) {
-            return known(id);
+            return Some(id);
         }
         commands().find(|(id, _, _, default)| *id != but && self.has_default(id) && default.is_some_and(|d| same_chord(d, chord))).map(|c| c.0)
     }
 
-    /// Give `id` the shortcut `chord`, or none. A command that had those keys by a change loses
-    /// them; one that has them by default is left as it is and shows none while `id` has them.
-    /// Setting a command's default clears its change. Fails for an unknown command or a string
-    /// that is no chord.
+    /// Give `id` the shortcut `chord`, or none. The command that had those keys, by a change or by default, has none
+    /// from then on, until it is given some or reset. Setting a command's default clears its change. Fails for an
+    /// unknown command or a string that is no chord.
     pub fn set(&mut self, id: &str, chord: Option<&str>) -> Result<(), String> {
         let id = known(id).ok_or_else(|| format!("no command `{id}`"))?;
         if !takes_keys(id) {
@@ -154,9 +157,19 @@ impl Rebinds {
         if default_of(id).is_some_and(|d| same_chord(d, &chord)) {
             self.0.remove(id);
         } else {
+            self.clear_defaults(&chord, id);
             self.0.insert(id.to_owned(), vec![chord]);
         }
         Ok(())
+    }
+
+    /// Clear the commands, other than `id`, that have `chord` by default, for `id` to have.
+    fn clear_defaults(&mut self, chord: &str, id: &str) {
+        for (other, _, _, default) in commands() {
+            if other != id && takes_keys(other) && default.is_some_and(|d| same_chord(d, chord)) {
+                self.0.entry(other.to_owned()).or_default();
+            }
+        }
     }
 
     /// Take `chord` from the commands that have it by a change, for `id` to have. One that shares it with `id` by
@@ -182,7 +195,7 @@ impl Rebinds {
         };
         self.0.remove(id);
         let default = default_of(id)?;
-        let holder = self.taker_of(default, id).and_then(known);
+        let holder = self.taker_of(default, id);
         self.take(default, id);
         holder
     }
@@ -213,32 +226,34 @@ impl Rebinds {
         Keymap::new(catalog(mac), Scopes::new(), platform).with_overrides(self.overrides(mac))
     }
 
-    /// Take over what was changed in `keymap`, which [`Rebinds::shared`] made. A command that lost
-    /// its default keys to another is not itself a change: it has them again once the other lets
-    /// them go.
+    /// Take over what was changed in `keymap`, which [`Rebinds::shared`] made. A command with no shortcut there has none
+    /// here either, until it is given some or reset: one that was cleared, and one whose default keys another was given.
     pub fn follow(&mut self, keymap: &Keymap) {
         let mac = keymap.platform().is_mac();
         let (was, now) = (self.overrides(mac), keymap.overrides());
-        let ids = || keymap.catalog().iter().map(|c| c.command.id.as_ref());
-        for id in ids().filter(|id| was.get(id) != now.get(id)) {
-            let chords = now.get(id).unwrap_or_default().iter().filter_map(|c| Binding::parse(c).ok());
-            let chords: Vec<String> = chords.map(|b| registry_chord(&b.trigger.chord, mac)).collect();
-            if chords.is_empty() {
+        for id in keymap.catalog().iter().map(|c| c.command.id.as_ref()) {
+            let Some(chords) = now.get(id) else {
+                if was.get(id).is_some() {
+                    self.0.remove(id);
+                }
+                continue;
+            };
+            // Keys this system has no like of are not in the keymap: they stay while the command is not changed there.
+            if was.get(id) == Some(chords) && (!chords.is_empty() || self.0.contains_key(id)) {
+                continue;
+            }
+            let chords: Vec<String> = chords.iter().filter_map(|c| Binding::parse(c).ok()).map(|b| registry_chord(&b.trigger.chord, mac)).collect();
+            if chords.is_empty() && default_of(id).is_none() {
                 self.0.remove(id);
             } else {
                 self.0.insert(id.to_owned(), chords);
             }
         }
-        // A command cleared in the dialog, and not only by another one being given its keys.
-        let is = self.overrides(mac);
-        for id in ids().filter(|id| now.get(id).is_some_and(<[String]>::is_empty) && is.get(id).is_none()) {
-            self.0.insert(id.to_owned(), Vec::new());
-        }
     }
 
     /// The command a changed chord runs for this key press.
     fn rebound_command(&self, matches: impl Fn(Modifiers, Key) -> bool) -> Option<&'static str> {
-        self.given().find(|(_, c)| parse(c).is_some_and(|(m, k)| matches(m, k))).and_then(|(id, _)| known(id))
+        self.given().filter(|(_, c)| parse(c).is_some_and(|(m, k)| matches(m, k))).find_map(|(id, _)| known(id))
     }
 }
 
@@ -483,7 +498,47 @@ mod tests {
         assert_eq!(r.shortcut_of("session.save"), None, "its keys were given away");
         assert_eq!(r.holder_of(save, "session.save"), Some(other));
         r.reset(Some(other));
-        assert_eq!(r.shortcut_of("session.save").as_deref(), Some(save), "and are its own again");
+        assert_eq!(r.shortcut_of("session.save"), None, "it has none until it is reset itself");
+        r.reset(Some("session.save"));
+        assert_eq!(r.shortcut_of("session.save").as_deref(), Some(save));
+        assert_eq!(r, Rebinds::default());
+    }
+
+    #[test]
+    fn a_displaced_command_is_the_same_by_the_command_and_in_the_dialog() {
+        let save = default_of("session.save").unwrap();
+        let mut taken = Rebinds::default();
+        taken.set("window.shortcuts", Some(save)).unwrap();
+        // The command that took the keys lets them go: cleared or reset.
+        type Change = (fn(&mut Rebinds), fn(&mut Keymap));
+        let changes: [Change; 2] = [
+            (|r| r.set("window.shortcuts", None).unwrap(), |k| assert!(k.clear(&"window.shortcuts".into()))),
+            (|r| assert_eq!(r.reset(Some("window.shortcuts")), None), |k| assert!(k.reset(&"window.shortcuts".into()))),
+        ];
+        for (n, (command, dialog)) in changes.into_iter().enumerate() {
+            let mut by_command = taken.clone();
+            command(&mut by_command);
+            let mut in_dialog = taken.clone();
+            let mut shared = in_dialog.shared(true);
+            dialog(&mut shared);
+            in_dialog.follow(&shared);
+            assert_eq!(by_command, in_dialog, "change {n}");
+            assert_eq!(by_command.shortcut_of("session.save"), None, "change {n}");
+        }
+    }
+
+    #[test]
+    fn a_saved_change_of_an_unknown_command_takes_no_keys() {
+        let save = default_of("session.save").unwrap();
+        let mut r = Rebinds::default();
+        r.0.insert("a.later_command".into(), vec![save.into()]);
+        assert_eq!(r.shortcut_of("session.save").as_deref(), Some(save));
+        assert!(r.has_default("session.save"));
+        assert_eq!(r.holder_of(save, "window.shortcuts"), Some("session.save"));
+        // Another command can be given the keys, and then runs by them.
+        r.0.insert("window.shortcuts".into(), vec![save.into()]);
+        let (mods, key) = chord(save);
+        assert_eq!(r.rebound_command(|m, k| (m, k) == (mods, key)), Some("window.shortcuts"));
     }
 
     #[test]

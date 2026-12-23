@@ -777,39 +777,45 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
-    if id == CLIP_GAIN_DIALOG_COMMAND {
-        let _ = invoke_clip_gain_dialog(app);
-        return;
-    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
-    // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
-    if id == "ui.new_tracks_dialog" {
-        let _ = app.dialogs.open_for_command(&app.engine, "track.new");
-        return;
-    }
-    if id == "ui.bounce_dialog" {
-        let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
-        return;
-    }
-    if id == "view.zoom_toggle" {
-        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
-        crate::edit_window::zoom_toggle_to_track_area(app);
+    if menu_only(app, id) {
         return;
     }
     let params = params_for(path, id);
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
-/// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
-/// dialog. Returns true when handled.
+/// What a menu item does that [`SoundApp::run`] cannot do for it, for a shortcut the person gave its command as well.
+/// Returns true when handled.
+fn menu_only(app: &mut SoundApp, id: &str) -> bool {
+    match id {
+        CLIP_GAIN_DIALOG_COMMAND => {
+            let _ = invoke_clip_gain_dialog(app);
+        }
+        // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
+        "ui.new_tracks_dialog" => {
+            let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+        }
+        "ui.bounce_dialog" => {
+            let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
+        }
+        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
+        "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        _ => return false,
+    }
+    true
+}
+
+/// Keyboard shortcut for a dialog command, one that would close a modified session, or one only its menu item can do:
+/// open its dialog, or do it. Returns true when handled.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.

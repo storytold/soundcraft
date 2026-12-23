@@ -52,12 +52,13 @@ pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds
 
 /// Puts `state`, which `ui.set` read back from its saved form, in place of the UI state. What Cancel goes back to is not
 /// saved, so it is kept here. Shortcuts the call set (`set`) are a command's change like any other.
-pub(crate) fn put_state(app: &mut SoundApp, state: crate::UiState, set: bool) {
+pub(crate) fn put_state(app: &mut SoundApp, mut state: crate::UiState, set: bool) {
     let before = app.ui.shortcut_edit.take();
+    // The ones in force until now stay for `change` to replace, so that an open dialog opens again with the new ones.
+    let shortcuts = std::mem::replace(&mut state.shortcuts, app.ui.shortcuts.clone());
     app.ui = state;
     app.ui.shortcut_edit = before;
     if set {
-        let shortcuts = app.ui.shortcuts.clone();
         change(app, |r| r.clone_from(&shortcuts));
     }
 }

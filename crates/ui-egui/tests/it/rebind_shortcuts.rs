@@ -58,7 +58,9 @@ fn keys_taken_from_another_command_run_the_new_one_only() {
     assert!(h.state().dialogs.open.is_none(), "and Save did not run: it would ask where to save the demo");
 
     h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "reset": true})).unwrap();
-    assert_eq!(h.state_mut().run("ui.shortcut", json!({"command": "session.save"})).unwrap()["shortcut"], json!(save), "reset gives them back");
+    let of_save = |h: &mut Harness<'_, SoundApp>, p: serde_json::Value| h.state_mut().run("ui.shortcut", p).unwrap()["shortcut"].clone();
+    assert_eq!(of_save(&mut h, json!({"command": "session.save"})), json!(null), "Save has none until it is reset itself");
+    assert_eq!(of_save(&mut h, json!({"command": "session.save", "reset": true})), json!(save));
 }
 
 #[test]
@@ -206,7 +208,7 @@ fn keys_another_command_has_are_taken_only_when_the_person_says_so() {
         click(&mut h, answer);
         assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts").is_some(), taken, "{answer}");
         assert_eq!(h.state().ui.shortcuts.shortcut_of("session.save").is_none(), taken, "{answer}");
-        assert!(!h.state().ui.shortcuts.is_changed("session.save"), "{answer}: Save has its keys again once they are let go");
+        assert_eq!(h.state().ui.shortcuts.is_changed("session.save"), taken, "{answer}: Save has none until it is reset");
     }
 }
 
@@ -306,6 +308,62 @@ fn cancel_still_undoes_the_edits_after_the_ui_state_is_set() {
         click(&mut h, "Cancel");
         assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), after, "{patch}");
     }
+}
+
+/// Shortcuts set by `ui.set` while the dialog is open are what it goes on with: its OK does not take them back.
+#[test]
+fn ok_keeps_the_shortcuts_the_ui_state_was_set_to_while_the_dialog_was_open() {
+    let mut h = dialog(demo(), "window.shortcuts");
+    h.state_mut().run("ui.set", json!({"shortcuts": {"session.save": ["F9"]}})).unwrap();
+    h.run_steps(3);
+    // The dialog has opened again, with no search.
+    search(&mut h, "window.shortcuts");
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, CMD_ALT, Key::K);
+    click(&mut h, "OK");
+    assert!(!h.state().ui.show_shortcuts);
+    assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), json!({"session.save": ["F9"], "window.shortcuts": ["Cmd+Alt+K"]}));
+}
+
+/// Some commands only open a dialog from their menu item. Keys given to one open it as well, and a command stays refused.
+#[test]
+fn a_command_that_only_opens_a_dialog_opens_it_from_the_keys_it_was_given() {
+    for id in ["ui.clip_gain_dialog", "ui.new_tracks_dialog", "ui.bounce_dialog"] {
+        let mut app = demo();
+        let audio = |t: &soundcraft_model::Track| {
+            t.playlist().and_then(|p| p.clips.first()).filter(|c| matches!(c.content, soundcraft_model::ClipContent::Audio { .. })).map(|c| c.id)
+        };
+        let clip = app.engine.session().tracks.iter().find_map(audio).unwrap();
+        app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        if id != "ui.clip_gain_dialog" {
+            assert!(app.run(id, json!({})).is_err(), "{id} is the menu's alone");
+        }
+        app.run("ui.shortcut", json!({"command": id, "shortcut": "Cmd+Alt+K"})).unwrap();
+        let mut h = harness(app);
+        assert!(h.state().dialogs.open.is_none());
+        press(&mut h, CMD_ALT, Key::K);
+        assert!(h.state().dialogs.open.is_some(), "{id} opens its dialog");
+    }
+}
+
+/// Zoom Toggle fits the selection to the tracks on screen, whichever keys run it.
+#[test]
+fn zoom_toggle_from_other_keys_zooms_as_its_menu_item_does() {
+    let zoomed = |by_keys: bool| {
+        let mut app = demo();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
+        app.run("ui.shortcut", json!({"command": "view.zoom_toggle", "shortcut": "Cmd+Alt+K"})).unwrap();
+        let mut h = harness(app);
+        if by_keys {
+            press(&mut h, CMD_ALT, Key::K);
+        } else {
+            soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "");
+            h.run_steps(3);
+        }
+        assert!(h.state().engine.session().edit.zoom_toggle.is_some());
+        format!("{:?}", h.state().engine.session().edit)
+    };
+    assert_eq!(zoomed(true), zoomed(false));
 }
 
 /// Recalling a window configuration arranges the windows. The shortcuts stay as they are, whether it was saved before
@@ -425,9 +483,9 @@ fn the_ctrl_arrows_are_taken_from_the_command_that_has_them_off_macos() {
     }
 }
 
-/// Taken in the dialog, they run the new command, and go back to the one that had them when that lets them go.
+/// Taken in the dialog, they run the new command, and go back to the one that had them when that is reset.
 #[test]
-fn ctrl_arrows_taken_in_the_dialog_go_back_when_they_are_let_go() {
+fn ctrl_arrows_taken_in_the_dialog_go_back_when_their_command_is_reset() {
     for (os, id) in [OperatingSystem::Windows, OperatingSystem::Nix].into_iter().flat_map(|os| CTRL_ARROWS.map(|id| (os, id))) {
         let (default, key) = soundcraft_ui_egui::shortcuts::parse(keymap::default_of(id).unwrap()).unwrap();
         // Without `ctrl`, which the dialog's field reads as a key of its own in a test that runs on a Mac.
@@ -444,8 +502,9 @@ fn ctrl_arrows_taken_in_the_dialog_go_back_when_they_are_let_go() {
         click(&mut h, "OK");
         press(&mut h, mods, key);
         assert!(h.state().ui.show_shortcuts, "{os:?}: the keys {id} had open the window they were given to");
-        h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "reset": true})).unwrap();
+        h.state_mut().run("ui.shortcut", json!({"command": id, "reset": true})).unwrap();
         assert!(h.state().ui.shortcuts.shortcut_of(id).is_some(), "{os:?}: {id} has its keys again");
+        assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts"), None, "{os:?}: {id}");
     }
 }
 
@@ -500,6 +559,34 @@ fn a_cleared_command_does_not_run_by_its_second_keys_either() {
         };
         assert!(ran(false), "{os:?}: {key:?} runs {id} by default");
         assert!(!ran(true), "{os:?}: {key:?} runs nothing once {id} is cleared");
+    }
+}
+
+/// Nor does one whose shortcut was given to another command, by `ui.shortcut` or in the saved state alone.
+#[test]
+fn a_command_that_lost_its_keys_does_not_run_by_its_second_keys_either() {
+    let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Windows);
+    for (id, key, mods) in
+        [("transport.record", Key::F12, Modifiers::NONE), ("view.zoom_in", Key::T, Modifiers::NONE), ("edit.cut", Key::Delete, Modifiers::SHIFT)]
+    {
+        let keys = keymap::default_of(id).unwrap();
+        for (command, taken) in [
+            ("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": keys})),
+            ("ui.set", json!({"shortcuts": {"window.shortcuts": [keys]}})),
+        ] {
+            let mut app = demo();
+            app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 96_000})).unwrap();
+            app.run(command, taken).unwrap();
+            assert_eq!(app.ui.shortcuts.shortcut_of(id), None, "{command}: {id} shows none");
+            let seen = |app: &SoundApp| {
+                let e = &app.engine;
+                (e.transport_requests.len(), format!("{:?}", e.session().edit), e.can_undo(), e.clipboard.length)
+            };
+            let before = seen(&app);
+            host_press(&ctx, &mut app, key, key, mods);
+            assert_eq!(seen(&app), before, "{command}: {key:?} no longer runs {id}");
+        }
     }
 }
 
