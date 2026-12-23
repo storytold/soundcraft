@@ -146,7 +146,8 @@ fn copying_notes_leaves_the_system_clipboard_alone_and_paste_still_works() {
     let mut h = harness();
     let (before, _) = clip(&h);
     for key in [Key::C, Key::X] {
-        press(&mut h, key, Modifiers::COMMAND);
+        // Looked at on the very frame of the key.
+        send(&mut h, Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
         assert!(!h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))), "{key:?}");
     }
     let at = roll(&h).center();
