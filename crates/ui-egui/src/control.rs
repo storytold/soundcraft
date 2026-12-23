@@ -662,6 +662,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
+                // Refused while a take records: the caller is told, not given the receipt of a dispatch.
+                Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) if crate::work::refuses(app, &id) => err(app.ui.status.clone()),
                 Some(id) => {
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
