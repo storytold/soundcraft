@@ -109,6 +109,15 @@ fn push_event(queue: &mut Vec<Event>, e: Event, release: bool) -> bool {
     true
 }
 
+/// Whether `e` starts a note (a MIDI note-on at velocity 0 is a release).
+fn starts_note(e: &Event) -> bool {
+    match e {
+        Event::NoteOn { .. } => true,
+        Event::Midi { data: [status, _, velocity], .. } => status & 0xF0 == 0x90 && *velocity > 0,
+        _ => false,
+    }
+}
+
 /// Queues the release of `key` at `time`. The key stays held when the queue has no room, so a
 /// later reset still releases it (#1464).
 fn queue_release(queue: &mut Vec<Event>, held: &mut [bool; 128], notes: NoteMode, time: u32, key: u8) {
@@ -351,6 +360,8 @@ impl Plugin for ClapPlugin {
         self.latency = self.inst.latency() as usize;
         // Only with the turn: a plugin that is being restarted is inactive too.
         if !self.inst.is_active() {
+            // Off, after a restart that failed: a note played now is not to sound once it is back.
+            self.queue.retain(|e| !starts_note(e));
             return;
         }
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
