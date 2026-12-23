@@ -27,6 +27,36 @@ pub(crate) struct Opened {
     pub(crate) grx: Receiver<Vec<Box<dyn Plugin>>>,
     pub(crate) fault: Arc<Fault>,
     pub(crate) load: Arc<LoadMeter>,
+    pub(crate) returned: Receiver<AudioState>,
+}
+
+/// The audio state as the stream callback owns it. cpal drops the callback on its own thread:
+/// when the stream is dropped, and on some backends when the device goes away (ALSA's worker
+/// returns on `DeviceNotAvailable` while the player lives on). Dropping the state there would
+/// destroy the plugin instances, and any editor still open, off the main thread; instead it is
+/// sent back to the player, which drops it after closing the editors.
+pub(crate) struct ReturnedOnDrop {
+    state: Option<AudioState>,
+    back: Sender<AudioState>,
+}
+
+impl ReturnedOnDrop {
+    pub(crate) fn new(state: AudioState, back: Sender<AudioState>) -> ReturnedOnDrop {
+        ReturnedOnDrop { state: Some(state), back }
+    }
+
+    pub(crate) fn state(&mut self) -> Option<&mut AudioState> {
+        self.state.as_mut()
+    }
+}
+
+impl Drop for ReturnedOnDrop {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            // With the player already gone (nothing can be open any more) it drops here.
+            let _ = self.back.send(state);
+        }
+    }
 }
 
 /// Build and start the attempts in order; the first that builds and starts wins. A build error or
@@ -63,7 +93,7 @@ pub(crate) struct Output<'a> {
 pub(crate) fn build_output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut state: AudioState,
+    mut state: ReturnedOnDrop,
     out: &Output,
 ) -> Result<cpal::Stream, cpal::Error>
 where
@@ -74,16 +104,17 @@ where
     let frame = channels.max(1);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
-    let (failed, guard, gone) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault));
+    let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
+    let hz = config.sample_rate;
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            let t = info.timestamp();
-            guard.output_latency.observe(super::OutputLatency::report_of(host, t.playback.checked_duration_since(t.callback)));
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
+            let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             for out in data.chunks_mut(chunk) {
@@ -111,6 +142,9 @@ where
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
             gone.note_stream_error(&e);
+            if devices::stream_lost(&e) {
+                lost.output_latency.lose();
+            }
             log::warn!("audio stream error: {e}");
         },
         None,
