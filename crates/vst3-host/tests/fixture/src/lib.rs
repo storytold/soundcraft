@@ -16,7 +16,9 @@
 //! - "Fixture CC Synth" (`Instrument|Synth`): a single-component instrument that hosts MIDI
 //!   controllers the way JUCE does: 16 × 130 visible stand-in parameters (`IMidiMapping` on every
 //!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
-//!   Every output sample is channel 1's CC 5.
+//!   Every left sample is channel 1's CC 5. Channel 1's CC 11 is a real, automatable parameter
+//!   that starts at 0.75 in the controller and at 0 in the processor, as if activating reset it;
+//!   every right sample is its value.
 //! - "Fixture Wide 16x64", "Fixture Wide 32 buses", "Fixture Wide 65 buses", "Fixture Wide 65
 //!   channels" (`Fx`): effects advertising wide layouts (16 buses of 64 channels, 32 and 65 buses
 //!   of 2 channels, one bus of 65 channels per direction), through `getBusInfo` only. `process` writes 1.0 into every channel
@@ -738,12 +740,15 @@ const CC_PER_CHANNEL: u32 = 130;
 /// Id of channel 1's CC 0; channel `c`, controller `n` is `CC_BASE + 130 * c + n`.
 const CC_BASE: u32 = 1_000_000;
 const CC_RESET_ALL: u32 = 121;
+/// The one parameter that is more than a stand-in, and the value the controller reports for it.
+const CC_REAL: u32 = 11;
+const CC_REAL_VALUE: f64 = 0.75;
 
 /// What JUCE's VST3 wrapper does with `JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS`: every MIDI
 /// controller of every channel is a visible parameter (`IMidiMapping` points at it), and each
 /// change to one is played as that controller message, in time order and then queue order.
-/// CC 121 ("reset all controllers") sets the channel's controllers back to 0. Every output sample
-/// is channel 1's CC 5 after the block's changes.
+/// CC 121 ("reset all controllers") sets the channel's controllers back to 0. The output is
+/// channel 1's CC 5 (left) and [`CC_REAL`] (right) after the block's changes.
 struct CcSynth {
     controllers: std::sync::Mutex<[[f64; CC_PER_CHANNEL as usize]; 16]>,
     _live: Live,
@@ -869,8 +874,8 @@ impl IAudioProcessorTrait for CcSynth {
             }
         }
         if d.numOutputs == 1 {
-            let level = controllers[0][5] as f32;
-            for ch in unsafe { channels(&*d.outputs, d.numSamples.max(0) as usize) } {
+            let levels = [controllers[0][5] as f32, controllers[0][CC_REAL as usize] as f32];
+            for (ch, level) in unsafe { channels(&*d.outputs, d.numSamples.max(0) as usize) }.into_iter().zip(levels) {
                 ch.fill(level);
             }
         }
@@ -905,7 +910,7 @@ impl IEditControllerTrait for CcSynth {
         i.stepCount = 0;
         i.defaultNormalizedValue = 0.0;
         i.unitId = 0;
-        i.flags = 0;
+        i.flags = if index == CC_REAL { ParameterInfo_::ParameterFlags_::kCanAutomate as i32 } else { 0 };
         kResultOk
     }
     unsafe fn getParamStringByValue(&self, _id: u32, n: f64, string: *mut String128) -> tresult {
@@ -921,8 +926,8 @@ impl IEditControllerTrait for CcSynth {
     unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
         v
     }
-    unsafe fn getParamNormalized(&self, _id: u32) -> f64 {
-        0.0
+    unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        if id == CC_BASE + CC_REAL { CC_REAL_VALUE } else { 0.0 }
     }
     unsafe fn setParamNormalized(&self, _id: u32, _v: f64) -> tresult {
         kResultOk

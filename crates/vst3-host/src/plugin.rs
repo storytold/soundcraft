@@ -51,6 +51,9 @@ pub struct Vst3Plugin {
     /// A MIDI controller message has gone to the plugin, so its MIDI-driven parameters may no
     /// longer be at the values we hold.
     controller_played: bool,
+    /// `pending` holds a change to a controller stand-in: the next block plays it as a controller
+    /// message.
+    stand_in_waiting: bool,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
@@ -105,6 +108,7 @@ impl Vst3Plugin {
             midi_driven: vec![false; ids.len()],
             host_set: vec![false; ids.len()],
             controller_played: false,
+            stand_in_waiting: false,
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
             controls: Vec::with_capacity(EVENT_CAP),
@@ -140,7 +144,8 @@ impl Vst3Plugin {
     /// started), runs `setActive(false)` then `setActive(true)`, and resumes processing if it was
     /// on; otherwise the next block starts it. The bus layout and the setup from `prepare` are
     /// kept, and every parameter value is sent again with the next block, because a plugin may
-    /// reset its parameters while activating.
+    /// reset its parameters while activating. Only a MIDI controller's stand-in parameter (one the
+    /// controller drives and that can't be automated) is left out when the host never set it.
     ///
     /// Not realtime-safe: plugins free and allocate memory in `setActive`, and some take locks.
     /// Call it from the control thread while the plugin is not being processed, never from the
@@ -212,6 +217,7 @@ impl Vst3Plugin {
             }
         }
         self.pending.clear();
+        self.stand_in_waiting = false;
         self.host_set.fill(false);
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
@@ -221,14 +227,14 @@ impl Vst3Plugin {
     /// Queues every parameter value for the next block, so a re-activated plugin matches the
     /// session even when it reset its parameters while activating.
     ///
-    /// Not the parameters a MIDI controller drives that the host never set. JUCE has a stand-in
-    /// parameter for every controller of every channel and plays each change to one as that
-    /// message, so re-sending the untouched ones would play CC 121 "reset all controllers" and
-    /// CC 123 "all notes off" at the start of the block, after anything the host sends in it.
+    /// Not the controller stand-ins the host never set. JUCE has a stand-in parameter for every
+    /// controller of every channel and plays each change to one as that message, so re-sending the
+    /// untouched ones would play CC 121 "reset all controllers" and CC 123 "all notes off" at the
+    /// start of the block, after anything the host sends in it.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
-            if flag(&self.midi_driven, i) && !flag(&self.host_set, i) {
+            if self.is_stand_in(i) && !flag(&self.host_set, i) {
                 continue;
             }
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
@@ -237,16 +243,22 @@ impl Vst3Plugin {
         }
     }
 
+    /// Whether parameter `i` only stands in for a MIDI controller: one drives it, and it can't be
+    /// automated. A parameter that can is a real one with a controller mapped to it.
+    fn is_stand_in(&self, i: usize) -> bool {
+        flag(&self.midi_driven, i) && self.info.params.get(i).is_some_and(|p| !p.automatable)
+    }
+
     /// Whether setting parameter `i` to `v` would only play a MIDI controller message for a value
     /// the plugin already has. Sessions saved while choosing a plugin stored every reported default
     /// (#2681) set every untouched stand-in to its default this way, CC 121 and CC 123 included.
-    /// Only for a controller stand-in, which can't be automated: a real parameter with a controller
-    /// mapped to it may have been moved by the plugin itself.
+    /// Only for a stand-in: a real parameter with a controller mapped to it may have been moved by
+    /// the plugin itself. And only until a controller message has played, one sent by setting a
+    /// stand-in included: after that a default is a change, such as a "reset all controllers".
     fn untouched_stand_in(&self, i: usize, v: f32) -> bool {
-        flag(&self.midi_driven, i)
+        self.is_stand_in(i)
             && !flag(&self.host_set, i)
             && !self.controller_played
-            && self.info.params.get(i).is_some_and(|p| !p.automatable)
             && self.values.get(i).is_some_and(|&now| now.to_bits() == v.to_bits())
     }
 
@@ -421,6 +433,7 @@ impl Plugin for Vst3Plugin {
         if let Some(set) = self.host_set.get_mut(i) {
             *set = true;
         }
+        self.stand_in_waiting |= self.is_stand_in(i);
         let Some(n) = self.normalized_from_plain(i, v) else { return true };
         if let Some(u) = self.unsynced.get(i) {
             u.store(n.to_bits(), Ordering::Relaxed);
@@ -510,6 +523,9 @@ impl Plugin for Vst3Plugin {
                 transport: self.transport.as_ref(),
             });
             self.pending.clear();
+            // Not before the block: a session's stored values are set in one go, and the untouched
+            // defaults among them stay unsent also when a stand-in before them did change.
+            self.controller_played |= std::mem::take(&mut self.stand_in_waiting);
             self.notes.drain(..k);
             self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
             match r {

@@ -258,6 +258,38 @@ fn stored_defaults_do_not_play_untouched_midi_controller_params() {
     assert!(block(&mut p).abs() < 1e-6, "the default set after a controller message was not sent");
 }
 
+/// Setting a stand-in plays a controller message too: a "reset all controllers" set after it is a
+/// change, though the host never set that one before. Not within one batch of stored values.
+#[test]
+fn a_controller_reset_set_after_another_stand_in_is_played() {
+    let id = id_of("Fixture CC Synth");
+    let info = soundcraft_vst3_host::plugin_info(&id).unwrap();
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
+    // An old session: one stand-in was moved, all others are stored at their defaults.
+    for param in info.params {
+        assert!(p.set_param(param.id, if param.id == cc_param(5) { 1.0 } else { param.default }));
+    }
+    p.process(&mut io, 64);
+    assert!((io[0][63] - 1.0).abs() < 1e-6, "a stored default reset the stored CC 5");
+    assert!(p.set_param(&cc_param(121), 0.0));
+    p.process(&mut io, 64);
+    assert!(io[0][63].abs() < 1e-6, "CC 121 set after CC 5 was not sent");
+}
+
+/// A real, automatable parameter with a controller mapped to it is not a stand-in: activating may
+/// have reset it, so it is sent again although the host never set it.
+#[test]
+fn an_automatable_parameter_with_a_controller_is_sent_again_after_activating() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture CC Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
+    p.process(&mut io, 64);
+    assert!((io[1][63] - 0.75).abs() < 1e-6, "the plugin plays {}, its parameter is at 0.75", io[1][63]);
+    assert!(io[0][63].abs() < 1e-6);
+}
+
 #[test]
 fn reset_after_all_notes_off_still_releases_held_voices() {
     let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
