@@ -1059,7 +1059,8 @@ fn curves_under(t: &Track, c: &Clip) -> Vec<(AutoParam, Vec<AutomationPoint>)> {
 /// moved (`None` or 0 leaves it where it is), as Snap to Next and Previous do. Automation follows as
 /// in [`move_clips`], but for all of them at once: every curve is read before any clip moves, every
 /// place they leave becomes a line, and each curve is then written where its clip landed, so no
-/// clip picks up a curve another one has already moved or flattened. Returns how many clips moved.
+/// clip picks up a curve another one has already moved or flattened. A clip that a later one landed
+/// on and cut short gets its curve only over what is left of it. Returns how many clips moved.
 pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnMut(&Session, ClipId) -> Option<Samples>) -> usize {
     let follow = follows_moves(s);
     let mut before: Vec<(ClipId, TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)> = Vec::new();
@@ -1089,9 +1090,22 @@ pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnM
     for t in left {
         flatten_spans(s, t, moved_curves.iter().filter(|(b, _)| b.1 == t).map(|(b, _)| (b.2, b.3)).collect(), &HashSet::new());
     }
-    for ((_, t, start, end, lanes), by) in moved_curves {
+    for ((id, t, start, end, lanes), by) in moved_curves {
+        // A later clip may have landed over this one and cut it short: the curve goes only where
+        // the clip still is, so it never overwrites the curve of the clip that took its place.
+        let (at, to) = (start.saturating_add(by), end.saturating_add(by));
+        let Some((from, until)) = s.find_clip(*id).map(|(_, c)| (c.start.max(at), c.end().min(to))).filter(|(from, until)| from < until) else {
+            continue;
+        };
         for (param, curve) in lanes {
-            write_curve_unlocked(s, *t, param, start.saturating_add(by), end.saturating_sub(*start), curve, &HashSet::new());
+            if (from, until) == (at, to) {
+                write_curve_unlocked(s, *t, param, from, until - from, curve, &HashSet::new());
+            } else {
+                let mut whole = AutomationLane::new(param.clone());
+                whole.points.clone_from(curve);
+                let part = curve_over(&whole, from - at, until - at);
+                write_curve_unlocked(s, *t, param, from, until - from, &part, &HashSet::new());
+            }
         }
     }
     moved

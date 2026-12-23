@@ -570,6 +570,25 @@ fn quantize_to_grid_carries_each_clip_its_own_curve() {
     assert!(same(&heard_by(&e, t, &ids), &heard), "each clip hears {:?}, it heard {heard:?}", heard_by(&e, t, &ids));
 }
 
+/// The later clip of an overlapping pair comes first in the selection: it lands on the earlier one's
+/// tail and cuts it short, so the earlier clip's curve goes only where that clip still is and the later
+/// clip keeps the curve it had.
+#[test]
+fn quantize_to_grid_with_the_later_clip_first_keeps_its_curve_off_the_cut_clip() {
+    let (mut e, t, ids) = setup_pair([0, 1]);
+    for (id, start, end) in [(ids[0], 48_500, 120_500), (ids[1], 98_900, 146_900)] {
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        c.start = start;
+        c.length = end - start;
+    }
+    let b_heard = heard_by(&e, t, &ids[1..]);
+    run(&mut e, "clip.quantize_to_grid", json!({"clips": [ids[1].0, ids[0].0]}));
+    let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.id.0, c.start, c.end())).collect();
+    let starts: Vec<i64> = ids.iter().map(|id| e.session().find_clip(*id).map(|c| c.1.start).unwrap_or(-1)).collect();
+    assert_eq!(starts, [48_000, 96_000], "both clips snap onto the grid: {all:?}");
+    assert!(same(&heard_by(&e, t, &ids[1..]), &b_heard), "the later clip hears {:?}, it heard {b_heard:?}", heard_by(&e, t, &ids[1..]));
+}
+
 /// Move to Track Below keeps the clip's time, so it takes the same curve as a move by the mouse: read before any of
 /// it leaves the old track, and pinned on the new one. A locked clip on the new track hears what it did.
 #[test]
