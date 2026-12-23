@@ -256,6 +256,65 @@ mod tests {
         }
     }
 
+    /// Only a session that another program wrote has such numbers.
+    #[test]
+    fn an_import_tells_a_movie_from_a_sound_with_the_same_number() {
+        let (donor, mut e) = song_with_a_movie("import-same", "there.mp4");
+        let s = e.session_mut();
+        let beep = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+        let sound = crate::io::add_source(s, "beep.wav", beep, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "beep", sound, 0, 0, 480);
+        s.tracks[1].playlist_mut().unwrap().clips.push(clip);
+        s.videos[0].id = sound;
+        if let ClipContent::Video { source, .. } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content {
+            *source = sound;
+        }
+        let song = json!({"path": donor.join("Song.scraft").to_string_lossy()});
+        e.execute("session.save_as", &song).unwrap();
+        let mut e = Engine::default();
+        let sources = e.execute("file.import_session_data", &song).unwrap()["sources"].clone();
+        let s = e.session();
+        let movie = s.video(s.tracks[0].clips()[0].video_source().unwrap()).map(|v| v.name.as_str());
+        let sound = s.source(s.tracks[1].clips()[0].source().unwrap()).map(|a| a.name.as_str());
+        assert_eq!((sources, movie, sound), (json!(2), Some("there.mp4"), Some("beep")));
+        let _ = std::fs::remove_dir_all(donor);
+    }
+
+    /// An earlier import can have left the movie behind.
+    #[test]
+    fn an_imported_clip_without_a_movie_shows_none_of_this_session() {
+        let (dir, mut e) = song_with_a_movie("import-kept", "here.mp4");
+        let (donor, mut other) = song_with_a_movie("import-lost", "lost.mp4");
+        other.session_mut().videos.clear();
+        let song = json!({"path": donor.join("Song.scraft").to_string_lossy()});
+        other.execute("session.save_as", &song).unwrap();
+        e.execute("file.import_session_data", &song).unwrap();
+        let s = e.session();
+        let shown = s.tracks.iter().filter_map(|t| t.clips().first()?.video_source()).map(|id| s.video(id).map(|v| v.name.as_str()));
+        assert_eq!(shown.collect::<Vec<_>>(), [Some("here.mp4"), None]);
+        for dir in [dir, donor] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The donor's folder has moved, and is given from the working folder on.
+    #[test]
+    fn an_imported_movie_found_beside_its_session_is_shown_from_there() {
+        let (old, _) = song_with_a_movie("import-moved", "there.mp4");
+        let donor = std::path::PathBuf::from(format!("sc-video-import-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&donor).unwrap();
+        for file in ["there.mp4", "Song.scraft"] {
+            std::fs::copy(old.join(file), donor.join(file)).unwrap();
+        }
+        std::fs::remove_dir_all(old).unwrap();
+        let mut e = Engine::default();
+        let r = e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy()}));
+        let movie = e.session().videos.first().map(|v| std::path::PathBuf::from(&v.path));
+        let shown = movie.as_ref().is_some_and(|movie| movie.is_absolute() && movie.is_file());
+        let _ = std::fs::remove_dir_all(donor);
+        assert!(shown, "{movie:?}: {r:?}");
+    }
+
     #[test]
     fn an_import_names_a_movie_that_is_gone() {
         let (donor, _) = song_with_a_movie("import-gone", "gone.mp4");
