@@ -176,13 +176,14 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
         if skip(c) { lo..lo } else { lo..hi.max(lo) }
     };
     let n_split: usize = s.track(track).map_or(0, |tr| tr.clips().iter().map(|c| within(c).len()).sum());
-    let mut ids: Vec<ClipId> = (0..n_split).map(|_| s.new_clip_id()).collect();
+    // Pieces that start together sort by id: in playlist order, the clip on top stays on top.
+    let mut ids = (0..n_split).map(|_| s.new_clip_id()).collect::<Vec<_>>().into_iter();
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
     let mut out = Vec::with_capacity(pl.clips.len() + n_split);
     for c in pl.clips.drain(..) {
         let mut rest = c;
         for p in &pts[within(&rest)] {
-            let Some(id) = ids.pop() else { break };
+            let Some(id) = ids.next() else { break };
             match split_clip(&rest, *p, id, t) {
                 Some((l, r)) => {
                     out.push(l);

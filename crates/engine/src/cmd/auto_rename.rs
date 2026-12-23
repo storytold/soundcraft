@@ -265,7 +265,7 @@ mod tests {
             let n: usize = lines.iter().map(|at| crate::edit::separate_at(&mut each, t, *at)).sum();
             assert_eq!(crate::edit::separate_at_each(&mut one, t, &lines), n);
         }
-        // (only the ids of the new clips are handed out in another order)
+        // (only the ids of the new clips differ)
         let clips = |s: &soundcraft_model::Session| {
             let all = s.tracks.iter().flat_map(|t| t.clips().iter().cloned().map(|c| (t.id, soundcraft_model::Clip { id, ..c })));
             all.collect::<Vec<_>>()
@@ -274,5 +274,24 @@ mod tests {
         let kick = one.track(t).unwrap();
         assert!(kick.clips().iter().filter(|c| c.name.starts_with("SFX")).count() > 10, "{}", kick.clips().len());
         assert!(kick.clips().contains(&before.track(t).unwrap().clips()[1]), "the locked clip is whole");
+    }
+
+    /// Where two clips overlap, the one on top before the cuts is on top after them, at every cut.
+    #[test]
+    fn cuts_through_overlapping_clips_leave_the_same_one_on_top() {
+        let mut s = crate::demo::demo_engine().session().clone();
+        let t = s.track_by_name("Kick").unwrap().id;
+        let id = s.new_clip_id();
+        let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.truncate(1);
+        let under = pl.clips[0].range();
+        let quarter = under.len() / 4;
+        pl.clips.push(soundcraft_model::Clip { id, name: "Top".into(), start: under.start + quarter / 2, ..pl.clips[0].clone() });
+        let cuts = [1, 2, 3].map(|n| under.start + n * quarter);
+        assert_eq!(crate::edit::separate_at_each(&mut s, t, &cuts), 6);
+        let pl = s.track(t).unwrap().playlist().unwrap();
+        for at in cuts {
+            assert_eq!(pl.clip_at(at).unwrap().name, "Top");
+        }
     }
 }
