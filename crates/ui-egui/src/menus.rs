@@ -185,6 +185,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.playlist_delete_unused",
     "markers.add",
     "track.new",
     "file.bounce_mix",
@@ -292,6 +293,12 @@ pub fn tree() -> Vec<MenuNode> {
         let at = edit.children.iter().position(|n| n.path == "Edit > Mute").map_or(edit.children.len(), |i| i + 1);
         edit.children.insert(at, MenuNode { label: display_menu_label(path, "Invert Clip Mute"), path: path.into(), children: Vec::new() });
 
+        // Not in the observed catalog (#1623): right above Shift, which moves clips in time.
+        let at = edit.children.iter().position(|n| n.path == "Edit > Shift...").unwrap_or(edit.children.len());
+        for (i, label) in ["Move to Track Above", "Move to Track Below"].into_iter().enumerate() {
+            edit.children.insert(at + i, MenuNode { label: label.into(), path: format!("Edit > {label}"), children: Vec::new() });
+        }
+
         // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
         // recorded silence, so it sits right under Strip Silence.
         let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
@@ -312,6 +319,12 @@ pub fn tree() -> Vec<MenuNode> {
         let label = "Monitor Input on Record-Enabled Tracks";
         let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
         options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
+    }
+    // Not in the observed catalog (#864): the way back from Split into Mono, right under it.
+    if let Some(track) = roots.iter_mut().find(|n| n.path == "Track") {
+        let label = "Merge into Stereo";
+        let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
+        track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -777,6 +790,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return;
+    }
     // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
     if id == "ui.new_tracks_dialog" {
         let _ = app.dialogs.open_for_command(&app.engine, "track.new");
@@ -802,7 +819,14 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+        return true;
+    }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return true;
+    }
+    crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
@@ -1389,6 +1413,22 @@ mod tests {
         }
     }
 
+    /// #864: in the Track menu, greyed out until two mono audio tracks are selected.
+    #[test]
+    fn the_track_menu_merges_two_selected_mono_tracks() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let track = tree().into_iter().find(|n| n.path == "Track").unwrap();
+        let item = track.children.iter().find(|n| n.label == "Merge into Stereo").expect("the menu lists it");
+        let id = command_for_path(&item.path, &[]).expect("it runs a command");
+        for (tracks, on) in [(vec!["Kick"], false), (vec!["Kick", "Pad"], false), (vec!["Kick", "Snare"], true)] {
+            app.engine.execute("edit.select", &json!({"tracks": tracks})).unwrap();
+            assert_eq!(item_state(&app, &item.path, Some(&id)).0, on, "{tracks:?}");
+        }
+        let before = app.engine.session().tracks.len();
+        invoke_menu(&mut app, &id, &item.path);
+        assert_eq!(app.engine.session().tracks.len(), before + 1);
+    }
+
     #[test]
     fn mix_view_aliases_are_allocated_once() {
         let first = ui_aliases();
@@ -1417,6 +1457,22 @@ mod tests {
         app.dialogs.open = None;
         invoke_menu(&mut app, "ui.bounce_dialog", "File > Bounce Mix...");
         assert_eq!(app.dialogs.open_name(), Some("bounce"));
+    }
+
+    /// #1623: both are in the Edit menu and move the selected clip from there.
+    #[test]
+    fn the_edit_menu_moves_a_clip_to_the_next_track_and_back() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.engine.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        let edit = tree().into_iter().find(|n| n.path == "Edit").unwrap();
+        for (label, track) in [("Move to Track Below", "Snare"), ("Move to Track Above", "Kick")] {
+            let item = edit.children.iter().find(|n| n.label == label).expect("the menu lists it");
+            let id = command_for_path(&item.path, &[]).expect("it runs a command");
+            invoke_menu(&mut app, &id, &item.path);
+            let at = app.engine.session().find_clip(clip).unwrap().0;
+            assert_eq!(app.engine.session().track(at).unwrap().name, track, "{label}");
+        }
     }
 
     #[test]

@@ -121,6 +121,7 @@ where
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
+    let xruns = Arc::clone(out.load);
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
     let hz = config.sample_rate;
@@ -156,7 +157,9 @@ where
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
-            gone.note_stream_error(&e);
+            if gone.note_stream_error(&e) {
+                xruns.note_xrun();
+            }
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
             }

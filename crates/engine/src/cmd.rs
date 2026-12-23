@@ -83,13 +83,15 @@ pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
-pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_reference_tracks, scientific_note_name};
+pub use midi::{
+    MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
+};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{duplicate_group_name, group_show_only_available, group_show_only_changes};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.

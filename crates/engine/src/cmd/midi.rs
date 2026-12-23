@@ -19,10 +19,34 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             new_clip
         ),
-        cmd!("midi.note_add", "Add Note", [], None, "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0}", always, note_add),
-        cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
+        cmd!(
+            "midi.note_add",
+            "Add Note",
+            [],
+            None,
+            "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0} — 960 ticks per quarter note",
+            always,
+            note_add
+        ),
+        cmd!(
+            "midi.note_edit",
+            "Edit Note",
+            [],
+            None,
+            "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?} — 960 ticks per quarter note",
+            always,
+            note_edit
+        ),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
-        cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!(
+            "midi.notes_move",
+            "Move Notes",
+            [],
+            None,
+            "{clip, indices: [n], ticks?: 0, semitones?: 0} — 960 ticks per quarter note",
+            always,
+            notes_move
+        ),
         cmd!(
             "midi.notes_velocity",
             "Change Note Velocity",
@@ -52,6 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
+        cmd!(noundo "midi.editor_note_names", "Show Note Names in the MIDI Editor", [], None, "{value?: bool} (toggles when omitted) — the pitch name on each note that has room for it → {value}", always, editor_note_names),
         cmd!(
             noundo "midi.reference_tracks",
             "Show Notes in MIDI Editor",
@@ -145,9 +170,17 @@ impl MidiEditorTool {
 /// The key in the session's view settings that keeps the MIDI Editor's tool.
 const TOOL_KEY: &str = "midi.editor_tool";
 
+/// The key in the session's view settings that keeps whether the notes show their names.
+const NAMES_KEY: &str = "midi.editor_note_names";
+
+/// Whether the MIDI Editor's notes show their names, which they do until they are turned off.
+pub fn midi_editor_note_names(s: &soundcraft_model::Session) -> bool {
+    s.edit.values.get(NAMES_KEY).is_none_or(|v| *v > 0.5)
+}
+
 /// The MIDI Editor's settings that Undo and Redo leave as they are, like the Edit mode: they are
 /// how the editor is used, not part of the edit being undone.
-pub(crate) const KEPT_BY_UNDO: [&str; 2] = [VIEW_KEY, TOOL_KEY];
+pub(crate) const KEPT_BY_UNDO: [&str; 3] = [VIEW_KEY, TOOL_KEY, NAMES_KEY];
 
 /// Set (or, without `tool`, report) the MIDI Editor's tool.
 fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -165,6 +198,19 @@ fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
         e.session_mut().edit.values.insert(TOOL_KEY.to_string(), f64::from(tool as u8));
     }
     Ok(json!({"tool": tool.id()}))
+}
+
+/// Show or hide the note names; without `value`, the other of the two.
+fn editor_note_names(e: &mut Engine, p: &Value) -> Result<Value> {
+    let shown = midi_editor_note_names(e.session());
+    let value = match p.get("value") {
+        None | Some(Value::Null) => !shown,
+        Some(v) => v.as_bool().ok_or_else(|| bad("midi.editor_note_names", "`value` must be true or false"))?,
+    };
+    if value != shown {
+        e.session_mut().edit.values.insert(NAMES_KEY.to_string(), f64::from(u8::from(value)));
+    }
+    Ok(json!({"value": value}))
 }
 
 /// Set (or, without `view`, report) the MIDI Editor's view. An unknown view is refused

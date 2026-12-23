@@ -23,7 +23,7 @@ mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
-pub(crate) use plugin_menu::{SCAN_REFRESH, in_process_scan_note, scanning_text};
+pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
@@ -31,7 +31,7 @@ pub(crate) use routing::{input_name, route_name, route_popup};
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window};
-pub(crate) use slots::{finish_bypass_gesture, gesture_holds_merge, insert_slot, instrument_slot};
+pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
@@ -463,9 +463,9 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// The text colour for a folder's or a MIDI note's colour fill: black or white, whichever reads better. One of the two always
 /// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
-fn ink_on(fill: Color32) -> Color32 {
+pub(crate) fn ink_on(fill: Color32) -> Color32 {
     if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
@@ -726,12 +726,11 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
                     crate::localization::text("Input Trim"),
                     track.name
                 ));
+            let step = format!("trim:{}", id.0);
             if resp.changed() {
-                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
+                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &step);
             }
-            if resp.drag_stopped() || resp.lost_focus() {
-                app.engine.end_merge();
-            }
+            crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
         } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
             // No input to trim, but a trim saved on this track (by an older session) still sets its
             // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
@@ -1214,12 +1213,16 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
-        if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label).clicked() {
-            let _ = app.run("mix.input_monitor", json!({"track": id.0}));
+        let input = text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label);
+        if input.on_hover_text(crate::solo_mute::record_input_hint()).clicked() {
+            let mods = row.input(|i| i.modifiers);
+            crate::solo_mute::record_input_click(app, id, mods, "mix.input_monitor", track.mixer.input_monitor);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
-        if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label).clicked() {
-            let _ = app.run("mix.record_arm", json!({"track": id.0}));
+        let record = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
+        if record.on_hover_text(crate::solo_mute::record_input_hint()).clicked() {
+            let mods = row.input(|i| i.modifiers);
+            crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", track.mixer.record_arm);
         }
     }
     y += 22.0;

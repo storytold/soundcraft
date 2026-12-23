@@ -102,7 +102,7 @@ impl SoundApp {
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
-        if id == "edit.move_clips" {
+        if matches!(id, "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down") {
             // A refused drop is heard, like one that lands.
             self.ui.announce_status();
         }
@@ -242,7 +242,7 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 match id {
-                    "edit.move_clips" => self.announce_clip_move(&v),
+                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
@@ -288,10 +288,10 @@ impl SoundApp {
         }
     }
 
-    /// Zoom In / Out centre the insertion point on the timeline, whose width only the window knows.
+    /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
-        if matches!(id, "view.zoom_in" | "view.zoom_out")
+        if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")
             && x1 > x0
             && let Some(p) = params.as_object_mut()
         {

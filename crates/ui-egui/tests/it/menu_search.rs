@@ -53,6 +53,53 @@ fn built_in(instruments: bool, text: &str) -> Vec<&'static soundcraft_dsp::Plugi
     found
 }
 
+/// Builds and installs the CLAP fixture once, so these tests have a known hosted instrument and
+/// hosted effects whatever the machine has installed. The shared installer holds the same scan lock
+/// as the other tests that publish host scan lists.
+fn install_clap_fixture() {
+    crate::track_preset_state::install_clap_fixture();
+}
+
+/// A row as the plugin search draws it: label, plugin id and whether it is an instrument row.
+struct Row {
+    id: String,
+    label: String,
+    instrument: bool,
+}
+
+/// The rows `plugin_search` shows for `query`, computed from the same caches so the test can move
+/// to a row that actually exists instead of assuming that only built-ins are installed.
+fn search_rows(query: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    collect_rows(true, query, &mut rows);
+    collect_rows(false, query, &mut rows);
+    rows
+}
+
+fn collect_rows(instruments: bool, query: &str, rows: &mut Vec<Row>) {
+    let mut built: Vec<&soundcraft_dsp::PluginInfo> =
+        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && p.name.to_lowercase().contains(query)).collect();
+    built.sort_by_key(|p| p.name.to_lowercase());
+    rows.extend(built.iter().map(|p| Row { id: p.id.to_string(), label: p.name.to_string(), instrument: instruments }));
+
+    let mut hosted: Vec<(String, String, String, &str)> = Vec::new();
+    for d in soundcraft_clap_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
+        hosted.push((d.id, d.name, d.vendor, "CLAP"));
+    }
+    for d in soundcraft_vst3_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
+        hosted.push((d.id, d.name, d.vendor, "VST3"));
+    }
+    for d in soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
+        hosted.push((d.id, d.name, d.vendor, "AU"));
+    }
+    hosted.retain(|(_, name, vendor, _)| name.to_lowercase().contains(query) || vendor.to_lowercase().contains(query));
+    hosted.sort_by_cached_key(|(_, name, _, format)| (name.to_lowercase(), *format));
+    rows.extend(hosted.into_iter().map(|(id, name, vendor, format)| {
+        let label = if vendor.is_empty() { format!("{name} ({format})") } else { format!("{name} — {vendor} ({format})") };
+        Row { id, label, instrument: instruments }
+    }));
+}
+
 fn vox() -> soundcraft_engine::Engine {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
@@ -152,6 +199,82 @@ fn an_instrument_menu_searches_as_soon_as_it_opens() {
     let instrument = h.state().engine.session().tracks[0].instrument.clone().unwrap();
     assert_eq!(instrument.plugin, drums[0].id);
     assert!(h.query_by_label(drums[0].name).is_none(), "picking closes the menu");
+}
+
+/// On an instrument track an insert menu's search lists instruments and effects in one list: the
+/// arrow keys move across both kinds and a single Enter picks exactly the highlighted row — not one
+/// plugin of each kind (#372). The fixture vendor query guarantees a hosted instrument and hosted
+/// effects, and the rows actually exposed by the scan caches decide how far Down moves.
+#[test]
+fn an_insert_search_on_an_instrument_track_picks_one_row() {
+    install_clap_fixture();
+    let query = "soundcraft tests";
+    let rows = search_rows(query);
+    let hosted_instrument = rows.iter().position(|r| r.id == "clap:org.soundcraft.test.synth").expect("the fixture instrument is a row");
+    let first_effect = rows.iter().position(|r| !r.instrument).expect("the query matches fixture effects");
+    assert!(hosted_instrument < first_effect, "the hosted instrument row comes before the effects");
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    let mut h = harness(engine);
+    open_quick(&mut h, "Insert A for Keys");
+    type_text(&mut h, query);
+    assert!(h.query_by_label(&rows[hosted_instrument].label).is_some(), "the hosted instrument row is drawn");
+    assert!(h.query_by_label(&rows[first_effect].label).is_some(), "the first effect row is drawn");
+    for _ in 0..first_effect {
+        press(&mut h, Key::ArrowDown);
+    }
+    press(&mut h, Key::Enter);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(
+        track.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()),
+        Some(rows[first_effect].id.as_str()),
+        "the first effect row was highlighted"
+    );
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"), "one Enter picks one plugin only");
+}
+
+/// A favorite leads even a mixed instrument-and-effect search, as the single-kind search does (#372).
+#[test]
+fn a_favorite_effect_leads_a_mixed_insert_search() {
+    install_clap_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    engine.execute("plugins.set_favorite", &json!({"plugin": gain, "value": true})).unwrap();
+    let mut h = harness(engine);
+    open_quick(&mut h, "Insert A for Keys");
+    type_text(&mut h, "soundcraft tests");
+    press(&mut h, Key::Enter);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(track.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some(gain));
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"));
+}
+
+/// When a query matches instruments only, the empty effect side does not reset the highlight, so
+/// arrows still move the pick through the instrument rows. The two matching rows come from the
+/// controlled fixture instruments, whose shared token no fixture effect has.
+#[test]
+fn a_search_with_no_effect_matches_still_moves_the_highlight() {
+    install_clap_fixture();
+    let query = "menu search isolation";
+    let rows = search_rows(query);
+    assert!(rows.len() >= 2, "the test needs two instrument rows");
+    for id in ["clap:org.soundcraft.test.menu_isolation_a", "clap:org.soundcraft.test.menu_isolation_b"] {
+        assert!(rows.iter().any(|r| r.id == id), "the controlled fixture instrument {id} is a row");
+    }
+    assert!(rows.iter().all(|r| r.instrument), "the query must not match any effect rows: {:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    let mut h = harness(engine);
+    open_quick(&mut h, "Insert A for Keys");
+    type_text(&mut h, query);
+    assert!(h.query_by_label(&rows[0].label).is_some(), "the first instrument row is drawn");
+    assert!(h.query_by_label(&rows[1].label).is_some(), "the second instrument row is drawn");
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Enter);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some(rows[1].id.as_str()));
+    assert!(track.mixer.inserts[0].is_none());
 }
 
 /// Send and output menus filter buses as soon as they open, and Enter routes to the highlighted bus.
