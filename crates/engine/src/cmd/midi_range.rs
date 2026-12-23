@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Note Range",
             [],
             None,
-            "{clip, at_ticks, length_ticks} (the clip keeps its length: what moves past its end does not sound)",
+            "{clip, at_ticks, length_ticks} (the clip keeps its length: past_end in the reply counts the notes moved past its end, which don't sound)",
             always,
             range_insert
         ),
@@ -200,9 +200,12 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, CMD)?;
     let mut seq = sequence_of(e, id, CMD)?;
     if length == 0 {
-        return Ok(json!({"cut": 0}));
+        return Ok(json!({"cut": 0, "past_end": 0}));
     }
     let later = |t: i64| t.saturating_add(length);
+    let clip_end = clip_ticks(e, id);
+    let sounding = |notes: &[Note]| notes.iter().filter(|n| n.start < clip_end).count();
+    let sounded = sounding(&seq.notes);
     let mut cut = 0usize;
     let mut notes = Vec::with_capacity(seq.notes.len());
     for n in &seq.notes {
@@ -216,6 +219,7 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
             notes.push(*n);
         }
     }
+    let past_end = (sounded + cut).saturating_sub(sounding(&notes));
     seq.notes = notes;
     // Playback sends nothing past the clip's end. What the controllers pushed past it leave in force is also put on
     // the last tick, so a pedal released near the end is still released.
@@ -231,7 +235,7 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     seq.sort();
     store(e, id, seq);
-    Ok(json!({"cut": cut}))
+    Ok(json!({"cut": cut, "past_end": past_end}))
 }
 
 #[cfg(test)]
@@ -389,6 +393,18 @@ mod tests {
         e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": length - 100, "length_ticks": 100})).unwrap();
         let played: Vec<_> = seq(&mut e, clip).ctrls.iter().filter(|c| c.tick < length).map(|c| c.value).collect();
         assert_eq!(played, [127, 0]);
+    }
+
+    #[test]
+    fn an_insert_reports_the_notes_it_moves_past_the_clips_end() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        // One stays inside, one goes past the end, one crosses the insertion point near the end, one was past it.
+        for start in [0, length - 60, length - 110, length + 10] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 50})).unwrap();
+        }
+        let r = e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": length - 100, "length_ticks": 100})).unwrap();
+        assert_eq!((r["cut"].as_u64(), r["past_end"].as_u64()), (Some(1), Some(2)));
     }
 
     #[test]
