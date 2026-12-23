@@ -579,6 +579,37 @@ fn typing_after_a_press_in_the_box_in_the_frame_a_drag_ended_is_an_undo_step_of_
     assert_eq!(stored(&h, &key), dragged);
 }
 
+/// A slow frame can hold the release of a drag and the text typed after it.
+#[test]
+fn text_typed_in_the_frame_a_drag_ended_is_an_undo_step_with_what_is_typed_next() {
+    for (open_name, param) in [("Threshold", "comp.threshold"), ("Input", "eq.input_gain")] {
+        let (mut h, key) = kick_clip_effects();
+        let typed_key = key.replace("comp.threshold", param);
+        let [rail, open_rail] = ["Threshold", open_name].map(|name| h.get_by_role_and_label(Role::Slider, name).rect());
+        let open = value_box(&h, open_rail);
+        plain_click(&mut h, open);
+        let steps = undo_steps(&h);
+        let at = |x: f32| rail.left_center() + vec2(x, 0.0);
+        move_to(&mut h, at(20.0));
+        press(&mut h, at(20.0), true, Modifiers::NONE);
+        move_to(&mut h, at(40.0));
+        let (dragged, before) = (stored(&h, &key), stored(&h, &typed_key));
+        h.input_mut().events.extend([
+            Event::PointerButton { pos: at(40.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND },
+            Event::Text("-1".into()),
+        ]);
+        h.run_steps(2);
+        h.key_press(egui::Key::End);
+        h.event(Event::Text("2".into()));
+        h.run_steps(2);
+        assert_eq!(stored(&h, &typed_key), Some(-12.0), "{open_name}");
+        assert_eq!(undo_steps(&h), steps + 2, "{open_name}: the drag, and what was typed");
+        undo(&mut h);
+        assert_eq!((stored(&h, &key), stored(&h, &typed_key)), (dragged, before), "{open_name}");
+    }
+}
+
 /// An Alt-click on a clip effects slider during an automation pass joins the pass's undo step:
 /// the automation written before and after the reset, and the reset, undo together.
 #[test]

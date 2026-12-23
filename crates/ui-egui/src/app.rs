@@ -416,12 +416,15 @@ impl SoundApp {
         let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
         let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
         let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
+        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
+        // step ends before them, and theirs stays open for what is typed next.
+        let typed_after = drag_over && ctx.input(typed_after_release);
         // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
         // its own step at its release, after writing what the pointer crossed before it.
-        if (drag_over || !over_it) && ctx.input(starts_gesture) && !crate::mix_window::gesture_holds_merge(&self.engine) {
+        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
             self.end_idle_merge();
         }
-        if drag_over {
+        if drag_over && !typed_after {
             self.wants_keyboard = false;
         }
         // The integration creates this Ui before logic resolves the current frame's palette.
@@ -550,6 +553,18 @@ fn starts_gesture(input: &egui::InputState) -> bool {
         all.into_iter().all(|other| other == pressed || !input.pointer.button_down(other))
     };
     input.events.iter().any(|e| matches!(*e, egui::Event::PointerButton { button, pressed: true, .. } if alone(button)))
+}
+
+/// Whether this pass has input for a focused control after a mouse button is let go. Escape is not counted: it cancels a
+/// drag, which needs the drag's step still open.
+fn typed_after_release(input: &egui::InputState) -> bool {
+    use egui::{Event, Key};
+    let mut after = input.events.iter().skip_while(|e| !matches!(e, Event::PointerButton { pressed: false, .. }));
+    after.any(|e| match e {
+        Event::Key { key, pressed, .. } => *pressed && *key != Key::Escape,
+        Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) | Event::AccessKitActionRequest(_) => true,
+        _ => false,
+    })
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen
