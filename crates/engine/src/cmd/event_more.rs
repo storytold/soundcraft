@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             select_split
         ),
-        cmd!(noundo "event.input_quantize", "Input Quantize...", ["Event", "MIDI Operations"], None, "{enabled?: bool, grid?: '1/16'|ticks, strength?: 0..100, swing?: 0..100} — 960 ticks per quarter note", always, input_quantize),
+        cmd!(noundo "event.input_quantize", "Input Quantize...", ["Event", "MIDI Operations"], None, "{enabled?: bool, grid?: '1/16'|ticks, strength?: 0..100, swing?: 0..100} — 960 ticks per quarter note; a grid above 15360 counts as 15360", always, input_quantize),
         cmd!(
             "event.step_input",
             "Step Input...",
