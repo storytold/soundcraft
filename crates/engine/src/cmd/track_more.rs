@@ -748,17 +748,21 @@ pub(super) fn clear_trim(e: &mut Engine, p: &Value) -> Result<Value> {
 fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.coalesce_vca";
     let picked = tracks_param(e, id, p)?;
-    let s = e.session_mut();
     // An inactive one leaves its members' level alone, so there is nothing to fold into it.
     let acts = |t: &Track| t.kind == TrackKind::Vca && !t.inactive;
-    let vcas: Vec<TrackId> = if picked.is_empty() {
-        s.tracks.iter().filter(|t| acts(t)).map(|t| t.id).collect()
-    } else {
-        picked.into_iter().filter(|t| s.track(*t).is_some_and(acts)).collect()
+    // Chosen before the document is opened for writing: a refusal then leaves an ongoing gesture alone.
+    let vcas: Vec<TrackId> = {
+        let s = e.session();
+        if picked.is_empty() {
+            s.tracks.iter().filter(|t| acts(t)).map(|t| t.id).collect()
+        } else {
+            picked.into_iter().filter(|t| s.track(*t).is_some_and(acts)).collect()
+        }
     };
     if vcas.is_empty() {
         return Err(bad(id, "select an active VCA master"));
     }
+    let s = e.session_mut();
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };

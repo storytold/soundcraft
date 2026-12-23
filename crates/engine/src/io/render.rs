@@ -141,6 +141,9 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         ntr.mixer.volume_db = mixer.volume_db;
         ntr.mixer.output = mixer.output.clone();
         ntr.mixer.sends = mixer.sends.clone();
+        // The clip is rendered without the VCA master (it is inactive in that render), so the
+        // committed track keeps following it live.
+        ntr.mixer.vca = mixer.vca;
         if let Some(pl) = ntr.playlist_mut() {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
         }
