@@ -33,6 +33,8 @@ overrides:
       - libgcc-s1
       - libasound2 | libasound2t64
       - libxkbcommon0
+      # Loaded at startup on X11, where the app stops without it.
+      - libxkbcommon-x11-0
       - libvulkan1 | libegl1
     recommends:
       - libwayland-client0
