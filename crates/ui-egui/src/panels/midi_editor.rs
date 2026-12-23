@@ -522,7 +522,15 @@ struct Roll<'a> {
     rows: i32,
 }
 
-impl Roll<'_> {
+impl<'a> Roll<'a> {
+    /// The same roll over the notes `cid` has in `s`.
+    fn with_notes_of(&self, s: &'a Session, cid: ClipId) -> Self {
+        match s.find_clip(cid).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => Self { sequence, ..*self },
+            _ => *self,
+        }
+    }
+
     fn x_of(&self, tick: i64) -> f32 {
         self.roll.min.x + tick as f32 * self.px_per_tick
     }
@@ -733,21 +741,15 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     range::draw(app, &painter, &g, cid);
     draw_notes(app, &painter, &g, base);
-    let revision = app.engine.revision;
     let tool = MidiEditorTool::current(&s);
     note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, &roll_label);
     piano_keys(app, ui, &g, track);
-    // A gesture committed this frame re-sorts the notes and remaps the selection; the keys would
-    // read the new indices against this frame's copy of the notes, so a key pressed in that same
-    // frame is left out rather than applied to the wrong notes.
-    if app.engine.revision == revision {
-        note_keys(app, ui, &g, cid);
-        // The same holds between the two handlers: an arrow key that moved notes leaves an action
-        // key of this frame (duplicate, cut) out, rather than working from the notes before the move.
-        if app.engine.revision == revision {
-            note_actions::keys(app, ui, &g, cid);
-        }
-    }
+    // A gesture or key that edits re-sorts the notes and remaps the selection, so each handler reads the notes as the
+    // one before it left them.
+    let after_pointer = app.engine.session_arc();
+    note_keys(app, ui, &g.with_notes_of(&after_pointer, cid), cid);
+    let after_keys = app.engine.session_arc();
+    note_actions::keys(app, ui, &g.with_notes_of(&after_keys, cid), cid);
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);

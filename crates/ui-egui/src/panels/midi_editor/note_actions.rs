@@ -6,6 +6,7 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
+use crate::shortcuts::{Clip, clipboard_chord};
 use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::ClipId;
@@ -14,9 +15,6 @@ use soundcraft_model::ClipId;
 const VELOCITIES: [u8; 4] = [40, 64, 100, 127];
 /// Relative velocity steps offered by the menu, in percent of each note's own velocity.
 const VELOCITY_PERCENT: [(&str, i64); 2] = [("−20%", 80), ("+20%", 120)];
-
-/// Put on the system clipboard by a copy: the desktop only reports Paste when it holds text.
-const CLIPBOARD_TEXT: &str = "SoundCraft MIDI notes";
 
 /// The two ends of the menu's velocity ramps.
 const RAMP: (u8, u8) = (40, 120);
@@ -73,12 +71,20 @@ fn duplicate_offset(g: &Roll<'_>, selected: &[usize]) -> i64 {
     (span.saturating_add(grid - 1) / grid).saturating_mul(grid)
 }
 
-fn run(app: &mut SoundApp, ctx: &egui::Context, g: &Roll<'_>, cid: ClipId, action: Action) {
+/// Says so when a command left notes past the clip's end, where they are kept but not heard.
+pub(super) fn say_past_end(app: &mut SoundApp, reply: &Value) {
+    let words = match reply.get("past_end").and_then(Value::as_u64) {
+        None | Some(0) => return,
+        Some(1) => crate::localization::text("1 note is past the clip's end and won't play until the clip is extended.").to_string(),
+        Some(n) => crate::localized_format!("{n} notes are past the clip's end and won't play until the clip is extended.", n = n),
+    };
+    app.ui.status.clone_from(&words);
+    super::announce(app, words);
+}
+
+fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: Action) {
     if let Action::Range(action) = action {
         range::run(app, g, cid, action);
-        if matches!(action, RangeAction::Copy | RangeAction::Cut) {
-            ctx.copy_text(CLIPBOARD_TEXT.to_owned());
-        }
         return;
     }
     if let Action::Properties = action {
@@ -105,9 +111,7 @@ fn run(app: &mut SoundApp, ctx: &egui::Context, g: &Roll<'_>, cid: ClipId, actio
         Action::Move(by) => ("midi.notes_move", json!({"clip": clip, "indices": indices, "ticks": by})),
     };
     let Ok(result) = app.run(id, params) else { return };
-    if matches!(action, Action::Cut | Action::Copy) {
-        ctx.copy_text(CLIPBOARD_TEXT.to_owned());
-    }
+    say_past_end(app, &result);
     match action {
         Action::Copy => {}
         Action::Cut | Action::Delete => app.midi.selected.clear(),
@@ -132,7 +136,8 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         return;
     }
     let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| g.roll.contains(*p));
-    // Desktop reports Cut, Copy and Paste as their own events; elsewhere they are key presses.
+    let windows = ui.ctx().os() == egui::os::OperatingSystem::Windows;
+    // The browser reports Cut, Copy and Paste as their own events; the desktop as key presses.
     let (cut, copy, paste, duplicate, split, join) = ui.input(|i| {
         let chord = |key| {
             i.events.iter().any(|e| {
@@ -141,10 +146,16 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             })
         };
         let event = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
+        let clipboard = |clip| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if clipboard_chord(*key, *modifiers, windows) == Some(clip))
+            })
+        };
         (
-            event(|e| matches!(e, egui::Event::Cut)) || chord(egui::Key::X),
-            event(|e| matches!(e, egui::Event::Copy)) || chord(egui::Key::C),
-            event(|e| matches!(e, egui::Event::Paste(_))) || chord(egui::Key::V),
+            event(|e| matches!(e, egui::Event::Cut)) || clipboard(Clip::Cut),
+            event(|e| matches!(e, egui::Event::Copy)) || clipboard(Clip::Copy),
+            event(|e| matches!(e, egui::Event::Paste(_))) || clipboard(Clip::Paste),
             chord(egui::Key::D),
             chord(egui::Key::E),
             chord(egui::Key::H),
@@ -164,7 +175,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         && (range_start || range_end)
     {
         let action = if range_start { RangeAction::Start(paste_tick(g, p.x)) } else { RangeAction::End(split_tick(g, p)) };
-        run(app, ui.ctx(), g, cid, Action::Range(action));
+        run(app, g, cid, Action::Range(action));
         return;
     }
     if open_menu {
@@ -181,7 +192,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         && let Some(p) = pointer
         && !app.engine.note_clipboard.is_empty()
     {
-        run(app, ui.ctx(), g, cid, Action::Paste(paste_tick(g, p.x)));
+        run(app, g, cid, Action::Paste(paste_tick(g, p.x)));
         return;
     }
     if app.midi.selected.is_empty() {
@@ -220,7 +231,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     } else {
         return;
     };
-    run(app, ui.ctx(), g, cid, action);
+    run(app, g, cid, action);
 }
 
 /// The roll's right-click menu. A right-click on a note outside the selection selects it first.
@@ -297,6 +308,6 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         item(ui, selected, crate::localization::text("Note Properties"), "", Action::Properties);
     });
     if let Some(action) = chosen {
-        run(app, &resp.ctx, g, cid, action);
+        run(app, g, cid, action);
     }
 }

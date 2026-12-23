@@ -61,7 +61,7 @@ pub(crate) fn go_to_end_chord(m: Modifiers, mac: bool) -> bool {
 
 /// What a clipboard chord asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Clip {
+pub(crate) enum Clip {
     Cut,
     Copy,
     Paste,
@@ -69,7 +69,7 @@ enum Clip {
 
 /// The clipboard request `key` with `m` makes, if any: Cmd/Ctrl+X/C/V, the dedicated Cut/Copy/Paste
 /// keys, and on Windows also Shift+Delete, Ctrl+Insert and Shift+Insert.
-fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
+pub(crate) fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
     match key {
         Key::Cut => Some(Clip::Cut),
         Key::Copy => Some(Clip::Copy),
@@ -268,7 +268,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let ran = if repeat {
             repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
-            if !crate::menus::invoke_shortcut_dialog(app, id) {
+            if !notes_take_clipboard(app, key, mods, windows) && !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
             }
             true
@@ -479,9 +479,9 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("edit.clear", json!({}));
             true
         }
-        // With notes selected in the MIDI editor, its own copy, cut, duplicate, split and join run
-        // instead of the clip ones; paste does so while the pointer is over the editor.
-        Key::C | Key::X | Key::D | Key::H
+        // The MIDI editor's own copy, cut, paste, duplicate, split and join run instead of the clip ones.
+        Key::C | Key::X | Key::V if notes_take_clipboard(app, key, m, false) => true,
+        Key::D | Key::H
             if mods_match(Modifiers::COMMAND, m, mac)
                 && midi_editor_drawn(app)
                 && !app.midi.selected.is_empty()
@@ -491,11 +491,6 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         // Split cuts at the pointer, so it is the editor's only with the pointer on the roll.
         Key::E if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && !app.midi.selected.is_empty() && roll_has_pointer(app) => true,
-        Key::V
-            if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && roll_has_pointer(app) && !app.engine.note_clipboard.is_empty() =>
-        {
-            true
-        }
         // +/- nudge the notes selected in the MIDI editor, not the clips.
         Key::Plus | Key::Equals | Key::Minus if plain && midi_editor_drawn(app) && !app.midi.selected.is_empty() => true,
         // I and O set the range's ends while the pointer is over the piano roll.
@@ -853,6 +848,17 @@ fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app)
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
+}
+
+/// Whether the MIDI editor takes this clipboard chord for its notes: copy and cut with notes selected, paste with the
+/// pointer on the roll and notes copied.
+fn notes_take_clipboard(app: &SoundApp, key: Key, m: Modifiers, windows: bool) -> bool {
+    midi_editor_drawn(app)
+        && match clipboard_chord(key, m, windows) {
+            Some(Clip::Copy | Clip::Cut) => !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some(),
+            Some(Clip::Paste) => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
+            None => false,
+        }
 }
 
 /// Whether the pointer is on the piano roll itself, not the keys, header or velocity lane.

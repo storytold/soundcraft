@@ -135,3 +135,86 @@ fn shift_f10_opens_the_note_menu_from_the_keyboard() {
     h.step();
     h.get_by_label_contains("Duplicate");
 }
+
+/// The piano roll, as the editor last drew it.
+fn roll(h: &Harness<'_, SoundApp>) -> egui::Rect {
+    h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-midi-roll"))).unwrap()
+}
+
+#[test]
+fn copying_notes_leaves_the_system_clipboard_alone_and_paste_still_works() {
+    let mut h = harness();
+    let (before, _) = clip(&h);
+    for key in [Key::C, Key::X] {
+        press(&mut h, key, Modifiers::COMMAND);
+        assert!(!h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))), "{key:?}");
+    }
+    let at = roll(&h).center();
+    send(&mut h, Event::PointerMoved(at));
+    press(&mut h, Key::V, Modifiers::COMMAND);
+    assert_eq!(notes(&clip(&h).0).len(), notes(&before).len(), "the two cut notes are back");
+}
+
+#[test]
+fn notes_duplicated_past_the_clips_end_are_said() {
+    let mut h = harness();
+    let last = notes(&clip(&h).0).len() - 1;
+    // From the first note to the last: a copy of that span starts at or past the clip's end.
+    h.state_mut().midi.selected = vec![0, last];
+    press(&mut h, Key::D, Modifiers::COMMAND);
+    assert!(h.state().ui.status.contains("past the clip's end"), "{}", h.state().ui.status);
+}
+
+#[test]
+fn an_arrow_and_an_action_key_in_one_frame_both_count() {
+    let mut h = harness();
+    let at = roll(&h).center();
+    send(&mut h, Event::PointerMoved(at));
+    let (before, _) = clip(&h);
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.input_mut().events.push(key(Key::ArrowRight, Modifiers::NONE));
+    send(&mut h, key(Key::D, Modifiers::COMMAND));
+    h.run_steps(2);
+    let (after, _) = clip(&h);
+    assert_eq!(notes(&after).len(), notes(&before).len() + 2, "duplicated");
+    let missing = notes(&before).iter().filter(|n| !notes(&after).contains(n)).count();
+    assert!(missing > 0, "and moved first");
+}
+
+#[test]
+fn a_range_started_at_the_clips_end_keeps_the_editor_on_the_clip() {
+    let mut h = harness();
+    let (edited, _) = clip(&h);
+    let s = h.state().engine.session();
+    let track = s.find_clip(edited.id).unwrap().0;
+    let start = edited.end();
+    // A clip right after the edited one.
+    h.state_mut().run("edit.select", json!({"clips": [edited.id.0]})).unwrap();
+    let mut next = edited.clone();
+    next.id = ClipId(edited.id.0 + 100_000);
+    next.start = start;
+    h.state_mut().engine.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.push(next);
+    h.run_steps(3);
+    assert_eq!(h.state().midi.clip, Some(edited.id));
+    let r = roll(&h);
+    send(&mut h, Event::PointerMoved(egui::pos2(r.max.x, r.center().y)));
+    press(&mut h, Key::I, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(h.state().midi.clip, Some(edited.id));
+}
+
+#[test]
+fn a_focused_clip_grip_moves_its_end_by_the_arrow_keys() {
+    let mut h = harness();
+    let (before, _) = clip(&h);
+    h.get_by_role_and_label(egui::accesskit::Role::Slider, "Clip End").focus();
+    h.run_steps(2);
+    press(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    h.run_steps(2);
+    let shorter = clip(&h).0;
+    assert!(shorter.end() < before.end() && shorter.start == before.start);
+    press(&mut h, Key::ArrowRight, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(clip(&h).0.end(), before.end(), "the grip keeps the keyboard, and one step goes back");
+    assert_eq!(notes(&clip(&h).0), notes(&before), "no note moved");
+}

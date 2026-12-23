@@ -173,12 +173,15 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let notes = moved(&copied.notes, at, CMD)?;
     let end = at.checked_add(copied.length).ok_or_else(|| bad(CMD, "that is too far along the timeline"))?;
     let clip = clip_ticks(e, clip_id(p, CMD)?);
-    let seq = seq_mut(e, p, CMD)?;
-    if seq.ctrls.len().saturating_add(copied.ctrls.len().saturating_mul(2)) > MAX_EVENTS {
+    let target = seq_mut(e, p, CMD)?;
+    // A copy to work on: how many values go back at the end is only known once they are worked out.
+    let mut seq = target.clone();
+    paste_ctrls(&mut seq, &copied.ctrls, at, end, clip);
+    if seq.ctrls.len() > MAX_EVENTS {
         return Err(bad(CMD, "the clip cannot hold that many controller events"));
     }
-    paste_ctrls(seq, &copied.ctrls, at, end, clip);
-    let indices = add(seq, &notes, CMD)?;
+    let indices = add(&mut seq, &notes, CMD)?;
+    *target = seq;
     Ok(json!({"pasted": notes.len(), "indices": indices, "controllers": copied.ctrls.len(), "past_end": past_end(e, clip_id(p, CMD)?, &notes)}))
 }
 
@@ -190,8 +193,9 @@ fn paste_ctrls(seq: &mut Sequence, copied: &[CtrlEvent], at: i64, end: i64, clip
     let back = if at_clip_end { clip - 1 } else { end };
     let mut restore: Vec<CtrlEvent> = Vec::new();
     seq.ctrls.sort_by_key(|c| c.tick);
-    // At the clip's end, only what was played counts as the value to go back to.
-    let held = |x: &&CtrlEvent| x.tick <= end && (!at_clip_end || x.tick < clip);
+    // The clip's own events at `end` still follow, so only what came before them goes back. At the clip's end, only
+    // what was played counts.
+    let held = |x: &&CtrlEvent| x.tick < end && (!at_clip_end || x.tick < clip);
     // A program only means something with its banks, so those three go back together.
     let bank_or_program = |kind| matches!(kind, CtrlKind::Cc(0 | 32) | CtrlKind::Program);
     let programs: BTreeSet<u8> = copied.iter().filter(|c| c.kind == CtrlKind::Program).map(|c| c.channel).collect();
@@ -259,10 +263,18 @@ fn range_copy(e: &mut Engine, p: &Value) -> Result<Value> {
         // All Sound Off and All Notes Off are actions, not state: replayed, they cut the pasted notes.
         .filter(|(_, c)| !matches!(c.kind, CtrlKind::Cc(120 | 123..=127)))
         .filter(|&(i, c)| {
-            // A bank select stays with the program change that follows it.
-            let banks_a_program =
-                matches!(c.kind, CtrlKind::Cc(0 | 32)) && held.iter().skip(i + 1).any(|x| x.channel == c.channel && x.kind == CtrlKind::Program);
-            banks_a_program || !sorted.iter().any(|x| x.tick == start && x.channel == c.channel && x.kind == c.kind)
+            // Where the range's own first tick sets this kind again, and where it changes program.
+            let first = |kind| sorted.iter().filter(|x| x.tick == start && x.channel == c.channel).position(|x| x.kind == kind);
+            let (again, program) = (first(c.kind), first(CtrlKind::Program));
+            if !matches!(c.kind, CtrlKind::Cc(0 | 32)) {
+                return again.is_none();
+            }
+            // A bank select stays with the program change that takes it: a held one, or one on the first tick
+            // that comes before the bank is set again.
+            let later = |kind| held.iter().skip(i + 1).any(|x| x.channel == c.channel && x.kind == kind);
+            let for_held = later(CtrlKind::Program) && program.is_none();
+            let pending = !later(c.kind) && again.is_none_or(|again| program.is_some_and(|program| program < again));
+            for_held || pending
         })
         .map(|(_, c)| CtrlEvent { tick: 0, ..*c })
         .collect();
@@ -473,5 +485,47 @@ mod tests {
         let mut seq = Sequence { ctrls: vec![pedal(1000, 127)], ..Default::default() };
         paste_ctrls(&mut seq, &[pedal(0, 127)], 900, 1000, 1000);
         assert_eq!(seq.ctrls.iter().rfind(|c| c.tick < 1000).map(|c| c.value), Some(0));
+    }
+
+    fn on_channel_0(tick: i64, kind: CtrlKind, value: i32) -> CtrlEvent {
+        CtrlEvent { tick, channel: 0, kind, value }
+    }
+
+    #[test]
+    fn a_copied_range_that_starts_with_a_program_takes_the_bank_waiting_for_it() {
+        let (mut e, clip) = clip_with(&[]);
+        let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+        let c = on_channel_0;
+        seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls =
+            vec![c(10, bank, 1), c(20, program, 6), c(30, bank, 2), c(50, program, 7), c(50, bank, 3)];
+        e.execute("midi.range_copy", &json!({"clip": clip, "start_ticks": 50, "end_ticks": 100})).unwrap();
+        assert_eq!(e.note_clipboard.ctrls, [c(0, bank, 2), c(0, program, 7), c(0, bank, 3)]);
+    }
+
+    #[test]
+    fn a_program_where_the_paste_ends_keeps_its_own_bank() {
+        let (mut e, clip) = clip_with(&[]);
+        let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+        let c = on_channel_0;
+        e.note_clipboard = NoteClipboard { notes: Vec::new(), ctrls: vec![c(0, program, 9)], length: 100 };
+        seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls = vec![c(10, bank, 2), c(300, program, 4), c(300, bank, 3)];
+        e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 200})).unwrap();
+        let ctrls = &seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls;
+        let end: Vec<_> = ctrls.iter().filter(|x| x.tick == 300).map(|x| (x.kind, x.value)).collect();
+        assert_eq!(end, [(bank, 2), (program, 4), (bank, 3)]);
+    }
+
+    #[test]
+    fn a_paste_counts_the_values_it_puts_back_against_the_limit() {
+        let (mut e, clip) = clip_with(&[]);
+        let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+        let c = on_channel_0;
+        e.note_clipboard = NoteClipboard { notes: Vec::new(), ctrls: vec![c(0, program, 9)], length: 100 };
+        // Room for the copied program and one value, but a bank, a program and a waiting bank go back.
+        let mut full = vec![c(1, bank, 1), c(2, program, 1), c(3, bank, 2)];
+        full.resize(MAX_EVENTS - 2, c(4, CtrlKind::Cc(7), 100));
+        seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls = full;
+        assert!(e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 200})).is_err());
+        assert_eq!(seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls.len(), MAX_EVENTS - 2);
     }
 }
