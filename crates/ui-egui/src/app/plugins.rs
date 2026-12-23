@@ -154,11 +154,11 @@ impl SoundApp {
     }
 
     /// Puts held editor values back after a store command failed. Drops an entry whose instrument
-    /// is gone, was replaced since (another generation) or does not list the parameter (asking the
-    /// plugin's parameter list, as `mix.insert_params` does: a hosted instrument stores only the
-    /// values set so far), and one whose stored value moved since it was queued (a later command
-    /// owns that parameter). Stale entries would keep the session unsaved and be retried on every
-    /// poll.
+    /// is gone or does not list the parameter (asking the plugin's parameter list, as
+    /// `mix.insert_params` does: a hosted instrument stores only the values set so far), and one
+    /// whose instrument was replaced since it was queued (another state generation), and one
+    /// whose stored value moved since it was queued (a later command owns that parameter). Stale
+    /// entries would keep the session unsaved and be retried on every poll.
     pub(crate) fn requeue_held_instrument_params(&mut self, entries: Vec<QueuedInstrumentParam>) {
         let still: Vec<_> = entries
             .into_iter()
@@ -186,8 +186,9 @@ impl SoundApp {
     }
 
     /// Remember an editor edit for a parameter the session also holds. A second edit of the same
-    /// parameter replaces `value` and keeps the session value recorded the first time, unless the
-    /// instrument was replaced since (another generation): then the current value is recorded.
+    /// parameter replaces `value` and keeps the session value recorded the first time, as long as
+    /// the instrument has not been replaced since (same state generation). After a replacement the
+    /// old entry is dropped and the new one records the current session value.
     fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
         let Some(current) = self.session_instrument_param(track, &param) else { return };
         let generation = self.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);

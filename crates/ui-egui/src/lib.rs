@@ -501,9 +501,10 @@ pub enum Gesture {
 /// commands before it polls editor edits, so a command can change that stored value before the
 /// flush. The flush drops the entry when the stored value no longer matches: the command owns
 /// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot,
-/// as long as the instrument is the same one. `generation` is the slot's state generation then:
-/// another one means the instrument the value came from has been replaced. The entry is dropped
-/// too, and an edit made in the new instrument records its own snapshot.
+/// but only while the instrument has not been replaced.
+/// `generation` is the slot's state generation then: another one means the instrument the value
+/// came from has been replaced, and the entry is dropped too (a new edit of the parameter then
+/// starts a fresh snapshot).
 #[derive(Debug, Clone)]
 pub(crate) struct QueuedInstrumentParam {
     pub(crate) track: TrackId,
