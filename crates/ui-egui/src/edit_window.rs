@@ -66,6 +66,8 @@ pub(crate) use scroll::leave_room_for_gutters;
 use scroll::{FollowFrame, follow_update};
 use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
+#[cfg(test)]
+pub(crate) use tracks::track_menu_item_enabled;
 pub(crate) use tracks::{click_track, height_targets, track_context_menu};
 use tracks::{in_edit_window, track_row};
 use universe::universe;
