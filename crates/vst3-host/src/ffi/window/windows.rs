@@ -1,6 +1,5 @@
 use super::sizer::{ViewSizer, sizing_rect};
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
@@ -69,6 +68,27 @@ fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
     }
 }
 
+/// Where a window keeps, in its extra bytes, that `set_aside` hid it, so that it still counts as open.
+const ASIDE: i32 = 0;
+
+fn is_aside(h: HWND) -> bool {
+    // SAFETY: a window of our class, whose extra bytes hold one such value.
+    unsafe { GetWindowLongPtrW(h, ASIDE) != 0 }
+}
+
+fn mark_aside(h: HWND, aside: bool) {
+    // SAFETY: as in `is_aside`.
+    unsafe { SetWindowLongPtrW(h, ASIDE, aside as _) };
+}
+
+/// The app window: the last of a window's owners. An editor opened while another one was active
+/// belongs to that one.
+fn app_window(h: HWND) -> Option<HWND> {
+    // SAFETY: only walks the owners of a live window of this thread, up to a null end.
+    let owner = |h: &HWND| Some(unsafe { GetWindow(*h, GW_OWNER) }).filter(|o| !o.is_null());
+    std::iter::successors(owner(&h), owner).last()
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -78,6 +98,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(s) = window_sizer(hwnd) {
                 drop(s.take_view());
             }
+            // One hidden by `set_aside` doesn't come back either.
+            mark_aside(hwnd, false);
             // SAFETY: `hwnd` is the window this procedure was called for.
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             return 0;
@@ -129,7 +151,7 @@ fn class_name() -> Option<&'static [u16]> {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 cbClsExtra: 0,
-                cbWndExtra: 0,
+                cbWndExtra: std::mem::size_of::<isize>() as i32,
                 hInstance: instance,
                 hIcon: std::ptr::null_mut(),
                 // SAFETY: a system cursor (null instance + predefined id).
@@ -157,8 +179,6 @@ fn outer_size(style: u32, ex_style: u32, w: f64, h: f64) -> (i32, i32) {
 /// Owns the window handle; destroyed in `close` (main thread only).
 pub struct HostWindow {
     hwnd: HWND,
-    /// Hidden by `set_aside`, so still open.
-    aside: AtomicBool,
 }
 
 // SAFETY: the handle is only used on the main thread (every method checks); the struct
@@ -203,7 +223,7 @@ impl HostWindow {
         }
         // `AdjustWindowRectEx` assumed the system DPI; size the client area by the real frame.
         resize(hwnd, w, h);
-        Ok(HostWindow { hwnd, aside: AtomicBool::new(false) })
+        Ok(HostWindow { hwnd })
     }
 
     /// The window handle (for the plug frame's resizes).
@@ -254,7 +274,7 @@ impl HostWindow {
 
     pub fn raise(&self) {
         if let Some(h) = self.live() {
-            self.aside.store(false, Ordering::Relaxed);
+            mark_aside(h, false);
             // SAFETY: a live window of this thread.
             unsafe {
                 ShowWindow(h, SW_SHOW);
@@ -265,7 +285,7 @@ impl HostWindow {
 
     pub fn is_visible(&self) -> bool {
         // SAFETY: a live window of this thread.
-        self.live().is_some_and(|h| self.aside.load(Ordering::Relaxed) || unsafe { IsWindowVisible(h) } != 0)
+        self.live().is_some_and(|h| is_aside(h) || unsafe { IsWindowVisible(h) } != 0)
     }
 
     /// Hides the window while SoundCraft asks something, or shows it again without activating it.
@@ -277,19 +297,18 @@ impl HostWindow {
         let Some(h) = self.live() else { return };
         // SAFETY: a live window of this thread, here and below.
         if aside && unsafe { IsWindowVisible(h) } != 0 {
-            self.aside.store(true, Ordering::Relaxed);
-            // SAFETY: as above, and only walks the owners up to a null end. The last one is the app window.
+            mark_aside(h, true);
+            // SAFETY: as above; the app window is one of this thread too.
             unsafe {
-                if GetActiveWindow() == h {
-                    let owner = |h: &HWND| Some(GetWindow(*h, GW_OWNER)).filter(|o| !o.is_null());
-                    if let Some(app) = std::iter::successors(owner(&h), owner).last() {
-                        SetActiveWindow(app);
-                    }
+                if GetActiveWindow() == h
+                    && let Some(app) = app_window(h)
+                {
+                    SetActiveWindow(app);
                 }
                 ShowWindow(h, SW_HIDE);
             }
-        } else if !aside && self.aside.load(Ordering::Relaxed) && unsafe { IsIconic(GetWindow(h, GW_OWNER)) } == 0 {
-            self.aside.store(false, Ordering::Relaxed);
+        } else if !aside && is_aside(h) && !app_window(h).is_some_and(|app| unsafe { IsIconic(app) } != 0) {
+            mark_aside(h, false);
             // SAFETY: as above.
             unsafe { ShowWindow(h, SW_SHOWNA) };
         }
