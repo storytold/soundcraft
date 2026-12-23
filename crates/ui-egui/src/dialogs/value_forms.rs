@@ -125,8 +125,9 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
         Dialog::Number { cmd, key, value, .. } => Some((cmd.clone(), super::number_params(cmd, key, *value))),
         Dialog::TempoChange { at, bpm } => Some(super::tempo_change_action(*at, *bpm)),
         Dialog::Fades { shape } => Some(("edit.fades_create".into(), json!({"shape": shape}))),
-        // The ratio it opened with runs nothing: a warped clip isn't rendered again, and clips that differ stay so.
-        Dialog::Elastic { clips, ratio: Some(ratio), opened, .. } if *opened != Some(*ratio) => {
+        // The ratio it opened with, also typed again as the field shows it (six decimals), runs nothing: a warped clip
+        // isn't rendered again, and clips that differ stay so.
+        Dialog::Elastic { clips, ratio: Some(ratio), opened, .. } if opened.is_none_or(|was| (was - ratio).abs() >= 5e-7) => {
             Some(("clip.elastic_properties".into(), json!({"clips": clips, "ratio": ratio})))
         }
         _ => None,

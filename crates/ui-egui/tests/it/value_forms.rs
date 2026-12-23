@@ -384,6 +384,20 @@ fn elastic_properties_left_unchanged_changes_nothing() {
     }
 }
 
+/// 5/6 has more decimals than the field shows.
+#[test]
+fn elastic_properties_with_the_shown_ratio_typed_again_changes_nothing() {
+    let (mut h, _) = elastic_form(&["Pad"], |app, clips| {
+        polyphonic(app, "Pad");
+        app.run("clip.elastic_properties", json!({"clips": clips, "ratio": 5.0 / 6.0})).unwrap();
+    });
+    let session = h.state().engine.session().to_json().unwrap();
+    type_over(&mut h, "0.833333");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().engine.session().to_json().unwrap(), session);
+}
+
 #[test]
 fn elastic_properties_sets_clips_that_differ_to_the_typed_ratio_and_leaves_midi_clips_out() {
     let (mut h, clips) = elastic_form(&["Pad", "Kick", "Keys"], |app, clips| {

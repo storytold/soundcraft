@@ -287,8 +287,9 @@ fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraf
     Some((src, v("off")? as i64, v("len")? as i64))
 }
 
-/// The ratio `clip.elastic_properties` would be given to leave clip `id` as long and as fast as it is, within the range
-/// the command takes. None when it isn't an audio clip.
+/// The ratio `clip.elastic_properties` would be given to leave clip `id` as fast as it is, within the range the command
+/// takes. As long too, unless a warped clip was trimmed, split or fitted since: the command renders all of the audio
+/// before the warp. None when it isn't an audio clip.
 pub fn elastic_ratio(s: &soundcraft_model::Session, id: ClipId) -> Option<f64> {
     let (t, c) = s.find_clip(id).filter(|(_, c)| c.is_audio())?;
     let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
