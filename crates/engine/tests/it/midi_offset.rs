@@ -212,8 +212,11 @@ fn a_muted_track_makes_a_bounce_longer_only_through_a_send_before_its_fader() {
     e.session_mut().track_mut(t).unwrap().mixer.mute = true;
     let muted = soundcraft_engine::io::sounding_end(e.session());
     assert!(muted < ringing);
-    let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::None);
-    send.pre_fader = true;
-    e.session_mut().track_mut(t).unwrap().mixer.sends[0] = Some(send);
-    assert_eq!(soundcraft_engine::io::sounding_end(e.session()), ringing);
+    let bus = e.session_mut().add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    for (dest, end) in [(soundcraft_model::Route::None, muted), (soundcraft_model::Route::Bus(bus), ringing)] {
+        let mut send = soundcraft_model::SendSlot::new(dest);
+        send.pre_fader = true;
+        e.session_mut().track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        assert_eq!(soundcraft_engine::io::sounding_end(e.session()), end);
+    }
 }

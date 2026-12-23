@@ -164,10 +164,10 @@ fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
     end.max(soundcraft_mix::notes_end(s, t, s.sample_rate.samples(MOST_RING_SECS)))
 }
 
-/// Whether anything of `t` can reach the mix: it isn't muted, or it has a send before the fader, which
-/// plays on under a mute.
+/// Whether anything of `t` can reach the mix: it isn't muted, or it has a send before the fader that
+/// goes somewhere, which plays on under a mute.
 fn may_be_heard(t: &soundcraft_model::Track) -> bool {
-    !t.mixer.mute || t.mixer.sends.iter().flatten().any(|send| send.pre_fader)
+    !t.mixer.mute || t.mixer.sends.iter().flatten().any(|send| send.pre_fader && send.target != soundcraft_model::Route::None)
 }
 
 /// Where the session stops sounding: the end of the last clip, or of the last note, which can be

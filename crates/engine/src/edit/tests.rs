@@ -548,16 +548,17 @@ fn trimmed_clip_scales_a_stretched_clips_offset() {
 
 #[test]
 fn only_a_note_that_can_be_heard_ends_a_ringing_one() {
-    let length_before = |other: u64, muted: bool| {
+    let length_before = |at: i64, other: u64, muted: bool| {
         let note = |start, length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length };
         let mut notes = [
             ClipNote { note: note(0, 3840), clip: ClipId(1), clip_end: 960, muted: false },
-            ClipNote { note: note(1920, 240), clip: ClipId(other), clip_end: 2880, muted },
+            ClipNote { note: note(at, 240), clip: ClipId(other), clip_end: 2880, muted },
         ];
         end_overlong_notes(&mut notes);
         notes[0].note.length
     };
-    assert_eq!(length_before(2, false), 1920);
-    assert_eq!(length_before(2, true), 3840);
-    assert_eq!(length_before(1, false), 3840, "in one clip they overlap");
+    assert_eq!(length_before(1920, 2, false), 1920);
+    assert_eq!(length_before(1920, 2, true), 3840);
+    assert_eq!(length_before(1920, 1, false), 3840, "in one clip they overlap");
+    assert_eq!(length_before(0, 2, false), 240, "of two that start together, the later clip's goes on to its own end");
 }

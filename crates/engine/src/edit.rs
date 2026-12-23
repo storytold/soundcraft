@@ -322,27 +322,28 @@ pub(crate) struct ClipNote {
 }
 
 /// End the notes that are longer than their clip where they stop sounding once clips are put together
-/// in one sequence: at the next note of the same pitch from another clip. Notes of one clip overlap as
-/// they always did.
+/// in one sequence: at the next note of the same pitch from another clip. One that starts together with
+/// that note ends with it, so its end doesn't cut the note that sounds. Notes of one clip overlap as they
+/// always did.
 pub(crate) fn end_overlong_notes(notes: &mut [ClipNote]) {
     notes.sort_by_key(|n| n.note.start);
     // Going backwards, for each pitch: the nearest later note, and the nearest one from another clip
     // than that.
-    let mut later: std::collections::HashMap<u8, [Option<(i64, ClipId)>; 2]> = std::collections::HashMap::new();
+    let mut later: std::collections::HashMap<u8, [Option<(i64, ClipId, i64)>; 2]> = std::collections::HashMap::new();
     for ClipNote { note: n, clip, clip_end, muted } in notes.iter_mut().rev() {
         let near = later.entry(n.pitch).or_default();
         if n.start.saturating_add(n.length) > *clip_end
-            && let Some((next, _)) = near.iter().flatten().find(|(_, c)| c != clip)
+            && let Some((next, _, length)) = near.iter().flatten().find(|(_, c, _)| c != clip)
         {
-            n.length = n.length.min(next.saturating_sub(n.start)).max(1);
+            n.length = if *next == n.start { *length } else { n.length.min(next.saturating_sub(n.start)) };
         }
         if *muted {
             continue;
         }
-        if near[0].is_some_and(|(_, c)| c != *clip) {
+        if near[0].is_some_and(|(_, c, _)| c != *clip) {
             near[1] = near[0];
         }
-        near[0] = Some((n.start, *clip));
+        near[0] = Some((n.start, *clip, n.length));
     }
 }
 

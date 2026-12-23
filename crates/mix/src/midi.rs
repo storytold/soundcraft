@@ -304,8 +304,8 @@ fn chase_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime, inst:
 }
 
 /// Bring the held notes in line with the clips, which may have been edited since the notes began. A
-/// note that is now longer or shorter gets its new end, also when it moved to another clip (a
-/// consolidate). One that was deleted or muted, or that is over by now, ends here.
+/// note that is now longer or shorter gets its new end, also when it is in another clip now (a
+/// consolidate) or was moved a little. One that was deleted or muted, or that is over by now, ends here.
 fn follow_edits(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes) {
     if notes.pitches().is_empty() {
         return;
@@ -332,8 +332,12 @@ fn follow_edits(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mu
     // Only after an edit: a held note that is no longer where it was.
     if notes.pitches().iter().any(|p| lost(&found, *p)) {
         let latest = last_started(s, t, pos, Samples::MIN, props, |p| notes.end(p).is_some() && lost(&found, p));
-        for (slot, note) in found.iter_mut().zip(latest) {
-            *slot = slot.or(note.map(|(_, e, _)| e));
+        for ((pitch, slot), note) in (0u8..).zip(&mut found).zip(latest) {
+            // The same note is in the same clip, which may have moved, or in a new one at the same place, but for
+            // the rounding of that clip's start. Another clip's note is not the one that sounds, also if it would
+            // have rung on without it.
+            let same = |e: &NoteEnd| notes.end(pitch).is_some_and(|held| held.clip == e.clip || held.start.abs_diff(e.start) <= 1);
+            *slot = slot.or(note.map(|(_, e, _)| e).filter(same));
         }
     }
     for (pitch, found) in (0u8..).zip(found) {

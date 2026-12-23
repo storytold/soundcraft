@@ -252,6 +252,11 @@ fn a_ringing_note_follows_edits_to_its_clip() {
     let now = rig.ran;
     rig.clips()[1].content = soundcraft_model::ClipContent::Midi { sequence: sequence(&[(60, 0, 480)]) };
     assert_eq!(off(rig.play_on(12 * Q)), now);
+    let mut rig = Rig::new(&[(0, Q, &[(60, 0, 9600)]), (Q, 2 * Q, &[(60, 0, 3840)])]);
+    rig.play(0, 3 * Q);
+    let now = rig.ran;
+    rig.clips()[1].muted = true;
+    assert_eq!(off(rig.play_on(12 * Q)), now);
     // Of two notes in a clip that is split between them, the one that sounds keeps its end.
     let mut rig = Rig::new(&[(0, Q, &[(60, 0, 4800), (60, 480, 1440)])]);
     rig.play(0, Q + Q / 4);
@@ -264,6 +269,13 @@ fn a_ringing_note_follows_edits_to_its_clip() {
     let id = rig.s.new_clip_id();
     *rig.clips() = vec![Clip::midi(id, "new", 0, 8 * Q, sequence(&[(60, 480, 2400)]))];
     assert_eq!(off(rig.play_on(4 * Q)), 3 * Q);
+    // Its clip moved a little: it plays on, in its clip as well as after it.
+    for clip_end in [Q, 4 * Q] {
+        let mut rig = Rig::new(&[(0, clip_end, &[(60, 480, 2400)])]);
+        rig.play(0, 2 * Q);
+        rig.clips()[0].start += 100;
+        assert_eq!(off(rig.play_on(4 * Q)), 3 * Q + 100);
+    }
 }
 
 #[test]
