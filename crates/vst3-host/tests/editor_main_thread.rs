@@ -74,6 +74,7 @@ fn a_plugin_that_goes_leaves_no_message_behind(gain: &str) {
             soundcraft_dsp::Plugin::prepare(&mut p, 48_000.0, 64, 2);
         }
         common::set_fixture_messages(0);
+        // SAFETY: all zeros is a valid `MSG`, and `msg` is writable. Only this thread's messages are taken.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
