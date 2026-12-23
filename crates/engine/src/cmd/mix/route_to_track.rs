@@ -5,13 +5,20 @@ use super::{optional_slot, send};
 use crate::cmd::{bad, track_param, tracks_required};
 use crate::{Engine, Result};
 use serde_json::{Value, json};
-use soundcraft_model::{Route, SEND_SLOTS, Session, TrackId, TrackKind};
+use soundcraft_model::{BusId, Route, SEND_SLOTS, Session, TrackId, TrackKind};
+use std::collections::HashSet;
 
 /// Why `destination` cannot take `source`'s output or send through a bus, or `None` when it can.
 /// A destination is an active track whose strip plays the bus on its input (an Aux Input or a
 /// Routing Folder), whose input is a bus or no input, and which is not the source itself and
 /// does not already feed it (no loop).
 pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId) -> Option<&'static str> {
+    refusal(s, source, destination, &super::send_transfer::busses_feeding(s, source))
+}
+
+/// [`route_to_track_refusal`], given the busses that reach `source` (`busses_feeding`), so a list of
+/// destinations finds them once.
+fn refusal(s: &Session, source: TrackId, destination: TrackId, feeding: &HashSet<BusId>) -> Option<&'static str> {
     let Some(d) = s.track(destination) else { return Some("no such track") };
     if destination == source {
         return Some("a track cannot feed its own input");
@@ -24,11 +31,11 @@ pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId
     }
     let loops = match d.mixer.input {
         // Whatever plays the bus (the destination, or a track sharing its input) reaches the source.
-        Route::Bus(bus) => super::send_transfer::feeds(s, bus, source, None),
+        Route::Bus(bus) => feeding.contains(&bus),
         // The bus would be new and only the destination reads it: its output and sends lead on.
         Route::None => std::iter::once(&d.mixer.output)
             .chain(d.mixer.sends.iter().flatten().map(|x| &x.target))
-            .any(|r| matches!(r, Route::Bus(bus) if super::send_transfer::feeds(s, *bus, source, None))),
+            .any(|r| matches!(r, Route::Bus(bus) if feeding.contains(bus))),
         _ => return Some("the track's input must be a bus or no input"),
     };
     if loops {
@@ -39,7 +46,8 @@ pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId
 
 /// The tracks `source`'s Track submenu lists, in track order.
 pub fn route_to_track_destinations(s: &Session, source: TrackId) -> Vec<TrackId> {
-    s.tracks.iter().map(|t| t.id).filter(|&d| route_to_track_refusal(s, source, d).is_none()).collect()
+    let feeding = super::send_transfer::busses_feeding(s, source);
+    s.tracks.iter().map(|t| t.id).filter(|&d| refusal(s, source, d, &feeding).is_none()).collect()
 }
 
 /// A bus name built on `base` (the destination track's name) that no bus, other track or output
@@ -311,6 +319,28 @@ mod tests {
         assert_eq!(routed(&mut e, room, room2), [false, false]);
         assert_eq!(routed(&mut e, room2, room), [false, false]);
         assert!(!crate::cmd::route_to_track_destinations(e.session(), room).contains(&room2));
+    }
+
+    /// The destination list finds the busses that reach the source once; each answer is the one
+    /// `feeds` gives for that bus.
+    #[test]
+    fn the_busses_reaching_a_source_are_the_ones_feeds_finds() {
+        let mut e = engine();
+        let verb = id(&e, "Verb");
+        e.execute("track.input", &json!({"tracks": [verb.0], "input": "Verb Bus"})).unwrap();
+        for (name, bus) in [("Mid", "Mid Bus"), ("Delay", "Dly Bus")] {
+            e.execute("track.new", &json!({"name": name, "kind": "aux", "format": "stereo"})).unwrap();
+            e.execute("track.input", &json!({"tracks": [id(&e, name).0], "input": bus})).unwrap();
+        }
+        e.execute("track.output", &json!({"tracks": [verb.0], "output": "Mid Bus"})).unwrap();
+        e.execute("mix.send", &json!({"track": id(&e, "Mid").0, "slot": 0, "bus": "Dly Bus"})).unwrap();
+        for source in e.session().tracks.iter().map(|t| t.id) {
+            let found = crate::cmd::mix::send_transfer::busses_feeding(e.session(), source);
+            for b in &e.session().busses {
+                let feeds = crate::cmd::mix::send_transfer::feeds(e.session(), b.id, source, None);
+                assert_eq!(found.contains(&b.id), feeds, "{} for {source:?}", b.name);
+            }
+        }
     }
 
     #[test]
