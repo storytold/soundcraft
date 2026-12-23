@@ -6,7 +6,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, os::OperatingSystem, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
+use soundcraft_ui_egui::{ControlRequest, MainWindow, Services, SoundApp};
 
 fn harness() -> (Harness<'static, SoundApp>, soundcraft_model::TrackId) {
     let mut engine = soundcraft_engine::Engine::default();
@@ -301,6 +301,37 @@ fn retargeting_a_send_discards_its_bus_rename_draft() {
 
     h.state_mut().engine.execute("mix.send", &json!({"track": vox.0, "slot": 0, "bus": "Verb"})).unwrap();
     h.run_steps(3);
+    h.get_by_label("Rename bus…").click();
+    h.run_steps(3);
+    assert_eq!(h.get_by_label("Bus name").value().as_deref(), Some("Verb"));
+}
+
+#[test]
+fn retargeting_and_restoring_a_send_between_passes_discards_its_bus_rename_draft() {
+    let (mut h, vox) = harness();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = std::mem::replace(h.state_mut(), SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()));
+    *h.state_mut() = app.with_control(rx);
+    h.get_by_label("Verb, Send A level for Vox").click();
+    h.run_steps(3);
+    h.get_by_label("Rename bus…").click();
+    h.run_steps(3);
+    h.event(Event::Text("Discarded".into()));
+    h.step();
+    assert_eq!(h.get_by_label("Bus name").value().as_deref(), Some("Discarded"));
+
+    // Both requests run in one drain, so no pass sees the send on the other bus.
+    let replies = ["Delay", "Verb"].map(|bus| {
+        let (request, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "mix.send", "params": {"track": vox.0, "slot": 0, "bus": bus}}));
+        tx.send(request).unwrap();
+        reply
+    });
+    h.run_steps(3);
+    for reply in replies {
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    }
+    assert!(h.query_by_label("Bus name").is_none());
     h.get_by_label("Rename bus…").click();
     h.run_steps(3);
     assert_eq!(h.get_by_label("Bus name").value().as_deref(), Some("Verb"));

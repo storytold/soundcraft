@@ -534,7 +534,10 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
     app.remote_request = true;
+    // No UI pass comes between queued requests: check the Send window's rename draft around each one.
+    crate::mix_window::sync_rename_draft(app, ctx);
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
+    crate::mix_window::sync_rename_draft(app, ctx);
     app.remote_request = false;
     if agent_roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = agent_roots;

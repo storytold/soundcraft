@@ -169,8 +169,10 @@ pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
     send_window_contents(app, ctx);
 }
 
-/// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
-fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
+/// Drops the Send window's unfinished bus rename once the document or send target it was typed for changes, and returns
+/// the rename editor's id for the current target. The window calls this on each pass and the control channel around each
+/// request, so a send retargeted and restored between two passes drops its draft too.
+pub(crate) fn sync_rename_draft(app: &SoundApp, ctx: &egui::Context) -> Option<egui::Id> {
     // A draft belongs to the document and exact send target shown when it opened.
     let popup_id = app.ui.send_window.and_then(|(track, slot)| {
         let send = app.engine.session().track(track)?.mixer.sends.get(slot)?.as_ref()?;
@@ -196,6 +198,12 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
             d.remove::<egui::Id>(previous_key);
         }
     });
+    popup_id
+}
+
+/// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
+fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
+    let popup_id = sync_rename_draft(app, ctx);
     let Some((id, slot)) = app.ui.send_window else { return };
     let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
         app.ui.send_window = None;

@@ -30,7 +30,7 @@ pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
-pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window};
+pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
 pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
