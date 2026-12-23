@@ -210,6 +210,8 @@ fn the_same_summary_twice_is_announced_twice() {
     for _ in 0..2 {
         h.get_by_label("Insert A for Vox").click_secondary();
         h.run_steps(3);
+        h.get_by_label("Replace").hover();
+        h.run_steps(3);
         h.get_by_label(&format!("{:?}", plugin.category)).hover();
         h.run_steps(3);
         h.get_by_label(plugin.name).click_modifiers(Modifiers::ALT | Modifiers::SHIFT);

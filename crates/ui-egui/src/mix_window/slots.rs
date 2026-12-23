@@ -1,5 +1,5 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
-use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
+use super::plugin_menu::{instrument_menu, occupied_insert_actions, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
@@ -230,13 +230,19 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // Shift+F10 on the focused slot opens it from the keyboard, under the slot, as the platforms' context-menu
     // shortcuts do.
     let popup_id = egui::Popup::default_response_id(&menu_resp);
-    let keyed = popup_id.with("keyboard");
+    let menu_kind = popup_id.with("insert-menu-kind");
     let by_keyboard = resp.has_focus()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu));
-    if by_keyboard || resp.secondary_clicked() || dot_secondary {
-        ui.data_mut(|d| d.insert_temp(keyed, by_keyboard));
-    }
-    let keyboard_menu = by_keyboard || (egui::Popup::is_id_open(ui.ctx(), popup_id) && ui.data(|d| d.get_temp(keyed).unwrap_or(false)));
+    let (keyboard_menu, compact) = if by_keyboard || resp.secondary_clicked() || dot_secondary {
+        // Keep the dot and keyboard paths on the quick picker, including multi-track search.
+        let kind = (by_keyboard, used && !by_keyboard && !dot_secondary);
+        ui.data_mut(|d| d.insert_temp(menu_kind, kind));
+        kind
+    } else if egui::Popup::is_id_open(ui.ctx(), popup_id) {
+        ui.data(|d| d.get_temp(menu_kind)).unwrap_or_default()
+    } else {
+        (false, false)
+    };
     let mut popup = if keyboard_menu {
         egui::Popup::menu(&menu_resp).open_memory(by_keyboard.then_some(egui::SetOpenCommand::Bool(true)))
     } else {
@@ -247,7 +253,16 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         popup = popup.open_memory(None);
     }
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    if popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some())).is_some() {
+    if popup
+        .show(|ui| {
+            if compact && used {
+                occupied_insert_actions(app, ui, id, slot);
+            } else {
+                plugin_menu(app, ui, id, slot, used);
+            }
+        })
+        .is_some()
+    {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));

@@ -1,6 +1,21 @@
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 
+/// An occupied slot's context menu keeps the searchable picker under Replace.
+pub(super) fn occupied_insert_actions(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
+    let mut bypassed =
+        app.engine.session().track(id).and_then(|track| track.mixer.inserts.get(slot)).and_then(Option::as_ref).is_some_and(|insert| insert.bypass);
+    if ui.checkbox(&mut bypassed, crate::localization::text("Bypass")).changed() {
+        run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot, "value": bypassed}));
+    }
+    if ui.button(crate::localization::text("Remove Insert")).clicked() {
+        run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
+    }
+    ui.separator();
+    ui.menu_button(crate::localization::text("Replace"), |ui| plugin_menu_with_search(app, ui, id, slot, false, "replace-plugin-search"));
+    move_or_copy_menus(app, ui, id, slot);
+}
+
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
 /// Bypass, removal, moving and copying, and the plugins by category and format.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {

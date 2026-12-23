@@ -95,7 +95,14 @@ fn replacing_a_filled_insert_opens_the_new_plugin() {
     engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": first.id})).unwrap();
     let mut h = harness(engine, MainWindow::Mix);
     assert!(h.state().ui.plugin_windows.is_empty(), "nothing opens before a pick");
-    pick(&mut h, "Insert A for Vox", &category, second.name);
+    h.get_by_label("Insert A for Vox").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Replace").hover();
+    h.run_steps(3);
+    h.get_by_label(&category).hover();
+    h.run_steps(3);
+    h.get_by_label(second.name).click();
+    h.run_steps(3);
     assert_eq!(inserted(&h).as_deref(), Some(second.id));
     assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
 }
