@@ -73,7 +73,8 @@ pub(crate) struct PluginSlot {
     pub(crate) ch: usize,
     pub(crate) plugin: Box<dyn Plugin>,
     /// The parameter (an index into the plugin's, or [`UNLISTED`]) and the value last pushed for
-    /// each stored key, in the insert's parameter-map order. Reserved when the slot is made.
+    /// each stored key, in the insert's parameter-map order. Reserved when the slot is made (see
+    /// [`PluginSlot::reserve_for`]).
     applied: Vec<(usize, f32)>,
     /// One per parameter of the plugin, by index, made with the slot.
     params: Box<[ParamState]>,
@@ -117,6 +118,16 @@ impl PluginSlot {
             retried: false,
             impulse: None,
         }
+    }
+
+    /// Makes room for every parameter of the plugin plus all keys `ins` stores: an old session, or
+    /// one made with another version of the plugin, can store keys it no longer has, and every
+    /// parameter it does have can still be added to those while the slot plays. The audio thread
+    /// works within this room (see `apply_values` and `apply_params`).
+    fn reserve_for(&mut self, ins: &soundcraft_model::Insert) {
+        let room = self.params.len().saturating_add(ins.params.len());
+        self.applied.reserve(room);
+        self.lanes.reserve(room);
     }
 }
 
@@ -335,8 +346,7 @@ impl SlotCtx<'_> {
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
         let mut slot = PluginSlot::new(ins.plugin.clone(), ch, plugin);
-        // More stored keys than the plugin has parameters: an old session, or another version of it.
-        slot.applied.reserve(ins.params.len());
+        slot.reserve_for(ins);
         Some(slot)
     }
 }
@@ -885,8 +895,21 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     let mut order = std::mem::take(&mut slot.lanes);
     order.clear();
     if t.mixer.automation_mode.reads() {
-        order
-            .extend(lanes.iter().enumerate().filter(|(_, l)| matches!(&l.param, AutoParam::Plugin { slot, .. } if *slot == slot_u8)).map(|(j, _)| j));
+        // This slot's lanes for parameters the plugin has (`true`), or lacks but the insert stores.
+        let this: &PluginSlot = slot;
+        let lanes_for = |listed: bool| {
+            lanes.iter().enumerate().filter(move |(_, l)| match &l.param {
+                AutoParam::Plugin { slot: s, param } if *s == slot_u8 => match plugin_param_index(this, param) {
+                    Some(_) => listed,
+                    None => !listed && ins.params.contains_key(param),
+                },
+                _ => false,
+            })
+        };
+        // Never past the room reserved with the slot, so the audio thread does not allocate. That
+        // holds every parameter the plugin has; those come first, should other keys fill it.
+        let room = order.capacity();
+        order.extend(lanes_for(true).chain(lanes_for(false)).map(|(j, _)| j).take(room));
         if !order.iter().any(|&j| active(j).is_some()) {
             order.clear();
         }
@@ -1063,9 +1086,13 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
             _ => {
                 keys_changed = true;
                 let fresh = (plugin_param_index(slot, k).unwrap_or(UNLISTED), f32::NAN);
+                let room = slot.applied.len() < slot.applied.capacity();
                 match slot.applied.get_mut(i) {
                     Some(place) => *place = fresh,
-                    None => slot.applied.push(fresh),
+                    // Only keys the plugin lacks, added while the slot plays, can use up the room.
+                    // One that has no place is sent in every block rather than allocate here.
+                    None if room => slot.applied.push(fresh),
+                    None => {}
                 }
                 fresh
             }
@@ -1160,6 +1187,7 @@ mod apply_params_tests {
             ins.params.insert(k.into(), v);
         }
         let (mut slot, sets) = recorder();
+        slot.reserve_for(&ins);
         apply_params(&mut slot, &ins, tr, 0, 0);
         let got = sets.lock().unwrap().clone();
         let want: Vec<(String, f32)> = [("a", 1.0), ("b", 9.0), ("c", 3.0), ("d", 4.0)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
@@ -1458,6 +1486,39 @@ mod apply_params_tests {
         }
     }
 
+    /// A session can store keys, and have lanes for keys, that the plugin no longer has. Every
+    /// parameter it does have can be added to those while it plays, and even more such keys: the
+    /// storage of the slot still does not move, and every parameter is still sent.
+    #[test]
+    fn parameters_added_next_to_obsolete_keys_use_the_storage_of_the_slot() {
+        let ids: Vec<String> = (0..64).map(|i| format!("p{i:02}")).collect();
+        // Before, between and after the plugin's own keys in the map's order.
+        let gone = |n: usize| (0..n).map(|i| format!("{}{i:03}", ["a", "p1x", "z"][i % 3])).collect::<Vec<_>>();
+        let (mut slot, sets) = recorder_of(info_of(ids.clone()));
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.extend(gone(48).into_iter().map(|id| (id, 0.5)));
+        slot.reserve_for(&ins);
+        let storage = |s: &PluginSlot| (s.applied.as_ptr(), s.applied.capacity(), s.lanes.as_ptr(), s.lanes.capacity());
+        let made = storage(&slot);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        for (stored, obsolete, value) in [(1, 48, 0.1), (64, 48, 0.2), (0, 0, 0.3), (64, 48, 0.4), (64, 400, 0.6), (0, 400, 0.7)] {
+            ins.params.clear();
+            ins.params.extend(gone(obsolete).into_iter().map(|id| (id, 0.5)));
+            ins.params.extend(ids.iter().take(stored).map(|id| (id.clone(), value)));
+            tr.automation = gone(400).iter().chain(ids.iter().skip(stored)).map(|id| lane(0, id, Some(value))).collect();
+            sets.lock().unwrap().clear();
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            assert_eq!(storage(&slot), made, "{stored} stored, {obsolete} obsolete");
+            let log = sets.lock().unwrap().clone();
+            for id in &ids {
+                assert!(log.iter().any(|(k, v)| k == id && (*v - value).abs() < 1e-6), "{id} was not sent with {stored} stored");
+            }
+        }
+    }
+
     /// A stored value goes and a lane takes the parameter over in the same block: it follows the
     /// lane, and still gets the plugin's own value back when that ends.
     #[test]
@@ -1543,6 +1604,7 @@ mod apply_params_tests {
             ins.params.insert(format!("p{i:06}"), -1.0);
         }
         let (mut slot, sets) = recorder();
+        slot.reserve_for(&ins);
         let start = std::time::Instant::now();
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
