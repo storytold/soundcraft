@@ -52,8 +52,11 @@ fn fix_overlaps(e: &mut Engine, p: &Value) -> Result<Value> {
     // Only a missing `indices` means every note: a malformed one must not widen the edit.
     let wanted: Option<BTreeSet<usize>> = match p.get("indices") {
         None => None,
-        Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect()),
-        Some(_) => return Err(bad(CMD, "`indices` must be a list of note numbers")),
+        Some(v) => Some(
+            v.as_array()
+                .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
+                .ok_or_else(|| bad(CMD, "`indices` must be a list of note numbers"))?,
+        ),
     };
     let mut sequence = sequence_of(e, id, CMD)?;
     let chosen = |i: &usize| wanted.as_ref().is_none_or(|w| w.contains(i));
@@ -138,6 +141,16 @@ mod tests {
     }
 
     #[test]
+    fn notes_that_only_touch_or_are_on_other_channels_are_left() {
+        let (mut e, clip) = clip_with(&[(0, 100, 60), (100, 100, 60)]);
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 50, "length_ticks": 100, "channel": 1})).unwrap();
+        let before = spans(&mut e, clip);
+        let r = e.execute("midi.notes_fix_overlaps", &json!({"clip": clip})).unwrap();
+        assert_eq!((r["trimmed"].as_u64(), r["removed"].as_u64()), (Some(0), Some(0)));
+        assert_eq!(spans(&mut e, clip), before);
+    }
+
+    #[test]
     fn nothing_to_fix_keeps_the_redo_history() {
         let (mut e, clip) = clip_with(&[(0, 50, 60)]);
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": 62, "start_ticks": 100})).unwrap();
@@ -159,7 +172,9 @@ mod tests {
     #[test]
     fn malformed_indices_do_not_widen_the_edit() {
         let (mut e, clip) = clip_with(&[(0, 100, 60), (50, 100, 60)]);
-        assert!(e.execute("midi.notes_fix_overlaps", &json!({"clip": clip, "indices": "0"})).is_err());
+        for indices in [json!("0"), json!(null), json!([0, "1"])] {
+            assert!(e.execute("midi.notes_fix_overlaps", &json!({"clip": clip, "indices": indices})).is_err(), "{indices}");
+        }
         assert_eq!(spans(&mut e, clip)[0].1, 100);
     }
 }
