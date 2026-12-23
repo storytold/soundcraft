@@ -23,7 +23,7 @@ mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
-pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, scanning_text};
+pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
@@ -726,12 +726,11 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
                     crate::localization::text("Input Trim"),
                     track.name
                 ));
+            let step = format!("trim:{}", id.0);
             if resp.changed() {
-                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
+                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &step);
             }
-            if resp.drag_stopped() || resp.lost_focus() {
-                app.engine.end_merge();
-            }
+            crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
         } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
             // No input to trim, but a trim saved on this track (by an older session) still sets its
             // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
