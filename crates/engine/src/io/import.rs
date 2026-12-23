@@ -432,17 +432,20 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
     WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
     match (decode_in_memory(name, &bytes, rate), large) {
-        (Ok((info, audio)), _) => Ok(DecodedImport {
-            key,
-            rate,
-            metadata: metadata(&info, rate),
-            audio,
-            link: None,
-            #[cfg(any(unix, windows))]
-            copy: None,
-            converted: None,
-            in_place: None,
-        }),
+        (Ok((info, audio)), _) => {
+            super::in_memory::note(&audio, &info, rate);
+            Ok(DecodedImport {
+                key,
+                rate,
+                metadata: metadata(&info, rate),
+                audio,
+                link: None,
+                #[cfg(any(unix, windows))]
+                copy: None,
+                converted: None,
+                in_place: None,
+            })
+        }
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
             drop(bytes);
@@ -574,7 +577,9 @@ pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat,
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
-    decode_in_memory(name, bytes, rate).map_err(EngineError::from)
+    let (info, audio) = decode_in_memory(name, bytes, rate)?;
+    super::in_memory::note(&audio, &info, rate);
+    Ok((info, audio))
 }
 
 fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<(craft_audio::AudioInfo, Arc<SourceAudio>), Decoded> {
@@ -592,9 +597,7 @@ fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<
     if buf.frames() == 0 {
         return Err(Decoded::Failed(EngineError::Io(format!("{name}: no audio"))));
     }
-    let audio = Arc::new(SourceAudio::new(buf));
-    super::in_memory::note(&audio, &info, rate);
-    Ok((info, audio))
+    Ok((info, Arc::new(SourceAudio::new(buf))))
 }
 
 /// What a file's header says about the length of its audio at a session rate.
