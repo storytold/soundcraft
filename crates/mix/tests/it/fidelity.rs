@@ -247,6 +247,7 @@ fn pan_result(render_law: PanLaw, expected_law: PanLaw, pan: f32) -> PanResult {
     let mut session = session();
     add_mono_track(&mut session, "pan", dc(0.25), 0.0, pan);
     let render = render_with_law(&session, render_law, 512);
+    assert_render_shape("pan", &render);
     let (gl, gr) = pan_gains(f64::from(pan), expected_law);
     let expected = [0.25 * gl, 0.25 * gr];
     let (actual, errors) = settled_worst(&render, expected);
@@ -265,6 +266,7 @@ fn fader_case(name: &str, volume_db: f32) -> bool {
     let mut session = session();
     add_mono_track(&mut session, name, dc(0.25), volume_db, 0.0);
     let render = render_range(&session, Range::new(0, FRAMES as i64), 512);
+    assert_render_shape(name, &render);
     let (gl, gr) = pan_gains(0.0, DEFAULT_LAW);
     let gain = 0.25 * db_gain(f64::from(volume_db));
     let expected = [gain * gl, gain * gr];
