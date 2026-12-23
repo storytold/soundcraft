@@ -798,6 +798,12 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if t.playlist_bg != table.playlist_bg {
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
     }
+    // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
+    // colour stops reading.
+    if contrast_ratio(t.on_selection, t.accent) < 4.5 {
+        let ink = |c| contrast_ratio(c, t.accent);
+        t.on_selection = if ink(Color32::BLACK) > ink(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
+    }
     let failing = crate::look::failing_pairs(&resolved);
     (t, failing)
 }
@@ -1584,6 +1590,20 @@ mod tests {
             assert!(ratio >= 4.5, "light {light}: {ratio:.2}");
         }
         apply(&egui::Context::default(), false);
+    }
+
+    #[test]
+    fn text_on_a_custom_accent_reads() {
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            assert_eq!(resolve_palette(&builtin_theme(), mode).0.on_selection, own.on_selection, "SoundCraft's own accent keeps its text");
+            for accent in [[0, 0, 0], [255, 255, 255], [192, 64, 0], [250, 220, 60], [40, 20, 90], [119, 119, 119]].map(rgb) {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, ColorToken::AccentSolid, Some(accent));
+                let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+                let ratio = contrast_ratio(t.on_selection, t.accent);
+                assert!(ratio >= 4.5, "{mode:?} {accent:?}: {ratio:.2} to 1");
+            }
+        }
     }
 
     /// The text colour on the accent is close to the panels' own, so the focused field is not outlined in it.
