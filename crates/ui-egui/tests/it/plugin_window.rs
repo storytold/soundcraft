@@ -86,3 +86,41 @@ fn a_space_chord_that_runs_no_command_reaches_the_focused_plugin_window_button()
     assert!(!h.state().is_playing(), "Alt+Space runs no transport command");
     assert_ne!(bypassed(&h), before, "the focused Bypass button takes the Alt+Space press");
 }
+
+/// Undo and Save work while a plugin window's button has the keyboard, and Cut right after a key the button got does not
+/// reach the clips (#2975).
+#[test]
+fn chords_work_from_a_focused_plugin_window_button() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    app.run("edit.select", serde_json::json!({"clips": [clip.0]})).unwrap();
+    app.ui.plugin_windows = vec![(kick, 0)];
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let volume = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(kick).unwrap().mixer.volume_db;
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", serde_json::json!({"track": kick.0, "db": before - 7.0})).unwrap();
+    h.get_by_label("Bypass").focus();
+    h.run_steps(2);
+    let press = |h: &mut Harness<'_, SoundApp>, keys: &[(egui::Key, egui::Modifiers)]| {
+        for &(key, modifiers) in keys {
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        }
+        h.run_steps(2);
+    };
+    let cmd = egui::Modifiers::COMMAND;
+    press(&mut h, &[(egui::Key::Num5, egui::Modifiers::NONE), (egui::Key::X, cmd)]);
+    assert!(h.state().engine.session().find_clip(clip).is_some(), "not cut");
+    press(&mut h, &[(egui::Key::Z, cmd)]);
+    assert_eq!(volume(&h), before, "undone");
+    press(&mut h, &[(egui::Key::S, cmd)]);
+    assert!(h.state().dialogs.open.is_some(), "Save asks where");
+}

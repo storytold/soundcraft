@@ -276,6 +276,14 @@ impl Finder {
         self.settings.enabled
     }
 
+    /// Whether the Media Folders hold a verified copy of the identified recording `src`: the lookup
+    /// that opening a session makes when the saved path fails. Unlike [`Finder::new`], it isn't put
+    /// off for a host that searches in the background after opening.
+    pub(crate) fn holds(e: &Engine, src: &Source) -> bool {
+        let mut finder = Self::base(e);
+        finder.enabled() && src.media_identity.as_ref().is_some_and(|identity| finder.find(identity, src.reference.digest).is_ok())
+    }
+
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
     /// count; without it, every copy must hold the same bytes.
     pub(crate) fn find(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
@@ -607,10 +615,9 @@ impl Refresh {
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
         // apply() also restores audio in saved and historical sessions. Undo can bring a
-        // cleared Sampler back, and the instrument needs the full buffer; so can a cancelled
-        // drag, with the history it puts back.
-        let samples =
-            std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).filter_map(|t| t.instrument.as_ref()?.sample).collect();
+        // cleared Sampler back, and the instrument needs the full buffer (as an IR Reverb does of
+        // its response); so can a cancelled drag, with the history it puts back.
+        let samples = std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).flat_map(crate::plugin_sources).collect();
         Ok(Self {
             session_path: e.path.as_deref().map(PathBuf::from),
             settings: e.media_catalog.clone(),
