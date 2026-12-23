@@ -605,8 +605,12 @@ fn inspecting_reports_an_autosave_that_failed_since_the_last_call() {
     let mut h = Headless::new(e);
     let call = |h: &mut Headless, m: &str, p: Value| soundcraft_automation::Backend::call(h, m, p).unwrap();
     call(&mut h, "engine.execute", json!({"command": "track.new", "params": {}}));
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(call(&mut h, "session.inspect", json!({}))["autosave_error"].is_string());
+    // (written in the background)
+    let reported = (0..1000).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        call(&mut h, "session.inspect", json!({}))["autosave_error"].is_string()
+    });
+    assert!(reported);
     drop(h);
     let _ = std::fs::remove_dir_all(&base);
 }

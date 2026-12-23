@@ -194,7 +194,7 @@ fn lock_new_folder(dir: &Path) -> std::io::Result<std::fs::File> {
 /// it from one a crash left behind.
 struct Autosave {
     dir: PathBuf,
-    lock: Option<std::fs::File>,
+    lock: std::fs::File,
     copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>,
     next: u64,
     /// A recording's plan is in the folder.
@@ -214,7 +214,7 @@ impl Autosave {
             let dir = root.join(if n == 1 { base.clone() } else { format!("{base}-{n}") });
             n += 1;
             match lock_new_folder(&dir) {
-                Ok(lock) => return Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false }),
+                Ok(lock) => return Ok(Autosave { dir, lock, copies: BTreeMap::new(), next: 1, recording: false }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 // Another SoundCraft looking for leftovers held the new lock, or deleted the
                 // still empty folder: take another one.
@@ -306,9 +306,9 @@ impl Autosave {
     }
 
     /// Delete the folder: the session closed with nothing left to recover.
-    fn discard(mut self) {
-        self.lock = None;
-        let _ = std::fs::remove_dir_all(&self.dir);
+    fn discard(self) {
+        // (as a claim does: nobody can take the work for a leftover while it goes)
+        Claim { dir: self.dir, lock: self.lock }.discard();
     }
 }
 
@@ -411,11 +411,28 @@ fn saved_name(file: &Path) -> Option<String> {
     struct Named {
         name: String,
     }
-    if std::fs::metadata(file).ok()?.len() > crate::io::session_limit() {
+    let read = open_plain(file)?;
+    if read.metadata().ok()?.len() > crate::io::session_limit() {
         return None;
     }
-    let read = std::fs::File::open(file).ok()?.take(crate::io::session_limit());
+    let read = read.take(crate::io::session_limit());
     serde_json::from_reader::<_, Named>(std::io::BufReader::new(read)).ok().map(|n| n.name)
+}
+
+/// Open `file` to read, unless it is a link or was swapped for another file since it was checked:
+/// with automation roots in force, a link may lead out of them.
+#[cfg(any(unix, windows))]
+fn open_plain(file: &Path) -> Option<std::fs::File> {
+    let opened = crate::io::open_read(file).ok()?;
+    // Looked at again after the open: what the name leads to now is the file that was opened.
+    let plain = std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) && crate::file_access::check_read(file).is_ok();
+    let same = same_file::Handle::from_file(opened.try_clone().ok()?).ok()? == same_file::Handle::from_path(file).ok()?;
+    (plain && same).then_some(opened)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_plain(file: &Path) -> Option<std::fs::File> {
+    std::fs::File::open(file).ok()
 }
 
 /// Open `left` as an unsaved version of the session it came from, with the takes of a recording

@@ -209,7 +209,8 @@ autosave stays, and the next session can recover it:
   changes, unless `replace: true`. `path` is null when the session file may have changed since: save
   it as a new session. The recovery folder goes once everything in it was found and is autosaved
   again; otherwise it stays (`removed: false`), and so does one opened by `soundcraft-cli run`. Files
-  that couldn't be deleted then go when a later session ends.
+  that couldn't be deleted then go when a later session ends. When the recovered work couldn't be
+  autosaved, the answer's `autosave_error` says why.
 - `session.recovery.discard {dir}` deletes it for good.
 
 Without automation roots the autosaves are in the app's own `Autosave` folder, so the window offers a

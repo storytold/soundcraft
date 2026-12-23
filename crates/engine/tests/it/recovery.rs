@@ -281,6 +281,48 @@ fn work_being_recovered_is_not_opened_or_deleted_by_another() {
 }
 
 #[test]
+fn saving_leaves_no_autosave_folder_in_an_agents_write_root() {
+    let dir = folder("saved");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut e = session(&dir);
+    confine(AutomationRoots::new(&[&work], &[&work]).unwrap().as_ref(), || {
+        run(&mut e, "track.new", json!({"name": "Vocal"}));
+        // (waits for the write)
+        found(&mut e);
+        assert!(work.join(AGENT_FOLDER).is_dir());
+        run(&mut e, "session.save", json!({"path": work.join("Song.scraft")}));
+        let gone = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            !work.join(AGENT_FOLDER).exists()
+        });
+        assert!(gone, "while the session is still open");
+    });
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Linux allows any bytes in a folder's name.
+#[cfg(target_os = "linux")]
+#[test]
+fn work_in_a_folder_whose_name_is_not_text_is_listed_and_discarded() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = folder("not-text");
+    let mut e = session(&dir);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    drop(e);
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"Vocal \xff"));
+    std::fs::rename(&leftovers(&dir)[0].dir, &odd).unwrap();
+    let mut e = session(&dir);
+    let left = found(&mut e);
+    assert_eq!(left.len(), 1);
+    run(&mut e, "session.recovery.discard", json!({"dir": left[0]["dir"]}));
+    assert!(!odd.exists());
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn work_in_a_write_root_that_cannot_be_read_says_so() {
     let dir = folder("unreadable");
     let (read, write) = (dir.join("in"), dir.join("out"));

@@ -722,6 +722,20 @@ fn a_save_with_no_state_capture_keeps_queued_instrument_params() {
     assert_eq!(instrument_state(&app, keys), kept);
 }
 
+/// An edit a plugin editor still holds counts as unsaved work, also for an agent.
+#[test]
+fn recovering_other_work_is_refused_while_an_editor_holds_an_edit() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.mark_clean();
+    let open = |app: &mut SoundApp| app.run("session.recovery.open", json!({"dir": "/nowhere"})).unwrap_err();
+    let clean = open(&mut app);
+    push_queued_param(&mut app, keys, "cutoff", 44.0);
+    assert!(!app.engine.is_dirty());
+    let refused = open(&mut app);
+    assert!(refused.contains("unsaved changes") && !clean.contains("unsaved changes"), "{refused}\n{clean}");
+}
+
 /// A value queued for one instrument doesn't reach the one that replaces it, whether that has the
 /// parameter or not, and doesn't keep its state from being stored.
 #[test]

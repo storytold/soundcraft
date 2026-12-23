@@ -148,6 +148,56 @@ fn the_recovery_commands_do_what_the_question_does() {
 }
 
 #[test]
+fn recovered_work_that_could_not_be_autosaved_says_so_and_stays() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-unwritten");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    let mut app = launch(&blocked);
+    app.engine.recovery.folder = Some(root.clone());
+    let left = leftovers(&root);
+    let opened = app.run("session.recovery.open", json!({"dir": left[0].dir})).unwrap();
+    assert!(app.engine.session().track_by_name("Vocal").is_some());
+    let why = opened["autosave_error"].as_str().unwrap();
+    assert!(opened["removed"] == false && app.ui.status.contains(why), "{opened} {}", app.ui.status);
+    assert_eq!(leftovers(&root).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discarding_work_another_soundcraft_is_recovering_says_that() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-held");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let app = launch(&root);
+    let left = app.leftovers[0].clone();
+    let held = soundcraft_engine::autosave::claim(&left).unwrap();
+    let why = soundcraft_engine::autosave::claim(&left).err().unwrap().to_string();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.get_by_label("Discard").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, why);
+    drop(held);
+    assert_eq!(leftovers(&root).len(), 1, "nothing was deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn closing_the_session_or_quitting_drops_its_autosave() {
     let _one = one_at_a_time();
     let dir = folder("recovery-close");

@@ -237,7 +237,7 @@ pub(crate) fn list(e: &mut Engine) -> Result<Value> {
         .iter()
         .map(|(l, outdated)| {
             let saved = l.saved.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            json!({"dir": l.dir, "name": l.name, "session_file": l.origin, "autosaved_unix": saved,
+            json!({"dir": l.dir.to_string_lossy(), "name": l.name, "session_file": l.origin, "autosaved_unix": saved,
                 "unfinished_recording": l.recording, "session_file_newer": outdated})
         })
         .collect();
@@ -246,6 +246,7 @@ pub(crate) fn list(e: &mut Engine) -> Result<Value> {
         Keeper::Commands => target_folder(e).is_ok(),
         Keeper::Window => true,
     };
+    let searched: Vec<_> = searched.iter().map(|f| f.to_string_lossy()).collect();
     let mut answer = json!({"searched": searched, "autosaving": autosaving, "found": found});
     if let Some(why) = e.recovery.error() {
         answer["autosave_error"] = json!(why);
@@ -260,14 +261,16 @@ pub(crate) fn list(e: &mut Engine) -> Result<Value> {
 }
 
 /// The unsaved work a `session.recovery.*` command names with `dir`, as `session.recovery.list` gives
-/// it. Opening it is refused while the open session has unsaved changes, unless `replace` is true.
-pub fn target(e: &Engine, cmd: &str, p: &Value) -> Result<Leftover> {
+/// it. Opening it is refused while the open session has `unsaved` changes, unless `replace` is true.
+pub fn target(e: &Engine, cmd: &str, p: &Value, unsaved: bool) -> Result<Leftover> {
     let dir = str_param(p, "dir").ok_or_else(|| bad(cmd, "`dir` required (session.recovery.list gives it)"))?;
-    if cmd == "session.recovery.open" && !flag_param(p, cmd, "replace")? && e.is_dirty() {
+    if cmd == "session.recovery.open" && !flag_param(p, cmd, "replace")? && unsaved {
         return Err(bad(cmd, "the open session has unsaved changes: save it first, or pass `replace: true` to drop them"));
     }
     let Found { work, refused, .. } = found(e);
-    let found = work.into_iter().map(|(l, _)| l).find(|l| l.dir == Path::new(dir));
+    // The list gives a name that isn't UTF-8 with replacement characters: two that look alike are not told apart.
+    let mut named = work.into_iter().map(|(l, _)| l).filter(|l| l.dir == Path::new(dir) || l.dir.to_string_lossy() == dir);
+    let found = named.next().filter(|_| named.next().is_none());
     found.ok_or_else(|| {
         let why = refused.map(|why| format!("; {why}")).unwrap_or_default();
         bad(cmd, format!("no unsaved work at {dir}: pass a `dir` from session.recovery.list (work a running SoundCraft holds isn't listed){why}"))
@@ -283,7 +286,11 @@ pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     e.recovery.settle();
     let safe = e.recovery.keeper == Keeper::Commands && e.recovery.error.is_none();
     let removed = safe && kept.is_none() && missing.is_empty() && claim.discard();
-    Ok(opened(e, left, &missing, kept, removed))
+    let mut answer = opened(e, left, &missing, kept, removed);
+    if let Some(why) = e.recovery.error() {
+        answer["autosave_error"] = json!(why);
+    }
+    Ok(answer)
 }
 
 /// What `session.recovery.open` answers, here and in the window.
@@ -294,7 +301,7 @@ pub fn opened(e: &Engine, left: &Leftover, missing: &[String], kept: Option<Plan
         PlanKept::CatalogOff => "a take is in a Media Folder and the Media Catalog is off: turn it on, then recover this again",
     });
     json!({"name": e.session().name, "path": e.path, "tracks": e.session().tracks.len(), "missing": missing,
-        "recording_not_placed": recording, "dir": left.dir, "removed": removed})
+        "recording_not_placed": recording, "dir": left.dir.to_string_lossy(), "removed": removed})
 }
 
 /// `session.recovery.discard`.
@@ -302,5 +309,5 @@ pub(crate) fn discard(left: &Leftover) -> Result<Value> {
     if !autosave::claim(left)?.discard() {
         return Err(EngineError::Io(format!("could not delete all of {}", left.dir.display())));
     }
-    Ok(json!({"removed": left.dir}))
+    Ok(json!({"removed": left.dir.to_string_lossy()}))
 }

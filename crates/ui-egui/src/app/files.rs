@@ -51,7 +51,7 @@ impl SoundApp {
         }
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        self.autosave_to(&dir);
+        let _ = self.autosave_to(&dir);
     }
 
     /// Autosave a modified session within a second of every change, also while recording. The
@@ -79,20 +79,20 @@ impl SoundApp {
         w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
     }
 
-    /// Write the session to its own folder under `root` and wait for it; false when that failed.
-    fn autosave_to(&mut self, root: &std::path::Path) -> bool {
+    /// Write the session to its own folder under `root` and wait for it; the status line says when
+    /// that failed.
+    fn autosave_to(&mut self, root: &std::path::Path) -> Result<(), String> {
         self.queue_autosave(root.to_path_buf());
-        let Some(w) = &self.autosaver else { return false };
-        let written = w.flush();
+        let written = self.autosaver.as_ref().map_or(Ok(()), |w| w.flush().map_err(|e| e.to_string()));
         if let Err(e) = &written {
             self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
         }
-        written.is_ok()
+        written
     }
 
     /// Autosave now, if the app has an autosave folder.
     fn write_autosave(&mut self) -> bool {
-        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
+        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root).is_ok())
     }
 
     /// With no autosave folder nothing can keep the plan of a take waiting to be placed, and no
@@ -184,7 +184,7 @@ impl SoundApp {
         if !matches!(id, "session.recovery.open" | "session.recovery.discard") {
             return None;
         }
-        let left = soundcraft_engine::recovery::target(&self.engine, id, params);
+        let left = soundcraft_engine::recovery::target(&self.engine, id, params, self.has_unsaved_changes());
         let done = left.map_err(|e| e.to_string()).and_then(|left| {
             let done = if id == "session.recovery.open" {
                 self.try_recover(&left, true)?
@@ -229,8 +229,9 @@ impl SoundApp {
                 }
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
-                let removed = self.write_autosave() && keep_plan.is_none() && !(keep_partial && !missing.is_empty()) && claim.discard();
-                let answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
+                let autosaved = self.autosave_dir.clone().map(|root| self.autosave_to(&root));
+                let removed = autosaved == Some(Ok(())) && keep_plan.is_none() && !(keep_partial && !missing.is_empty()) && claim.discard();
+                let mut answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
@@ -262,6 +263,11 @@ impl SoundApp {
                 if left.origin.is_some() && self.engine.path.is_none() {
                     let elsewhere = crate::localization::text("Its session file may have changed since, so save this recovery as a new session.");
                     status = format!("{status} {elsewhere}");
+                }
+                if let Some(Err(e)) = autosaved {
+                    let failed = crate::localized_format!("Autosave failed: {e}", e = e);
+                    status = format!("{status} {failed}");
+                    answer["autosave_error"] = e.into();
                 }
                 self.ui.status = status;
                 Ok(answer)
