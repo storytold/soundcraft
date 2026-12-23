@@ -108,6 +108,37 @@ impl SoundApp {
         }
     }
 
+    /// Stores the live settings of the plugins `id` makes again (moved, or on a track it makes stereo). Says whether it
+    /// makes any again, and refuses the command when settings can't be read.
+    fn store_moved_plugin_states(&mut self, id: &str, params: &Value) -> Result<bool, String> {
+        // A moved or copied plugin's new instance is made from its stored state. (Matched by the
+        // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
+        // code, doesn't take this list for a way to run them.)
+        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer"));
+        // An insert that makes its track stereo has the track's other plugins made again too.
+        let widens = id.strip_prefix("mix.") == Some("insert") && !self.engine.plugin_slots_moved(id, params).is_empty();
+        if !moves_plugins && !widens {
+            return Ok(false);
+        }
+        // A moved plugin takes its stored parameters and state with it: store the edits made in
+        // its editor that the next poll would have stored, then its state. A plugin whose
+        // state can't be read now would carry older settings, so it isn't moved; nor is one
+        // dropped on it, as Undo would bring it back with those older settings.
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        let failed = self.capture_plugin_states_checked();
+        if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
+            let why = if widens {
+                "couldn't read the current settings of the track's plugins, so nothing was inserted"
+            } else {
+                "couldn't read the plugin's current settings, so it wasn't moved"
+            };
+            self.ui.status = crate::localization::text(why).to_string();
+            return Err(why.to_string());
+        }
+        Ok(true)
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -126,30 +157,8 @@ impl SoundApp {
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
         }
-        // A moved or copied plugin's new instance is made from its stored state. (Matched by the
-        // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
-        // code, doesn't take this list for a way to run them.)
-        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer"));
-        // An insert that makes its track stereo has the track's other plugins made again too.
-        let widens = id.strip_prefix("mix.") == Some("insert") && !self.engine.plugin_slots_moved(id, &params).is_empty();
-        if moves_plugins || widens {
-            // A moved plugin takes its stored parameters and state with it: store the edits made in
-            // its editor that the next poll would have stored, then its state. A plugin whose
-            // state can't be read now would carry older settings, so it isn't moved; nor is one
-            // dropped on it, as Undo would bring it back with those older settings.
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
-            let failed = self.capture_plugin_states_checked();
-            if self.engine.plugin_slots_moved(id, &params).iter().any(|k| failed.contains(k)) {
-                let why = if widens {
-                    "couldn't read the current settings of the track's plugins, so nothing was inserted"
-                } else {
-                    "couldn't read the plugin's current settings, so it wasn't moved"
-                };
-                self.ui.status = crate::localization::text(why).to_string();
-                return Err(why.to_string());
-            }
-        } else if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
+        let stored = self.store_moved_plugin_states(id, &params)?;
+        if !stored && (id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset") {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved however the command was reached.
             self.capture_plugin_states();
