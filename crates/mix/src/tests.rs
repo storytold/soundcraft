@@ -2627,12 +2627,13 @@ impl Plugin for MovingDelay {
 
 /// A plugin's latency goes up from nothing, down and up again while it plays, on a track or on an
 /// aux: the flipped copy without the plugin cancels it in every block, the ones of the changes
-/// too, and no delay line or buffer for one is made anew on the audio thread.
+/// too, and no delay line or buffer for one is made anew on the audio thread. Neither is it when
+/// delay compensation and the pre-fader switch are only turned on during playback.
 #[test]
 fn a_latency_that_changes_while_playing_stays_lined_up() {
     for (on_aux, pre_fader) in [(false, false), (true, false), (true, true)] {
         let mut s = Session::default();
-        s.edit.delay_compensation = true;
+        s.edit.delay_compensation = false;
         let n = 48_000;
         let noise: Vec<f32> = (0..n).map(|i| ((i * 7919) % 1000) as f32 / 4000.0 + 0.01).collect();
         s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise.clone(), noise] })));
@@ -2652,7 +2653,7 @@ fn a_latency_that_changes_while_playing_stays_lined_up() {
             let feed = &mut s.track_mut(tracks[0]).unwrap().mixer;
             if pre_fader {
                 let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
-                send.pre_fader = true;
+                send.pre_fader = false;
                 send.level_db = 0.0;
                 feed.sends[0] = Some(send);
                 feed.output = Route::None;
@@ -2685,6 +2686,12 @@ fn a_latency_that_changes_while_playing_stays_lined_up() {
         let mut before = Vec::new();
         for b in 0..80usize {
             match b {
+                10 => {
+                    s.edit.delay_compensation = true;
+                    if let Some(send) = &mut s.track_mut(tracks[0]).unwrap().mixer.sends[0] {
+                        send.pre_fader = true;
+                    }
+                }
                 20 => latency.store(240, std::sync::atomic::Ordering::Relaxed),
                 35 => latency.store(4000, std::sync::atomic::Ordering::Relaxed),
                 50 => latency.store(16, std::sync::atomic::Ordering::Relaxed),
@@ -2700,6 +2707,61 @@ fn a_latency_that_changes_while_playing_stays_lined_up() {
         }
         assert!(eng.track_latency + eng.aux_latency > 0, "the latency was followed");
         assert_eq!(rings(&eng), before, "aux {on_aux}, pre-fader {pre_fader}: a delay line or its buffer was made anew");
+    }
+}
+
+/// A track that was left out for a while (inactive, without an output, its pre-fader send off)
+/// comes back just as a delay comes up: nothing it played before is heard again.
+#[test]
+fn a_delay_that_comes_up_does_not_replay_audio_from_before_a_break() {
+    for way in ["inactive", "no output", "send off"] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let mut tone = vec![0.25f32; 1536];
+        tone.resize(8192, 0.0);
+        s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let bus = s.add_bus("fx", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "tone", SourceId(905), 0, 0, 8192));
+        if way == "send off" {
+            let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            send.level_db = 0.0;
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(send);
+            m.output = Route::None;
+        }
+        // The output's own line waits for the auxes, the others for the slowest track.
+        let slow = if way == "no output" { aux } else { other };
+        s.track_mut(slow).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.moving"));
+        let latency = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugin = MovingDelay { inner: soundcraft_dsp::create("gain").unwrap(), latency: Arc::clone(&latency), past: Vec::new() };
+        plugin.prepare(48_000.0, 512, 2);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: slow, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        let take_part = |s: &mut Session, on: bool| {
+            let track = s.track_mut(t).unwrap();
+            match way {
+                "inactive" => track.inactive = !on,
+                "no output" => track.mixer.output = if on { Route::Main } else { Route::None },
+                _ => track.mixer.sends[0].as_mut().unwrap().pre_fader = on,
+            }
+        };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for b in 0..8usize {
+            take_part(&mut s, !(3..6).contains(&b));
+            if b == 6 {
+                latency.store(240, std::sync::atomic::Ordering::Relaxed);
+            }
+            eng.render(&s, (b * 512) as i64, 512, &mut out);
+            let peak = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
+            assert_eq!(peak > 0.0, b < 3, "{way}, block {b}: {peak}");
+        }
+        assert!(eng.track_latency + eng.aux_latency > 0, "{way}: the delay came up");
     }
 }
 
