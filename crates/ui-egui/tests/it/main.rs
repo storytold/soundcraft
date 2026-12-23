@@ -3,8 +3,12 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
+#[path = "../../../clap-host/tests/common/mod.rs"]
+pub(crate) mod common;
+
 mod appearance;
 mod audio_device;
+mod audio_load;
 mod auto_rename;
 mod beat_analysis;
 mod bounce;
@@ -12,6 +16,7 @@ mod bounce_dialog;
 mod clear_solos_key;
 mod clip_gain_fader;
 mod clip_gain_line;
+mod clip_list_names;
 mod clip_looping;
 mod clip_menu;
 mod color_palette;
@@ -43,11 +48,13 @@ mod media_catalog;
 mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
+mod midi_fretboard;
 mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
 mod midi_panel;
 mod midi_quantize;
+mod midi_reference;
 mod midi_tools;
 mod midi_view_switch;
 mod mix_all_views_insert_instrument;
@@ -101,6 +108,7 @@ mod strip_silence_sliders;
 mod sub_counter;
 mod toolbar_fit;
 mod toolbar_scroll;
+mod toolbar_tap_tempo;
 mod toolbar_tempo;
 mod track_height;
 mod track_list;
@@ -112,6 +120,7 @@ mod tracks_scroll_bar;
 mod undo_history;
 mod unloop_dialog;
 mod value_forms;
+mod vca_menu;
 mod waveform;
 mod window_configurations;
 mod window_shortcuts;
