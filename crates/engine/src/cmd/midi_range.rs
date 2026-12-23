@@ -106,6 +106,11 @@ fn is_action(c: &CtrlEvent) -> bool {
     matches!(c.kind, CtrlKind::Cc(120 | 123..=127))
 }
 
+/// Pedals and pitch bend: left as they are, they go on sounding after the clip.
+fn needs_release(c: &CtrlEvent) -> bool {
+    matches!(c.kind, CtrlKind::Cc(64..=69) | CtrlKind::PitchBend)
+}
+
 /// The tick a controller of the clip must come before to be played. It asks what playback asks
 /// (`crates/mix/src/midi.rs`): with the track's MIDI real-time delay added, does the event's sample come before the
 /// clip's last one? The clip's length in ticks is rounded, so it alone can be a tick off.
@@ -179,16 +184,12 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     let hold = if resume >= length && start < length { length - 1 } else { resume };
     seq.ctrls.sort_by_key(|c| c.tick);
     let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick < start).copied().collect();
-    // An event past the clip's end (with the track's delay) never played, so it must not land
-    // inside the clip: neither on the last tick nor, after a shift, at the range's start.
+    // An event of the range past the clip's end (with the track's delay) never played, so what it sets is not kept.
     let inside: Vec<CtrlEvent> =
         seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end && (hold >= length || c.tick < length) && !is_action(c)).copied().collect();
     ctrls.extend(in_force(&inside).into_iter().map(|c| CtrlEvent { tick: hold, ..c }));
-    // For the same reason a shift stops them at the clip's end.
-    ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| {
-        let tick = c.tick - back;
-        CtrlEvent { tick: if c.tick >= length { tick.max(length) } else { tick }, ..*c }
-    }));
+    // The later ones move with the notes, also from past the clip's end: a fade stays under its note.
+    ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| CtrlEvent { tick: c.tick - back, ..*c }));
 
     seq.notes = notes;
     seq.ctrls = ctrls;
@@ -239,11 +240,11 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let past_end = (sounded + cut).saturating_sub(sounding(&notes));
     seq.notes = notes;
-    // What the controllers pushed past the clip's end leave in force is also put on the last tick, so a pedal released
-    // near the end is still released.
+    // What the pedals and pitch bend pushed past the clip's end leave in force is also put on the last tick, so a pedal
+    // released near the end is still released. The other controllers go with their notes only.
     seq.ctrls.sort_by_key(|c| c.tick);
     let pushed: Vec<CtrlEvent> =
-        seq.ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end && !is_action(c)).copied().collect();
+        seq.ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end && needs_release(c)).copied().collect();
     for c in seq.ctrls.iter_mut().filter(|c| c.tick >= at) {
         c.tick = later(c.tick);
     }
@@ -394,13 +395,19 @@ mod tests {
     }
 
     #[test]
-    fn a_shifted_delete_leaves_later_controllers_past_the_clips_end() {
+    fn closing_the_gap_an_insert_made_puts_the_controllers_back_with_the_notes() {
         let (mut e, clip) = clip_with(&[]);
         let length = clip_ticks(&e, ClipId(clip));
-        seq(&mut e, clip).ctrls = vec![cc(300, 7, 90), cc(length + 50, 7, 10)];
-        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 100, "end_ticks": 200, "shift": true})).unwrap();
-        let left: Vec<_> = seq(&mut e, clip).ctrls.iter().map(|c| (c.tick < length, c.value)).collect();
-        assert_eq!(left, [(true, 90), (false, 10)], "the unplayed one is kept, and still unplayed");
+        // A note in the last beat, with an expression fade under it.
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": length - 300, "length_ticks": 200})).unwrap();
+        let fade = vec![cc(length - 300, 11, 90), cc(length - 200, 11, 45), cc(length - 100, 11, 0)];
+        seq(&mut e, clip).ctrls = fade.clone();
+        let notes = spans(&mut e, clip);
+        e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 0, "length_ticks": 960})).unwrap();
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 960, "shift": true})).unwrap();
+        assert_eq!(spans(&mut e, clip), notes, "the note is back where it was");
+        let at = |ctrls: &[CtrlEvent]| ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>();
+        assert_eq!(at(&seq(&mut e, clip).ctrls), at(&fade), "and so is the fade under it");
     }
 
     /// An All Notes Off in a deleted range is not moved to the tick where the notes after it begin.

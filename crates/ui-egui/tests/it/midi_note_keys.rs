@@ -247,3 +247,49 @@ fn a_focused_clip_grip_moves_its_end_by_the_arrow_keys() {
     assert_eq!(clip(&h).0.end(), before.end(), "the grip keeps the keyboard, and one step goes back");
     assert_eq!(notes(&clip(&h).0), notes(&before), "no note moved");
 }
+
+/// Notes stay selected when an audio clip is selected in the Edit window. The editor then has no clip, so + is Nudge.
+#[test]
+fn plus_nudges_an_audio_clip_after_notes_were_selected() {
+    let mut h = harness();
+    let kick = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    h.state_mut().run("edit.select", json!({"clips": [kick.0]})).unwrap();
+    h.run_steps(2);
+    let before = h.state().engine.session().find_clip(kick).unwrap().1.start;
+    press(&mut h, Key::Equals, Modifiers::NONE);
+    let after = h.state().engine.session().find_clip(kick).unwrap().1.start;
+    assert!(after > before, "+ did not nudge the selected audio clip");
+}
+
+/// I, O, then I and O again further right: the second range starts at the second I.
+#[test]
+fn i_and_o_mark_a_second_range_after_the_first() {
+    fn mark(h: &mut Harness<'_, SoundApp>, key: Key, part: f32) {
+        let r = roll(h);
+        send(h, Event::PointerMoved(egui::pos2(r.min.x + r.width() * part, r.center().y)));
+        press(h, key, Modifiers::NONE);
+        send(h, Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    }
+    let mut h = harness();
+    mark(&mut h, Key::I, 0.1);
+    mark(&mut h, Key::O, 0.3);
+    let first = h.state().engine.session().edit.selection;
+    assert!(first.start < first.end, "the first range is there");
+    mark(&mut h, Key::I, 0.6);
+    let from = h.state().engine.session().edit.selection.start;
+    assert!(from > first.end, "the second I is past the first range");
+    mark(&mut h, Key::O, 0.8);
+    let second = h.state().engine.session().edit.selection;
+    assert_eq!(second.start, from, "the second range does not start where I was pressed");
+    assert!(second.end > second.start);
+}
+
+/// On a Mac, Cmd+Ctrl+X is Cut Clip Gain, not Cut.
+#[test]
+fn the_mac_clip_gain_chord_cuts_no_note() {
+    let mut h = harness();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let before = notes(&clip(&h).0).len();
+    press(&mut h, Key::X, Modifiers { mac_cmd: true, command: true, ctrl: true, ..Modifiers::NONE });
+    assert_eq!(notes(&clip(&h).0).len(), before, "Cmd+Ctrl+X cut the selected notes");
+}

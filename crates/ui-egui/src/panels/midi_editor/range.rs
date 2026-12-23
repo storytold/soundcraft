@@ -59,9 +59,9 @@ pub(super) fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: RangeAc
     let range = ticks(app, g, cid);
     let clip = cid.0;
     match (action, range) {
-        // With no range yet, the other end is the clip's own.
-        (RangeAction::Start(at), range) => select(app, cid, at, range.map_or(g.len_ticks, |r| r.1)),
-        (RangeAction::End(at), range) => select(app, cid, range.map_or(0, |r| r.0), at),
+        // With no range yet, or one wholly on the other side of the new end, the other end is the clip's own.
+        (RangeAction::Start(at), range) => select(app, cid, at, range.filter(|r| r.1 > at).map_or(g.len_ticks, |r| r.1)),
+        (RangeAction::End(at), range) => select(app, cid, range.filter(|r| r.0 < at).map_or(0, |r| r.0), at),
         (RangeAction::SelectNotes, Some((a, b))) => {
             let inside = |n: &soundcraft_midi::Note| n.start < b && n.start.saturating_add(n.length) > a;
             app.midi.selected = g.sequence.notes.iter().enumerate().filter(|(_, n)| inside(n)).map(|(i, _)| i).collect();
