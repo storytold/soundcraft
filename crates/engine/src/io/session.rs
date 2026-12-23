@@ -16,8 +16,9 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
     }
-    let gone = gone_files(e, &super::session_file(path));
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let file = super::session_file(path);
+    let gone = gone_files(e, &file);
+    let (fresh, written, p) = write_session(e.session(), path, false).inspect_err(|_| write_again_after_failure(e, &file, &gone))?;
     write_again_after_undo(e, &fresh, &p, &gone);
     let held = e.clipboard.held_sources(e.session());
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
@@ -47,15 +48,21 @@ fn saved_here(src: &Source, dir: &Path) -> Option<String> {
 
 /// The sessions Undo and Redo can bring back that are in the folder of the session file `file`.
 fn past_sessions_beside<'a>(e: &'a mut Engine, file: &'a Path) -> impl Iterator<Item = &'a mut Arc<Session>> {
-    e.past_sessions().filter(|doc| doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| super::same_path(a, b)))
+    e.past_sessions().filter(|doc| doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| beside(a, b)))
+}
+
+/// Whether a session's folder `a` is `b`. A folder automation may not read isn't looked up.
+fn beside(a: &Path, b: &Path) -> bool {
+    a == b || (crate::file_access::check_read(a).is_ok() && super::same_path(a, b))
 }
 
 /// The audio files, by their path from the session's folder, that Undo and Redo can bring back to the
-/// session file `file` and that aren't there any more: its folder was moved, say.
+/// session file `file` and that aren't there any more: its folder was moved, say. Those the session names itself count too.
 fn gone_files(e: &mut Engine, file: &Path) -> std::collections::HashSet<String> {
     let mut found = std::collections::HashMap::new();
     let Some(dir) = file.parent() else { return Default::default() };
-    for doc in past_sessions_beside(e, file) {
+    let now = Some(e.session_arc()).filter(|now| now.folder.as_deref().is_some_and(|folder| beside(folder, dir)));
+    for doc in past_sessions_beside(e, file).map(|doc| &*doc).chain(&now) {
         for path in doc.sources.iter().filter_map(|src| saved_here(src, dir)) {
             found.entry(path).or_insert_with_key(|path| super::file_found(dir.join(path)));
         }
@@ -83,9 +90,33 @@ fn write_again_after_undo(e: &mut Engine, saved: &Session, file: &Path, gone: &s
             gone.contains(&path) || named.get(&path).is_some_and(|now| !now.iter().any(same))
         };
         let ids: Vec<_> = doc.sources.iter().filter(|src| again(doc, src)).map(|src| src.id).collect();
-        if !ids.is_empty() {
-            Arc::make_mut(doc).sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
-        }
+        mark_unsaved(doc, &ids);
+    }
+}
+
+/// A save at `file` that failed can have written audio under the names of the files `gone` first, and
+/// the next save would take it for theirs: the session, and those Undo and Redo bring back, have to
+/// have that audio written again.
+fn write_again_after_failure(e: &mut Engine, file: &Path, gone: &std::collections::HashSet<String>) {
+    let Some(dir) = file.parent().filter(|_| !gone.is_empty()) else { return };
+    let again = |s: &Session| -> Vec<_> {
+        let gone = |src: &&Source| s.pool.get(src.id).is_some() && saved_here(src, dir).is_some_and(|path| gone.contains(&path));
+        s.sources.iter().filter(gone).map(|src| src.id).collect()
+    };
+    for doc in past_sessions_beside(e, file) {
+        mark_unsaved(doc, &again(doc));
+    }
+    let now = e.session().folder.as_deref().is_some_and(|folder| beside(folder, dir)).then(|| again(e.session()));
+    if let Some(ids) = now.filter(|ids| !ids.is_empty()) {
+        let s = e.session_mut();
+        s.sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
+    }
+}
+
+/// Have the audio of the sources `ids` of `doc` written by its next save.
+fn mark_unsaved(doc: &mut Arc<Session>, ids: &[soundcraft_model::SourceId]) {
+    if !ids.is_empty() {
+        Arc::make_mut(doc).sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
     }
 }
 
@@ -627,6 +658,44 @@ mod save_tests {
         assert_eq!(level(&e), 0.25, "before saving");
         save_session(&mut e, &path).unwrap();
         assert_eq!(level(&reopen(&path)), 0.25, "opened again");
+    }
+
+    /// A save that fails after it wrote audio leaves the file there, under a name an Undo can bring back.
+    #[test]
+    fn undo_past_a_failed_save_into_a_moved_folder_keeps_each_clips_audio() {
+        let dir = Scratch::new("moved-failed");
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let add = |e: &mut Engine, level: f32| {
+            let s = e.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+            let src = add_source(s, "Vox", audio, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "Vox", src, 0, 0, 4_800));
+            (t.0, src.0)
+        };
+        let remove = |e: &mut Engine, (track, source): (u64, u64)| {
+            e.execute("track.delete", &json!({"tracks": [track]})).unwrap();
+            e.execute("clip.clear", &json!({"sources": [source], "with_clips": true})).unwrap();
+        };
+        let (first, second) = (add(&mut e, 0.25), add(&mut e, 0.5));
+        save_session(&mut e, &path).unwrap();
+        remove(&mut e, first);
+        std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+        // A folder in the way of the session file: the second clip's audio is written, the session isn't.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(save_session(&mut e, &path).is_err());
+        assert!(dir.0.join("Song/Audio Files/Vox.wav").is_file(), "the name the first clip's file had");
+        std::fs::remove_dir(&path).unwrap();
+        remove(&mut e, second);
+        save_session(&mut e, &path).unwrap();
+        while e.undo() {}
+        save_session(&mut e, &path).unwrap();
+        let s = reopen(&path);
+        let clips = s.session().tracks.iter().flat_map(|t| t.clips());
+        let levels: Vec<_> = clips.map(|c| s.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect();
+        assert_eq!(levels, [0.25, 0.5]);
     }
 
     fn long_takes(dir: &Scratch, tracks: usize, frames: usize) -> String {
