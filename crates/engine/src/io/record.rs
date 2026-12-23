@@ -16,7 +16,8 @@ pub struct Recording {
     pub start: Samples,
     pub pass: Option<Samples>,
     pub punch: Option<Range>,
-    /// The input's sample rate, which the take files are written at.
+    /// The sample rate the take files are written at: the input's, or twice that for takes recorded
+    /// at half speed.
     pub rate: u32,
     pub takes: Vec<Take>,
 }
