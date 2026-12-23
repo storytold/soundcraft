@@ -3,6 +3,9 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
+#[path = "../../../clap-host/tests/common/mod.rs"]
+pub(crate) mod common;
+
 mod appearance;
 mod audio_device;
 mod audio_load;
@@ -13,6 +16,7 @@ mod bounce_dialog;
 mod clear_solos_key;
 mod clip_gain_fader;
 mod clip_gain_line;
+mod clip_list_names;
 mod clip_looping;
 mod clip_menu;
 mod color_palette;
@@ -30,28 +34,34 @@ mod header_meters;
 mod hide_floating;
 mod idle;
 mod import_browse;
+mod impulse_window;
 mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_on_many_tracks;
 mod instrument_drag;
 mod key_families;
+mod lfe_lowpass;
 mod long_menu_scroll;
+mod loudness_window;
 mod marker_dialog;
 mod media_catalog;
 mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
+mod midi_fretboard;
 mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
 mod midi_panel;
 mod midi_quantize;
+mod midi_reference;
 mod midi_tools;
 mod midi_view_switch;
 mod mix_all_views_insert_instrument;
 mod mix_color_bands;
 mod mix_comments;
 mod mix_folders;
+mod mix_instrument_section;
 mod mix_narrow_headers;
 mod mix_preamp;
 mod mix_scrolling;
@@ -89,6 +99,7 @@ mod shortcuts;
 mod side_lists_access;
 mod side_lists_text;
 mod solo_mute_clicks;
+mod step_grid;
 mod strip_silence_dialog;
 mod strip_silence_rectangles;
 mod strip_silence_rename;
@@ -96,6 +107,7 @@ mod strip_silence_sliders;
 mod sub_counter;
 mod toolbar_fit;
 mod toolbar_scroll;
+mod toolbar_tap_tempo;
 mod toolbar_tempo;
 mod track_height;
 mod track_list;

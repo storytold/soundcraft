@@ -1,0 +1,160 @@
+//! The IR Reverb's plugin window: Load Impulse Response… picks an audio file and the
+//! reverb plays it, the window names what is loaded, and Clear takes it away, each one undo step.
+//! An audio file dropped on the window loads the same way.
+
+use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
+use egui::{DroppedFile, Event, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use serde_json::json;
+use soundcraft_model::TrackId;
+use soundcraft_ui_egui::{Services, SoundApp};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A generated response (a click and one quieter echo, no recorded sound) as a stereo WAV.
+fn response(path: &Path) {
+    let mut one = vec![0.0_f32; 24_000];
+    one[0] = 0.8;
+    one[4_800] = 0.4;
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![one; 2] };
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int24);
+    std::fs::write(path, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
+}
+
+/// The demo app with the IR Reverb in the Kick's first insert slot and its window open.
+/// The file chooser answers `picked`, or is absent.
+fn harness(picked: Option<PathBuf>) -> (Harness<'static, SoundApp>, TrackId) {
+    let pick_open: Option<Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>>> = picked.map(|p| {
+        let pick: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(move |purpose, _| (purpose == "mix.impulse_load").then(|| p.clone()));
+        pick
+    });
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services { pick_open, ..Services::default() });
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": "ir_reverb"})).unwrap();
+    app.ui.plugin_windows.push((kick, 0));
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(6);
+    (h, kick)
+}
+
+fn loaded(h: &Harness<'_, SoundApp>, t: TrackId) -> Option<String> {
+    let s = h.state().engine.session();
+    let ins = s.track(t).unwrap().mixer.inserts[0].clone().unwrap();
+    assert_eq!(ins.plugin, "ir_reverb");
+    ins.sample.and_then(|id| s.source(id)).map(|src| src.name.clone())
+}
+
+#[test]
+fn the_window_loads_a_picked_response_names_it_and_clears_it() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stone hall.wav");
+    response(&path);
+    let (mut h, kick) = harness(Some(path));
+    let _ = h.get_by_label("No impulse response: the track passes unchanged");
+    assert!(h.query_by_label("Clear Impulse Response").is_none(), "nothing to clear yet");
+
+    h.get_by_label("Load Impulse Response…").click();
+    h.run_steps(3);
+    assert_eq!(loaded(&h, kick).as_deref(), Some("stone hall"));
+    assert_eq!(h.state().engine.undo_label(), Some("Load Impulse Response"));
+    let _ = h.get_by_label("stone hall · 0.50 s · stereo · 48.0 kHz");
+    // The reverb's own controls are below it.
+    assert!(h.query_all_by_label("Pre-Delay").next().is_some());
+
+    h.get_by_label("Clear Impulse Response").click();
+    h.run_steps(3);
+    assert_eq!(loaded(&h, kick), None);
+    assert_eq!(h.state().engine.undo_label(), Some("Clear Impulse Response"));
+    let _ = h.get_by_label("No impulse response: the track passes unchanged");
+    // Undo brings the response back, as it does for any edit.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(loaded(&h, kick).as_deref(), Some("stone hall"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_that_is_no_audio_is_refused_and_the_status_line_says_so() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("notes.wav");
+    std::fs::write(&path, b"not audio at all").unwrap();
+    let (mut h, kick) = harness(Some(path));
+    let sources = h.state().engine.session().sources.len();
+    h.get_by_label("Load Impulse Response…").click();
+    h.run_steps(3);
+    assert_eq!(loaded(&h, kick), None);
+    assert_eq!(h.state().engine.session().sources.len(), sources);
+    assert!(h.state().ui.status.contains("notes.wav"), "{}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn without_a_file_chooser_the_button_is_off() {
+    let (h, _) = harness(None);
+    assert!(h.get_by_label("Load Impulse Response…").accesskit_node().is_disabled());
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Err("read from its path".into())
+    }
+}
+
+/// One frame through the raw-input hook, so a dropped file and scripted input are handled.
+fn step(h: &mut Harness<'_, SoundApp>) {
+    let mut raw = std::mem::take(h.input_mut());
+    let ctx = h.ctx.clone();
+    h.state_mut().raw_input_hook(&ctx, &mut raw);
+    *h.input_mut() = raw;
+    h.step();
+}
+
+#[test]
+fn an_audio_file_dropped_on_the_window_becomes_the_response() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stairwell.wav");
+    response(&path);
+    let (mut h, kick) = harness(None);
+    let r =
+        h.state().impulse_drop_targets.iter().find(|(_, t, slot)| *t == kick && *slot == 0).map(|(r, ..)| *r).expect("the window is a drop target");
+    h.state_mut().synthetic.push(Event::PointerMoved(r.center()));
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    h.input_mut().dropped_files.push(Arc::new(Dropped(path)));
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    assert_eq!(loaded(&h, kick).as_deref(), Some("stairwell"));
+    assert_eq!(h.state().engine.undo_label(), Some("Load Impulse Response"));
+    assert!(h.state_mut().take_dropped_files().is_empty(), "the file was not also left for the shell to import");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_picture_dims_what_length_leaves_out() {
+    let mut ins = soundcraft_model::Insert::new("ir_reverb");
+    assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 1.0).abs() < 1e-6, "all of it by default");
+    ins.params.insert("length".into(), 25.0);
+    assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 0.25).abs() < 1e-6);
+}
