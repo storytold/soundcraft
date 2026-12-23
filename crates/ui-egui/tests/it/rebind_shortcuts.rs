@@ -640,6 +640,21 @@ fn a_command_that_needs_a_choice_is_refused_and_keeps_its_keys() {
     assert!(!h.state().ui.status.contains("bad parameters"), "and nothing fails: {}", h.state().ui.status);
 }
 
+/// Nor can one that needs a value and has no menu item or dialog to get it from: its keys would only give an error.
+#[test]
+fn a_command_that_needs_a_value_is_refused() {
+    let mut app = demo();
+    for id in ["view.zoom_by", "mix.send_level", "window.plugin"] {
+        let refused = app.run("ui.shortcut", json!({"command": id, "shortcut": "Cmd+Alt+K"})).unwrap_err();
+        assert!(refused.contains("needs a value"), "{id}: {refused}");
+    }
+    assert_eq!(app.ui.shortcuts, keymap::Rebinds::default());
+    // A value that is optional, that a dialog asks for, or that the command's menu item does not give it either.
+    for id in ["markers.next", "edit.shuffle_lock", "file.bounce_stems", "ui.new_tracks_dialog", "event.move_song_start"] {
+        app.run("ui.shortcut", json!({"command": id, "shortcut": "Cmd+Alt+K"})).unwrap();
+    }
+}
+
 /// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
 /// leaves Space playing and stopping for the others.
 #[test]

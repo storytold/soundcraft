@@ -827,7 +827,7 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
-fn wants_dialog(id: &str) -> bool {
+pub(crate) fn wants_dialog(id: &str) -> bool {
     DIALOG_COMMANDS.contains(&id) || id == "file.score_setup" || crate::dialogs::takes_path(id)
 }
 

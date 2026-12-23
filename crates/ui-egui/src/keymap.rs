@@ -68,14 +68,53 @@ pub fn default_of(id: &str) -> Option<&'static str> {
 
 /// Whether one shortcut can run `id`. It cannot run a command that needs a choice: one whose default keys are a
 /// family ("F5-F9" picks the tool by the key), or whose menu items each run it with their own choice (a rating, a
-/// ruler). Such a command keeps the keys it has.
+/// ruler). Such a command keeps the keys it has. Nor can it run one that [`needs_value`].
 pub fn takes_keys(id: &str) -> bool {
     let one_chord = default_of(id).is_none_or(|keys| parse(keys).is_some());
-    one_chord && crate::menus::params_for("", id).as_object().is_none_or(serde_json::Map::is_empty)
+    one_chord && crate::menus::params_for("", id).as_object().is_none_or(serde_json::Map::is_empty) && !needs_value(id)
+}
+
+/// Whether `id` needs a value (Zoom By needs the factor) and nothing asks for one: no dialog opens for it, and it is in
+/// no menu. A command in a menu can have a shortcut, which does what the menu item does.
+fn needs_value(id: &str) -> bool {
+    match soundcraft_engine::find_command(id) {
+        Some(c) => c.menu.is_empty() && c.shortcut.is_none() && requires_param(c.params) && !crate::menus::wants_dialog(id),
+        None => matches!(id, "ui.dock" | "ui.shortcut" | "window.plugin" | "window.plugin_close" | "window.plugin_keep"),
+    }
+}
+
+/// Whether a command's parameters, as the registry describes them ("{track?, slot: 0..9, db?}"), include one that is
+/// not optional: its name has no `?`.
+fn requires_param(params: &str) -> bool {
+    let nesting = |c: char| match c {
+        '{' | '[' | '(' => 1,
+        '}' | ']' | ')' => -1,
+        _ => 0,
+    };
+    // The list ends where its bracket closes; what follows describes the command.
+    let mut depth = 0;
+    let end = params.find(|c| {
+        depth += nesting(c);
+        depth == 0
+    });
+    let list = end.and_then(|end| params.get(1..end)).unwrap_or_default();
+    let mut depth = 0;
+    let mut each = list.split(|c| {
+        depth += nesting(c);
+        c == ',' && depth == 0
+    });
+    each.any(|param| {
+        let param = param.trim();
+        let rest = param.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        rest.len() < param.len() && (rest.is_empty() || rest.trim_start().starts_with([':', '|']))
+    })
 }
 
 /// What the person is told when they ask for the keys of a command [`takes_keys`] refuses.
 pub fn fixed_keys(id: &str) -> String {
+    if needs_value(id) {
+        return crate::localized_format!("{command} needs a value that a shortcut cannot give it.", command = label_of(id));
+    }
     crate::localized_format!("The keys of {command} are fixed: one shortcut cannot say which of its choices to run.", command = label_of(id))
 }
 
@@ -591,6 +630,23 @@ mod tests {
         }
         assert!(takes_keys("session.save") && takes_keys("window.shortcuts"));
         assert_eq!(r, Rebinds::default());
+    }
+
+    #[test]
+    fn a_parameter_without_a_question_mark_is_required() {
+        for params in ["{at}", "{track?, slot, db?}", "{number | id}", "{tracks?, color: [r,g,b] | \"default\"}", "{length: samples|{seconds}}"] {
+            assert!(requires_param(params), "{params}");
+        }
+        for params in [
+            "",
+            "{}",
+            "{} \u{2014} lists the tracks, slot: by slot",
+            "{clips?: [id], to?: position}",
+            "{track? (absent: the first, slot: any) | tracks?: [ids]}",
+            "{width_px?: the insertion point goes to its middle, unless a selection ends there}",
+        ] {
+            assert!(!requires_param(params), "{params}");
+        }
     }
 
     #[test]
