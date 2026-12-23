@@ -306,6 +306,11 @@ fn register_exit_hook() {
 }
 
 impl Bundle {
+    /// Whether `path` is loaded (and so kept loaded for the rest of the process).
+    pub fn is_loaded(path: &Path) -> bool {
+        loaded().lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(p, _)| p == path)
+    }
+
     /// Loads (once per path, then cached for the life of the process) a `.vst3`.
     pub fn load(path: &Path) -> Result<Arc<Bundle>, Vst3Error> {
         let mut cache = loaded().lock().unwrap_or_else(PoisonError::into_inner);
@@ -460,8 +465,8 @@ impl Bundle {
             processing: false,
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
-            in_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
-            out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
+            in_params: ComWrapper::new(ParamChanges::new(0, 0)),
+            out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP, 1)),
             in_events: ComWrapper::new(EventList::new(EVENT_CAP)),
             out_events: ComWrapper::new(EventList::new(EVENT_CAP)),
             // SAFETY: `ProcessContext` is plain data (numbers and small structs); all-zero is valid.
