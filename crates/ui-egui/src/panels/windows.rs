@@ -263,7 +263,7 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
         let mut c = s.comments.clone();
         let label = ui.label(crate::localization::text("Session comments"));
         if ui.text_edit_multiline(&mut c).labelled_by(label.id).changed() {
-            app.engine.session_mut().comments = c;
+            let _ = app.engine.execute_merged("session.comments", &json!({"comments": c}), "session_comments");
         }
     });
     app.ui.show_metadata = open;
