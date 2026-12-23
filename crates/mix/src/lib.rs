@@ -489,7 +489,6 @@ impl MixEngine {
             }
         }
         let lfe_hz = lfe_lowpass_hz(s);
-        let has_aux = s.tracks.iter().any(is_aux);
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
@@ -517,10 +516,11 @@ impl MixEngine {
                 strip.forget_delay();
             } else {
                 strip.align.reserve(ch);
-                if !is_aux(t) && t.mixer.sends.iter().flatten().next().is_some() {
+                strip.pre.resize_with(ch, || Vec::with_capacity(mb));
+                // Made with the track, needed yet or not: the first aux, or a send added to every
+                // track at once, would otherwise make them for the whole session in one block.
+                if !is_aux(t) {
                     strip.align_pre.reserve(ch);
-                }
-                if has_aux && !is_aux(t) {
                     strip.out_extra.reserve(ch);
                     strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
                 }

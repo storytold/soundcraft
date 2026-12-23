@@ -2678,7 +2678,7 @@ fn a_latency_that_changes_while_playing_stays_lined_up() {
                 .flat_map(|t| {
                     let st = &eng.strips[t];
                     let lines = [&st.align, &st.align_pre, &st.out_extra].map(|d| &d.bufs);
-                    lines.into_iter().chain([&st.outbuf]).flatten().map(|b| b.as_ptr()).collect::<Vec<_>>()
+                    lines.into_iter().chain([&st.outbuf, &st.pre]).flatten().map(|b| b.as_ptr()).collect::<Vec<_>>()
                 })
                 .collect()
         };
@@ -2708,6 +2708,40 @@ fn a_latency_that_changes_while_playing_stays_lined_up() {
         assert!(eng.track_latency + eng.aux_latency > 0, "the latency was followed");
         assert_eq!(rings(&eng), before, "aux {on_aux}, pre-fader {pre_fader}: a delay line or its buffer was made anew");
     }
+}
+
+/// The first aux of a session, or a pre-fader send added to every track, makes no delay buffer on
+/// the tracks that were there: a big session would make hundreds in one playing block.
+#[test]
+fn the_first_aux_makes_no_delay_buffers_on_the_other_tracks() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let tracks: Vec<TrackId> = (0..3).map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None)).collect();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let buffers = |eng: &MixEngine| -> Vec<(*const f32, usize)> {
+        let of = |t: &TrackId| {
+            let st = &eng.strips[t];
+            [&st.align.bufs, &st.align_pre.bufs, &st.out_extra.bufs, &st.outbuf, &st.pre]
+                .into_iter()
+                .flatten()
+                .map(|b| (b.as_ptr(), b.capacity()))
+                .collect()
+        };
+        tracks.iter().flat_map(|t| -> Vec<_> { of(t) }).collect()
+    };
+    eng.render(&s, 0, 512, &mut out);
+    let before = buffers(&eng);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    for &t in &tracks {
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.pre_fader = true;
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    }
+    eng.render(&s, 512, 512, &mut out);
+    assert_eq!(buffers(&eng), before);
 }
 
 /// A track that was left out for a while (inactive, without an output, its pre-fader send off)
