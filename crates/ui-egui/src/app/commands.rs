@@ -2,6 +2,11 @@ use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
+/// Whether command `id` saves or renders what the plugins are set to.
+fn stores_plugin_settings(id: &str) -> bool {
+    id.starts_with("session.save") || id.starts_with("file.bounce") || matches!(id, "track.save_preset" | "track.commit" | "track.bounce")
+}
+
 impl SoundApp {
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard.
@@ -158,9 +163,9 @@ impl SoundApp {
                 self.ui.status = crate::localization::text(why).to_string();
                 return Err(why.to_string());
             }
-        } else if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
+        } else if stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
-            // saved however the command was reached.
+            // saved and heard however the command was reached.
             self.capture_plugin_states();
         }
         let mut params = params;
