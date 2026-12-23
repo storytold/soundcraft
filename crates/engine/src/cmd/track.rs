@@ -809,20 +809,31 @@ fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
 const SHOWN_BEFORE: &str = "groups_shown_before";
 
 /// Remembers which tracks are hidden, unless an earlier group command already did: a second one in a
-/// row still goes back to the view before the first.
+/// row still goes back to the view before the first. Tracks made between the two join it as they are now.
 fn remember_shown(s: &mut Session) {
-    if s.edit.flag(SHOWN_BEFORE) {
+    // Ids only grow, so the tracks made since have higher ones.
+    let known = last_known(s);
+    if s.edit.flag(SHOWN_BEFORE) && known.is_none() {
         return;
     }
     s.edit.set_flag(SHOWN_BEFORE, true);
-    let last = s.tracks.iter().map(|t| t.id.0).max().unwrap_or(0);
+    if let Some(known) = known {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{known}"), false);
+    }
+    let new = |t: &soundcraft_model::Track| known.is_none_or(|known| t.id.0 > known);
+    let last = s.tracks.iter().map(|t| t.id.0).chain(known).max().unwrap_or(0);
     s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{last}"), true);
-    for t in s.tracks.iter().filter(|t| t.hidden) {
+    for t in s.tracks.iter().filter(|t| new(t) && t.hidden) {
         s.edit.set_flag(&format!("{SHOWN_BEFORE}.{}", t.id.0), true);
     }
-    for t in s.tracks.iter().filter(|t| t.is_folder() && !t.folder_open) {
+    for t in s.tracks.iter().filter(|t| new(t) && t.is_folder() && !t.folder_open) {
         s.edit.set_flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0), true);
     }
+}
+
+/// The newest track the view to go back to knows.
+fn last_known(s: &Session) -> Option<u64> {
+    s.edit.flags.iter().find_map(|f| f.strip_prefix(SHOWN_BEFORE)?.strip_prefix(".last.")?.parse().ok())
 }
 
 fn forget_shown(s: &mut Session) {
@@ -837,7 +848,7 @@ fn restore_shown_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     has_shown_before(e).map_err(|why| bad("track.restore_shown", why))?;
     let s = e.session_mut();
     // Ids only grow: a track made since has a higher one, and stays as it is.
-    let last = s.edit.flags.iter().find_map(|f| f.strip_prefix(SHOWN_BEFORE)?.strip_prefix(".last.")?.parse::<u64>().ok());
+    let last = last_known(s);
     for t in s.tracks.iter_mut().filter(|t| last.is_none_or(|last| t.id.0 <= last)) {
         t.hidden = s.edit.flag(&format!("{SHOWN_BEFORE}.{}", t.id.0));
         // Show Only opened the folders holding the group's tracks, and others may have been closed since.

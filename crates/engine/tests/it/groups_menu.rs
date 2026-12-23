@@ -106,3 +106,17 @@ fn restore_leaves_a_folder_made_since_as_it_is() {
     let folder = e.session().track_by_name("New").unwrap();
     assert!(!folder.folder_open);
 }
+
+/// A track made after the first group command and hidden by a second one comes back with the rest.
+#[test]
+fn restore_shows_a_track_made_between_two_group_commands() {
+    let mut e = engine();
+    e.execute("track.group_hide", &json!({"group": "First"})).unwrap();
+    e.execute("track.new", &json!({"name": "Late"})).unwrap();
+    let hidden = |e: &Engine| e.session().track_by_name("Late").unwrap().hidden;
+    e.execute("track.group_show_only", &json!({"group": "First"})).unwrap();
+    assert!(hidden(&e));
+    e.execute("track.restore_shown", &json!({})).unwrap();
+    assert!(!hidden(&e));
+    assert!(e.session().tracks.iter().all(|t| !t.hidden), "and so does everything hidden before");
+}
