@@ -516,6 +516,26 @@ fn a_value_the_plugin_cannot_report_is_not_replaced_by_its_default() {
     set_fixture_gain_hidden(false);
 }
 
+/// A value read before a state load says nothing about the loaded state: when the plugin no longer
+/// reports the parameter, the old value is not sent over the loaded one.
+#[test]
+fn a_value_the_plugin_stops_reporting_after_a_state_load_is_not_sent_again() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    p.set_param("7", 1.5);
+    block(&mut p);
+    let state = p.save_state().unwrap();
+    let mut p = fixture_gain();
+    p.set_param("7", 0.5);
+    assert_eq!(block(&mut p), 0.5);
+    set_fixture_gain_hidden(true);
+    assert!(p.load_state(&state));
+    assert_eq!(p.param("7"), None, "the plugin reports no gain");
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 1.5, "the loaded value");
+    set_fixture_gain_hidden(false);
+}
+
 #[test]
 fn reactivate_after_a_failed_activation_is_refused_without_calling_the_plugin() {
     let mut p = fixture_gain();
