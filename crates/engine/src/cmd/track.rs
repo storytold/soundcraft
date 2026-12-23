@@ -192,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning and failed_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins and missing_audio as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -1732,14 +1732,18 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    let (mut out, mut failed, mut missing) = (Vec::new(), Vec::new(), Vec::new());
     for t in tracks {
+        // Before the commit: it puts the track away.
+        let gone = crate::io::missing_audio(e.session(), &[t].into(), soundcraft_time::Range::new(0, i64::MAX));
         if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
             out.push(id);
+            missing.extend(gone);
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
+    crate::io::report_missing_audio(&mut reply, &missing);
     Ok(reply)
 }
 

@@ -1201,3 +1201,19 @@ fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
     let warning = r["warning"].as_str().unwrap();
     assert!(warning.contains("40 audio files") && warning.contains("Track 1") && !warning.contains("Track 40"), "{warning}");
 }
+
+/// Track Bounce and Commit play a missing file as silence too, and say so.
+#[test]
+fn track_bounce_names_the_audio_it_was_rendered_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox"]);
+    let vox = e.session().tracks[0].id;
+    let r = e.execute("track.bounce", &serde_json::json!({"tracks": [vox.0]})).unwrap();
+    let s = e.session();
+    let old = s.track(vox).unwrap();
+    assert!(old.inactive && old.hidden, "the original is put away");
+    let new = s.track(soundcraft_model::TrackId(r["tracks"][0].as_u64().unwrap())).unwrap();
+    let audio = s.pool.get(new.clips()[0].source().unwrap()).unwrap();
+    assert!(audio.buffer.channels.iter().flatten().all(|x| *x == 0.0), "the new track is silent");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Vox take")), "nothing says so: {r}");
+}
