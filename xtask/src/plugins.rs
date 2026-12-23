@@ -56,8 +56,8 @@ impl Options {
 enum Ended {
     /// What it printed, a line for each command, and what it warned of.
     Fine(String, Vec<String>),
-    /// Its own error message.
-    Error(String),
+    /// Its own error message, and what it warned of.
+    Error(String, Vec<String>),
     Crashed(String),
     TimedOut,
 }
@@ -146,12 +146,10 @@ fn stop(child: &mut Child) {
 fn ended(status: ExitStatus, out: String, err: &str) -> Ended {
     // (a plugin's own messages come the same way)
     let said = err.lines().rev().filter_map(|l| l.strip_prefix("error: ")).find(|l| !l.starts_with("clap plugin: "));
+    let warned = || err.lines().filter_map(|l| l.strip_prefix("warning: ")).map(str::to_owned).collect();
     match (status.code(), said) {
-        (Some(0), _) => {
-            let warned = err.lines().filter_map(|l| l.strip_prefix("warning: "));
-            Ended::Fine(out, warned.map(str::to_owned).collect())
-        }
-        (Some(1 | 2), Some(why)) => Ended::Error(why.to_owned()),
+        (Some(0), _) => Ended::Fine(out, warned()),
+        (Some(1 | 2), Some(why)) => Ended::Error(why.to_owned(), warned()),
         (Some(code), _) => Ended::Crashed(format!("exit code {code:#x}")),
         (None, _) => Ended::Crashed(status.to_string()),
     }
@@ -194,7 +192,7 @@ impl Plugin {
     fn warning(&self, warned: &[String]) -> Option<String> {
         let id = self.id.split_once(':').map_or(self.id.as_str(), |(_, id)| id);
         let own = |w: &&String| {
-            let text = !w.starts_with("clap plugin: ") && !w.ends_with(" to scan");
+            let text = !w.starts_with("clap plugin: ") && !w.ends_with(" to scan") && !unsettled(w);
             text && (w.contains(id) || w.starts_with("a plugin's ") || (!self.path.is_empty() && w.contains(&self.path)))
         };
         warned.iter().find(own).map(|w| without_folders(w, self))
@@ -227,7 +225,16 @@ impl Row {
             || !matches!(self.reopens.as_str(), "same" | "can't tell")
             || self.lag.ends_with("late")
             || self.lag.ends_with("early")
+            || self.lag == UNSETTLED
     }
+}
+
+/// The delay left of a plugin that kept reporting another one: it was rendered all the same.
+const UNSETTLED: &str = "keeps changing";
+
+/// Whether SoundCraft warned that a plugin's delay kept changing.
+fn unsettled(warned: &str) -> bool {
+    warned.starts_with("a plugin's latency kept changing")
 }
 
 /// How a step that didn't work starts.
@@ -268,6 +275,9 @@ fn check(r: &Runner, p: &Plugin, dry: &[Vec<f32>]) -> Result<Row, String> {
         row.sound = "unchanged".into();
     } else if !p.instrument && row.sound == "yes" {
         row.lag = lag(dry, &first);
+    }
+    if warned.iter().any(|w| unsettled(w)) {
+        row.lag = UNSETTLED.into();
     }
     let repeats = far_apart(&first, &again) <= SAME;
     row.repeats = if repeats { "yes" } else { "no" }.into();
@@ -342,11 +352,12 @@ fn trouble(ended: &Ended, p: &Plugin) -> Option<String> {
     }
 }
 
-/// How a process that didn't end well is reported: no folder of this computer is named.
+/// How a process that didn't end well is reported: no folder of this computer is named. What was warned of about the
+/// plugin says more than the error, which can be that nothing has its id.
 fn problem(ended: &Ended, p: &Plugin) -> String {
     match ended {
         Ended::Fine(..) => "yes".into(),
-        Ended::Error(why) => format!("{FAILED}{}", without_folders(why, p)),
+        Ended::Error(why, warned) => format!("{FAILED}{}", p.warning(warned).unwrap_or_else(|| without_folders(why, p))),
         Ended::Crashed(how) => format!("crashed ({how})"),
         Ended::TimedOut => "stopped at the time limit".into(),
     }
@@ -578,19 +589,27 @@ const OURS: &str = "SoundCraft's plugin check made this folder and deletes it wi
 const SETTINGS: &str = "settings";
 
 /// Removes the folders in `dir` of runs that were stopped (Ctrl-C, a closed terminal) and couldn't
-/// do it themselves. One without our file isn't ours, one still locked belongs to a run still going,
-/// and one without its settings folder may be a run that is just starting.
+/// do it themselves. One whose file is locked belongs to a run still going, and one whose file doesn't
+/// say it is ours is somebody's own, or a run's that is just starting: it writes that once it has the lock.
 fn remove_stopped_runs(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let work = entry.path();
         if !entry.file_name().to_string_lossy().starts_with("run-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Ok(mut running) = std::fs::OpenOptions::new().read(true).write(true).open(work.join(RUNNING)) else { continue };
+        let mut running = match std::fs::OpenOptions::new().read(true).write(true).open(work.join(RUNNING)) {
+            Ok(running) => running,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("couldn't look at {}, so it stays: {e}", work.display());
+                }
+                continue;
+            }
+        };
         let mut said = vec![0; OURS.len()];
         let ours = running.try_lock().is_ok() && running.read_exact(&mut said).is_ok() && said == OURS.as_bytes();
-        if ours && work.join(SETTINGS).is_dir() {
-            drop(running);
+        drop(running);
+        if ours {
             remove_run(&work);
         }
     }
@@ -601,13 +620,13 @@ fn remove_run(work: &Path) {
     let remove = || -> std::io::Result<()> {
         for entry in std::fs::read_dir(work)? {
             let entry = entry?;
-            if entry.file_name() == RUNNING || entry.file_name() == SETTINGS {
+            if entry.file_name() == RUNNING {
                 continue;
             }
             if entry.file_type()?.is_dir() { std::fs::remove_dir_all(entry.path())? } else { std::fs::remove_file(entry.path())? }
         }
-        std::fs::remove_dir_all(work.join(SETTINGS))?;
-        std::fs::remove_dir_all(work)
+        std::fs::remove_file(work.join(RUNNING))?;
+        std::fs::remove_dir(work)
     };
     if let Err(e) = remove() {
         eprintln!("couldn't remove {}: {e}", work.display());
@@ -624,13 +643,21 @@ fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("{}: {e}", work.display())),
             Ok(()) => {
-                let failed = |e: std::io::Error| format!("{}: {e}", work.display());
-                let mut running = std::fs::File::create(work.join(RUNNING)).map_err(failed)?;
-                running.write_all(OURS.as_bytes()).map_err(failed)?;
-                // Where files can't be locked, the folder of a stopped run stays.
-                let _ = running.lock();
-                std::fs::create_dir(work.join(SETTINGS)).map_err(failed)?;
-                return Ok((work, running));
+                let start = || -> std::io::Result<std::fs::File> {
+                    let mut running = std::fs::File::create(work.join(RUNNING))?;
+                    // Where files can't be locked, the folder of a stopped run stays.
+                    let _ = running.lock();
+                    running.write_all(OURS.as_bytes())?;
+                    std::fs::create_dir(work.join(SETTINGS))?;
+                    Ok(running)
+                };
+                return match start() {
+                    Ok(running) => Ok((work, running)),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&work);
+                        Err(format!("{}: {e}", work.display()))
+                    }
+                };
             }
         }
     }
@@ -770,7 +797,7 @@ mod tests {
     #[test]
     fn a_row_names_no_folder_and_keeps_its_columns() {
         let p = plugin();
-        let why = Ended::Error("mix.insert: /plugins/ours/a.vst3 can't be loaded\nsee above".into());
+        let why = Ended::Error("mix.insert: /plugins/ours/a.vst3 can't be loaded\nsee above".into(), vec![]);
         let row = Row { loads: problem(&why, &p), ..Row::default() };
         assert!(row.suspect());
         assert_eq!(line(&p, &row), "| A \\| B | Us | 1 | vst3 | no: mix.insert: …/a.vst3 can't be loaded see above | – | – | – | – | – |");
@@ -789,6 +816,12 @@ mod tests {
         let ended = Ended::Fine(String::new(), vec!["vst3:1: it can't start".into()]);
         assert_eq!(trouble(&ended, &p).as_deref(), Some("no: vst3:1: it can't start"));
         assert_eq!(trouble(&Ended::Fine(String::new(), vec![]), &p), None);
+        let unknown = |warned: &str| problem(&Ended::Error("mix.insert: unknown plugin `vst3:1`".into(), vec![warned.into()]), &p);
+        assert_eq!(unknown("vst3:1: cannot read plugin info (x)"), "no: vst3:1: cannot read plugin info (x)");
+        assert_eq!(unknown("vst3:2: cannot read plugin info (x)"), "no: mix.insert: unknown plugin `vst3:1`");
+        let settling = "a plugin's latency kept changing on the first block; the render may not line up with the timeline";
+        assert_eq!(about(settling), None, "it loaded and was rendered");
+        assert!(unsettled(settling));
         assert!(Row { loads: "yes".into(), sound: "yes".into(), reopens: "same".into(), setting: "no: x".into(), ..Row::default() }.suspect());
     }
 
@@ -805,7 +838,7 @@ mod tests {
         #[cfg(windows)]
         let one: ExitStatus = std::os::windows::process::ExitStatusExt::from_raw(1);
         let err = "warning: x\nerror: no such plugin\nerror: clap plugin: bye\n";
-        assert_eq!(ended(one, String::new(), err), Ended::Error("no such plugin".into()));
+        assert_eq!(ended(one, String::new(), err), Ended::Error("no such plugin".into(), vec!["x".into()]));
         assert_eq!(ended(one, String::new(), "error: clap plugin: bye\n"), Ended::Crashed("exit code 0x1".into()));
         let messages = r#"{"reason":"compiler-artifact","target":{"name":"serde"},"executable":null}
 {"reason":"compiler-artifact","target":{"name":"soundcraft-cli"},"executable":null}
@@ -847,7 +880,7 @@ mod tests {
         assert_eq!(beat(), last, "the helper still runs");
         let mut c = Command::new(&r.cli);
         c.arg("--no-such-option");
-        assert!(matches!(r.wait(c, Duration::from_secs(30)).unwrap(), Ended::Crashed(_) | Ended::Error(_)));
+        assert!(matches!(r.wait(c, Duration::from_secs(30)).unwrap(), Ended::Crashed(_) | Ended::Error(..)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -861,9 +894,18 @@ mod tests {
         let theirs = dir.join("run-1");
         std::fs::create_dir_all(theirs.join("settings")).unwrap();
         std::fs::write(theirs.join("running"), "5 km\n").unwrap();
+        // One that an earlier try couldn't take away whole, and one that has just been made.
+        let (left, new) = (dir.join("run-2"), dir.join("run-3"));
+        for (folder, said) in [(&left, OURS), (&new, "")] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("running"), said).unwrap();
+        }
+        // (a program another test starts right now holds a copy of the open file for a moment, and the lock with it)
+        stopped.unlock().unwrap();
         drop(stopped);
         remove_stopped_runs(&dir);
-        assert!(!a.exists(), "a stopped run's folder goes");
+        assert!(!a.exists() && !left.exists(), "a stopped run's folder goes, also what is left of one");
+        assert!(new.is_dir(), "a run may be starting there");
         assert!(b.is_dir() && theirs.is_dir(), "a run still going and a folder that isn't ours stay");
         let _ = std::fs::remove_dir_all(&dir);
         let here = std::env::current_dir().unwrap();

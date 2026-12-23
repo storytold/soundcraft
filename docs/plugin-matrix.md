@@ -21,7 +21,8 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   `--timeout` if that is longer, and two minutes for each file.
 - **Your settings and sessions are left alone.** The scan, the settings and the sessions are in a
   new folder inside the output folder (`run-…`), removed when the run ends, or by the next run if you stopped this one with Ctrl-C.
-  If one can't be removed, the command says so and the next run tries again. The plugins themselves are the installed ones, with their own files and licences.
+  If one can't be removed, the command says so and the next run tries again. What stays is a folder of a run that was
+  stopped in its very first moment, or on a drive that can't lock files: delete that one yourself. The plugins themselves are the installed ones, with their own files and licences.
 - **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
   in `CLAP_PATH` or `VST3_PATH`.
 - **Folders and the plugins' own messages are left out of the table**, but it does list what is
@@ -38,7 +39,7 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
 | Repeats | A second bounce in the same process is the same | `no` is common: free-running modulation, noise |
 | Setting | The first plain setting is moved well off its default, and what comes out before and after is compared | `not heard` is common: a setting of a part that is switched off |
 | Reopens | The session with that change is saved, opened in a new process and bounced | `different by …`: the settings didn't come back as they were saved. `can't tell` when it never sounds the same twice |
-| Delay left | Where the test noise comes out, against the same bounce without the plugin. The bounce makes up for the delay a plugin reports | `… samples late` or `early`: the reported delay is wrong, unless the effect is a delay with no direct sound. Up to 3 samples count as none: a filter moves a sound that much |
+| Delay left | Where the test noise comes out, against the same bounce without the plugin. The bounce makes up for the delay a plugin reports | `… samples late` or `early`: the reported delay is wrong, unless the effect is a delay with no direct sound. Up to 3 samples count as none: a filter moves a sound that much. `keeps changing`: it reported another delay every time it was asked |
 
 A row worth a look is repeated at the end, under "To look at".
 
@@ -55,7 +56,8 @@ A row worth a look is repeated at the end, under "To look at".
 ## Computers to cover before a release
 
 One of each: macOS on Apple silicon and on Intel (both with the signed build), Windows x64, Linux on
-X11 and on Wayland. On each, by kind and not by brand:
+X11 and on Wayland. The signed build is the one inside the app, since the command's own isn't signed: on macOS add
+`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`. On each, by kind and not by brand:
 
 1. an open-source plugin that ships as CLAP and VST3 (and AU on macOS);
 2. a free effect and a free instrument;
