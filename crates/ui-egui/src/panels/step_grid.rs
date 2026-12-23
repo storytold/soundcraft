@@ -352,6 +352,9 @@ struct Lane<'a> {
     x: &'a dyn Fn(i64) -> f32,
 }
 
+/// The merge key of a lane drag: one undo step. Writes that do not belong to the drag (a plugin editor's, say) stay out of it.
+pub(crate) const VELOCITY_GESTURE: &str = "step_velocity";
+
 /// Which lane a drag started on: clip, row and page. A change of any of them ends the drag's memory.
 type Gesture = (u64, u8, i64);
 
@@ -405,7 +408,7 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
         return;
     }
     let p = json!({"clip": l.clip, "indices": [index], "values": [v]});
-    match app.engine.execute_merged("midi.notes_velocity", &p, "step_velocity") {
+    match app.engine.execute_merged("midi.notes_velocity", &p, VELOCITY_GESTURE) {
         Ok(reply) => {
             // The piano roll selects notes by index, and notes at the same place are sorted by velocity: the reply
             // says where each went, so the selection holds even while two of them are equal.
@@ -454,7 +457,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
         let here = (0..l.count).min_by(|a, b| dist(*a).total_cmp(&dist(*b))).unwrap_or(0);
         let pressed = ui.input(|i| i.pointer.primary_pressed());
         // A quick second press can come without a frame in between that would have ended the first one's gesture.
-        if pressed && app.engine.merge_key() == Some("step_velocity") {
+        if pressed && app.engine.merge_key() == Some(VELOCITY_GESTURE) {
             app.engine.end_merge();
         }
         let held = ui.ctx().data(|d| d.get_temp::<LaneDrag>(last_key));
@@ -463,7 +466,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
         // back. A primary press elsewhere starts none: the lane still answers it while another button is held on it.
         let live = if pressed { resp.interact_rect.contains(pos) } else { held.as_ref().is_some_and(|d| d.gesture == Some(gesture)) };
         if !live {
-            if app.engine.merge_key() == Some("step_velocity") {
+            if app.engine.merge_key() == Some(VELOCITY_GESTURE) {
                 app.engine.end_merge();
             }
             ui.ctx().data_mut(|d| d.insert_temp(last_key, LaneDrag::default()));
@@ -494,7 +497,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     } else {
         // The grid cell keeps keyboard focus, so app.rs does not end the merge: the lane ends its own gesture.
         let was = ui.ctx().data_mut(|d| d.remove_temp::<LaneDrag>(last_key)).is_some();
-        if was && app.engine.merge_key() == Some("step_velocity") {
+        if was && app.engine.merge_key() == Some(VELOCITY_GESTURE) {
             app.engine.end_merge();
         }
     }
