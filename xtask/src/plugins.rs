@@ -1,0 +1,717 @@
+//! `cargo xtask plugins [options]`: runs every installed CLAP, VST3 and AU plugin through
+//! `soundcraft-cli` and writes what happened as a table. See `docs/plugin-matrix.md`.
+//!
+//! Each step on a plugin is a process of its own with a time limit, so a plugin that crashes, hangs
+//! or waits for an answer in a window ends its own row and nothing else. The settings, the scan and
+//! the sessions are the run's own: the user's are neither read nor changed.
+
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+pub const USAGE: &str = "usage: cargo xtask plugins [--cli <soundcraft-cli>] [--out <folder>] [--only <text>] [--timeout <seconds>]";
+const RATE: u32 = 48_000;
+/// Two seconds of sound and one of what rings on after it.
+const FRAMES: usize = 3 * RATE as usize;
+/// How far apart two renders may be, sample by sample, and still count as the same.
+const SAME: f32 = 1e-4;
+/// How far the sound may be moved before it is looked for no further.
+const MAX_LAG: usize = 8_192;
+
+struct Options {
+    cli: Option<PathBuf>,
+    out: PathBuf,
+    only: Option<String>,
+    timeout: Duration,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut o = Self { cli: None, out: super::root().join("target/plugin-matrix"), only: None, timeout: Duration::from_secs(60) };
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            let value = args.next().ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
+            match flag.as_str() {
+                "--cli" => o.cli = Some(value.into()),
+                "--out" => o.out = value.into(),
+                "--only" => o.only = Some(value.to_lowercase()),
+                "--timeout" => o.timeout = Duration::from_secs(value.parse::<u64>().ok().filter(|s| *s > 0).ok_or("--timeout is in whole seconds")?),
+                _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+            }
+        }
+        Ok(o)
+    }
+}
+
+/// How a `soundcraft-cli` process ended.
+#[derive(Debug, PartialEq)]
+enum Ended {
+    /// What it printed, a line for each command, and what it warned of.
+    Fine(String, Vec<String>),
+    /// Its own error message.
+    Error(String),
+    Crashed(String),
+    TimedOut,
+}
+
+struct Runner {
+    cli: PathBuf,
+    /// The run's folder: settings, sessions and renders.
+    dir: PathBuf,
+    timeout: Duration,
+}
+
+impl Runner {
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// `soundcraft-cli run`, starting from the session `from` and saving to `save`.
+    fn run(&self, from: Option<&str>, commands: &[(&str, Value)], save: Option<&str>, timeout: Duration) -> Result<Ended, String> {
+        let mut c = Command::new(&self.cli);
+        c.arg("run").current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file("settings")).env("SOUNDCRAFT_NO_PREFS", "0");
+        if let Some(from) = from {
+            c.arg("--in").arg(self.file(from));
+        }
+        for (id, params) in commands {
+            c.arg("--cmd").arg(format!("{id}={params}"));
+        }
+        if let Some(save) = save {
+            c.arg("--save").arg(self.file(save));
+        }
+        self.wait(c, timeout)
+    }
+
+    /// Runs `c` for at most `timeout`. Its output goes through files: a full pipe can't stop it.
+    fn wait(&self, mut c: Command, timeout: Duration) -> Result<Ended, String> {
+        let (out, err) = (self.file("out.txt"), self.file("err.txt"));
+        let create = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
+        // A group of its own, for [`stop`].
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        let mut child =
+            c.stdin(Stdio::null()).stdout(create(&out)?).stderr(create(&err)?).spawn().map_err(|e| format!("{}: {e}", self.cli.display()))?;
+        let end = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if Instant::now() >= end {
+                stop(&mut child);
+                child.wait().map_err(|e| e.to_string())?;
+                return Ok(Ended::TimedOut);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let read = |p: &Path| std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        Ok(ended(status, read(&out), &read(&err)))
+    }
+}
+
+/// Ends `child` and what it started: a plugin is first loaded in a helper process, and that one can
+/// be the one that hangs. Either may have ended by itself just now, so nothing here can fail.
+fn stop(child: &mut Child) {
+    let id = child.id();
+    let mut all = if cfg!(windows) { Command::new("taskkill") } else { Command::new("kill") };
+    if cfg!(windows) {
+        all.args(["/T", "/F", "/PID", &id.to_string()]);
+    } else {
+        all.args(["-KILL", "--", &format!("-{id}")]);
+    }
+    let _ = all.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+}
+
+/// `soundcraft-cli` exits with 0 or, having said why, 1 or 2. Anything else is a crash.
+fn ended(status: ExitStatus, out: String, err: &str) -> Ended {
+    // (a plugin's own messages come the same way)
+    let said = err.lines().rev().find_map(|l| l.strip_prefix("error: ")).filter(|l| !l.starts_with("clap plugin: "));
+    match (status.code(), said) {
+        (Some(0), _) => {
+            let warned = err.lines().filter_map(|l| l.strip_prefix("warning: "));
+            Ended::Fine(out, warned.map(str::to_owned).collect())
+        }
+        (Some(1 | 2), Some(why)) => Ended::Error(why.to_owned()),
+        (Some(code), _) => Ended::Crashed(format!("exit code {code:#x}")),
+        (None, _) => Ended::Crashed(status.to_string()),
+    }
+}
+
+/// What the command `id` answered in the output of a run.
+fn answer(out: &str, id: &str) -> Result<Value, String> {
+    let line = out.lines().find_map(|l| l.strip_prefix(id)?.strip_prefix(": ")).ok_or_else(|| format!("no answer from {id}"))?;
+    serde_json::from_str(line).map_err(|e| format!("{id}: {e}"))
+}
+
+/// A plugin from the catalog.
+struct Plugin {
+    id: String,
+    name: String,
+    vendor: String,
+    version: String,
+    format: String,
+    instrument: bool,
+    /// Its file: taken out of what is reported.
+    path: String,
+}
+
+impl Plugin {
+    fn read(v: &Value) -> Option<Self> {
+        let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+        (v["format"].as_str()? != "builtin").then(|| Self {
+            id: text("id"),
+            name: text("name"),
+            vendor: text("vendor"),
+            version: text("version"),
+            format: text("format"),
+            instrument: v["kind"] == "instrument",
+            path: text("path"),
+        })
+    }
+
+    /// What SoundCraft warned of about this plugin. The rest is about other files, which every
+    /// process that looks for plugins warns of again, or is a plugin's own text.
+    fn warning(&self, warned: &[String]) -> Option<String> {
+        let id = self.id.split_once(':').map_or(self.id.as_str(), |(_, id)| id);
+        let own = |w: &&String| {
+            let text = !w.starts_with("clap plugin: ") && !w.ends_with(" to scan");
+            text && (w.contains(id) || w.starts_with("a plugin's ") || (!self.path.is_empty() && w.contains(&self.path)))
+        };
+        warned.iter().find(own).map(|w| without_folders(w, self))
+    }
+
+    fn slot(&self) -> Value {
+        if self.instrument { json!("instrument") } else { json!(0) }
+    }
+}
+
+/// What was seen of one plugin; an empty column wasn't reached.
+#[derive(Default, Debug, PartialEq)]
+struct Row {
+    loads: String,
+    sound: String,
+    repeats: String,
+    setting: String,
+    reopens: String,
+    lag: String,
+}
+
+impl Row {
+    /// Something here deserves a look.
+    fn suspect(&self) -> bool {
+        self.loads != "yes"
+            || !matches!(self.sound.as_str(), "yes" | "silent" | "unchanged")
+            || self.setting.starts_with(FAILED)
+            || self.setting.starts_with("crashed")
+            || self.setting.starts_with("stopped")
+            || !matches!(self.reopens.as_str(), "same" | "can't tell")
+            || self.lag.ends_with("late")
+            || self.lag.ends_with("early")
+    }
+}
+
+/// How a step that didn't work starts.
+const FAILED: &str = "no: ";
+
+/// Runs `p` through each step. `dry` is the test sound as it is without a plugin.
+fn check(r: &Runner, p: &Plugin, dry: &[Vec<f32>]) -> Result<Row, String> {
+    let mut row = Row::default();
+    let bounce = |name: &str| {
+        let path = r.file(name).to_string_lossy().into_owned();
+        ("file.bounce_mix", json!({"path": path, "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false}))
+    };
+    for f in ["first.wav", "again.wav", "before.wav", "changed.wav", "reopened.wav"] {
+        let _ = std::fs::remove_file(r.file(f));
+    }
+    // 1: load it, and render twice.
+    let (base, insert) = if p.instrument {
+        ("notes.scraft", ("mix.instrument", json!({"track": 1, "plugin": p.id})))
+    } else {
+        ("sound.scraft", ("mix.insert", json!({"track": 1, "slot": 0, "plugin": p.id})))
+    };
+    let list = ("mix.plugin_params", json!({"track": 1, "slot": p.slot(), "limit": 1000}));
+    let (out, warned) = match r.run(Some(base), &[insert, list, bounce("first.wav"), bounce("again.wav")], Some("one.scraft"), r.timeout)? {
+        Ended::Fine(out, warned) => (out, warned),
+        bad => {
+            row.loads = problem(&bad, p);
+            return Ok(row);
+        }
+    };
+    if let Some(why) = p.warning(&warned) {
+        row.loads = format!("{FAILED}{why}");
+        return Ok(row);
+    }
+    row.loads = "yes".into();
+    let (first, again) = (read_wav(&r.file("first.wav"))?, read_wav(&r.file("again.wav"))?);
+    row.sound = sound(&first);
+    if !p.instrument && far_apart(dry, &first) <= SAME {
+        row.sound = "unchanged".into();
+    } else if !p.instrument && row.sound == "yes" {
+        row.lag = lag(dry, &first);
+    }
+    let repeats = far_apart(&first, &again) <= SAME;
+    row.repeats = if repeats { "yes" } else { "no" }.into();
+    // 2: open the session again, change a setting, and render that.
+    let Some((key, value)) = setting(&answer(&out, "mix.plugin_params")?) else {
+        row.setting = "none".into();
+        row.reopens = reopened(r, p, "one.scraft", repeats.then_some(&first))?;
+        return Ok(row);
+    };
+    let change = ("mix.insert_params", json!({"track": 1, "slot": p.slot(), "params": {key: value}}));
+    // (rendered before and after in one process: some plugins sound different in every process)
+    let ended = r.run(Some("one.scraft"), &[bounce("before.wav"), change, bounce("changed.wav")], Some("two.scraft"), r.timeout)?;
+    if let Some(bad) = trouble(&ended, p) {
+        row.setting = bad;
+        return Ok(row);
+    }
+    let (before, changed) = (read_wav(&r.file("before.wav"))?, read_wav(&r.file("changed.wav"))?);
+    row.setting = match (repeats, far_apart(&before, &changed) > SAME) {
+        (false, _) => "can't tell",
+        (true, true) => "heard",
+        (true, false) => "not heard",
+    }
+    .into();
+    // 3: open that session once more: it has to sound as it did.
+    row.reopens = reopened(r, p, "two.scraft", repeats.then_some(&changed))?;
+    Ok(row)
+}
+
+/// Whether the saved `session` still sounds like `was` once it is opened again.
+fn reopened(r: &Runner, p: &Plugin, session: &str, was: Option<&Vec<Vec<f32>>>) -> Result<String, String> {
+    let path = r.file("reopened.wav");
+    let bounce = json!({"path": path.to_string_lossy(), "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false});
+    if let Some(bad) = trouble(&r.run(Some(session), &[("file.bounce_mix", bounce.clone())], None, r.timeout)?, p) {
+        return Ok(bad);
+    }
+    let now = read_wav(&path)?;
+    let Some(was) = was else { return Ok("can't tell".into()) };
+    let far = far_apart(was, &now);
+    if far <= SAME {
+        return Ok("same".into());
+    }
+    // Some plugins only differ from one second, or one process, to the next. Where opening the same
+    // session twice doesn't sound the same either, saving it isn't to blame.
+    std::thread::sleep(Duration::from_millis(1_100));
+    if let Some(bad) = trouble(&r.run(Some(session), &[("file.bounce_mix", bounce)], None, r.timeout)?, p) {
+        return Ok(bad);
+    }
+    Ok(if far_apart(&now, &read_wav(&path)?) > SAME { "can't tell".into() } else { format!("different by up to {:.1} dB", 20.0 * far.log10()) })
+}
+
+/// The first setting that isn't a switch or a list, and a value for it well away from its default.
+fn setting(list: &Value) -> Option<(String, f64)> {
+    list["params"].as_array()?.iter().find_map(|p| {
+        if matches!(p["unit"].as_str(), Some("Toggle" | "Choice")) || p["name"].as_str()?.to_lowercase().contains("bypass") {
+            return None;
+        }
+        let (min, max, default) = (p["min"].as_f64()?, p["max"].as_f64()?, p["default"].as_f64()?);
+        let steps = p["steps"].as_u64().unwrap_or(0);
+        if max <= min || steps == 1 {
+            return None;
+        }
+        let part = if (default - min) / (max - min) > 0.5 { 0.25 } else { 0.75 };
+        Some((p["id"].as_str()?.to_owned(), min + part * (max - min)))
+    })
+}
+
+/// What went wrong in a later step, if anything: the plugin can load once and not the next time.
+fn trouble(ended: &Ended, p: &Plugin) -> Option<String> {
+    match ended {
+        Ended::Fine(_, warned) => p.warning(warned).map(|why| format!("{FAILED}{why}")),
+        bad => Some(problem(bad, p)),
+    }
+}
+
+/// How a process that didn't end well is reported: no folder of this computer is named.
+fn problem(ended: &Ended, p: &Plugin) -> String {
+    match ended {
+        Ended::Fine(..) => "yes".into(),
+        Ended::Error(why) => format!("{FAILED}{}", without_folders(why, p)),
+        Ended::Crashed(how) => format!("crashed ({how})"),
+        Ended::TimedOut => "stopped at the time limit".into(),
+    }
+}
+
+/// `text` with the plugin's file by its name only, and the home folder left out.
+fn without_folders(text: &str, p: &Plugin) -> String {
+    let folder = Path::new(&p.path).parent().and_then(Path::to_str).map(str::to_owned);
+    let homes = ["USERPROFILE", "HOME"].into_iter().filter_map(|home| std::env::var(home).ok());
+    let text = folder.into_iter().chain(homes).filter(|f| f.len() > 3).fold(text.to_owned(), |text, folder| replace_folder(&text, &folder));
+    // A folder that is still there is one nothing here knows: the text says too much.
+    if text.contains(":\\") || text.contains("/Users/") || text.contains("/home/") { "(names a folder)".into() } else { text }
+}
+
+/// `text` with `…` for `folder`, however its letters and slashes are written.
+fn replace_folder(text: &str, folder: &str) -> String {
+    let same = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
+    let (low, folder) = (same(text), same(folder));
+    let (mut out, mut from) = (String::new(), 0);
+    // (neither change moves a byte, so what is found in `low` is there in `text`)
+    while let Some(at) = low[from..].find(&folder) {
+        out.push_str(&text[from..from + at]);
+        out.push('…');
+        from += at + folder.len();
+    }
+    out + &text[from..]
+}
+
+fn sound(channels: &[Vec<f32>]) -> String {
+    let all = || channels.iter().flatten();
+    if all().any(|s| !s.is_finite()) {
+        return "not a number".into();
+    }
+    match all().fold(0.0f32, |a, s| a.max(s.abs())) {
+        peak if peak < 1e-5 => "silent".into(),
+        peak if peak > 8.0 => format!("very loud ({:+.0} dB)", 20.0 * peak.log10()),
+        _ => "yes".into(),
+    }
+}
+
+/// The largest difference between two renders; endless when one is longer or holds no number.
+fn far_apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+    if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.len() != b.len()) {
+        return f32::INFINITY;
+    }
+    a.iter().flatten().zip(b.iter().flatten()).fold(0.0f32, |far, (a, b)| {
+        let d = (a - b).abs();
+        if d.is_finite() { far.max(d) } else { f32::INFINITY }
+    })
+}
+
+/// How many samples late (or early) the sound comes out, by where it matches `dry` best. The bounce
+/// makes up for the delay a plugin reports, so anything left is a wrong report, or an effect that
+/// lets nothing but a delayed sound through. The two or three samples a filter moves a sound by are none.
+fn lag(dry: &[Vec<f32>], wet: &[Vec<f32>]) -> String {
+    const WINDOW: usize = 2_048;
+    let (Some(dry), Some(wet)) = (dry.first(), wet.first()) else { return "can't tell".into() };
+    let start = MAX_LAG + 4_096;
+    let Some(want) = dry.get(start..start + WINDOW) else { return "can't tell".into() };
+    let energy = |s: &[f32]| s.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+    let ours = energy(want);
+    let best = (0..=2 * MAX_LAG)
+        .filter_map(|k| {
+            let at = start + k - MAX_LAG;
+            let got = wet.get(at..at + WINDOW)?;
+            let dot: f64 = want.iter().zip(got).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+            let scale = (ours * energy(got)).sqrt();
+            (scale > 0.0).then(|| (dot.abs() / scale, k))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    match best {
+        Some((match_, k)) if match_ > 0.8 => match k.abs_diff(MAX_LAG) {
+            0..=3 => "none".into(),
+            n if k > MAX_LAG => format!("{n} samples late"),
+            n => format!("{n} samples early"),
+        },
+        _ => "can't tell".into(),
+    }
+}
+
+/// The channels of a 32-bit float WAV, as the bounce writes it.
+fn read_wav(path: &Path) -> Result<Vec<Vec<f32>>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("the bounce can't be read: {e}"))?;
+    parse_wav(&bytes).ok_or_else(|| "the bounce isn't a 32-bit float WAV".to_owned())
+}
+
+fn parse_wav(bytes: &[u8]) -> Option<Vec<Vec<f32>>> {
+    let u16_at = |b: &[u8], at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?));
+    let mut rest = bytes.strip_prefix(b"RIFF")?.get(4..)?.strip_prefix(b"WAVE")?;
+    let mut channels = 0;
+    while let Some((head, body)) = rest.split_at_checked(8) {
+        let len = usize::try_from(u32::from_le_bytes(head[4..].try_into().ok()?)).ok()?;
+        let chunk = body.get(..len)?;
+        match &head[..4] {
+            b"fmt " => channels = (u16_at(chunk, 14)? == 32).then(|| usize::from(u16_at(chunk, 2).unwrap_or(0)))?,
+            b"data" if channels > 0 => {
+                let samples: Vec<f32> = chunk.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                return Some((0..channels).map(|c| samples.iter().skip(c).step_by(channels).copied().collect()).collect());
+            }
+            _ => {}
+        }
+        rest = body.get(len + len % 2..)?;
+    }
+    None
+}
+
+/// Two seconds of noise, with a tone in the second one, as a 16-bit WAV. [`lag`] looks at the first:
+/// a tone matches itself at every turn, and noise only where it is.
+fn test_sound() -> Vec<u8> {
+    let mut seed = 0x2545_f491u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32 - 0.5
+    };
+    let mut data = Vec::new();
+    for i in 0..2 * RATE {
+        let t = i as f32 / RATE as f32;
+        for hz in [220.0, 330.0] {
+            let tone = if t < 1.0 { 0.0 } else { 0.2 * (std::f32::consts::TAU * hz * t).sin() };
+            let s = tone + 0.3 * noise();
+            data.extend_from_slice(&((s * 32_767.0) as i16).to_le_bytes());
+        }
+    }
+    let len = data.len() as u32;
+    let mut wav = Vec::with_capacity(data.len() + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(len + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for half in [1u16, 2] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 4).to_le_bytes());
+    for half in [4u16, 16] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&len.to_le_bytes());
+    wav.extend_from_slice(&data);
+    wav
+}
+
+/// Makes the two sessions every plugin starts from, and returns the test sound as they render it.
+fn prepare(r: &Runner) -> Result<Vec<Vec<f32>>, String> {
+    let fine = |ended| match ended {
+        Ended::Fine(out, _) => Ok(out),
+        bad => Err(format!("soundcraft-cli couldn't make the test session: {bad:?}")),
+    };
+    std::fs::write(r.file("sound.wav"), test_sound()).map_err(|e| e.to_string())?;
+    let new = || ("session.new", json!({"sample_rate": RATE}));
+    let track = |kind: &str| ("track.new", json!({"kind": kind, "format": "stereo"}));
+    let sound = r.file("sound.wav").to_string_lossy().into_owned();
+    let dry = r.file("dry.wav").to_string_lossy().into_owned();
+    let import = ("file.import_audio", json!({"path": sound, "track": 1, "new_tracks": false}));
+    let bounce = ("file.bounce_mix", json!({"path": dry, "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false}));
+    fine(r.run(None, &[new(), track("audio"), import, bounce], Some("sound.scraft"), r.timeout)?)?;
+    let clip = ("midi.new_clip", json!({"track": 1, "start": 0, "length": 2 * RATE}));
+    let out = fine(r.run(None, &[new(), track("instrument"), clip], Some("clip.scraft"), r.timeout)?)?;
+    let clip = answer(&out, "midi.new_clip")?["clip"].clone();
+    let note = |pitch: u8| ("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": 1_440}));
+    fine(r.run(Some("clip.scraft"), &[note(48), note(60), note(64)], Some("notes.scraft"), r.timeout)?)?;
+    read_wav(&r.file("dry.wav"))
+}
+
+/// One line of the table; a bar or a line break in a name can't break it.
+fn line(p: &Plugin, row: &Row) -> String {
+    let cells = [&p.name, &p.vendor, &p.version, &p.format, &row.loads, &row.sound, &row.repeats, &row.setting, &row.reopens, &row.lag];
+    cells.iter().fold(String::from("|"), |mut line, cell| {
+        let cell = cell.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "\\|");
+        let _ = write!(line, " {} |", if cell.is_empty() { "–" } else { &cell });
+        line
+    })
+}
+
+const HEADER: &str =
+    "| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left |\n|---|---|---|---|---|---|---|---|---|---|\n";
+
+/// `soundcraft-cli` from an optimized build, built first when none was named.
+fn cli(named: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(cli) = named {
+        return std::path::absolute(cli).map_err(|e| e.to_string());
+    }
+    super::cargo(&["build", "--release", "-p", "soundcraft-cli"])?;
+    let out = Command::new(super::cargo_bin())
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(super::root())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let target = v["target_directory"].as_str().ok_or("cargo metadata names no target folder")?;
+    Ok(Path::new(target).join("release").join(format!("soundcraft-cli{}", std::env::consts::EXE_SUFFIX)))
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let o = Options::parse(args)?;
+    let dir = std::path::absolute(&o.out).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir.join("settings")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let r = Runner { cli: cli(o.cli)?, dir, timeout: o.timeout };
+    let dry = prepare(&r)?;
+    // The first scan loads every plugin file; its result is kept for the processes that follow.
+    println!("scanning");
+    let scan = r.run(None, &[("plugins.list", json!({"all": true, "scan": true}))], None, o.timeout.max(Duration::from_secs(3_600)))?;
+    let Ended::Fine(out, _) = scan else {
+        return Err(format!("the scan didn't finish: {scan:?}"));
+    };
+    let list = answer(&out, "plugins.list")?;
+    let mut plugins: Vec<Plugin> = list["plugins"].as_array().into_iter().flatten().filter_map(Plugin::read).collect();
+    if let Some(only) = &o.only {
+        plugins.retain(|p| [&p.name, &p.vendor, &p.id].iter().any(|t| t.to_lowercase().contains(only.as_str())));
+        if plugins.is_empty() {
+            return Err(format!("no installed plugin has \"{only}\" in its name, maker or id"));
+        }
+    }
+    plugins.sort_by(|a, b| (&a.vendor, &a.name, &a.format).cmp(&(&b.vendor, &b.name, &b.format)));
+    let table = r.file("results.md");
+    let mut text = format!("{} {}\n\n{HEADER}", std::env::consts::OS, std::env::consts::ARCH);
+    let mut suspects = Vec::new();
+    let count = plugins.len();
+    for (i, p) in plugins.iter().enumerate() {
+        let row = check(&r, p, &dry).unwrap_or_else(|e| Row { loads: format!("couldn't be checked: {}", without_folders(&e, p)), ..Row::default() });
+        let line = line(p, &row);
+        println!("{}/{count} {line}", i + 1);
+        let _ = writeln!(text, "{line}");
+        if row.suspect() {
+            suspects.push(line);
+        }
+        // Written as it goes: a run stopped halfway keeps what it has.
+        std::fs::write(&table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
+    }
+    let failures: Vec<&Value> = list["failures"].as_array().into_iter().flatten().collect();
+    let _ = write!(text, "\n{count} plugins, {} to look at, {} files that didn't load in the scan.\n", suspects.len(), failures.len());
+    if !suspects.is_empty() {
+        let _ = write!(text, "\n## To look at\n\n{HEADER}{}\n", suspects.join("\n"));
+    }
+    for f in failures {
+        let name = f["path"].as_str().map(Path::new).and_then(Path::file_name).map(|n| n.to_string_lossy()).unwrap_or_default();
+        let _ = write!(text, "\n- {} `{name}` didn't load.", f["format"].as_str().unwrap_or_default());
+    }
+    std::fs::write(&table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
+    println!("{count} plugins, {} to look at: {}", suspects.len(), table.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plugin() -> Plugin {
+        let v = json!({"id": "vst3:1", "name": "A | B", "vendor": "Us", "version": "1", "format": "vst3", "kind": "effect", "path": "/plugins/ours/a.vst3"});
+        Plugin::read(&v).unwrap()
+    }
+
+    /// The test sound with `late` samples of silence before it, as two channels.
+    fn delayed(late: usize) -> Vec<Vec<f32>> {
+        let wav = test_sound();
+        let samples: Vec<f32> = wav[44..].as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32_768.0).collect();
+        (0..2)
+            .map(|c| {
+                let mut out = vec![0.0; late];
+                out.extend(samples.iter().skip(c).step_by(2));
+                out.resize(FRAMES, 0.0);
+                out
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_delay_left_over_is_measured() {
+        let dry = delayed(0);
+        assert_eq!(lag(&dry, &dry), "none");
+        assert_eq!(lag(&dry, &delayed(2)), "none", "a filter may move it that much");
+        assert_eq!(lag(&dry, &delayed(480)), "480 samples late");
+        assert_eq!(lag(&delayed(64), &dry), "64 samples early");
+        let upside_down: Vec<Vec<f32>> = dry.iter().map(|c| c.iter().map(|s| -0.5 * s).collect()).collect();
+        assert_eq!(lag(&dry, &upside_down), "none");
+        assert_eq!(lag(&dry, &vec![vec![0.0; FRAMES]; 2]), "can't tell");
+    }
+
+    #[test]
+    fn renders_are_compared_whole() {
+        let a = vec![vec![0.0, 0.5], vec![0.0, 0.5]];
+        let mut b = a.clone();
+        b[1][1] = 0.25;
+        assert_eq!(far_apart(&a, &a), 0.0);
+        assert_eq!(far_apart(&a, &b), 0.25);
+        assert_eq!(far_apart(&a, &a[..1]), f32::INFINITY);
+        b[1][1] = f32::NAN;
+        assert_eq!(far_apart(&a, &b), f32::INFINITY);
+        assert_eq!(sound(&b), "not a number");
+        assert_eq!(sound(&a), "yes");
+        assert_eq!(sound(&[vec![0.0; 9]]), "silent");
+        assert_eq!(sound(&[vec![100.0]]), "very loud (+40 dB)");
+    }
+
+    #[test]
+    fn a_float_wav_is_read_and_a_damaged_one_refused() {
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x03\0\x02\0".to_vec();
+        wav.extend_from_slice(&[0; 10]);
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"junk\x01\0\0\0!\0data\x10\0\0\0");
+        for s in [0.1f32, 0.2, 0.3, 0.4] {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(parse_wav(&wav), Some(vec![vec![0.1, 0.3], vec![0.2, 0.4]]));
+        for end in 0..wav.len() {
+            assert_eq!(parse_wav(&wav[..end]), None, "{end} bytes");
+        }
+        assert_eq!(parse_wav(&test_sound()), None, "16-bit");
+    }
+
+    #[test]
+    fn the_setting_changed_is_a_plain_one_well_off_its_default() {
+        let list = json!({"params": [
+            {"id": "0", "name": "Bypass", "unit": "None", "min": 0.0, "max": 1.0, "default": 0.0, "steps": null},
+            {"id": "1", "name": "On", "unit": "Toggle", "min": 0.0, "max": 1.0, "default": 0.0, "steps": 1},
+            {"id": "2", "name": "Broken", "unit": "None", "min": null, "max": 1.0, "default": 0.0, "steps": null},
+            {"id": "3", "name": "Mix", "unit": "Percent", "min": 0.0, "max": 100.0, "default": 100.0, "steps": null},
+        ]});
+        assert_eq!(setting(&list), Some(("3".into(), 25.0)));
+        assert_eq!(setting(&json!({"params": []})), None);
+    }
+
+    #[test]
+    fn a_row_names_no_folder_and_keeps_its_columns() {
+        let p = plugin();
+        let why = Ended::Error("mix.insert: /plugins/ours/a.vst3 can't be loaded\nsee above".into());
+        let row = Row { loads: problem(&why, &p), ..Row::default() };
+        assert!(row.suspect());
+        assert_eq!(line(&p, &row), "| A \\| B | Us | 1 | vst3 | no: mix.insert: …/a.vst3 can't be loaded see above | – | – | – | – | – |");
+        assert_eq!(HEADER.lines().next().unwrap().matches('|').count(), 11);
+        assert_eq!(problem(&Ended::TimedOut, &p), "stopped at the time limit");
+    }
+
+    #[test]
+    fn only_a_warning_about_the_plugin_itself_counts() {
+        let p = plugin();
+        let about = |w: &str| p.warning(&["cannot load VST3 plugin /plugins/ours/other.vst3: bad file".into(), w.into()]);
+        assert_eq!(about("VST3 plugin /elsewhere/b.vst3 took 5.0 s to scan"), None);
+        assert_eq!(about("clap plugin: vst3:1 licensed to somebody"), None);
+        assert_eq!(about("vst3:1: it can't start").as_deref(), Some("vst3:1: it can't start"));
+        assert_eq!(about("cannot load VST3 plugin /plugins/ours/a.vst3: bad file").as_deref(), Some("cannot load VST3 plugin …/a.vst3: bad file"));
+        let ended = Ended::Fine(String::new(), vec!["vst3:1: it can't start".into()]);
+        assert_eq!(trouble(&ended, &p).as_deref(), Some("no: vst3:1: it can't start"));
+        assert_eq!(trouble(&Ended::Fine(String::new(), vec![]), &p), None);
+        assert!(Row { loads: "yes".into(), sound: "yes".into(), reopens: "same".into(), setting: "no: x".into(), ..Row::default() }.suspect());
+    }
+
+    #[test]
+    fn folders_are_left_out_however_they_are_written() {
+        assert_eq!(replace_folder(r"é C:\Plug Ins\Us\a.vst3, c:/plug ins/us/b", r"C:\Plug Ins\us"), r"é …\a.vst3, …/b");
+        assert_eq!(without_folders(r"no D:\Elsewhere\x.dll", &plugin()), "(names a folder)");
+    }
+
+    /// What a run does with a process that hangs, using this test program as the process.
+    #[test]
+    fn a_process_that_hangs_is_stopped() {
+        if std::env::var_os("XTASK_TEST_HANG").is_some() {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        let dir = std::env::temp_dir().join(format!("xtask-plugins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Runner { cli: std::env::current_exe().unwrap(), dir: dir.clone(), timeout: Duration::ZERO };
+        let mut c = Command::new(&r.cli);
+        c.args(["--exact", "plugins::tests::a_process_that_hangs_is_stopped"]).env("XTASK_TEST_HANG", "1");
+        let began = Instant::now();
+        assert_eq!(r.wait(c, Duration::from_millis(300)).unwrap(), Ended::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(30));
+        let mut c = Command::new(&r.cli);
+        c.arg("--no-such-option");
+        assert!(matches!(r.wait(c, Duration::from_secs(30)).unwrap(), Ended::Crashed(_) | Ended::Error(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn options_are_read() {
+        let args = |a: &[&str]| Options::parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let o = args(&["--only", "Reverb", "--timeout", "5"]).unwrap();
+        assert_eq!((o.only.as_deref(), o.timeout), (Some("reverb"), Duration::from_secs(5)));
+        for bad in [&["--timeout", "0"][..], &["--timeout"], &["--wat", "1"]] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+    }
+}
