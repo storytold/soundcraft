@@ -63,11 +63,22 @@ pub(crate) fn put_state(app: &mut SoundApp, mut state: crate::UiState, set: bool
     }
 }
 
+/// Whether what runs now is an agent's, input it queued included (a key pressed in the dialog): the folders it may use are
+/// in force then. The commands a person's keys run have the person's rights, so only the person says which keys run what.
+fn by_agent() -> bool {
+    soundcraft_engine::file_access::current().is_some_and(|roots| !roots.is_local())
+}
+
 /// Puts what was changed in the dialog in force, and takes its answer: right after the dialogs ran.
 pub(crate) fn finish(app: &mut SoundApp) {
     if let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>()
         && dialog.take_outcomes().iter().any(|o| matches!(o, Outcome::Changed))
     {
+        if by_agent() {
+            open(app, keymap::on_mac(app));
+            app.ui.status = text("An agent tried to change a keyboard shortcut. Only you can change them.").to_owned();
+            return;
+        }
         app.ui.shortcuts.follow(dialog.keymap());
         keymap::sync(&app.ui.shortcuts);
     }

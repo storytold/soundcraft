@@ -1,12 +1,15 @@
 //! Shortcuts a person changes (#2080): the keys run the command they were given, before the
 //! defaults and the keys with a meaning of their own, and a cleared shortcut runs nothing.
 
+use egui::accesskit::Role;
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, keymap, windows};
+use soundcraft_engine::file_access::AutomationRoots;
+use soundcraft_ui_egui::control::AgentScope;
+use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, keymap, windows};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
@@ -834,4 +837,66 @@ fn keys_that_copy_given_to_another_command_do_not_copy_selected_text() {
             assert_eq!(copied(vec![press]), copies, "{os:?}: {keys} given to {given_to:?}");
         }
     }
+}
+
+/// A key an agent sends goes to the open dialog like one the person presses. It gives no shortcut there: the person's
+/// next press of it would run a command with their own rights.
+#[test]
+fn a_key_an_agent_sends_to_the_dialog_changes_no_shortcut() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = dialog(demo().with_control(rx), "window.shortcuts");
+    edit(&mut h, "window.shortcuts");
+    let (reply, answered) = std::sync::mpsc::channel();
+    let scope = std::sync::Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let key = json!({"key": "k", "cmd": true, "alt": true});
+    tx.send(ControlRequest::for_agent("ui.key".into(), key, reply, scope)).unwrap();
+    for _ in 0..20 {
+        // (queued input comes in here in the desktop app)
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
+    assert_eq!(answered.try_recv().expect("the key was sent")["ok"], true);
+    assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "the agent's key gave no shortcut");
+    assert!(h.state().ui.status.contains("Only you can change them"), "{}", h.state().ui.status);
+
+    // The dialog shows the shortcut in force, and the person's own press changes it.
+    search(&mut h, "window.shortcuts");
+    assert!(h.query_by_label(&cell(&h, "window.shortcuts")).is_some());
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, CMD_ALT, Key::K);
+    assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts").as_deref(), Some("Cmd+Alt+K"));
+}
+
+/// A control outside the dialogs that has the focus leaves the chords to the session (#2975): also the ones the person
+/// gave, and not the ones a command had before.
+#[test]
+fn keys_given_to_a_command_work_from_a_focused_control() {
+    let mut app = demo();
+    app.run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Cmd+Alt+Shift+U"})).unwrap();
+    let mut h = harness(app);
+    let volume = |h: &Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Kick").unwrap().mixer.volume_db;
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(volume(&h), before - 7.0, "Cmd+Z was let go");
+    press(&mut h, CMD_ALT | Modifiers::SHIFT, Key::U);
+    assert_eq!(volume(&h), before, "undone by the new keys");
+    assert!(h.get_by_role_and_label(Role::Button, "Solo for Kick").is_focused(), "the focus stays");
+}
+
+/// New Tracks waits for the take being recorded (#2435), also by keys given to the menu item that opens its dialog.
+#[test]
+fn a_dialog_that_waits_for_the_take_does_not_open_from_the_keys_it_was_given() {
+    let mut app = demo();
+    app.run("ui.shortcut", json!({"command": "ui.new_tracks_dialog", "shortcut": "Cmd+Alt+K"})).unwrap();
+    app.engine.transport.recording = true;
+    let mut h = harness(app);
+    press(&mut h, CMD_ALT, Key::K);
+    assert!(h.state().dialogs.open.is_none(), "no dialog opens over the take");
+    assert!(h.state().engine.transport.recording);
+    assert!(h.state().ui.status.contains("record"), "the status line says why: {}", h.state().ui.status);
 }
