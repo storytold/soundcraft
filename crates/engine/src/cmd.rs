@@ -78,6 +78,8 @@ mod panic_probe {
     }
 }
 
+#[cfg(test)]
+pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip_more::is_looped;
 pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
@@ -508,6 +510,8 @@ mod tests {
 
     #[test]
     fn every_command_survives_empty_params() {
+        // Some commands scan for plugins: never the machine's installed ones.
+        crate::cmd::clap::leave_out_system_plugin_folders();
         // No command may panic with `{}` params on an empty or demo session.
         for demo in [false, true] {
             for c in command_specs() {
