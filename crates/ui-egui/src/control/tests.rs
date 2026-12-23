@@ -1122,6 +1122,31 @@ fn menu_invoke_refuses_the_object_command() {
     assert_eq!(flags(&app), before, "no track's object flag changed");
 }
 
+/// `ui.menu.invoke` of a command that waits for the take being recorded fails with the engine's reason instead of
+/// answering as if it was dispatched; after Stop the same call opens the dialog.
+#[test]
+fn menu_invoke_reports_a_command_that_waits_for_the_take() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, id: &str| {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": id}));
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let tracks = app.engine.session().tracks.len();
+    app.engine.transport.recording = true;
+    for id in ["ui.new_tracks_dialog", "track.new", "session.new"] {
+        let v = invoke(&mut app, id);
+        assert_eq!(v["ok"], false, "{id}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{id}: {v}");
+        assert!(app.dialogs.open.is_none(), "{id}: no dialog opened");
+    }
+    assert_eq!(app.engine.session().tracks.len(), tracks);
+    app.engine.transport.recording = false;
+    let v = invoke(&mut app, "ui.new_tracks_dialog");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"]["dialog"], "new_tracks", "{v}");
+}
+
 /// The disabled Object view leaf is refused even when the caller names the command it sits under,
 /// while that command's other leaves still run.
 #[test]

@@ -239,6 +239,16 @@ pub(crate) const MIDI_FILTER_CHOICES: [(&str, &str); 8] = [
     ("realtime", "System Realtime"),
 ];
 
+/// Open the dialog for command `id` from a click in a window. A command that must wait for the take being recorded
+/// opens none: it is run so the engine refuses it, and the status line says why. False when no dialog opened.
+pub(crate) fn open_or_refuse(app: &mut SoundApp, id: &str) -> bool {
+    if app.engine.blocked_while_recording(id) {
+        let _ = app.run(id, json!({}));
+        return false;
+    }
+    app.dialogs.open_for_command(&app.engine, id)
+}
+
 /// The mode and checkboxes shown for the current recording policy, including legacy per-kind edits.
 fn midi_filter_selection(s: &Session) -> (&'static str, [bool; 8]) {
     let filtered = MIDI_FILTER_CHOICES.map(|(key, _)| s.edit.flag(&format!("midi.filter.{key}")));
@@ -2961,6 +2971,22 @@ mod tests {
         app.handle_transport(0.0);
         crate::menus::invoke_menu(&mut app, "ui.new_tracks_dialog", "Track > New...");
         assert_eq!(app.dialogs.open_name(), Some("new_tracks"), "after Stop the menu opens New Tracks");
+    }
+
+    /// The New Tracks buttons and empty-area double-clicks open no dialog during a pass and say why on the status
+    /// line, without adding a track; after Stop they open New Tracks.
+    #[test]
+    fn a_new_tracks_click_during_a_pass_says_why_it_opens_nothing() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.engine.transport.recording = true;
+        app.ui.status.clear();
+        assert!(!open_or_refuse(&mut app, "track.new"));
+        assert!(app.dialogs.open.is_none());
+        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert!(app.engine.session().tracks.is_empty(), "no track was added");
+        app.engine.transport.recording = false;
+        assert!(open_or_refuse(&mut app, "track.new"));
+        assert_eq!(app.dialogs.open_name(), Some("new_tracks"));
     }
 
     /// A shortcut for a command that waits for the take (New Session, Open Session, New Tracks) is
