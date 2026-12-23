@@ -133,16 +133,14 @@ fn usable(id: cpal::HostId) -> bool {
 }
 
 /// The order to try the hosts in. `available` is what this build can open here, in the automatic
-/// order (see [`rank`]); the forced host (`--audio-host`) goes first when it is among them, else
-/// the configured one (the Playback Engine dialog), else nothing moves. A host that is not
-/// available is never tried: with `jack` built in but no libjack, JACK is not in `available`.
+/// order (see [`rank`]); the forced host (`--audio-host`) goes first when it is among them, then the
+/// configured one (the Playback Engine dialog): a forced JACK without inputs leaves the input where
+/// it was chosen. A host that is not available is never tried: with `jack` built in but no libjack,
+/// JACK is not in `available`.
 fn order(available: &[String], forced: Option<&str>, configured: Option<&str>) -> Vec<String> {
     let mut ids = available.to_vec();
-    let wanted = [forced, configured].into_iter().flatten().find_map(|want| ids.iter().position(|id| id == want));
-    if let Some(i) = wanted {
-        let id = ids.remove(i);
-        ids.insert(0, id);
-    }
+    // A stable sort: the others keep the automatic order.
+    ids.sort_by_key(|id| [forced, configured].iter().position(|want| *want == Some(id.as_str())).unwrap_or(2));
     ids
 }
 
@@ -152,8 +150,8 @@ fn first_open<T>(order: &[String], mut open: impl FnMut(&str) -> Option<T>) -> O
 }
 
 /// The host to open a `direction` stream on: the forced one, else the one `cfg` names, else the
-/// automatic order; in each case the first that has a default device for `direction`. `None` when
-/// no host has one.
+/// automatic order; in each case the first that has a default device for `direction`, or with the
+/// automatic order the system of the device chosen by id. `None` when no host has one.
 pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host> {
     let ids = host_ids();
     let available: Vec<String> = ids.iter().map(ToString::to_string).collect();
@@ -164,7 +162,7 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
         }
     }
     let order = order(&available, forced.as_deref(), configured.as_deref());
-    let asked = [&forced, &configured].into_iter().flatten().find(|want| available.contains(want));
+    let chosen = cfg.device_for(direction).and_then(system_of);
     let what = match direction {
         Direction::Output => "output",
         Direction::Input => "input",
@@ -180,16 +178,18 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
         };
         // A host the user asked for is taken at its word; one that is only probed must have
         // something to play to.
-        let asked_for = asked.is_some_and(|a| a == want);
+        let asked_for = [&forced, &configured].into_iter().flatten().any(|asked| asked == want);
         // ASIO loads one driver at a time and lists nothing past it: while the output plays on any
         // but the first, no input is found. Taken at its word, that is an error when the input
         // opens; passed over, another system's microphone would be recorded instead.
         let hidden = asked_for && direction == Direction::Input && want == "asio";
-        let has_device = hidden || has_default(&host, direction, !asked_for);
+        // Nor must the system of a chosen device: the monitor of an output is there to record
+        // although PipeWire has no microphone.
+        let has_device = hidden || has_default(&host, direction, !asked_for && chosen.as_deref() != Some(want));
         if !has_device {
             // Only the host the user asked for is worth a warning; the rest are just probed.
             if asked_for {
-                log::warn!("audio host {} has no {what} device (is its server running?); choosing automatically", id.name());
+                log::warn!("audio host {} has no {what} device (is its server running?); trying the next one", id.name());
             } else {
                 log::debug!("audio host {}: no default {what} device", id.name());
             }
@@ -516,7 +516,8 @@ mod tests {
             (&linux, None, Some("alsa"), &["alsa", "pipewire", "jack"]),
             (&linux, None, Some("jack"), &["jack", "pipewire", "alsa"]),
             (&linux, Some("alsa"), None, &["alsa", "pipewire", "jack"]),
-            (&linux, Some("alsa"), Some("jack"), &["alsa", "pipewire", "jack"]),
+            (&linux, Some("alsa"), Some("jack"), &["alsa", "jack", "pipewire"]),
+            (&linux, Some("jack"), Some("alsa"), &["jack", "alsa", "pipewire"]),
             (&linux, Some("jack"), Some("jack"), &["jack", "pipewire", "alsa"]),
             // Not in this build or not on this machine: the next preference, then the automatic order.
             (&linux, Some("asio"), None, &["pipewire", "jack", "alsa"]),
