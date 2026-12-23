@@ -67,8 +67,10 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
     }
     // Its own layer over the timeline: the timeline's click and drag catchers cover the same room. The layer is only
     // as wide as the notice, centred at the top of the room, so beside it a double-click still opens New Tracks.
+    // In the background order: an area comes to the front of its order whenever it shows again, and this one must
+    // stay under the floating windows.
     let shown = egui::Area::new(ui.scope_id().with("start_hint"))
-        .order(egui::Order::Middle)
+        .order(egui::Order::Background)
         .pivot(egui::Align2::CENTER_TOP)
         .fixed_pos(egui::pos2(room.center().x, room.min.y))
         .constrain_to(room)

@@ -6,7 +6,7 @@ use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(engine: Engine) -> Harness<'static, SoundApp> {
     let app = SoundApp::new(engine, None, Services::default());
@@ -126,4 +126,32 @@ fn beside_the_hint_a_double_click_still_opens_new_tracks() {
 fn a_session_with_tracks_shows_no_hint() {
     let h = harness(soundcraft_engine::demo::demo_engine());
     assert!(h.query_by_role_and_label(Role::Button, STARTS[2]).is_none(), "the demo session shows no start hint");
+}
+
+/// Back from the Mix window, the hint shows again under a window that floats over it, not in front.
+#[test]
+fn the_hint_stays_under_a_floating_window() {
+    let mut h = harness(Engine::default());
+    let at = h.get_by_role_and_label(Role::Button, STARTS[0]).rect().center();
+    let hint = h.ctx.layer_id_at(at);
+    // The Transport window, dragged over the hint by its title bar.
+    h.state_mut().ui.show_transport = true;
+    h.run_steps(5);
+    let window = h.get_by_role_and_label(Role::Window, "Transport").rect();
+    let bar = egui::pos2(window.center().x, window.top() + 8.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let moved = egui::Event::PointerMoved;
+    for event in [moved(bar), button(bar, true), moved(bar.lerp(at, 0.5)), moved(at), button(at, false)] {
+        h.input_mut().events.push(event);
+        h.step();
+    }
+    h.run_steps(3);
+    let transport = h.ctx.layer_id_at(at);
+    assert_ne!(transport, hint, "the Transport window is in front of the hint");
+    for window in [MainWindow::Mix, MainWindow::Edit] {
+        h.state_mut().ui.window = window;
+        h.run_steps(3);
+    }
+    assert!(h.query_by_role_and_label(Role::Button, STARTS[0]).is_some(), "the hint is back");
+    assert_eq!(h.ctx.layer_id_at(at), transport, "and still under the Transport window");
 }
