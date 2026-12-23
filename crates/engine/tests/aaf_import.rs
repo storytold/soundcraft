@@ -2063,6 +2063,22 @@ fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
     e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/third.scraft")})).unwrap();
     let kept = std::path::absolute(f.dir.join("Media").join("take.mxf")).unwrap();
     assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    // From the top of the old session's drive: saving on another drive must not move it there.
+    #[cfg(windows)]
+    {
+        e.execute("session.save", &json!({"path": f.dir.join("fourth.scraft")})).unwrap();
+        e.session_mut().sources[0].path = r"\Media\take.mxf".into();
+        e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.scraft")})).unwrap();
+        let kept = std::path::absolute(&f.dir).unwrap().join(r"\Media\take.mxf");
+        assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    }
+    // One that names no file from the old folder could name one from the new folder.
+    e.execute("session.save", &json!({"path": f.dir.join("fifth.scraft")})).unwrap();
+    let climbs = "../".repeat(f.dir.components().count() + 1) + "take.mxf";
+    e.session_mut().sources[0].path = climbs;
+    let deeper = f.dir.join("elsewhere0/a/b/c/fifth.scraft");
+    assert!(e.execute("session.save", &json!({"path": deeper})).is_err());
+    assert!(!deeper.exists());
 }
 
 /// Takes every locator as a stereo WAV, so a damaged copy is read as far as it goes.

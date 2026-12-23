@@ -316,6 +316,24 @@ pub fn stored_path(stored: &str, session: &Path) -> std::result::Result<PathBuf,
     craft_docpath::resolve_absolute(stored, Some(&session)).map_err(|why| format!("not opened: {why}"))
 }
 
+/// The full path of a link that isn't one, stored in the session file `session`, for storing it in
+/// a session elsewhere. `None` when it was saved on another system and can't be used on this one
+/// (`C:\take.mxf` counts as relative on Unix, `/Volumes/take.mxf` on Windows): it is kept as
+/// written. An error when it is refused for any other reason, as from another folder the same text
+/// could name another file.
+fn path_from(stored: &str, session: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    // Windows itself writes a path from the top of the session's drive with `\`.
+    if cfg!(windows) && stored.starts_with('/') {
+        return Ok(None);
+    }
+    let session = std::path::absolute(session).unwrap_or_else(|_| session.to_path_buf());
+    match craft_docpath::resolve(stored, Some(&session)) {
+        Ok(path) => Ok(path.is_absolute().then_some(path)),
+        Err(craft_docpath::Refused::Network) => Ok(None),
+        Err(why) => Err(format!("not opened: {why}")),
+    }
+}
+
 /// Create `dir` and its parents, inside the automation write root when there is one. The browser
 /// has no folders: there each file is delivered by its name ([`write_file`]) and this does nothing.
 pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
@@ -1472,14 +1490,10 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     for (i, src) in s.sources.iter_mut().enumerate() {
         if linked(src) {
             // Its file stays where it is. A path from the session's old folder still names it.
-            // A path saved on another system, which this one can't use (`C:\take.mxf` counts as
-            // relative on Unix, `/Volumes/take.mxf` on Windows), is kept as it was written.
-            let stored = Path::new(&src.path);
             if !same_dir
-                && stored.is_relative()
-                && !stored.has_root()
+                && Path::new(&src.path).is_relative()
                 && let Some(f) = &from
-                && let Ok(original) = stored_path(&src.path, &f.join("session.scraft"))
+                && let Some(original) = path_from(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?
             {
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
