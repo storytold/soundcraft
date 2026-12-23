@@ -61,8 +61,8 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
-            crate::io::open_session(e, &path)?;
-            Ok(json!({}))
+            let missing = crate::io::open_session(e, &path)?;
+            Ok(json!({"missing": missing}))
         }),
         cmd!(
             "file.import_audio",

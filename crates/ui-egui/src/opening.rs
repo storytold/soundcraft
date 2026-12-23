@@ -32,6 +32,9 @@ pub struct Opening {
     /// Files opened meanwhile (given on the command line or dropped), for after it, with the
     /// folders in force when each was asked for.
     after: Vec<(PathBuf, Option<Arc<AutomationRoots>>)>,
+    /// The session open when the last read was asked for ([`soundcraft_engine::Engine::session_serial`]):
+    /// while it still is, the files in `after` have nowhere to go.
+    leaving: u64,
 }
 
 struct Job {
@@ -89,6 +92,7 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if crate::bounce::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
     }
+    app.opening.leaving = app.engine.session_serial();
     app.opening.job = Some(Job {
         id: id.to_owned(),
         params,
@@ -112,13 +116,24 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
 /// Starts a waiting read and opens a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp) {
     // What went wrong is on the status line.
-    let _ = advance(app, Duration::ZERO);
+    let failed = matches!(advance(app, Duration::ZERO), Some(Err(_)));
     // A session with changes made meanwhile asks about them, and where to save them, first: the
-    // files wait for the answer.
-    if !app.opening.busy() && app.dialogs.open.is_none() {
-        for (path, roots) in std::mem::take(&mut app.opening.after) {
-            file_access::confine(roots.as_ref(), || crate::dialogs::open_path(app, &path));
+    // files wait for the answer. A window that floats over the session asks nothing.
+    let asking = app.dialogs.open.as_ref().is_some_and(|d| !d.floats());
+    if app.opening.busy() || asking || app.opening.after.is_empty() {
+        return;
+    }
+    let after = std::mem::take(&mut app.opening.after);
+    // The new session didn't open (it can't be read, or the question was cancelled): the files
+    // were for that one, not for the one that stays.
+    if app.engine.session_serial() == app.opening.leaving {
+        if !failed {
+            app.ui.say(cancelled().into());
         }
+        return;
+    }
+    for (path, roots) in after {
+        file_access::confine(roots.as_ref(), || crate::dialogs::open_path(app, &path));
     }
 }
 
@@ -153,6 +168,10 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
             return Some(Err(e));
         }
         None => {}
+    }
+    // A knob still held in a plugin's own window: the session takes what it changed so far.
+    if !app.editor_states.is_empty() || !app.editor_instrument_params.is_empty() {
+        app.capture_plugin_states();
     }
     // Changes made since it was asked for (by a plugin's own window, an agent) are not lost.
     if app.engine.edited_since(&leaving) && crate::dialogs::ask_to_save(app, &id, &params) {
@@ -281,6 +300,7 @@ mod tests {
     /// `app` in the middle of opening `song`, read by whoever holds the sender.
     fn start(app: &mut SoundApp, song: &Path) -> Sender<Result<LoadedSession, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
+        app.opening.leaving = app.engine.session_serial();
         app.opening.job = Some(Job {
             id: "session.open".into(),
             params: json!({"path": song}),
@@ -392,13 +412,63 @@ mod tests {
         assert!(app.engine.session().track_by_name("Kick").is_some());
     }
 
-    #[test]
-    fn a_file_opened_meanwhile_goes_into_the_new_session() {
-        let saved = Saved::new("after");
+    /// A short audio file beside the saved session.
+    fn extra(saved: &Saved) -> PathBuf {
         let wav = saved.0.join("extra.wav");
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]] };
         std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        wav
+    }
+
+    /// The files dropped meanwhile were for the session that didn't open after all.
+    #[test]
+    fn a_file_opened_meanwhile_stays_out_of_the_session_that_stays() {
+        let saved = Saved::new("stays");
+        let wav = extra(&saved);
+        for asked in [false, true] {
+            let mut app = app();
+            let tx = start(&mut app, &saved.song());
+            crate::dialogs::open_path(&mut app, &wav);
+            if asked {
+                app.run("track.new", json!({"name": "Mine"})).unwrap();
+                tx.send(saved.read()).unwrap();
+                step(&mut app);
+                assert!(!app.opening.after.is_empty(), "it waits for the answer");
+                // Cancel in the question.
+                app.dialogs.open = None;
+            } else {
+                tx.send(Err("broken".into())).unwrap();
+            }
+            settle(&mut app);
+            assert!(app.engine.session().sources.is_empty(), "asked {asked}: the file went into the open session");
+        }
+    }
+
+    #[test]
+    fn a_plugin_knob_still_held_when_a_session_is_read_is_asked_about() {
+        let saved = Saved::new("held");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let track = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.run("mix.instrument_param", json!({"track": track.0, "param": "cutoff", "value": 1000})).unwrap();
+        let tx = start(&mut app, &saved.song());
+        app.editor_instrument_params.push(crate::QueuedInstrumentParam {
+            track,
+            param: "cutoff".into(),
+            value: 1234.0,
+            session_at_queue: Some(1000.0),
+        });
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+    }
+
+    #[test]
+    fn a_file_opened_meanwhile_goes_into_the_new_session() {
+        let saved = Saved::new("after");
+        let wav = extra(&saved);
         let mut app = app();
+        // It floats over the session and has nothing to do with opening one.
+        app.dialogs.open = Some(crate::dialogs::Dialog::StripSilence { threshold: -40.0, min_ms: 100.0, pre_ms: 0.0, post_ms: 0.0 });
         let tx = start(&mut app, &saved.song());
         crate::dialogs::open_path(&mut app, &wav);
         tx.send(saved.read()).unwrap();
