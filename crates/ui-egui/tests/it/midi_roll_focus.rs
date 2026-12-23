@@ -278,6 +278,17 @@ fn the_focus_keeps_its_note_when_the_ones_changed_with_it_trade_places() {
     h.run_steps(2);
     assert_eq!(notes(&h, clip).iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(60, STEP), (64, STEP)]);
     assert_eq!(focused(&h).unwrap().split(',').next(), name.split(',').next(), "after Quantize");
+    // Transpose takes the first note to the pitch the second one had.
+    let (mut h, clip) = harness(&[60, 61]);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+    h.state_mut().midi.selected.clear();
+    h.run_steps(2);
+    let name = focused(&h).unwrap();
+    h.state_mut().run("event.transpose", json!({"clips": [clip], "semitones": 1})).unwrap();
+    h.run_steps(2);
+    assert_eq!(notes(&h, clip).iter().map(|n| n.pitch).collect::<Vec<_>>(), [61, 62]);
+    assert_eq!(focused(&h).unwrap().split(", ").nth(1), name.split(", ").nth(1), "after Transpose");
 }
 
 /// A focused note that is scrolled away isn't said to be somewhere outside the roll.

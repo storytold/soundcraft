@@ -95,7 +95,23 @@ fn followed(old: &[Note], new: &[Note], at: usize) -> usize {
     if removed.len() != added.len() {
         return at - place;
     }
-    let kept: [fn(&Note, &Note) -> bool; 3] = [|a, b| alike(a, b) && a.pitch == b.pitch, |a, b| alike(a, b) && a.start == b.start, alike];
+    // Whether the change left `value` alone, by all the changed notes: one of them may have moved to where another was.
+    let left_alone = |value: fn(&Note) -> i64| {
+        let sorted = |notes: &[Note], changed: &[usize]| -> Vec<i64> {
+            let mut values: Vec<i64> = changed.iter().map(|&i| value(&notes[i])).collect();
+            values.sort_unstable();
+            values
+        };
+        sorted(old, &removed) == sorted(new, &added)
+    };
+    let mut kept: Vec<fn(&Note, &Note) -> bool> = Vec::new();
+    if left_alone(|n| n.pitch.into()) {
+        kept.push(|a, b| alike(a, b) && a.pitch == b.pitch);
+    }
+    if left_alone(|n| n.start) {
+        kept.push(|a, b| alike(a, b) && a.start == b.start);
+    }
+    kept.push(alike);
     let same_place = |kept: fn(&Note, &Note) -> bool| {
         let of = |notes: &[Note], changed: &[usize]| -> Vec<usize> { changed.iter().copied().filter(|&i| kept(note, &notes[i])).collect() };
         let (before, after) = (of(old, &removed), of(new, &added));
