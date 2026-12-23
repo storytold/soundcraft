@@ -48,6 +48,7 @@ const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
 const PROP_TAIL_TIME: u32 = 20;
 const PROP_SET_RENDER_CALLBACK: u32 = 23;
 const PROP_HOST_CALLBACKS: u32 = 27;
+const PROP_OFFLINE_RENDER: u32 = 37;
 const PROP_PARAMETER_STRING_FROM_VALUE: u32 = 33;
 const PROP_PARAMETER_VALUE_FROM_STRING: u32 = 38;
 const PROP_COCOA_UI: u32 = 31;
@@ -664,6 +665,9 @@ pub struct Instance {
     abl: AudioBufferList,
     has_input: bool,
     initialized: bool,
+    /// What the unit was last told about rendering offline; `None` until it is told, so playback
+    /// never writes the property.
+    offline: Option<bool>,
     channels: usize,
     max_frames: usize,
     sample_rate: f64,
@@ -717,6 +721,7 @@ impl Instance {
             has_input,
             link: std::sync::Arc::new(StateLink::new(unit)),
             initialized: false,
+            offline: None,
             channels: 0,
             max_frames: 0,
             sample_rate: 48_000.0,
@@ -773,6 +778,19 @@ impl Instance {
         self.set_property(PROP_STREAM_FORMAT, scope, 0, &asbd)
     }
 
+    /// Tells the unit whether it renders offline (a bounce) or in realtime, now and again each
+    /// time `configure` has uninitialized it (a unit may refuse the write while initialized).
+    /// False when the unit refuses it now, or has no such setting; it then renders the same way
+    /// either way.
+    pub fn set_offline(&mut self, offline: bool) -> bool {
+        self.offline = Some(offline);
+        self.write_offline(offline)
+    }
+
+    fn write_offline(&self, offline: bool) -> bool {
+        self.set_property(PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, &u32::from(offline)) == 0
+    }
+
     /// (Re)configures and initializes the unit for `sample_rate`, `max_frames`-frame slices and
     /// (preferably) `channels` channels on its main input and output buses. Returns the channel
     /// count it accepted. Not realtime-safe (allocates the buffers).
@@ -781,6 +799,9 @@ impl Instance {
             // SAFETY: the unit is live and initialized.
             unsafe { AudioUnitUninitialize(self.unit) };
             self.initialized = false;
+        }
+        if let Some(offline) = self.offline {
+            let _ = self.write_offline(offline);
         }
         self.max_frames = 0;
         let mf = max_frames.clamp(1, MAX_SLICE);
@@ -1715,6 +1736,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// The unit keeps the setting through initialization, and takes the other one back.
+    #[test]
+    fn a_unit_is_told_whether_it_renders_offline() {
+        let code = u32::from_be_bytes;
+        let offline = |i: &Instance| {
+            let (mut v, mut size) = (u32::MAX, std::mem::size_of::<u32>() as u32);
+            // SAFETY: the property is a `UInt32`; `v`/`size` are locals of the right types.
+            let st = unsafe { AudioUnitGetProperty(i.unit, PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, (&mut v as *mut u32).cast(), &mut size) };
+            (st == 0).then_some(v)
+        };
+        let mut sampler = Instance::new(code(*b"aumu"), code(*b"samp"), code(*b"appl"), false).expect("AUSampler ships with macOS");
+        assert_eq!(offline(&sampler), Some(0));
+        assert!(sampler.set_offline(true));
+        sampler.configure(48_000.0, 512, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1));
+        sampler.configure(44_100.0, 256, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1), "told again when the unit is re-initialized");
+        assert!(sampler.set_offline(false));
+        assert_eq!(offline(&sampler), Some(0));
+    }
 
     #[test]
     fn a_cleared_state_link_answers_none_without_a_unit() {
