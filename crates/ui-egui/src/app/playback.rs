@@ -797,16 +797,30 @@ impl SoundApp {
 
     /// The input frames a punch's take must hold to cover the punch end as it is placed: from its
     /// first sample, which the placement offset puts before the record start, to the punch end, or
-    /// to where the output stopped rendering when that was before it, at the input's rate. `None`
-    /// without a punch or an input.
+    /// to where the output stopped rendering when that was before it, at the input's rate. A loop
+    /// recording's take covers every round up to where the output stopped. `None` without a punch
+    /// or an input.
     fn punch_frames(&self) -> Option<u64> {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
-        let end = self.punch?.end.min(rendered);
-        let input_rate = f64::from(self.recorder.as_ref()?.sample_rate);
+        let punch = self.punch?;
+        let recorder = self.recorder.as_ref()?;
+        let input_rate = f64::from(recorder.sample_rate);
+        let rate = self.engine.session().sample_rate.as_f64().max(1.0);
+        let pass = self.take_plan.as_ref().and_then(|p| p.pass).filter(|p| *p > 0);
+        let end = match pass {
+            // A loop recording: the position is folded into the loop, so the rounds gone by are
+            // counted from what the input has taken in (a round is far longer than the input lags).
+            Some(pass) if rendered >= punch.start => {
+                let taken = (recorder.taken() as f64 * rate / input_rate.max(1.0)) as Samples;
+                let rounds = (self.record_start.saturating_add(taken).saturating_sub(rendered) as f64 / pass as f64).round().max(0.0);
+                rendered.saturating_add(rounds as Samples * pass)
+            }
+            Some(_) => rendered,
+            None => punch.end.min(rendered),
+        };
         let looped = self.take_plan.as_ref().filter(|p| p.pass.is_none()).and(self.play_loop);
         let shift = self.placement_offset_logged(self.record_start, looped, self.ui.record_offset, false);
         let session = end.saturating_sub(self.record_start).saturating_add(shift).max(0);
-        let rate = self.engine.session().sample_rate.as_f64().max(1.0);
         Some((session as f64 * input_rate / rate).ceil() as u64)
     }
 
@@ -3377,48 +3391,48 @@ mod tests {
     }
 
     /// A take a record offset set wrong moves wholly out of what is recorded (a 1 s punch with
-    /// +96,000, a loop pass stopped within 2 s with -96,000) places nothing, keeps its file, and
-    /// the status says so and where the file is, not that the tracks received no input. In a
-    /// session never saved the file is in the autosave folder's media folder, beside the
-    /// session's autosave rather than in it, so it is still there after Quit.
+    /// +96,000) places nothing, keeps its file, and the status says so and where the file is, not
+    /// that the tracks received no input. In a session never saved the file is in the autosave
+    /// folder's media folder, beside the session's autosave rather than in it, so it is still
+    /// there after Quit. (A loop's passes go round the loop wherever the offset moves them; see
+    /// `a_loop_take_with_a_negative_offset_is_judged_where_stop_was_heard`.)
     #[test]
     fn a_take_the_offset_moves_out_keeps_its_file_and_says_where() {
-        for (case, pass, punch, record_offset) in [("punch", None, Some(Range::new(48_000, 96_000)), 96_000), ("loop", Some(48_000), None, -96_000)] {
-            let dir = std::env::temp_dir().join(format!("soundcraft-offset-kept-{case}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            let root = dir.join("Autosave");
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-            app.autosave_dir = Some(root.clone());
-            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
-            let track = app.engine.session().tracks[0].id;
-            let take = app.unsaved_media_dir().unwrap().join("Audio Files/Audio 1_01.wav");
-            write_wav(&take, 91_200);
-            let start = punch.map_or(0, |p: Range| p.start);
-            app.ui.record_offset = record_offset;
-            app.record_start = start;
-            app.punch = punch;
-            app.take_plan = Some(soundcraft_engine::io::Recording {
-                start,
-                pass,
-                punch,
-                placement_offset: -record_offset,
-                record_offset,
-                rate: 48_000,
-                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
-            });
-            let end = TakeEnd { record_offset, ..app.take_end(None, false) };
-            app.complete_take(end);
-            assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "{case}");
-            assert!(take.exists(), "{case}: the take stays on disk");
-            let status = app.ui.status.clone();
-            assert!(status.contains("record offset") && status.contains(&take.display().to_string()), "{case}: {status}");
-            assert!(!status.contains("received no input") && !status.contains("Loop-recorded"), "{case}: {status}");
-            // Quit, with nothing to save.
-            crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
-            app.close_autosave();
-            assert!(take.exists(), "{case}: Quit leaves the kept take");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        let (punch, record_offset) = (Range::new(48_000, 96_000), 96_000);
+        let dir = std::env::temp_dir().join(format!("soundcraft-offset-kept-punch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("Autosave");
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root.clone());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = app.unsaved_media_dir().unwrap().join("Audio Files/Audio 1_01.wav");
+        write_wav(&take, 91_200);
+        let start = punch.start;
+        app.ui.record_offset = record_offset;
+        app.record_start = start;
+        app.punch = Some(punch);
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start,
+            pass: None,
+            punch: Some(punch),
+            placement_offset: -record_offset,
+            record_offset,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        let end = TakeEnd { record_offset, ..app.take_end(None, false) };
+        app.complete_take(end);
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+        assert!(take.exists(), "the take stays on disk");
+        let status = app.ui.status.clone();
+        assert!(status.contains("record offset") && status.contains(&take.display().to_string()), "{status}");
+        assert!(!status.contains("received no input") && !status.contains("Loop-recorded"), "{status}");
+        // Quit, with nothing to save.
+        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+        app.close_autosave();
+        assert!(take.exists(), "Quit leaves the kept take");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With no autosave folder a session never saved records into a temporary folder: a take the
@@ -6040,5 +6054,114 @@ mod tests {
             status.contains("record offset") && status.contains(&take.display().to_string()),
             "the status names the offset and the file: {status}"
         );
+    }
+
+    /// Loop record 48 000..96 000 with no pre-roll, Stop exactly on the loop start after two
+    /// rounds (the playhead is folded into the loop), record offset -142: the take must hold
+    /// 2 × 48 000 + 142 frames to cover both passes as placed, so the tail waits for the packet
+    /// that is still on its way, and both passes are whole.
+    #[test]
+    fn a_loop_tail_waits_for_the_input_of_every_round() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-tail-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = dir.join("Take_01.wav");
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        app.recorder = Some(recorder);
+        app.ui.record_offset = -142;
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 96_000));
+        app.play_loop = app.punch;
+        let take = soundcraft_engine::io::Take { track, path, channels: 1 };
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: Some(48_000),
+            punch: app.punch,
+            placement_offset: 142,
+            record_offset: -142,
+            rate: 48_000,
+            takes: vec![take],
+        });
+        app.engine.transport.playing = true;
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 48_000;
+        // The input has delivered 199 packets of 480 (95 520 frames): two packets short.
+        for _ in 0..199 {
+            feed_packet(&app);
+        }
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let frames = app.punch_frames();
+        app.engine.transport.playing = false;
+        app.finish_recording();
+        app.advance_test_clock(std::time::Duration::from_millis(4));
+        let waiting = app.poll_take_tail().is_some();
+        if waiting {
+            feed_packet(&app);
+            feed_packet(&app);
+            finish_tail(&mut app);
+        }
+        let lists = &app.engine.session().track(track).unwrap().playlists;
+        let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((frames, waiting, clips), (Some(96_142), true, vec![(48_000, 48_000), (48_000, 48_000)]));
+    }
+
+    /// Loop 48 000..96 000 after a 48 000 pre-roll, no device timing (the take is placed by the
+    /// record offset alone), the take holding `frames`: the clips placed, whether the file is
+    /// still there, and the status.
+    fn loop_take_with_offset(name: &str, frames: usize, record_offset: Samples) -> (Vec<(Samples, Samples)>, bool, String) {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-offset-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = dir.join("Audio Files/Audio 1_01.wav");
+        write_wav(&take, frames);
+        app.ui.record_offset = record_offset;
+        app.record_start = 0;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: Some(48_000),
+            punch: Some(Range::new(48_000, 96_000)),
+            placement_offset: -record_offset,
+            record_offset,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.engine.transport.position = (frames as Samples).saturating_add(record_offset.min(0)).max(0);
+        app.complete_take(None, None, record_offset);
+        let lists = &app.engine.session().track(track).unwrap().playlists;
+        let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
+        let kept = take.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (clips, kept, app.ui.status.clone())
+    }
+
+    /// A loop take with a negative record offset holds the input its tail took in after Stop (as
+    /// many samples as the offset): it is judged where Stop was heard. Stopped before the middle
+    /// of the first pass, or in the pre-roll, it places nothing; past the middle, at 2.3 and 2.6
+    /// rounds, the passes are as heard.
+    #[test]
+    fn a_loop_take_with_a_negative_offset_is_judged_where_stop_was_heard() {
+        let (clips, _, status) = loop_take_with_offset("mid", 68_000 + 10_000, -10_000);
+        assert!(clips.is_empty(), "{clips:?} {status}");
+        let (clips, _, _) = loop_take_with_offset("past-mid", 76_000 + 10_000, -10_000);
+        assert_eq!(clips, [(48_000, 28_000)]);
+        let (clips, _, _) = loop_take_with_offset("2-3", 48_000 + 110_400 + 10_000, -10_000);
+        assert_eq!(clips, [(48_000, 48_000), (48_000, 48_000)]);
+        let (clips, _, _) = loop_take_with_offset("2-6", 48_000 + 124_800 + 10_000, -10_000);
+        assert_eq!(clips, [(48_000, 48_000), (48_000, 48_000), (48_000, 28_800)]);
+        let (clips, _, status) = loop_take_with_offset("pre-roll", 40_000 + 96_000, -96_000);
+        assert!(clips.is_empty(), "{clips:?} {status}");
     }
 }
