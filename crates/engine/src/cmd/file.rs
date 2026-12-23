@@ -104,13 +104,13 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("file.import_video", "`path` required"))?.to_string();
                 let at = position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0);
-                // A movie the app prepared on a worker thread (`Engine::offer_movie`) is only placed here; the
-                // path is checked the same way either way.
+                // When the app's import queue handed a movie over (`Engine::offer_movie`), this only places it. A
+                // direct call reads the file. The path is checked the same way either way.
                 crate::file_access::check_read(std::path::Path::new(&path)).map_err(crate::EngineError::Io)?;
                 match e.take_movie(std::path::Path::new(&path)) {
                     crate::OfferedMovie::Ready(movie) => crate::io::place_movie(e, &path, *movie, at),
-                    // Only the app offers, from its import queue, where this runs on the UI thread: reading the
-                    // file here would hold the window up. The queue reads it again on its worker.
+                    // The queue runs this on the UI thread, where reading the file would hold the window up. It
+                    // reads the file again on its worker.
                     crate::OfferedMovie::Stale => Err(crate::EngineError::Io(format!("{path}: the file changed while it was being imported"))),
                     crate::OfferedMovie::None => {
                         let bytes = crate::io::read_file(&path)?;
