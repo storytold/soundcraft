@@ -109,6 +109,8 @@ struct Shared {
     ring: CaptureRing,
     /// Samples lost while the ring was full.
     dropped: AtomicUsize,
+    /// Frames the take writer was given for the last take, set as it ends.
+    recorded: AtomicU64,
     /// Input callbacks so far, to tell a device that stopped sending.
     beats: AtomicU64,
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
@@ -122,7 +124,16 @@ struct Shared {
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed, input_latency: Default::default() }
+        Shared {
+            armed: AtomicBool::new(false),
+            ring,
+            dropped: AtomicUsize::new(0),
+            recorded: AtomicU64::new(0),
+            beats,
+            fault,
+            failed,
+            input_latency: Default::default(),
+        }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -397,6 +408,12 @@ impl Recorder {
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
         (takes, problem.or(slow))
     }
+
+    /// How many frames were recorded onto each track of the take [`finish`](Self::finish) ended.
+    /// Its files hold all of them, unless `finish` returned a problem.
+    pub fn recorded(&self) -> u64 {
+        self.shared.recorded.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Recorder {
@@ -407,6 +424,7 @@ impl Drop for Recorder {
 
 fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> Takes {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
+    let mut frames = 0;
     loop {
         let stopping = !shared.armed.load(Ordering::Acquire);
         // The ring holds interleaved samples and a pop can end mid-frame: write whole frames and
@@ -415,6 +433,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         let whole = block.len() - block.len() % channels.max(1);
         takes.iter_mut().for_each(|t| t.write(&block[..whole], channels));
         block.drain(..whole);
+        frames += (whole / channels.max(1)) as u64;
         if !reported && let Some(e) = takes.iter().find_map(|t| t.error.clone()) {
             *shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
             reported = true;
@@ -428,6 +447,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    shared.recorded.store(frames, Ordering::Release);
     let (mut done, mut problem) = (Vec::new(), None);
     for mut t in takes {
         t.write_header();

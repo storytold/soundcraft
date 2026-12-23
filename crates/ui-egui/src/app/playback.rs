@@ -118,7 +118,7 @@ impl SoundApp {
     /// the editor shows as sounding is not heard any more: its key goes dark, as after a Stop
     /// request ([`crate::panels::midi_editor::audition_cancelled`]). A note-on still waiting among
     /// the transport requests goes out after the Stop, so that note stays held. A loop take is kept
-    /// even when it hasn't passed the middle of its first pass.
+    /// even when it hasn't passed the middle of its first pass, if it reached the loop start.
     pub(crate) fn stop_play_unasked(&mut self) {
         let cuts = self.audition_cuts();
         self.stop_play_as(Stop::Unasked);
@@ -391,10 +391,17 @@ impl SoundApp {
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
+        // How much was recorded, when all of it was written: only then is a take that is too short
+        // to keep surely one the user discarded.
+        let mut recorded = None;
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
         let (takes, problem) = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish(),
+            (Some(r), _) => {
+                let done = r.finish();
+                recorded = done.1.is_none().then(|| r.recorded());
+                done
+            }
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
             (None, None) => (Vec::new(), None),
         };
@@ -414,7 +421,7 @@ impl SoundApp {
         let loop_audio = plan.pass.is_some() && !takes.is_empty();
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
-        let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes, stop);
+        let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes, stop, recorded);
         self.take_plan = kept;
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();

@@ -22,8 +22,15 @@ pub struct Recording {
     pub takes: Vec<Take>,
 }
 
+impl Recording {
+    fn layout(&self, stop: Stop) -> Layout {
+        Layout { start: self.start, pass: self.pass, punch: self.punch, stop }
+    }
+}
+
 /// Whether the user asked for the Stop that ends a recording. Only a Stop they asked for discards a
-/// loop take that hasn't passed the middle of its first pass.
+/// loop take that reached the loop start but not the middle of its first pass; a take cut off in
+/// the pre-roll is discarded either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     Asked,
@@ -163,7 +170,7 @@ pub struct PlacedRecording {
 /// no clip (a loop take stopped before the middle of its first pass, or one whose file could not
 /// be read) adds no step.
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
-    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[], Stop::Asked).recording()
+    add_recording_in(e, takes, plan.layout(Stop::Asked), &[], None).recording()
 }
 
 /// A take file that couldn't be read as its take was placed, which ended that take there.
@@ -186,7 +193,7 @@ pub(crate) fn place_recording_reporting(
     takes: Vec<(TrackId, PathBuf)>,
     placed: &[PathBuf],
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
-    let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, placed, Stop::Unasked);
+    let placed = add_recording_in(e, takes, plan.layout(Stop::Unasked), placed, None);
     (placed.clips, placed.unread)
 }
 
@@ -198,23 +205,29 @@ pub(crate) fn place_recording_reporting(
 /// a source names, in the session, in a document Undo or Redo can bring back, or in the session
 /// as last saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
-    finish_recording_keeping(e, plan, takes, Stop::Asked).0
+    finish_recording_keeping(e, plan, takes, Stop::Asked, None).0
 }
 
 /// [`finish_recording`], also returning the part of `plan` recovery still has to place: the takes
 /// recorded into a Media Folder that ended at a file Stop couldn't read (its drive went away, say),
 /// with the plan's start, loop and punch. `None` when there are none. A take nothing was placed
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
-/// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
+/// whose placed files recovery couldn't tell from the rest (one kept in memory, or one that went on
+/// past its first loop pass).
 ///
-/// `stop` says whether the user asked for the Stop ([`Stop`]).
+/// `stop` says whether the user asked for the Stop ([`Stop`]). `recorded` is how many frames each
+/// take holds, at the plan's rate, when the recorder wrote all it heard: a take that is discarded
+/// at that length isn't one recovery has to place, even when its file can't be read now. `None`
+/// when that isn't certain, and recovery then offers the take.
 pub fn finish_recording_keeping(
     e: &mut Engine,
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
     stop: Stop,
+    recorded: Option<u64>,
 ) -> (PlacedRecording, Option<Recording>) {
-    let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[], stop);
+    let recorded = recorded.map(|frames| session_len(frames, plan.rate, e.session().sample_rate.hz()).0);
+    let mut placed = add_recording_in(e, takes, plan.layout(stop), &[], recorded);
     let unused = std::mem::take(&mut placed.unused);
     let retry = std::mem::take(&mut placed.retry);
     let placed = placed.recording();
@@ -255,7 +268,7 @@ pub fn finish_recording_keeping(
 /// `pass` (loop recording), a take becomes one clip per complete pass plus a final partial pass
 /// past its midpoint (at most 1000), each pass after the first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None, &[], Stop::Asked).clips
+    add_recording_in(e, takes, Layout { start, pass, punch: None, stop: Stop::Asked }, &[], None).clips
 }
 
 /// What [`add_recording_in`] placed and left.
@@ -267,7 +280,8 @@ struct Placed {
     unread: Vec<Unread>,
     /// The tracks whose take, recorded into a Media Folder, ended at a file that couldn't be read,
     /// and that recovery can place the rest of from the plan: each file placed from it plays from
-    /// the Media Folder, where recovery finds it in the session, and no loop pass was placed.
+    /// the Media Folder, where recovery finds it in the session, and was placed whole, so not past
+    /// the first loop pass.
     retry: Vec<TrackId>,
 }
 
@@ -281,16 +295,12 @@ impl Placed {
 /// [`add_recording`] with an optional selection: a punch cuts each clip to it, so the material
 /// around the punch isn't overwritten; a loop's passes start at it, after any pre-roll. Also
 /// returns the files of the takes nothing was placed from, whose files could all be read.
-/// The files in `placed` are already in the session ([`place_recording_reporting`]).
-fn add_recording_in(
-    e: &mut Engine,
-    start: Samples,
-    takes: Vec<(TrackId, PathBuf)>,
-    pass: Option<Samples>,
-    punch: Option<Range>,
-    placed: &[PathBuf],
-    stop: Stop,
-) -> Placed {
+/// The files in `placed` are already in the session ([`place_recording_reporting`]); `recorded` is
+/// the takes' length at the session's rate, when it is known for certain.
+fn add_recording_in(e: &mut Engine, takes: Vec<(TrackId, PathBuf)>, layout: Layout, placed: &[PathBuf], recorded: Option<Samples>) -> Placed {
+    let Layout { pass, punch, .. } = layout;
+    // A take discarded at the length it was recorded in full is no take to retry.
+    let discarded = recorded.is_some_and(|len| recording_clips(len, layout).is_empty());
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
     // A take placed while the transport runs on (a punch-out) is decoded into memory: opening a
@@ -360,9 +370,15 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
-        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, Layout { start, pass, punch, stop }, stream);
+        // A file recorded past the first loop pass can hold the start of a pass that goes on in the
+        // next one, which isn't placed yet: recovery would take it for placed.
+        let whole = pass.is_none_or(|pass| {
+            let loop_end = punch.map_or(layout.start, |range| range.start).saturating_add(pass);
+            files.iter().fold(layout.start, |at, f| at.saturating_add(f.len)) <= loop_end
+        });
+        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, layout, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
-        if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
+        if managed && failed && linked && !discarded && (whole || clips.is_empty()) {
             retry.push(tid);
         }
         for problem in problems.into_iter().chain(placing) {
@@ -487,14 +503,19 @@ fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, Engine
     Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: Some(audio), name: take_name(path), link: None, placed: false })
 }
 
+/// The length at the session's rate `hz` of `frames` recorded at `rate`, and whether they are resampled.
+fn session_len(frames: u64, rate: u32, hz: u32) -> (Samples, bool) {
+    let resampled = rate != hz && rate > 0;
+    let frames = usize::try_from(frames).unwrap_or(usize::MAX);
+    let len = if resampled { soundcraft_dsp::offline::resampled_len(frames, rate, hz) } else { frames };
+    (i64::try_from(len).unwrap_or(i64::MAX), resampled)
+}
+
 /// A take file's length at the session's rate `hz`, from its header alone ([`probe_file`]).
 fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
     injected_read_failure(path)?;
     let info = probe_file(path)?;
-    let resampled = info.sample_rate != hz && info.sample_rate > 0;
-    let frames = usize::try_from(info.frames).unwrap_or(usize::MAX);
-    let len = if resampled { soundcraft_dsp::offline::resampled_len(frames, info.sample_rate, hz) } else { frames };
-    let len = i64::try_from(len).unwrap_or(i64::MAX);
+    let (len, resampled) = session_len(info.frames, info.sample_rate, hz);
     Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: None, name: take_name(path), link: None, placed: false })
 }
 
@@ -1434,7 +1455,7 @@ mod record_tests {
         let take = dir.join("Audio Files/Cut Loop.wav");
         write_take(&take, 400);
         let plan = Recording { start: 700, pass: Some(400), punch: Some(Range::new(1_000, 1_400)), rate: 48_000, takes: vec![] };
-        let (placed, _) = finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())], Stop::Unasked);
+        let (placed, _) = finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())], Stop::Unasked, None);
         assert_eq!(placed.clips.len(), 1);
         let clip = &e.session().track(vox).unwrap().clips()[0];
         assert_eq!((clip.start, clip.length), (1_000, 100));
@@ -1443,7 +1464,7 @@ mod record_tests {
         // Stopped in the pre-roll there is nothing of the loop to keep.
         let early = dir.join("Audio Files/Pre-roll.wav");
         write_take(&early, 300);
-        let (placed, _) = finish_recording_keeping(&mut e, &plan, vec![(vox, early.clone())], Stop::Unasked);
+        let (placed, _) = finish_recording_keeping(&mut e, &plan, vec![(vox, early.clone())], Stop::Unasked, None);
         assert!(placed.clips.is_empty());
         assert!(!early.exists());
         // After a complete pass a short last one is still left out of the clips.
