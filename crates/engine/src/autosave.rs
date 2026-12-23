@@ -225,11 +225,29 @@ impl Stamp {
 /// unreadable, so its paths are never taken from another snapshot's folder). A folder written
 /// before anchors had a file of their own names the session it came from.
 fn snapshot_links(dir: &Path, origin: Option<&str>) -> Option<PathBuf> {
-    let Ok(anchors) = std::fs::read_to_string(dir.join(LINKS)) else { return origin.map(PathBuf::from) };
+    let anchors = match std::fs::read_to_string(dir.join(LINKS)) {
+        Ok(anchors) => anchors,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return origin.map(PathBuf::from),
+        Err(_) => return None,
+    };
     let stamp = Stamp::of_file(&dir.join(SESSION))?;
     let anchors: Vec<Anchor> = serde_json::from_str(&anchors).ok()?;
     let anchor = anchors.into_iter().find(|a| (a.len, a.hash) == (stamp.len, stamp.hash))?;
     anchor.from.map(PathBuf::from)
+}
+
+/// The path to store for an audio file that stays where it is: its full path `file` when that
+/// opens (and is valid Unicode, so it names the file). A folder above the file can have a name that
+/// a stored path may not (`AUX`); then the path from `base`, the session's folder, is kept when it
+/// opens, as stored (`stored`) or worked out from `file`: it is how the song's own files are named.
+/// `None` when there is none, and the audio has to be copied.
+fn reference_path(stored: &str, file: &Path, base: Option<&Path>, opens: impl Fn(&str) -> bool) -> Option<String> {
+    if let Some(full) = file.to_str().filter(|full| opens(full)) {
+        return Some(full.to_owned());
+    }
+    let short =
+        base.and_then(|b| file.strip_prefix(b).ok()).and_then(|rest| rest.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>());
+    [Some(stored.to_owned()), short.map(|parts| parts.join("/"))].into_iter().flatten().find(|path| opens(path))
 }
 
 /// An open session's autosave folder, locked while the session is open so a later launch can tell
@@ -299,14 +317,16 @@ impl Autosave {
             if let Some(f) = &file
                 && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
-                let full = f.to_string_lossy().into_owned();
-                // A folder above the file can have a name that a stored path may not (`AUX`). Its
-                // path from the session's folder still opens; without one the audio is copied.
-                if !opens(&full) && opens(&src.path) {
+                if let Some(path) = reference_path(&src.path, f, base.as_deref(), opens) {
+                    src.path = path;
                     continue;
                 }
-                if opens(&full) || crate::io::linked(src) || audio.is_none() {
-                    src.path = full;
+                // Nothing to copy, or no path that opens: the path is kept for the report of the
+                // media that can't be found.
+                if crate::io::linked(src) || audio.is_none() {
+                    if let Some(path) = f.to_str() {
+                        src.path = path.to_owned();
+                    }
                     continue;
                 }
             }
@@ -353,6 +373,7 @@ impl Autosave {
         let mut stamp = Stamp::new();
         stamp.add(text.as_bytes());
         let anchor = stamp.anchor(links.and_then(|l| l.into_os_string().into_string().ok()));
+        // (A snapshot of the same bytes as the one before it is that snapshot under the new anchor.)
         let anchors: Vec<_> = self.anchor.iter().filter(|a| (a.len, a.hash) != (anchor.len, anchor.hash)).chain([&anchor]).collect();
         let anchors = serde_json::to_string(&anchors).map_err(|err| EngineError::Io(err.to_string()))?;
         write_atomically(&self.dir.join(LINKS), anchors.as_bytes())?;
@@ -1192,9 +1213,20 @@ mod tests {
         let mut r = Engine::default();
         assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&r), [0.5]);
-        // Never saved, playing a file there: nothing to be relative to.
+        // A take placed since the last save has its full path: it is kept by its path from the
+        // song's folder, not copied, as it is already in the song's `Audio Files`.
         let take = dir.join("AUX/Audio Files").join(Path::new(&e.session().sources[0].path).file_name().unwrap());
         e.session_mut().sources[0].path = take.to_string_lossy().into_owned();
+        let root = dir.join("Placed");
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), Some(&path), None).unwrap();
+        assert!(!a.dir.join("Audio Files").exists(), "no copy of audio the song holds");
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
+        // Never saved, playing a file there: nothing to be relative to.
+        e.session_mut().folder = None;
         let root = dir.join("Unsaved");
         let mut a = Autosave::create(&root, "Song").unwrap();
         a.write(e.session(), None, None).unwrap();
