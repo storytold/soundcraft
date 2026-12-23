@@ -3,7 +3,8 @@
 //!
 //! Each step on a plugin is a process of its own with a time limit, so a plugin that crashes, hangs
 //! or waits for an answer in a window ends its own row and nothing else. The settings, the scan and
-//! the sessions are the run's own: the user's are neither read nor changed.
+//! the sessions are the run's own: the check neither reads nor changes the user's. The plugins are
+//! real code that runs with the user's permissions, though.
 
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
@@ -155,10 +156,17 @@ fn ended(status: ExitStatus, out: String, err: &str) -> Ended {
     }
 }
 
-/// What the command `id` answered in the output of a run.
+/// What the command `id` answered in the output of a run. A plugin loaded in the process can print
+/// to the same stream, even without ending its line: the answer is the first `id: ` whose rest is
+/// the JSON of one line, wherever in the line it starts.
 fn answer(out: &str, id: &str) -> Result<Value, String> {
-    let line = out.lines().find_map(|l| l.strip_prefix(id)?.strip_prefix(": ")).ok_or_else(|| format!("no answer from {id}"))?;
-    serde_json::from_str(line).map_err(|e| format!("{id}: {e}"))
+    let marker = format!("{id}: ");
+    let mut said = out.lines().filter_map(|l| l.find(&marker).map(|at| &l[at + marker.len()..]));
+    let first = said.next().ok_or_else(|| format!("no answer from {id}"))?;
+    std::iter::once(first)
+        .chain(said)
+        .find_map(|rest| serde_json::from_str(rest).ok())
+        .map_or_else(|| serde_json::from_str(first).map_err(|e| format!("{id}: {e}")), Ok)
 }
 
 /// A plugin from the catalog.
@@ -664,6 +672,14 @@ fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
     Err(format!("{} is full of old runs", dir.display()))
 }
 
+/// Puts `text` at `table` in one step: the file is made in the run's folder and moved over what is
+/// there, so a reader or a run stopped halfway never sees half a table, and a link in its place is
+/// replaced, not written through.
+fn publish(r: &Runner, table: &Path, text: &str) -> Result<(), String> {
+    let new = r.file("results.md");
+    std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, table)).map_err(|e| format!("{}: {e}", table.display()))
+}
+
 /// Finds the plugins, runs each through its steps and writes `table`.
 fn check_all(r: &Runner, o: &Options, table: &Path) -> Result<(), String> {
     let dry = prepare(r)?;
@@ -697,7 +713,7 @@ fn check_all(r: &Runner, o: &Options, table: &Path) -> Result<(), String> {
             suspects.push(line);
         }
         // Written as it goes: a run stopped halfway keeps what it has.
-        std::fs::write(table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
+        publish(r, table, &text)?;
     }
     let failures: Vec<&Value> = list["failures"].as_array().into_iter().flatten().collect();
     let _ = write!(text, "\n{count} plugins, {} to look at, {} files that didn't load in the scan.\n", suspects.len(), failures.len());
@@ -708,7 +724,7 @@ fn check_all(r: &Runner, o: &Options, table: &Path) -> Result<(), String> {
         let name = f["path"].as_str().map(Path::new).and_then(Path::file_name).map(|n| n.to_string_lossy()).unwrap_or_default();
         let _ = write!(text, "\n- {} `{name}` didn't load.", f["format"].as_str().unwrap_or_default());
     }
-    std::fs::write(table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
+    publish(r, table, &text)?;
     println!("{count} plugins, {} to look at: {}", suspects.len(), table.display());
     Ok(())
 }
@@ -746,6 +762,29 @@ mod tests {
         let upside_down: Vec<Vec<f32>> = dry.iter().map(|c| c.iter().map(|s| -0.5 * s).collect()).collect();
         assert_eq!(lag(&dry, &upside_down), "none");
         assert_eq!(lag(&dry, &vec![vec![0.0; FRAMES]; 2]), "can't tell");
+    }
+
+    #[test]
+    fn an_answer_is_found_among_a_plugins_own_output() {
+        assert_eq!(answer("a: {\"x\":1}\n", "a").unwrap()["x"], 1);
+        assert_eq!(answer("loading...\nnoise a: x\nb: {}\nmore noise a: {\"x\":2}\n", "a").unwrap()["x"], 2);
+        assert!(answer("b: {}\n", "a").unwrap_err().contains("no answer"));
+        assert!(answer("a: nope\n", "a").unwrap_err().starts_with("a: "));
+    }
+
+    #[test]
+    fn a_table_replaces_what_is_there() {
+        let dir = std::env::temp_dir().join(format!("xtask-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Runner { cli: PathBuf::new(), dir: dir.clone(), timeout: Duration::from_secs(1) };
+        let (table, other) = (dir.join("table.md"), dir.join("other.md"));
+        std::fs::write(&other, "mine").unwrap();
+        publish(&r, &table, "one").unwrap();
+        publish(&r, &table, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&table).unwrap(), "two");
+        assert!(!r.file("results.md").exists(), "nothing is left of the file it was made in");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "mine");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

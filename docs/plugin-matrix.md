@@ -19,16 +19,22 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   crashes, hangs or waits for an answer in a window ends its own row and nothing else. Nothing is
   ever clicked. The first scan, which loads every plugin file, is the exception: it gets an hour, or
   `--timeout` if that is longer, and two minutes for each file.
-- **Your settings and sessions are left alone.** The scan, the settings and the sessions are in a
+- **Your settings and sessions are left alone by the check itself.** The scan, the settings and the sessions are in a
   new folder inside the output folder (`run-…`), removed when the run ends, or by the next run if you stopped this one with Ctrl-C.
   If one can't be removed, the command says so and the next run tries again. What stays is a folder of a run that was
   stopped in its very first moment, or on a drive that can't lock files: delete that one yourself. The plugins themselves are the installed ones, with their own files and licences.
+  The plugins are real code, and the first scan loads every installed plugin file, `--only` too, with
+  your account's permissions: the time limit stops the wait, not what a plugin already did. Run it on
+  a computer whose plugins you trust.
 - **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
-  in `CLAP_PATH` or `VST3_PATH`.
+  in `CLAP_PATH` or `VST3_PATH`. A relative folder there is made absolute first, so on Linux and macOS
+  one can't be used from a folder whose path has a `:` in it: name it from the root.
 - **Folders and the plugins' own messages are left out of the table**, but it does list what is
   installed. Think before you publish one.
 - **Every run writes the table anew**, one with `--only` too: use another `--out` to keep the last one.
   A run that ends with an error before the first plugin leaves the last table as it was.
+  The table is replaced in one step, so a reader never sees half of one; two runs into the same
+  `--out` still write the same file, and the last to finish wins: give each its own.
 
 ## Columns
 
