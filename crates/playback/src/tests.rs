@@ -1376,9 +1376,10 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     let mut out = vec![0.0f32; 4096];
     st.fill(&mut out, 2);
     assert!(!shared.playing.load(Ordering::Relaxed));
-    // The input keeps coming: one block is not yet enough to start reading from.
-    ring.push(&[0.5; 4096]);
-    ring.push(&[0.5; 4096]);
+    // The input keeps coming: fewer than three blocks are not enough to start reading from.
+    for _ in 0..3 {
+        ring.push(&[0.5; 4096]);
+    }
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "armed alone: the input is not heard (#42)");
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_none_or(|m| m.peak[0] < 1e-6), "nor metered");
@@ -1670,9 +1671,10 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     tx.send(Cmd::Recording(true, 1)).unwrap();
     tx.send(Cmd::Punch(Some(punch))).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-    // One block is not yet enough to start reading from.
-    ring.push(&[0.6; 4096]);
-    ring.push(&[0.6; 4096]);
+    // Fewer than three blocks are not enough to start reading from.
+    for _ in 0..3 {
+        ring.push(&[0.6; 4096]);
+    }
     st.fill(&mut out, 2);
     for (at, x) in out.iter().step_by(2).enumerate() {
         let want = if punch.contains(at as i64) { input } else { clip };

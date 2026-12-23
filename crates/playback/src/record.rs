@@ -879,6 +879,25 @@ struct Reader {
     trim: f64,
     /// The steady part of `trim`: the clock difference learned so far.
     drift: f64,
+    /// The input frame before the ring's tail, one sample per channel: the curve through the
+    /// samples needs it, and the input callback may have overwritten it in the ring.
+    before: Box<[f32]>,
+}
+
+/// Most the read speed bends, beside the clock difference learned, to work off input that piled up
+/// or ran short: 0.12 %, two cents, which is not heard as out of tune. When two clocks differ, the
+/// callbacks slip past each other now and then, and a whole input block appears or is missing at
+/// once: that is worked off slowly. Half of this no longer follows a clock 0.1 % off.
+const BEND: f64 = 0.0012;
+
+/// The value at `t` (0 to 1) between the samples `a` and `b`, on a cubic (Hermite) curve that also
+/// goes by their neighbours: exactly `a` at 0. A straight line dulls the top end, by 2 dB at
+/// 10 kHz halfway between samples at 48 kHz.
+fn between(before: f32, a: f32, b: f32, after: f32, t: f32) -> f32 {
+    let c1 = 0.5 * (b - before);
+    let c2 = before - 2.5 * a + 2.0 * b - 0.5 * after;
+    let c3 = 0.5 * (after - before) + 1.5 * (a - b);
+    ((c3 * t + c2) * t + c1) * t + a
 }
 
 /// Live input from the input callback to the output callback, for input monitoring. The samples
@@ -940,7 +959,17 @@ impl InputRing {
             overflowed: AtomicBool::new(false),
             dropped_at: AtomicUsize::new(0),
             peaks: (0..ch.min(64)).map(|_| AtomicU32::new(0)).collect(),
-            reader: Mutex::new(Reader { phase: 0.0, primed: false, extra: 0, low: usize::MAX, window: 0, target: 0, trim: 0.0, drift: 0.0 }),
+            reader: Mutex::new(Reader {
+                phase: 0.0,
+                primed: false,
+                extra: 0,
+                low: usize::MAX,
+                window: 0,
+                target: 0,
+                trim: 0.0,
+                drift: 0.0,
+                before: vec![0.0; ch].into(),
+            }),
         })
     }
 
@@ -1060,10 +1089,14 @@ impl InputRing {
         let (burst, early) = (demand.max(push), demand.min(push));
         let beside = room.saturating_sub(burst).saturating_sub(early.saturating_mul(2));
         let reserve = need.max(push.saturating_add(2)).saturating_add(16).saturating_add(r.extra).min(beside);
-        // Reading starts once the input covers this callback and the reserve; a whole burst,
-        // where the ring is too small for that much reserve, so that what is left before the
-        // next burst is not nothing.
-        let start = need.saturating_add(reserve.max(burst));
+        // What a start keeps: this callback, the reserve and one input block more. How much of
+        // that block is used up before the next one comes depends on how the callbacks fall
+        // (on one interface they come together, now one first, now the other): with less, some
+        // starts are short of the reserve and play flat until they have it.
+        let keep = need.saturating_add(reserve).saturating_add(push).min(beside.saturating_add(burst));
+        // Reading starts once that much is there; a whole burst, where the ring is too small for
+        // that much reserve, so that what is left before the next burst is not nothing.
+        let start = need.saturating_add(reserve.max(burst)).max(keep);
         // The input side dropped a block: reading stood still and all of it is old. A ring that
         // is merely full holds fresh input that has not been read yet.
         if overflowed {
@@ -1073,8 +1106,7 @@ impl InputRing {
         }
         if !r.primed {
             // Wait for the start while the ring has room for another burst, and for the callback
-            // itself in any case; then read from the newest input, keeping the callback and the
-            // whole reserve, and the input block they come with, when that much is there.
+            // itself in any case; then read from the newest input.
             let more_fits = avail.saturating_add(burst) <= room;
             if avail < need || (avail < start && more_fits) {
                 // A callback of more than half the ring: the input of the next one does not fit
@@ -1087,15 +1119,19 @@ impl InputRing {
                 self.tail.store(tail, Ordering::Release);
                 return;
             }
-            let keep = need.saturating_add(reserve).saturating_add(push).min(beside.saturating_add(burst)).min(avail);
-            tail = head.wrapping_sub(keep * ch);
-            avail = keep;
-            *r = Reader { primed: true, extra: r.extra, phase: 0.0, low: usize::MAX, window: 0, target: 0, trim: r.drift, drift: r.drift };
+            avail = keep.min(avail);
+            tail = head.wrapping_sub(avail * ch);
+            // The buffer for the frame before moves over: nothing is allocated or freed here.
+            let mut before = std::mem::take(&mut r.before);
+            // Nothing was heard before the first frame.
+            before.iter_mut().enumerate().for_each(|(c, x)| *x = self.sample(tail.wrapping_add(c)));
+            *r = Reader { primed: true, extra: r.extra, phase: 0.0, low: usize::MAX, window: 0, target: 0, trim: r.drift, drift: r.drift, before };
         }
         let step = ratio * (1.0 + r.trim);
         for f in 0..frames {
             // Move past the input frames already read; keep the one at `phase` and the next.
             while r.phase >= 1.0 && avail >= 2 {
+                r.before.iter_mut().enumerate().for_each(|(c, x)| *x = self.sample(tail.wrapping_add(c)));
                 tail = tail.wrapping_add(ch);
                 avail -= 1;
                 r.phase -= 1.0;
@@ -1110,8 +1146,11 @@ impl InputRing {
             let fr = r.phase as f32;
             for c in 0..ch {
                 let (a, b) = (self.sample(tail.wrapping_add(c)), self.sample(tail.wrapping_add(ch + c)));
+                // The frame after is missing only just before the input runs dry.
+                let after = if avail > 2 { self.sample(tail.wrapping_add(2 * ch + c)) } else { b };
+                let before = r.before.get(c).copied().unwrap_or(a);
                 if let Some(x) = out.get_mut(c).and_then(|o| o.get_mut(f)) {
-                    *x = a + (b - a) * fr;
+                    *x = between(before, a, b, after, fr);
                 }
             }
             r.phase += step;
@@ -1126,16 +1165,23 @@ impl InputRing {
             let window = (session_rate as usize / 2).max(1);
             if r.window >= window {
                 let over = r.low as f64 - r.target as f64;
+                // Up to an input block over the reserve (and the few frames `need` rounds up) is
+                // no backlog: it depends on which callback comes first. Correcting it would put a
+                // start out of tune, on one clock too.
+                let over = if over > 0.0 { (over - (push + 4) as f64).max(0.0) } else { over };
                 if over > (push.max(need) + self.rate.max(1) as usize / 100) as f64 {
                     // Far behind (more than 10 ms late): drop the excess at once.
-                    let skip = over as usize;
-                    tail = tail.wrapping_add(skip.min(avail.saturating_sub(2)) * ch);
+                    let skip = (over as usize).min(avail.saturating_sub(2));
+                    if skip > 0 {
+                        tail = tail.wrapping_add(skip * ch);
+                        r.before.iter_mut().enumerate().for_each(|(c, x)| *x = self.sample(tail.wrapping_sub(ch).wrapping_add(c)));
+                    }
                     r.trim = r.drift;
                 } else {
-                    // The two clocks differ: learn by how much, and work the rest off quickly.
-                    let rate = over / (window as f64 * ratio);
-                    r.drift = (r.drift + 0.1 * rate).clamp(-0.005, 0.005);
-                    r.trim = (r.drift + 0.5 * rate).clamp(-0.005, 0.005);
+                    // The two clocks differ: learn by how much, and work the rest off.
+                    let bend = (0.5 * over / (window as f64 * ratio)).clamp(-BEND, BEND);
+                    r.drift = (r.drift + 0.004 * bend).clamp(-0.005, 0.005);
+                    r.trim = (r.drift + bend).clamp(-0.005, 0.005);
                 }
                 r.low = usize::MAX;
                 r.window = 0;
@@ -1207,6 +1253,86 @@ mod ring_tests {
             assert_eq!(dry, 0, "{rate} Hz, {push} in, {pop} out");
             assert!(roughness(&out) < 0.14, "{rate} Hz, {push} in, {pop} out: {}", roughness(&out));
             assert!(out.iter().skip(48_000).any(|v| v.abs() > 0.9), "the input is heard");
+        }
+    }
+
+    /// With one clock nothing has to be corrected, whatever the two callback sizes and whichever
+    /// callback comes first: from the first sample on, what is heard is the input, only later. A
+    /// read speed off by anything (out of tune) or a read between samples (a duller top end)
+    /// changes the samples.
+    #[test]
+    fn on_one_clock_the_input_is_heard_unchanged_from_the_start() {
+        // Input that repeats nowhere, so that it matches the output at one delay only.
+        let noise = |k: usize| ((k as u32).wrapping_mul(0x9E37_79B9).rotate_left(13).wrapping_mul(0x85EB_CA51) >> 8) as f32 / 16_777_216.0 + 0.01;
+        for (push, pop) in [(64, 64), (128, 128), (512, 512), (1024, 1024), (1024, 256), (256, 1024), (512, 480), (480, 512)] {
+            for first in [0, push / 2, push - 1] {
+                let ring = InputRing::sized(1, 48_000, push);
+                let (mut out, mut block) = (Vec::new(), vec![vec![0.0f32; 512]]);
+                let mut k = 0;
+                while out.len() < 4 * 48_000 {
+                    while k + first <= out.len() {
+                        ring.push(&(k..k + push).map(noise).collect::<Vec<f32>>());
+                        k += push;
+                    }
+                    let mut left = pop;
+                    while left > 0 {
+                        let n = left.min(512);
+                        ring.pop_into(&mut block, n, pop, 48_000);
+                        out.extend_from_slice(&block[0][..n]);
+                        left -= n;
+                    }
+                }
+                let start = out.iter().position(|v| *v != 0.0).expect("the input is heard");
+                let from = (0..k).find(|k| noise(*k) == out[start]).expect("what is heard first is an input sample");
+                let off = out[start..].iter().enumerate().position(|(i, v)| *v != noise(from + i));
+                assert_eq!(off, None, "{push} in, {pop} out, first input {first} late: not the input any more after so many samples");
+            }
+        }
+    }
+
+    /// Two clocks 0.1 % apart: the callbacks slip past each other every few seconds, and an input
+    /// block more or less is there at once. That is worked off without being heard: the read
+    /// speed stays within five cents of the input's (about where a tone starts to sound out of
+    /// tune), and a 10 kHz tone, always read between samples, keeps its level within 1 dB.
+    #[test]
+    fn two_clocks_slip_without_a_change_in_pitch_or_level() {
+        for (push, pop) in [(256, 256), (512, 512), (1024, 1024)] {
+            for drift in [0.001, -0.001] {
+                let (ring, tone) = (InputRing::sized(1, 48_000, push), InputRing::sized(1, 48_000, push));
+                let (mut out, mut block, mut k) = (Vec::new(), vec![vec![0.0f32; 512]], 0usize);
+                let mut level = Vec::new();
+                while out.len() < 30 * 48_000 {
+                    while (k + push) as f64 <= (out.len() + pop) as f64 * (1.0 + drift) {
+                        // A ramp counts the input frames read; it is heard as it is between samples too.
+                        ring.push(&(k..k + push).map(|i| i as f32).collect::<Vec<f32>>());
+                        tone.push(
+                            &(k..k + push).map(|i| (std::f64::consts::TAU * 10_000.0 * i as f64 / 48_000.0).sin() as f32).collect::<Vec<f32>>(),
+                        );
+                        k += push;
+                    }
+                    let mut left = pop;
+                    while left > 0 {
+                        let n = left.min(512);
+                        ring.pop_into(&mut block, n, pop, 48_000);
+                        out.extend_from_slice(&block[0][..n]);
+                        tone.pop_into(&mut block, n, pop, 48_000);
+                        level.extend_from_slice(&block[0][..n]);
+                        left -= n;
+                    }
+                }
+                let case = format!("{push} in, {pop} out, drift {drift}");
+                assert_eq!(ring.underruns(), 0, "{case}");
+                let start = out.iter().position(|v| *v > 0.0).expect("the input is heard");
+                for (i, w) in out[start..].as_chunks::<4_800>().0.iter().enumerate() {
+                    let cents = 1_200.0 * (f64::from(w[4_799] - w[0]) / 4_799.0).log2();
+                    assert!(cents.abs() < 5.0, "{case}: {cents} cents off after {} s", i as f64 / 10.0);
+                }
+                for w in level[start + 48..].as_chunks::<480>().0 {
+                    let rms = (w.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / 480.0).sqrt();
+                    let db = 20.0 * (rms * std::f64::consts::SQRT_2).log10();
+                    assert!(db.abs() < 1.0, "{case}: the 10 kHz tone at {db} dB");
+                }
+            }
         }
     }
 
@@ -1484,8 +1610,8 @@ mod ring_tests {
     }
 
     /// Whatever the device rate, channel count and callback size Setup can choose, a ring sized
-    /// for that callback has room for the reader's start (this read and its reserve) plus the
-    /// next input callback.
+    /// for that callback has room for the reader's start (this read, its reserve and an input
+    /// block) plus the next input callback.
     #[test]
     fn the_ring_holds_the_readers_start_and_the_next_callback() {
         for rate in [8_000u32, 11_025, 16_000, 22_050, 44_100, 48_000, 96_000, 192_000] {
@@ -1510,13 +1636,9 @@ mod ring_tests {
 
     fn holds_the_start(ring: &InputRing, rate: u32, ch: usize, push: usize) {
         let need = (512.0 * f64::from(rate) / 48_000.0).ceil() as usize + 2;
-        let reserve = need.max(push + 2) + 16;
+        let start = need + need.max(push + 2) + 16 + push;
         let room = ring.slots.len() / ch;
-        assert!(
-            need + reserve + push < room,
-            "{rate} Hz, {ch} ch, {push}-frame callbacks: start {} + callback {push} >= ring {room}",
-            need + reserve
-        );
+        assert!(start + push < room, "{rate} Hz, {ch} ch, {push}-frame callbacks: start {start} + callback {push} >= ring {room}");
     }
 
     /// NaN and infinities from the device monitor as silence.
