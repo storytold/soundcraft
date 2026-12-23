@@ -397,6 +397,8 @@ fn a_value_the_plugin_window_rounds_writes_no_automation() {
     app.run("transport.play", json!({})).unwrap();
     let mut h = harness(app);
     h.state_mut().run("mix.instrument_param", json!({"track": t, "param": "root_note", "value": 60.4})).unwrap();
+    // Long enough for a pass to write what the window did.
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
     h.run_steps(8);
     let track = h.state().engine.session().track(TrackId(t)).unwrap();
     assert_eq!(track.instrument.as_ref().unwrap().params["root_note"], 60.0, "the window rounded it");

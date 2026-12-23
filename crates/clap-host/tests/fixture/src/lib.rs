@@ -300,12 +300,17 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
         }
         Some(unsafe { &*pr.audio_inputs })
     };
+    let mut next = 0u32;
     if f.gui_edit_pending {
+        // The edit comes after what the host sets at the start of the block.
+        while next < count && unsafe { &*(ev.get.unwrap())(pr.in_events, next) }.time == 0 {
+            apply(f, unsafe { &*(ev.get.unwrap())(pr.in_events, next) });
+            next += 1;
+        }
         f.gui_edit_pending = false;
         f.gain = 0.25;
         unsafe { push_gui_edit(pr) };
     }
-    let mut next = 0u32;
     let mut last_time = 0u32;
     for i in 0..n {
         while next < count {

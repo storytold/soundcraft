@@ -18,6 +18,8 @@ pub struct ParamGesture {
     pub before: Option<f32>,
     /// Still held. False when it was let go since the last call.
     pub held: bool,
+    /// It was let go and grabbed again since the last call.
+    pub regrabbed: bool,
 }
 
 /// A gesture in the plugin's own numbers (see [`GestureTracker::take`]).
@@ -27,6 +29,7 @@ pub struct RawGesture {
     pub value: f64,
     pub before: Option<f64>,
     pub held: bool,
+    pub regrabbed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,8 +41,12 @@ struct Open {
     held: bool,
     /// Taken hold of with the mouse, or moved: someone's hand is on it.
     hand: bool,
+    /// Taken hold of with the mouse.
+    pressed: bool,
     /// Grabbed since the last [`GestureTracker::take`].
     fresh: bool,
+    /// Let go and grabbed again since then.
+    regrabbed: bool,
 }
 
 /// Follows a plugin's begin, change and end calls for the plugin hosts, by the format's own
@@ -92,9 +99,19 @@ impl GestureTracker {
         }
         self.opening_until = None;
         if let Some(g) = self.open.iter_mut().find(|g| g.id == id) {
-            (g.held, g.hand) = (true, g.hand || pressed);
+            g.regrabbed |= !g.held;
+            (g.held, g.hand, g.pressed) = (true, g.hand || pressed, pressed);
         } else if self.open.len() < Self::MAX {
-            self.open.push(Open { id, before: self.known.get(&id).copied(), value: None, held: true, hand: pressed, fresh: true });
+            self.open.push(Open {
+                id,
+                before: self.known.get(&id).copied(),
+                value: None,
+                held: true,
+                hand: pressed,
+                pressed,
+                fresh: true,
+                regrabbed: false,
+            });
         }
     }
 
@@ -118,7 +135,8 @@ impl GestureTracker {
 
     /// The plugin said it replaced its values itself (a preset): what began since the last
     /// [`Self::take`] was not a hand. Nor is what begins before the next one: the values may come
-    /// from the audio thread, a little after the word.
+    /// from the audio thread, a little after the word. A single control the mouse is still on stays a
+    /// hand: some plugins say so whenever one control moves others.
     pub fn values_replaced(&mut self) {
         self.replaced = 2;
     }
@@ -147,7 +165,8 @@ impl GestureTracker {
         }
         if self.replaced > 0 {
             self.replaced -= 1;
-            self.open.retain(|g| !g.fresh);
+            let one = self.open.iter().filter(|g| g.fresh).count() == 1;
+            self.open.retain(|g| !g.fresh || (one && g.held && g.pressed));
         }
         let instant = |g: &Open| g.fresh && !g.held && g.value.is_some();
         if self.open.iter().filter(|g| instant(g)).count() > 1 {
@@ -157,11 +176,11 @@ impl GestureTracker {
             .open
             .iter()
             .filter(|g| g.hand)
-            .filter_map(|g| Some(RawGesture { id: g.id, value: g.value?, before: g.before, held: g.held }))
+            .filter_map(|g| Some(RawGesture { id: g.id, value: g.value?, before: g.before, held: g.held, regrabbed: g.regrabbed }))
             .collect();
         self.open.retain(|g| g.held);
         for g in &mut self.open {
-            g.fresh = false;
+            (g.fresh, g.regrabbed) = (false, false);
         }
         out
     }
@@ -172,7 +191,7 @@ mod tests {
     use super::{GestureTracker, RawGesture};
 
     fn raw(id: u32, value: f64, before: Option<f64>, held: bool) -> RawGesture {
-        RawGesture { id, value, before, held }
+        RawGesture { id, value, before, held, regrabbed: false }
     }
 
     #[test]
@@ -270,5 +289,36 @@ mod tests {
         assert_eq!(t.take(|_| 1.0).len(), 2, "a click after that is a hand again");
         t.clear();
         assert!(t.take(|_| 1.0).is_empty());
+    }
+
+    /// Some plugins say their values changed whenever one control moves others.
+    #[test]
+    fn the_one_control_the_mouse_is_on_is_a_hand_also_when_it_changes_others() {
+        let mut t = GestureTracker::default();
+        t.begin(1, true);
+        t.change(1, 0.5);
+        t.values_replaced();
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.5, None, true)]);
+        t.clear();
+        // A preset caught in the middle, clicked on in the plugin's window.
+        for id in [1, 2] {
+            t.begin(id, true);
+            t.change(id, 0.5);
+        }
+        t.values_replaced();
+        assert!(t.take(|_| 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_control_let_go_and_grabbed_again_between_two_calls_says_so() {
+        let mut t = GestureTracker::default();
+        t.begin(1, true);
+        t.change(1, 0.5);
+        t.take(|_| 1.0);
+        t.end(1);
+        t.begin(1, true);
+        t.change(1, 0.6);
+        assert_eq!(t.take(|_| 1.0), vec![RawGesture { regrabbed: true, ..raw(1, 0.6, None, true) }]);
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.6, None, true)], "once");
     }
 }

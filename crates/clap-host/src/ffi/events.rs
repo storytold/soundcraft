@@ -22,9 +22,16 @@ pub(crate) enum Report {
 /// the control held.
 const GESTURE_ROOM: usize = 64;
 
-/// Queues a report, never growing the queue. False when there was no room for it.
+/// Queues a report, never growing the queue. False when there was no room for it. An end in a queue
+/// full of begins and ends (a large preset) takes the place of a begin whose end is queued too.
 pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
     let room = if matches!(report, Report::Value(..)) { GESTURE_ROOM } else { 0 };
+    if matches!(report, Report::End(_)) && queue.len() >= queue.capacity() {
+        let ended = |(i, r): (usize, &Report)| matches!(*r, Report::Begin(id) if queue.iter().skip(i).any(|e| *e == Report::End(id)));
+        if let Some(i) = queue.iter().enumerate().position(ended) {
+            queue.remove(i);
+        }
+    }
     let fits = queue.len().saturating_add(room) < queue.capacity();
     if fits {
         queue.push(report);
@@ -256,4 +263,26 @@ pub(super) unsafe extern "C" fn ostream_write(stream: *const clap_ostream, buffe
     let src = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), n) };
     v.extend_from_slice(src);
     i64::try_from(n).unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Report, queue_report};
+
+    #[test]
+    fn an_end_always_finds_room_among_the_gestures_of_a_large_preset() {
+        let mut queue = Vec::with_capacity(100);
+        let mut id = 0;
+        while queue.len() < queue.capacity() {
+            id += 1;
+            queue_report(&mut queue, Report::Begin(id));
+            queue_report(&mut queue, Report::End(id));
+        }
+        let full = queue.capacity();
+        assert!(!queue_report(&mut queue, Report::Begin(1_000)), "a begin waits");
+        assert!(queue_report(&mut queue, Report::End(1_001)), "held since before the preset");
+        assert_eq!((queue.len(), queue.capacity()), (full, full));
+        assert_eq!(queue.last(), Some(&Report::End(1_001)));
+        assert!((1..=id).all(|id| queue.contains(&Report::End(id))));
+    }
 }

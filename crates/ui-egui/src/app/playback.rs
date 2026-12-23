@@ -589,13 +589,23 @@ impl SoundApp {
         true
     }
 
-    /// Stops writing a lane at `at`: the curve it had before the pass plays from there.
+    /// Stops writing a lane at `at`: the curve it had before the pass plays from there, also when it
+    /// was gliding back to it. A lane that came with another plugin meanwhile is left as it is.
     pub(crate) fn end_lane(&mut self, key: &(TrackId, String), at: Samples) {
-        self.write_pass.returning.retain(|r| r.0 != *key);
-        if let Some(curve) = self.write_pass.writing.get(key).and_then(|_| self.curve_before(key.0, &key.1, at)) {
-            self.put_point(key.0, &key.1, at, curve, i64::MIN);
+        let (t, param) = key;
+        let began = self.write_pass.began.get(key).copied();
+        let lane = soundcraft_model::parse_auto_param(param).and_then(|p| self.engine.session().track(*t)?.lane(&p));
+        let ours = lane.is_some_and(|l| l.points.iter().any(|p| Some(p.at) == began));
+        if let Some(i) = self.write_pass.returning.iter().position(|r| r.0 == *key) {
+            let (_, lane, back) = self.write_pass.returning.remove(i);
+            if ours {
+                self.cut_glide(*t, param, &lane, back, at);
+            }
+        } else if let Some(curve) = self.curve_before(*t, param, at).filter(|_| ours) {
+            self.put_point(*t, param, at, curve, i64::MIN);
         }
         self.write_pass.writing.remove(key);
+        self.write_pass.levels.remove(key);
     }
 
     /// The value a lane had at `at` before this pass wrote it.

@@ -52,6 +52,8 @@ fn main() {
     ed.open().expect("opening again just raises it");
     // What it does in its first moments isn't someone's hand.
     std::thread::sleep(soundcraft_dsp::GestureTracker::OPENING);
+    // Automation moves it meanwhile: a gesture starts from there.
+    p.set_param("7", 1.5);
     // The fixture "edits" the gain in its GUI; the edit arrives as an output event of the next
     // block and is reported (in SoundCraft units) by idle.
     let io = block(&mut p);
@@ -77,7 +79,7 @@ fn main() {
         assert!(ed.is_open(), "{name:?}");
     }
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
-    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 0.25, before: Some(1.0), held: false }]);
+    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 0.25, before: Some(1.5), held: false, regrabbed: false }]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
     ed.close();

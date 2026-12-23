@@ -58,6 +58,11 @@ impl SoundApp {
             if g.held {
                 held.insert(key.clone());
             }
+            if g.regrabbed
+                && let Some(touch) = self.touched_params.get_mut(&key)
+            {
+                touch.let_go();
+            }
             self.touch(key, (slot, &lane), (g.before, g.value), g.held, false);
         }
         // Not reported any more: the editor closed, or its plugin was replaced.
@@ -91,6 +96,10 @@ impl SoundApp {
                 touch.let_go();
             }
             return;
+        }
+        // The slot has another plugin since: what the pass kept for the old one ends here.
+        if self.touched_params.get(&key).is_some_and(|p| p.plugin != plugin) {
+            self.end_lane(&key, self.engine.transport.position);
         }
         let before = self.stored_param(key.0, lane).or(before).unwrap_or(value);
         self.touched_params.insert(key, ParamTouch { plugin, value, before, held, fresh: true, latched: false, muted: false, panel });
@@ -248,7 +257,7 @@ mod tests {
 
     /// What one poll of a plugin's editor brings while a hand moves its threshold.
     fn turn(app: &mut SoundApp, t: TrackId, value: f32, held: bool) {
-        app.note_editor_gestures(vec![(t, 1, ParamGesture { id: "threshold".into(), value, before: None, held })]);
+        app.note_editor_gestures(vec![(t, 1, ParamGesture { id: "threshold".into(), value, before: None, held, regrabbed: false })]);
         app.store_editor_changes(vec![(t, 1, "threshold".into(), value)], Vec::new());
     }
 
@@ -352,8 +361,9 @@ mod tests {
         frames(&mut app, 4);
         let wrapped = app.engine.transport.position;
         assert_eq!(at(&app, kick, wrapped - sec / 10), OLD);
-        turn(&mut app, kick, -15.0, false);
-        turn(&mut app, kick, -12.0, true);
+        // Let go and grabbed again between two polls.
+        app.note_editor_gestures(vec![(kick, 1, ParamGesture { id: "threshold".into(), value: -12.0, before: None, held: true, regrabbed: true })]);
+        app.store_editor_changes(vec![(kick, 1, "threshold".into(), -12.0)], Vec::new());
         frames(&mut app, 4);
         assert_eq!(at(&app, kick, app.engine.transport.position), -12.0, "grabbed again");
     }
@@ -395,6 +405,50 @@ mod tests {
         }
     }
 
+    /// A plugin moved here from another slot brings its lane along: the old curve isn't put in it.
+    #[test]
+    fn a_plugin_moved_into_the_slot_and_touched_at_once_rides_from_its_own_lane() {
+        for mode in ["touch", "latch"] {
+            let (mut app, kick, sec) = playing(mode);
+            app.run("mix.insert", json!({"track": kick.0, "slot": 3, "plugin": "compressor"})).unwrap();
+            for at in [0, 16 * sec] {
+                app.run("automation.set_point", json!({"track": kick.0, "param": "plugin:d:threshold", "at": at, "value": -5.0})).unwrap();
+            }
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 4);
+            app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 3, "to_track": kick.0, "to_slot": 1})).unwrap();
+            turn(&mut app, kick, -30.0, true);
+            frames(&mut app, 4);
+            turn(&mut app, kick, -30.0, false);
+            let end = stop(&mut app);
+            assert_eq!(at(&app, kick, end + 1), -5.0, "{mode}");
+            assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().all(|p| p.value != OLD), "{mode}: a point of the old curve");
+        }
+    }
+
+    #[test]
+    fn a_plugin_replaced_while_its_knob_glides_back_leaves_the_old_curve() {
+        let (mut app, kick, sec) = playing("touch");
+        let next = app.engine.transport.position + sec / 2;
+        for (at, value) in [(next, -33.0), (next + 1, OLD)] {
+            app.run("automation.set_point", json!({"track": kick.0, "param": THRESHOLD, "at": at, "value": value})).unwrap();
+        }
+        let before = lane(&app, kick, THRESHOLD).unwrap();
+        turn(&mut app, kick, -20.0, true);
+        while app.engine.transport.position < next - sec / 10 {
+            frames(&mut app, 1);
+        }
+        turn(&mut app, kick, -20.0, false);
+        frames(&mut app, 1);
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+        frames(&mut app, 1);
+        let end = stop(&mut app);
+        let now = lane(&app, kick, THRESHOLD).unwrap();
+        for at in [end + 1, end + sec / 20, end + sec / 5, end + sec] {
+            assert_eq!(now.value_at(at, 0.0), before.value_at(at, 0.0), "{at}, stopped at {end}");
+        }
+    }
+
     #[test]
     fn a_linked_value_echoed_by_the_plugin_is_not_a_hand() {
         let (mut app, kick, _) = playing("touch");
@@ -405,7 +459,7 @@ mod tests {
         app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "threshold", "value": -5.0})).unwrap();
         let now = app.clock_now();
         app.linked_echoes.record((kick, 1, "threshold".into()), -5.0, now);
-        app.note_editor_gestures(vec![(kick, 1, ParamGesture { id: "threshold".into(), value: -5.0, before: None, held: false })]);
+        app.note_editor_gestures(vec![(kick, 1, ParamGesture { id: "threshold".into(), value: -5.0, before: None, held: false, regrabbed: false })]);
         frames(&mut app, 20);
         stop(&mut app);
         assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().all(|p| p.value != -5.0));
@@ -474,7 +528,7 @@ mod tests {
         let (mut app, kick, _) = playing("latch");
         let hand = Arc::new(Mutex::new(Hand {
             open: true,
-            gestures: vec![ParamGesture { id: "threshold".into(), value: -20.0, before: None, held: true }],
+            gestures: vec![ParamGesture { id: "threshold".into(), value: -20.0, before: None, held: true, regrabbed: false }],
         }));
         let player = soundcraft_playback::Player::new(Arc::new(app.engine.session().clone()));
         player.set_editor(kick, 1, Box::new(Editor(hand.clone())));
