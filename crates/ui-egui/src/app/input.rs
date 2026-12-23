@@ -161,7 +161,13 @@ impl SoundApp {
             return;
         }
         let mut claimed = false;
+        // The files of the response this drop loads: a true-stereo set is four, usually dropped
+        // together. Taken or refused, none of them is left to the shell, which would import it.
+        let mut response: Vec<std::path::PathBuf> = Vec::new();
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
+            if response.iter().any(|part| part == file.path()) {
+                continue;
+            }
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
             let claim = !claimed && sampler_window::is_audio_name(file.path());
@@ -175,6 +181,7 @@ impl SoundApp {
             let sampler = sampler.map(|(track, _)| track);
             if let Some((track, slot, _)) = reverb {
                 claimed = true;
+                response = soundcraft_engine::cmd::impulse_files(file.path());
                 self.drop_response(track, slot, file.path());
                 continue;
             }

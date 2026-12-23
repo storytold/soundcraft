@@ -14,6 +14,11 @@
 //! partitions at each, so no moment carries all of it. The stages' blocks are out of step with
 //! each other, and from channel to channel, for the same reason.
 //!
+//! A true-stereo response has four channels: what a sound on the left gives on the left (LL) and on
+//! the right (LR), then the same for a sound on the right (RL, RR). On a stereo track each channel
+//! is convolved with the two responses of its side at once, as the real and the imaginary part of
+//! one, so there are twice the multiplications but no more transforms than for a stereo response.
+//!
 //! Loading a response and `prepare` allocate and transform; `process` allocates nothing.
 
 use crate::params::{Params, lin};
@@ -70,9 +75,13 @@ struct Stage {
     start: usize,
     /// How far into a block the count of samples begins.
     phase: usize,
-    /// The spectra of the partitions, `size + 1` bins each, scaled for the inverse transform.
+    /// The spectra of the partitions, `bins` each, scaled for the inverse transform: the first
+    /// `size + 1` where the lane has one response, as the rest mirrors them, and all `2 * size`
+    /// where it has two.
     kernel: Vec<Complex32>,
-    /// The spectra of the last blocks of input, one for each partition; `newest` was written last.
+    bins: usize,
+    /// The spectra of the last blocks of input, `size + 1` bins each, one for each partition;
+    /// `newest` was written last.
     spectra: Vec<Complex32>,
     newest: usize,
     /// The block before this one and this one so far.
@@ -89,12 +98,8 @@ struct Stage {
 }
 
 impl Stage {
-    fn bins(&self) -> usize {
-        self.size + 1
-    }
-
     fn parts(&self) -> usize {
-        self.kernel.len() / self.bins()
+        self.kernel.len() / self.bins
     }
 
     /// Where partition `j` ends in the response.
@@ -120,7 +125,7 @@ impl Stage {
 
     /// Takes the short block that just ended. When that completes a block of this stage, its
     /// spectrum is kept and its sum begun; `now` is the sample that comes next.
-    fn take(&mut self, block: &[f32], t: &mut Transform, ring: &mut [f32], heard: usize, now: usize) {
+    fn take(&mut self, block: &[f32], t: &mut Transform, outs: &mut [Output], heard: usize, now: usize) {
         let at = self.size + self.fill;
         if let Some(slot) = self.window.get_mut(at..at + block.len()) {
             slot.copy_from_slice(block);
@@ -131,16 +136,16 @@ impl Stage {
         }
         // The block before this one is always summed by now; were it not, it is finished here.
         while self.pending {
-            self.step(t, ring, heard);
+            self.step(t, outs, heard);
         }
         for (w, x) in self.acc.iter_mut().zip(&self.window) {
             *w = Complex32::new(*x, 0.0);
         }
         t.forward.process_with_scratch(&mut self.acc, &mut t.scratch);
-        let (parts, bins) = (self.parts(), self.bins());
+        let (parts, half) = (self.parts(), self.size + 1);
         self.newest = (self.newest + 1) % parts.max(1);
-        let slot = self.newest * bins;
-        if let (Some(kept), Some(spectrum)) = (self.spectra.get_mut(slot..slot + bins), self.acc.get(..bins)) {
+        let slot = self.newest * half;
+        if let (Some(kept), Some(spectrum)) = (self.spectra.get_mut(slot..slot + half), self.acc.get(..half)) {
             kept.copy_from_slice(spectrum);
         }
         self.acc.iter_mut().for_each(|v| *v = Complex32::default());
@@ -151,42 +156,50 @@ impl Stage {
 
     /// A short block has ended: takes this stage's share of the steps of the block in hand, so
     /// that the last is taken one short block before the output is due.
-    fn advance(&mut self, t: &mut Transform, ring: &mut [f32], heard: usize) {
+    fn advance(&mut self, t: &mut Transform, outs: &mut [Output], heard: usize) {
         if !self.pending {
             return;
         }
         self.ticks += 1;
         let target = steps_by(self.parts(), self.size / BLOCK, self.ticks);
         while self.pending && self.done < target {
-            self.step(t, ring, heard);
+            self.step(t, outs, heard);
         }
     }
 
     /// One step of the block in hand: one partition into the sum, or, after the last of them, the
-    /// inverse transform, whose second half is added where it is due.
-    fn step(&mut self, t: &mut Transform, ring: &mut [f32], heard: usize) {
-        let (parts, bins, j) = (self.parts(), self.bins(), self.done);
+    /// inverse transform, whose second half is added where it is due: what the lane's first
+    /// response gives is its real part, what the second gives its imaginary part.
+    fn step(&mut self, t: &mut Transform, outs: &mut [Output], heard: usize) {
+        let (parts, bins, half, j) = (self.parts(), self.bins, self.size + 1, self.done);
         self.done += 1;
         if j < parts {
             let level = self.level(j, heard);
-            let input = ((self.newest + parts - j) % parts) * bins;
-            let (Some(x), Some(h)) = (self.spectra.get(input..input + bins), self.kernel.get(j * bins..(j + 1) * bins)) else { return };
+            let input = ((self.newest + parts - j) % parts) * half;
+            let (Some(x), Some(h)) = (self.spectra.get(input..input + half), self.kernel.get(j * bins..(j + 1) * bins)) else { return };
             if level > 0.0 {
-                for ((acc, x), h) in self.acc.iter_mut().zip(x).zip(h) {
+                let ((low, high), (h_low, h_high)) = (self.acc.split_at_mut(half), h.split_at(half));
+                for ((acc, x), h) in low.iter_mut().zip(x).zip(h_low) {
                     *acc += *x * *h * level;
+                }
+                // Two responses: the other half too, where the input's spectrum mirrors the first.
+                for ((acc, x), h) in high.iter_mut().rev().zip(x.iter().skip(1)).zip(h_high.iter().rev()) {
+                    *acc += x.conj() * *h * level;
                 }
             }
             return;
         }
-        // The other half of a real signal's spectrum mirrors the half that was kept.
-        let (kept, mirror) = self.acc.split_at_mut(bins);
-        for (v, k) in mirror.iter_mut().rev().zip(kept.iter().skip(1)) {
-            *v = k.conj();
+        // One response: its output is real, so the other half mirrors the one that was summed.
+        if bins == half {
+            let (kept, mirror) = self.acc.split_at_mut(half);
+            for (v, k) in mirror.iter_mut().rev().zip(kept.iter().skip(1)) {
+                *v = k.conj();
+            }
         }
         t.inverse.process_with_scratch(&mut self.acc, &mut t.scratch);
         for (m, v) in self.acc.iter().skip(self.size).enumerate() {
-            if let Some(slot) = ring.get_mut((self.due + m) % RING) {
-                *slot += v.re;
+            for (out, sample) in outs.iter_mut().zip([v.re, v.im]) {
+                out.add(self.due + m, sample);
             }
         }
         self.pending = false;
@@ -203,11 +216,47 @@ fn steps_by(parts: usize, slots: usize, tick: usize) -> usize {
     if tick >= slots { parts + 1 } else { (parts * tick).div_ceil(slots.max(1)).min(parts) }
 }
 
-/// One channel's convolution with one channel of the response.
-#[derive(Default)]
+/// What one channel of the track gets from the lanes: the reverb, before Mix and Reverb Gain.
+struct Output {
+    /// Each sample where it is due; `now` is the sample that comes next.
+    ring: Vec<f32>,
+    now: usize,
+    pre: Vec<f32>,
+    pre_at: usize,
+}
+
+impl Output {
+    fn clear(&mut self) {
+        self.ring.iter_mut().chain(&mut self.pre).for_each(|v| *v = 0.0);
+        (self.now, self.pre_at) = (0, 0);
+    }
+
+    /// Adds `sample` to what sounds at sample `due`.
+    fn add(&mut self, due: usize, sample: f32) {
+        if let Some(slot) = self.ring.get_mut(due % RING) {
+            *slot += sample;
+        }
+    }
+
+    /// The next sample, `delay` samples late.
+    fn next(&mut self, delay: usize) -> f32 {
+        let wet = self.ring.get_mut(self.now % RING).map_or(0.0, std::mem::take);
+        self.now += 1;
+        let len = self.pre.len().max(1);
+        if let Some(slot) = self.pre.get_mut(self.pre_at) {
+            *slot = wet;
+        }
+        let late = self.pre.get((self.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0);
+        self.pre_at = (self.pre_at + 1) % len;
+        late
+    }
+}
+
+/// One channel's convolution with one channel of the response, or with the two that lead from its
+/// side to the left and to the right.
 struct Lane {
-    /// The response's first [`BLOCK`] samples, last first.
-    head: Vec<f32>,
+    /// The first [`BLOCK`] samples of each of its responses, last first.
+    heads: Vec<Vec<f32>>,
     /// The last [`BLOCK`] input samples, written twice so that they are always one slice.
     history: Vec<f32>,
     at: usize,
@@ -215,27 +264,49 @@ struct Lane {
     block: Vec<f32>,
     pos: usize,
     stages: Vec<Stage>,
-    /// What the stages give, each sample where it is due; `now` is the sample that comes next.
-    ring: Vec<f32>,
+    /// The sample that comes next.
     now: usize,
-    pre: Vec<f32>,
-    pre_at: usize,
 }
 
 impl Lane {
     fn clear(&mut self) {
-        for buf in [&mut self.history, &mut self.block, &mut self.ring, &mut self.pre] {
-            buf.iter_mut().for_each(|v| *v = 0.0);
-        }
+        self.history.iter_mut().chain(&mut self.block).for_each(|v| *v = 0.0);
         self.stages.iter_mut().for_each(Stage::clear);
-        (self.at, self.pos, self.now, self.pre_at) = (0, 0, 0, 0);
+        (self.at, self.pos, self.now) = (0, 0, 0);
+    }
+
+    /// Takes the next samples of the lane's channel, and adds what each of its responses makes of
+    /// them to the output of the same place in `outs`.
+    fn hear(&mut self, input: &[f32], transforms: &mut [Transform], outs: &mut [Output], heard: usize) {
+        for x in input {
+            let dry = if x.is_finite() { *x } else { 0.0 };
+            // The newest BLOCK samples, oldest first, against the head, last tap first.
+            for at in [self.at, self.at + BLOCK] {
+                if let Some(slot) = self.history.get_mut(at) {
+                    *slot = dry;
+                }
+            }
+            self.at = (self.at + 1) % BLOCK;
+            let recent = self.history.get(self.at..self.at + BLOCK).unwrap_or_default();
+            for (out, head) in outs.iter_mut().zip(&self.heads) {
+                out.add(self.now, dot(recent, head));
+            }
+            self.now += 1;
+            if let Some(slot) = self.block.get_mut(self.pos) {
+                *slot = dry;
+            }
+            self.pos += 1;
+            if self.pos == BLOCK {
+                self.tick(transforms, outs, heard);
+            }
+        }
     }
 
     /// The short block is full: every stage takes it and does its share of work.
-    fn tick(&mut self, transforms: &mut [Transform], heard: usize) {
+    fn tick(&mut self, transforms: &mut [Transform], outs: &mut [Output], heard: usize) {
         for (stage, t) in self.stages.iter_mut().zip(transforms) {
-            stage.take(&self.block, t, &mut self.ring, heard, self.now);
-            stage.advance(t, &mut self.ring, heard);
+            stage.take(&self.block, t, outs, heard, self.now);
+            stage.advance(t, outs, heard);
         }
         self.pos = 0;
     }
@@ -274,12 +345,15 @@ pub struct ConvolutionReverb {
     p: Params,
     sr: f32,
     ch: usize,
-    /// The loaded response as its file has it (one or two channels) and its sample rate.
+    /// The loaded response as its file has it (one, two or, in true stereo, four channels) and its
+    /// sample rate.
     impulse: Vec<Vec<f32>>,
     impulse_sr: f32,
     /// The response's length at the session's rate, as it is played.
     frames: usize,
+    /// One of each for every channel of the track.
     lanes: Vec<Lane>,
+    outputs: Vec<Output>,
     /// One for each of [`STAGES`].
     transforms: Vec<Transform>,
     mix: Smoother,
@@ -304,6 +378,7 @@ impl ConvolutionReverb {
             impulse_sr: 48_000.0,
             frames: 0,
             lanes: Vec::new(),
+            outputs: Vec::new(),
             transforms: STAGES.iter().map(|(size, ..)| Transform::new(&mut planner, *size)).collect(),
             mix: Smoother::new(0.0),
             gain: Smoother::new(1.0),
@@ -340,14 +415,25 @@ impl ConvolutionReverb {
 
     /// The response at the session's rate, at most [`MAX_IMPULSE_SECONDS`] long, scaled so that the
     /// louder of its channels has an energy of 1: noise comes out as loud as it went in, whatever
-    /// level the file was recorded at.
+    /// level the file was recorded at. In true stereo that is the louder side, with what reaches it
+    /// from both.
     fn fitted(&self) -> Vec<Vec<f32>> {
         let (from, to) = (self.impulse_sr.round() as u32, self.sr.round() as u32);
         let mut taps = if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample(&self.impulse, from, to) };
         let most = (MAX_IMPULSE_SECONDS * self.sr) as usize;
         let energy = |c: &Vec<f32>| c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
         taps.iter_mut().for_each(|c| c.truncate(most));
-        let loudest = taps.iter().map(energy).fold(0.0, f64::max);
+        // Only a stereo track has the two sides that a true-stereo response tells apart. Any other
+        // plays it as the stereo response it is to a sound in the middle.
+        if let [ll, lr, rl, rr] = taps.as_slice()
+            && self.ch != 2
+        {
+            taps = vec![sum(ll, rl), sum(lr, rr)];
+        }
+        let loudest = match taps.as_slice() {
+            [ll, lr, rl, rr] => (energy(ll) + energy(rl)).max(energy(lr) + energy(rr)),
+            _ => taps.iter().map(energy).fold(0.0, f64::max),
+        };
         if loudest <= 0.0 || !loudest.is_finite() {
             return Vec::new();
         }
@@ -357,38 +443,39 @@ impl ConvolutionReverb {
         taps
     }
 
-    /// Builds the lanes for the loaded response, the session's rate and the track's channels.
-    /// Allocates and transforms: never called from `process`.
+    /// Builds the lanes and outputs for the loaded response, the session's rate and the track's
+    /// channels. Allocates and transforms: never called from `process`.
     fn rebuild(&mut self) {
         let taps = self.fitted();
         self.frames = taps.iter().map(Vec::len).max().unwrap_or(0);
         let pre = (MAX_PREDELAY_MS * 0.001 * self.sr) as usize + 1;
-        let mut lanes = Vec::new();
+        let (mut lanes, mut outputs) = (Vec::new(), Vec::new());
         for c in 0..if taps.is_empty() { 0 } else { self.ch } {
             // A mono track plays a stereo response as the mean of its sides; other tracks give
-            // each channel the response's channel of the same side.
-            let response: Vec<f32> = match taps.as_slice() {
-                [left, right] if self.ch == 1 => (0..left.len().max(right.len())).map(|i| 0.5 * (tap(left, i) + tap(right, i))).collect(),
-                _ => taps.get(c % taps.len()).cloned().unwrap_or_default(),
+            // each channel the response's channel of the same side, or in true stereo the two that
+            // lead from it.
+            let responses: Vec<Vec<f32>> = match taps.as_slice() {
+                [left, right] if self.ch == 1 => vec![sum(left, right).iter().map(|v| 0.5 * v).collect()],
+                [ll, lr, _, _] if c == 0 => vec![ll.clone(), lr.clone()],
+                [_, _, rl, rr] => vec![rl.clone(), rr.clone()],
+                _ => vec![taps.get(c % taps.len()).cloned().unwrap_or_default()],
             };
-            let head: Vec<f32> = (0..BLOCK).rev().map(|k| tap(&response, k)).collect();
-            let stages = self.transforms.iter_mut().enumerate().filter_map(|(i, t)| stage(&response, i, c, t)).collect();
-            lanes.push(Lane {
-                head,
-                history: vec![0.0; 2 * BLOCK],
-                block: vec![0.0; BLOCK],
-                stages,
-                ring: vec![0.0; RING],
-                pre: vec![0.0; pre],
-                ..Lane::default()
-            });
+            let heads = responses.iter().map(|r| (0..BLOCK).rev().map(|k| tap(r, k)).collect()).collect();
+            let stages = self.transforms.iter_mut().enumerate().filter_map(|(i, t)| stage(&responses, i, c, t)).collect();
+            lanes.push(Lane { heads, history: vec![0.0; 2 * BLOCK], at: 0, block: vec![0.0; BLOCK], pos: 0, stages, now: 0 });
+            outputs.push(Output { ring: vec![0.0; RING], now: 0, pre: vec![0.0; pre], pre_at: 0 });
         }
-        self.lanes = lanes;
+        (self.lanes, self.outputs) = (lanes, outputs);
     }
 }
 
 fn tap(response: &[f32], k: usize) -> f32 {
     response.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0)
+}
+
+/// `a` and `b` added sample by sample, as long as the longer.
+fn sum(a: &[f32], b: &[f32]) -> Vec<f32> {
+    (0..a.len().max(b.len())).map(|k| tap(a, k) + tap(b, k)).collect()
 }
 
 /// How far into one of its blocks stage `index` begins counting samples on channel `lane`, in
@@ -401,30 +488,35 @@ fn phase(index: usize, lane: usize) -> usize {
     (first + lane * (size / 4)) % size / BLOCK * BLOCK
 }
 
-/// Stage `index` of `response` for channel `lane`, or `None` when the response ends before it begins. Allocates and
-/// transforms.
-fn stage(response: &[f32], index: usize, lane: usize, t: &mut Transform) -> Option<Stage> {
+/// Stage `index` of `responses` (one, or a second one that is played along with it) for channel
+/// `lane`, or `None` when they end before it begins. Allocates and transforms.
+fn stage(responses: &[Vec<f32>], index: usize, lane: usize, t: &mut Transform) -> Option<Stage> {
     let (size, start, _) = *STAGES.get(index)?;
     let phase = phase(index, lane);
-    let end = STAGES.get(index + 1).map_or(usize::MAX, |next| next.1).min(response.len());
-    let covered = response.get(start..end).filter(|part| !part.is_empty())?;
+    let end = STAGES.get(index + 1).map_or(usize::MAX, |next| next.1).min(responses.iter().map(Vec::len).max()?);
+    if start >= end {
+        return None;
+    }
+    let (first, second) = (responses.first()?, responses.get(1));
+    let bins = if second.is_some() { 2 * size } else { size + 1 };
     let mut work = vec![Complex32::default(); 2 * size];
-    let mut kernel = Vec::with_capacity(covered.len().div_ceil(size) * (size + 1));
-    for part in covered.chunks(size) {
+    let mut kernel = Vec::with_capacity((end - start).div_ceil(size) * bins);
+    for from in (start..end).step_by(size) {
         work.iter_mut().for_each(|v| *v = Complex32::default());
-        for (w, k) in work.iter_mut().zip(part) {
-            w.re = if k.is_finite() { *k } else { 0.0 };
+        for (k, w) in work.iter_mut().take(size).enumerate() {
+            *w = Complex32::new(tap(first, from + k), second.map_or(0.0, |r| tap(r, from + k)));
         }
         t.forward.process_with_scratch(&mut work, &mut t.scratch);
-        kernel.extend(work.iter().take(size + 1).map(|v| *v / (2 * size) as f32));
+        kernel.extend(work.iter().take(bins).map(|v| *v / (2 * size) as f32));
     }
     work.iter_mut().for_each(|v| *v = Complex32::default());
-    let spectra = vec![Complex32::default(); kernel.len()];
+    let spectra = vec![Complex32::default(); kernel.len() / bins * (size + 1)];
     Some(Stage {
         size,
         start,
         phase,
         kernel,
+        bins,
         spectra,
         newest: 0,
         window: vec![0.0; 2 * size],
@@ -467,12 +559,15 @@ impl Plugin for ConvolutionReverb {
 
     fn reset(&mut self) {
         self.lanes.iter_mut().for_each(Lane::clear);
+        self.outputs.iter_mut().for_each(Output::clear);
         self.mix.snap();
         self.gain.snap();
     }
 
     fn load_impulse(&mut self, impulse: Option<&dyn SampleSource>) -> bool {
-        self.impulse = impulse.map_or_else(Vec::new, |s| (0..s.num_channels().min(2)).filter_map(|c| s.channel(c).map(<[f32]>::to_vec)).collect());
+        // Four channels are true stereo; of any other number, the first two are played.
+        let played = impulse.map_or(0, |s| if s.num_channels() == 4 { 4 } else { s.num_channels().min(2) });
+        self.impulse = impulse.map_or_else(Vec::new, |s| (0..played).filter_map(|c| s.channel(c).map(<[f32]>::to_vec)).collect());
         let rate = impulse.map_or(self.sr, |s| s.sample_rate());
         self.impulse_sr = if rate.is_finite() && rate >= 1.0 { rate.min(1_536_000.0) } else { self.sr };
         self.rebuild();
@@ -494,37 +589,17 @@ impl Plugin for ConvolutionReverb {
             for slot in self.ramp.iter_mut().take(n) {
                 *slot = (self.mix.next(), self.gain.next());
             }
-            for (lane, buf) in self.lanes.iter_mut().zip(io.iter_mut()).take(ch) {
+            // Every lane first: in true stereo both of them add to both outputs.
+            for (c, (lane, buf)) in self.lanes.iter_mut().zip(io.iter()).take(ch).enumerate() {
+                let reached = if lane.heads.len() > 1 { 0..ch } else { c..c + 1 };
+                let (Some(stretch), Some(outs)) = (buf.get(done..done + n), self.outputs.get_mut(reached)) else { continue };
+                lane.hear(stretch, &mut self.transforms, outs, heard);
+            }
+            for (out, buf) in self.outputs.iter_mut().zip(io.iter_mut()).take(ch) {
                 let Some(stretch) = buf.get_mut(done..done + n) else { continue };
                 for (x, (mix, gain)) in stretch.iter_mut().zip(self.ramp) {
                     let dry = if x.is_finite() { *x } else { 0.0 };
-                    // The newest BLOCK samples, oldest first, against the head, last tap first.
-                    for at in [lane.at, lane.at + BLOCK] {
-                        if let Some(slot) = lane.history.get_mut(at) {
-                            *slot = dry;
-                        }
-                    }
-                    lane.at = (lane.at + 1) % BLOCK;
-                    let recent = lane.history.get(lane.at..lane.at + BLOCK).unwrap_or_default();
-                    let mut wet = dot(recent, &lane.head);
-                    if let Some(due) = lane.ring.get_mut(lane.now % RING) {
-                        wet += std::mem::take(due);
-                    }
-                    lane.now += 1;
-                    if let Some(slot) = lane.block.get_mut(lane.pos) {
-                        *slot = dry;
-                    }
-                    lane.pos += 1;
-                    if lane.pos == BLOCK {
-                        lane.tick(&mut self.transforms, heard);
-                    }
-                    let len = lane.pre.len().max(1);
-                    if let Some(slot) = lane.pre.get_mut(lane.pre_at) {
-                        *slot = wet;
-                    }
-                    let wet = lane.pre.get((lane.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0);
-                    lane.pre_at = (lane.pre_at + 1) % len;
-                    *x = dry * (1.0 - mix) + wet * gain * mix;
+                    *x = dry * (1.0 - mix) + out.next(delay) * gain * mix;
                 }
             }
             done += n;
@@ -635,6 +710,67 @@ mod tests {
         close(&run(&mut mono_track, &x[..1], 512)[0], &slow(&x[0], &mean), 2e-3);
     }
 
+    /// A true-stereo response that reaches into every stage, its four channels all different, and
+    /// the scale that brings its louder side to an energy of 1.
+    fn hall() -> (Vec<Vec<f32>>, f32) {
+        let hall: Vec<Vec<f32>> = (0..4).map(|c| sparse(30 + c, 50_000, &[c as usize, 70, 900, 1500, 9000, 33_000, 49_999 - c as usize])).collect();
+        let energy = |c: usize| hall[c].iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
+        let louder = (energy(0) + energy(2)).max(energy(1) + energy(3));
+        (hall, (1.0 / louder.sqrt()) as f32)
+    }
+
+    #[test]
+    fn in_true_stereo_each_side_is_heard_on_both_through_its_own_two_responses() {
+        let (h, scale) = hall();
+        let of = |c: usize| h[c].iter().map(|v| v * scale).collect::<Vec<f32>>();
+        // A single sample on one side gives its two responses, and nothing of the other side's.
+        let one: Vec<f32> = (0..50_000).map(|n| if n == 0 { 1.0 } else { 0.0 }).collect();
+        for block in [64, 777] {
+            for side in 0..2 {
+                let mut x = vec![vec![0.0; 50_000]; 2];
+                x[side].clone_from(&one);
+                let y = run(&mut reverb(h.clone(), 48_000.0, 2), &x, block);
+                close(&y[0], &of(2 * side), 1e-6);
+                close(&y[1], &of(2 * side + 1), 1e-6);
+            }
+        }
+        // Both sides at once add up.
+        let x = vec![noise(34, 60_000), noise(35, 60_000)];
+        let y = run(&mut reverb(h.clone(), 48_000.0, 2), &x, 512);
+        for (side, y) in y.iter().enumerate() {
+            let (left, right) = (slow_sparse(&x[0], &of(side)), slow_sparse(&x[1], &of(side + 2)));
+            close(y, &left.iter().zip(&right).map(|(l, r)| l + r).collect::<Vec<f32>>(), 2e-3);
+        }
+    }
+
+    #[test]
+    fn a_true_stereo_response_is_as_loud_as_a_stereo_one() {
+        let x = vec![noise(36, 40_000), noise(37, 40_000)];
+        let h: Vec<Vec<f32>> = (0..4).map(|c| noise(40 + c, 3000)).collect();
+        // A room that keeps the sides apart is the stereo response of its two direct channels.
+        let silent = vec![0.0; 3000];
+        let apart = run(&mut reverb(vec![h[0].clone(), silent.clone(), silent, h[3].clone()], 48_000.0, 2), &x, 512);
+        let stereo = run(&mut reverb(vec![h[0].clone(), h[3].clone()], 48_000.0, 2), &x, 512);
+        close(&apart[0], &stereo[0], 1e-4);
+        close(&apart[1], &stereo[1], 1e-4);
+        // One that joins them gives each side as much, from both.
+        let joined = run(&mut reverb(h, 48_000.0, 2), &x, 512);
+        let level = |y: &[Vec<f32>]| 10.0 * y.iter().flat_map(|c| &c[3000..]).map(|v| v * v).sum::<f32>().log10();
+        assert!((level(&joined) - level(&stereo)).abs() < 1.0, "{} dB against {} dB", level(&joined), level(&stereo));
+    }
+
+    /// One channel has no sides, and beyond two the reverb does not know which speaker a channel is.
+    #[test]
+    fn a_mono_or_surround_track_plays_a_true_stereo_response_folded_to_stereo() {
+        let (h, _) = hall();
+        let middle = vec![sum(&h[0], &h[2]), sum(&h[1], &h[3])];
+        for channels in [1, 6] {
+            let x: Vec<Vec<f32>> = (0..channels).map(|c| noise(50 + c as u32, 60_000)).collect();
+            let y = run(&mut reverb(h.clone(), 48_000.0, channels), &x, 512);
+            assert_eq!(y, run(&mut reverb(middle.clone(), 48_000.0, channels), &x, 512), "{channels} channels");
+        }
+    }
+
     #[test]
     fn without_a_response_the_track_passes_as_it_is() {
         let x = noise(8, 2000);
@@ -733,33 +869,34 @@ mod tests {
     }
 
     /// On two channels no short block holds a long transform of two stages, or of one stage on
-    /// both channels, through the whole period after which the stages' blocks line up again.
+    /// both channels, through the whole period after which the stages' blocks line up again. That
+    /// goes for true stereo too, where a channel has two responses.
     /// The stages are run as the plugin runs them and their transforms counted where they
     /// happen, for responses that give the stages few partitions and many.
     #[test]
     fn no_two_long_transforms_fall_in_one_short_block_on_two_channels() {
         let period = STAGES[3].0 / BLOCK;
-        for len in [9000, 12_288, 40_000, 49_152, 150_000, 400_000] {
-            let response = sparse(24, len, &[0, len - 1]);
+        for (len, count) in [9000, 12_288, 40_000, 49_152, 150_000, 400_000].into_iter().flat_map(|len| [(len, 1), (len, 2)]) {
+            let responses = vec![sparse(24, len, &[0, len - 1]); count];
             let mut planner = FftPlanner::new();
             let mut busy = vec![0usize; 3 * period];
             let block = [0.0_f32; BLOCK];
-            let mut ring = vec![0.0_f32; RING];
+            let mut outs: Vec<Output> = (0..count).map(|_| Output { ring: vec![0.0; RING], now: 0, pre: Vec::new(), pre_at: 0 }).collect();
             for (index, (size, ..)) in STAGES.iter().enumerate().skip(1) {
                 let mut t = Transform::new(&mut planner, *size);
                 for lane in 0..2 {
-                    let Some(mut stage) = stage(&response, index, lane, &mut t) else { continue };
+                    let Some(mut stage) = stage(&responses, index, lane, &mut t) else { continue };
                     stage.clear();
                     for (tick, count) in busy.iter_mut().enumerate() {
                         let forward = stage.fill + BLOCK >= stage.size;
-                        stage.take(&block, &mut t, &mut ring, usize::MAX, tick * BLOCK);
+                        stage.take(&block, &mut t, &mut outs, usize::MAX, tick * BLOCK);
                         let pending = stage.pending;
-                        stage.advance(&mut t, &mut ring, usize::MAX);
+                        stage.advance(&mut t, &mut outs, usize::MAX);
                         *count += usize::from(forward) + usize::from(pending && !stage.pending);
                     }
                 }
             }
-            assert_eq!(busy.iter().copied().max(), Some(1), "a response of {len} samples: {busy:?}");
+            assert_eq!(busy.iter().copied().max(), Some(1), "{count} responses of {len} samples: {busy:?}");
         }
     }
 
