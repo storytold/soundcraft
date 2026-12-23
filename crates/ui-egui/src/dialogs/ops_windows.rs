@@ -129,6 +129,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 impl OpsState {
+    /// An offset being dragged belongs to the old session's track: the new one can have the same id.
+    pub(crate) fn forget_offset_drag(&mut self) {
+        self.offset_drag = None;
+    }
+
     pub(crate) fn clear_beat_analysis_range(&mut self) {
         self.beat_start.clear();
         self.beat_end.clear();
@@ -532,6 +537,10 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
         .filter(|t| t.kind.is_midi())
         .map(|t| (t.id, t.name.clone(), s.edit.value(&format!("midi.offset.{}", t.id.0), 0.0) as Samples))
         .collect();
+    // Its track is gone: another one can get the same id later.
+    if app.ops.offset_drag.is_some_and(|(track, _)| rows.iter().all(|(id, ..)| *id != track)) {
+        app.ops.offset_drag = None;
+    }
     egui::Window::new(crate::localization::text("MIDI Track Offsets"))
         .id(egui::Id::unique("MIDI Track Offsets"))
         .open(&mut open)
@@ -545,7 +554,8 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Tokens::current().text_dim);
             ui.label(crate::localization::text("A negative offset plays the track earlier, a positive one later."));
             let any = rows.iter().any(|(_, _, offset)| *offset != 0);
-            if ui.add_enabled(any, egui::Button::new(crate::localization::text("Reset All"))).clicked() {
+            let reset = ui.add_enabled(any, egui::Button::new(crate::localization::text("Reset All"))).clicked();
+            if reset {
                 for (id, ..) in rows.iter().filter(|(_, _, offset)| *offset != 0) {
                     let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": 0}));
                 }
@@ -558,7 +568,11 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                     ui.end_row();
                     for (id, name, offset) in &rows {
-                        midi_offset_row(ui, app, *id, name, *offset, rate);
+                        let entered = midi_offset_row(ui, app, *id, name, *offset, rate);
+                        // The click on Reset All also ends typing in a field: the reset wins.
+                        if let Some(value) = entered.filter(|_| !reset) {
+                            let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": value}));
+                        }
                         ui.end_row();
                     }
                 });
@@ -567,7 +581,15 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_midi_offsets = open;
 }
 
-fn midi_offset_row(ui: &mut egui::Ui, app: &mut SoundApp, id: soundcraft_model::TrackId, name: &str, offset: Samples, rate: SampleRate) {
+/// One track's row. Returns a newly typed or dragged offset for the track.
+fn midi_offset_row(
+    ui: &mut egui::Ui,
+    app: &mut SoundApp,
+    id: soundcraft_model::TrackId,
+    name: &str,
+    offset: Samples,
+    rate: SampleRate,
+) -> Option<Samples> {
     ui.scope(|ui| {
         ui.set_max_width(180.0);
         ui.add(egui::Label::new(name).truncate());
@@ -575,24 +597,28 @@ fn midi_offset_row(ui: &mut egui::Ui, app: &mut SoundApp, id: soundcraft_model::
     let dragged = app.ops.offset_drag.filter(|(track, _)| *track == id).map(|(_, value)| value);
     let mut value = dragged.unwrap_or(offset);
     let limit = rate.samples(MIDI_OFFSET_SECONDS);
+    // A drag moves 1 ms in 4 points; an arrow key or a screen reader's step moves one sample.
+    let speed = if ui.ctx().dragged_id().is_some() { rate.samples(0.001) as f64 / 4.0 } else { 1.0 };
     let field = ui
         .push_id(id.0, |ui| {
-            ui.add_sized(vec2(90.0, ui.spacing().interact_size.y), egui::DragValue::new(&mut value).range(-limit..=limit).update_while_editing(false))
+            // An offset from a session file can lie outside the range: only one entered here is held to it.
+            let field = egui::DragValue::new(&mut value).range(-limit..=limit).clamp_existing_to_range(false);
+            ui.add_sized(vec2(90.0, ui.spacing().interact_size.y), field.speed(speed).update_while_editing(false))
         })
         .inner
         .accessible_name(crate::localized_format!("Offset in samples: {track}", track = name));
-    if field.dragged() {
+    let dragging = field.dragged();
+    if dragging {
         app.ops.offset_drag = Some((id, value));
-    } else {
-        if dragged.is_some() {
-            app.ops.offset_drag = None;
-        }
-        if value != offset {
-            let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": value}));
+    } else if dragged.is_some() {
+        app.ops.offset_drag = None;
+        // Escape ends a drag with the button still held: the offset stays as it was.
+        if ui.input(|i| i.pointer.primary_down() || i.key_pressed(egui::Key::Escape)) {
+            value = offset;
         }
     }
-    let ms = rate.seconds(value) * 1000.0;
-    ui.label(crate::localized_format!("{ms} ms", ms = format!("{ms:.2}")));
+    ui.label(crate::localized_format!("{ms:.2} ms", ms = rate.seconds(value) * 1000.0));
+    (!dragging && value != offset).then_some(value)
 }
 
 /// Which of the form's controls the user changed this frame.

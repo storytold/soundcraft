@@ -1105,6 +1105,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_preferences = false;
             crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
+            app.ui.show_midi_offsets = false;
             app.extra.show_loudness = false;
             app.close_all_plugin_windows();
             app.ui.output_window = None;

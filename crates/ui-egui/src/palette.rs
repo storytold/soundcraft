@@ -28,6 +28,14 @@ struct Command {
     shortcut: Option<&'static str>,
 }
 
+impl Command {
+    /// The path of its menu item. A UI command's path ends in the item, an engine command's in the menu that holds it.
+    fn menu_item(&self) -> String {
+        let label = (self.path.last() != Some(&self.label)).then_some(&self.label);
+        self.path.iter().chain(label).copied().collect::<Vec<_>>().join(" > ")
+    }
+}
+
 /// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
 /// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) are left out.
 fn commands() -> Vec<Command> {
@@ -104,7 +112,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.ui.show_search = false;
     }
     if let Some(command) = out.picked {
-        let path = commands().into_iter().find(|c| c.id == command.id).map(|c| c.path.join(" > ")).unwrap_or_default();
+        let path = commands().into_iter().find(|c| c.id == command.id).map(|c| c.menu_item()).unwrap_or_default();
         crate::menus::invoke_menu(app, &command.id, &path);
         // After the command: picking Window › Search toggles the flag, and the palette must still close.
         app.ui.show_search = false;
