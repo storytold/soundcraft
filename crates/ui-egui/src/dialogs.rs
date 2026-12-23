@@ -1902,11 +1902,13 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
 }
 
 /// The Rename Bus or Rename Output dialog's body: the setup.io rename it submits. OK stays
-/// disabled while the name is empty or unchanged, since the engine would refuse either.
+/// disabled while the name is empty or unchanged, since the engine would refuse either. A
+/// stored name with surrounding spaces counts as unchanged until the text is edited, so
+/// confirming it untouched does not trim it.
 fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
     name_field(ui, name);
     let new_name = name.trim();
-    let ready = !new_name.is_empty() && new_name != old;
+    let ready = !new_name.is_empty() && new_name != old && name.as_str() != old;
     let action_name = if bus { "rename_bus" } else { "rename_output" };
     dialog_buttons(ui, "OK", enter, ready, false, true)
         .then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))

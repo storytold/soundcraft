@@ -369,6 +369,27 @@ fn enter_on_an_untouched_draft_keeps_a_name_changed_meanwhile() {
 }
 
 #[test]
+fn enter_in_the_menus_rename_bus_dialog_on_an_untouched_padded_name_keeps_it() {
+    let (mut h, _) = harness();
+    let bus = h.state().engine.session().bus_by_name("Verb").unwrap().id;
+    h.state_mut().engine.session_mut().busses.iter_mut().find(|b| b.id == bus).unwrap().name = " Verb ".into();
+    h.run_steps(2);
+    let at = h.get_by_label(" Verb , Send A level for Vox").rect().center();
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    h.get_by_label("Rename bus…").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("rename_path"));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("rename_path"), "OK waits for an edit");
+    assert_eq!(h.state().engine.session().bus(bus).unwrap().name, " Verb ");
+}
+
+#[test]
 fn the_send_menus_rename_bus_opens_the_rename_bus_dialog_without_an_aux() {
     let (mut h, _) = harness();
     let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
