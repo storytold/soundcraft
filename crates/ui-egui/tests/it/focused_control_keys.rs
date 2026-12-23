@@ -188,3 +188,46 @@ fn a_dock_tabs_menu_keeps_every_chord() {
     h.run_steps(2);
     assert_eq!(volume(&h), before - 7.0);
 }
+
+/// A dock column's flyout is a popup of the framework's too, but no menu: its controls pass the chords.
+#[test]
+fn a_control_in_a_dock_columns_flyout_passes_the_chords() {
+    use craft_behavior::dock::{Action, Permissions};
+    use soundcraft_ui_egui::docking::Panel;
+    let mut h = harness();
+    h.state_mut().run("window.edit", json!({})).unwrap();
+    h.run_steps(4);
+    h.state_mut().ui.docking.apply(Action::set_iconic(Panel::Clips, true), false, |_| Permissions::default()).unwrap();
+    h.run_steps(4);
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Clips").click();
+    h.run_steps(8);
+    assert!(h.query_all_by_role(Role::ListBoxOption).any(|n| n.is_focused()), "a clip in the flyout has the focus");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(volume(&h), before);
+}
+
+/// A key that may start a text edit in the control, then a chord a field has no use for, in one pass: it is not the
+/// session's either.
+#[test]
+fn a_chord_no_field_uses_right_after_a_key_the_control_got_stays_off_the_session() {
+    let mut h = harness();
+    let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    let press = |h: &mut Harness<'_, SoundApp>, keys: &[(Key, Modifiers)]| {
+        for &(key, modifiers) in keys {
+            for pressed in [true, false] {
+                h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            }
+        }
+        h.run_steps(2);
+    };
+    press(&mut h, &[(Key::Num5, Modifiers::NONE), (Key::B, Modifiers::COMMAND)]);
+    assert!(h.state().engine.session().find_clip(clip).is_some(), "not cleared");
+    press(&mut h, &[(Key::B, Modifiers::COMMAND)]);
+    assert!(h.state().engine.session().find_clip(clip).is_none(), "the same chord alone clears the clip");
+}
