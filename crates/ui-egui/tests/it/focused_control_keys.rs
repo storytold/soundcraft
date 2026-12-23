@@ -138,3 +138,37 @@ fn a_chord_right_after_one_that_opened_search_stays_off_the_session() {
     assert!(h.state().ui.show_search);
     assert_eq!(volume(&h), before - 7.0, "Undo does not run behind Search");
 }
+
+/// The same with nothing focused: the keys after the one that opened Search belong to Search.
+#[test]
+fn a_chord_right_after_search_opened_from_the_session_view_stays_off_the_session() {
+    let mut h = harness();
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    h.run_steps(2);
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let cmd = Modifiers::COMMAND | Modifiers::MAC_CMD;
+    for (key, modifiers) in [(Key::S, cmd | Modifiers::CTRL), (Key::Z, cmd)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(2);
+    assert!(h.state().ui.show_search);
+    assert_eq!(volume(&h), before - 7.0, "Undo does not run behind Search");
+}
+
+/// A key that may start a text edit in the control, then Cut, in one pass: the clips are not cut.
+#[test]
+fn a_cut_right_after_a_key_the_control_got_stays_off_the_clips() {
+    for first in [Key::Enter, Key::Space, Key::Num5] {
+        let mut h = harness();
+        let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+        h.run_steps(2);
+        for (key, modifiers) in [(first, Modifiers::NONE), (Key::X, Modifiers::COMMAND)] {
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        }
+        h.run_steps(2);
+        assert!(h.state().engine.session().find_clip(clip).is_some(), "{first:?}");
+    }
+}
