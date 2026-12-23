@@ -366,6 +366,9 @@ pub(super) fn clipboard_for_paste(e: &mut Engine) -> Clipboard {
 fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.paste", p)?;
     let given = position_param(e, "edit.paste", p, "at")?;
+    // Refuse before `clipboard_for_paste` takes the session mutably: that would end the undo step an
+    // automation pass holds even though the refusal then changes nothing.
+    check_paste_targets(e.session(), &e.clipboard, &tracks, |_| true).map_err(|why| bad("edit.paste", why))?;
     let cb = clipboard_for_paste(e);
     let s = e.session();
     let at = match given {
@@ -379,7 +382,6 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let sh = shuffle(s) && !cb.automation_only;
     let follow = s.edit.automation_follows_edit;
     let replace = Some(s.edit.selection).filter(|r| sh && given.is_none() && !r.is_empty());
-    check_paste_targets(s, &cb, &tracks).map_err(|why| bad("edit.paste", why))?;
     let s = e.session_mut();
     let mut pasted = 0;
     for (i, t) in tracks.iter().enumerate() {
@@ -430,11 +432,12 @@ fn holds(kind: TrackKind, c: &Clip) -> bool {
 
 /// Clipboard track `i` goes to selected track `i`: copied tracks without a selected track are left
 /// out, and selected tracks without a copied track get nothing. Checked before anything changes, so a
-/// paste that would put clips on a track that can't hold them is refused whole, with the reason.
-fn check_paste_targets(s: &Session, cb: &Clipboard, tracks: &[TrackId]) -> std::result::Result<(), String> {
+/// paste that would put clips on a track that can't hold them is refused whole, with the reason. Only
+/// the clips `placed` accepts count: Paste to Fill leaves out those that start past the end of its range.
+fn check_paste_targets(s: &Session, cb: &Clipboard, tracks: &[TrackId], placed: impl Fn(&Clip) -> bool) -> std::result::Result<(), String> {
     for (t, clips) in tracks.iter().zip(&cb.tracks) {
         let Some(tr) = s.track(*t) else { continue };
-        if let Some(c) = clips.iter().find(|c| !holds(tr.kind, c)) {
+        if let Some(c) = clips.iter().filter(|c| placed(c)).find(|c| !holds(tr.kind, c)) {
             return Err(format!("can't paste {} clips onto {} \u{201c}{}\u{201d}; nothing was pasted", clip_kind(c), tr.kind.label(), tr.name));
         }
     }
@@ -511,8 +514,11 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let range = range_param(e, "edit.paste_repeat_to_fill", p)?;
     let len = e.clipboard.length.max(1);
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
+    // Only the clips the first repeat places count (a later repeat starts further right), and none when
+    // the range is empty. Refused before the session is taken mutably, as in `paste`.
+    check_paste_targets(e.session(), &e.clipboard, &tracks, |c| range.start < range.end && range.start + c.start < range.end)
+        .map_err(|why| bad("edit.paste_repeat_to_fill", why))?;
     let cb = clipboard_for_paste(e);
-    check_paste_targets(e.session(), &cb, &tracks).map_err(|why| bad("edit.paste_repeat_to_fill", why))?;
     let s = e.session_mut();
     let mut at = range.start;
     let mut n = 0;
