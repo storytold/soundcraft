@@ -143,14 +143,19 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
 
 // ---- track rows ------------------------------------------------------------------------------
 
-type FolderSpans = std::collections::HashMap<TrackId, Vec<Range>>;
+struct FolderTrackSpans {
+    track: TrackId,
+    ranges: Vec<Range>,
+}
 
-/// Only the outermost collapsed ancestor can show a clip's span. Walk each track's parent
-/// chain once, regardless of order or disclosure inside that folder.
+type FolderSpans = std::collections::HashMap<TrackId, Vec<FolderTrackSpans>>;
+
+/// Only the outermost collapsed ancestor can show a member's clips. Keep the session track order
+/// and merge overlaps within each member's active playlist, keeping simultaneous tracks distinct.
 fn folder_spans(s: &Session) -> FolderSpans {
     let folders: std::collections::HashMap<_, _> = s.tracks.iter().filter(|t| t.is_folder()).map(|t| (t.id, t)).collect();
     let mut spans = FolderSpans::new();
-    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.clips().is_empty()) {
+    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.is_folder()) {
         let mut parent = track.folder;
         let mut collapsed = None;
         // Bound malformed parent chains just as the session's visibility check does.
@@ -167,26 +172,24 @@ fn folder_spans(s: &Session) -> FolderSpans {
         if parent.is_none()
             && let Some(folder) = collapsed
         {
-            spans.entry(folder).or_default().extend(track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()));
+            let mut ranges: Vec<_> = track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()).collect();
+            ranges.sort_unstable_by_key(|r| r.start);
+            ranges.dedup_by(|next, prev| {
+                if next.start < prev.end {
+                    prev.end = prev.end.max(next.end);
+                    true
+                } else {
+                    false
+                }
+            });
+            spans.entry(folder).or_default().push(FolderTrackSpans { track: track.id, ranges });
         }
-    }
-    for ranges in spans.values_mut() {
-        ranges.sort_unstable_by_key(|r| r.start);
-        ranges.dedup_by(|next, prev| {
-            if next.start < prev.end {
-                prev.end = prev.end.max(next.end);
-                true
-            } else {
-                false
-            }
-        });
     }
     spans
 }
 
 fn cached_folder_spans(app: &SoundApp, ctx: &egui::Context, s: &Session) -> std::sync::Arc<FolderSpans> {
     use std::sync::Arc;
-
     let key = egui::Id::unique("folder_clip_spans");
     let revision = app.engine.revision;
     let cached = ctx.data(|d| d.get_temp::<(u64, Arc<FolderSpans>)>(key));
@@ -205,20 +208,65 @@ fn visible_folder_spans(ranges: &[Range], view: Range) -> &[Range] {
     &remaining[..remaining.partition_point(|r| r.start < view.end)]
 }
 
-fn draw_folder_preview(painter: &egui::Painter, s: &Session, spans: &[Range], tl: Rect, lane: Rect) {
-    let band = lane.shrink2(vec2(0.0, lane.height() * 0.3));
-    let color = Tokens::current().accent;
-    for span in spans {
-        let x0 = x_of(s, tl, span.start).max(lane.min.x);
-        let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(lane.max.x);
-        if x0 < x1 {
-            painter.rect_filled(Rect::from_min_max(pos2(x0, band.min.y), pos2(x1, band.max.y)), 1.0, color);
+struct FolderPreviewRow<'a> {
+    member: &'a Track,
+    spans: &'a [Range],
+    band: Rect,
+}
+
+struct FolderPreview<'a> {
+    rows: Vec<FolderPreviewRow<'a>>,
+    omitted: &'a [FolderTrackSpans],
+}
+
+/// Size from the unclipped lane so scrolling past its edges does not change which members fit.
+/// Every fitted row stays in the preview, even one scrolled out of `clip`, so the description names
+/// it; its band is the unclipped one, and painting is clipped by the caller's painter.
+fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Range, lane: Rect, clip: Rect) -> FolderPreview<'a> {
+    const MIN_ROW: f32 = 4.0;
+    const MAX_ROW: f32 = 10.0;
+    let space = lane.shrink2(vec2(0.0, 1.0));
+    let count = rows.len().min((space.height() / MIN_ROW) as usize);
+    let (fitted, omitted) = rows.split_at(count);
+    if count == 0 || !clip.is_positive() {
+        return FolderPreview { rows: Vec::new(), omitted };
+    }
+    let height = (space.height() / count as f32).min(MAX_ROW);
+    let top = space.center().y - (count as f32 * height) * 0.5;
+    let rows = fitted
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let y = top + index as f32 * height;
+            let band = Rect::from_min_max(pos2(lane.min.x, y + 0.5), pos2(lane.max.x, y + height - 0.5));
+            Some(FolderPreviewRow { member: s.track(row.track)?, spans: visible_folder_spans(&row.ranges, view), band })
+        })
+        .collect();
+    FolderPreview { rows, omitted }
+}
+
+fn draw_folder_preview(painter: &egui::Painter, s: &Session, preview: &FolderPreview<'_>, tl: Rect) {
+    for row in &preview.rows {
+        for span in row.spans {
+            let x0 = x_of(s, tl, span.start).max(row.band.min.x);
+            let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(row.band.max.x);
+            if x0 < x1 {
+                painter.rect_filled(Rect::from_min_max(pos2(x0, row.band.min.y), pos2(x1, row.band.max.y)), 1.0, rgb(row.member.color));
+            }
         }
     }
 }
 
 /// Expose one read-only graphic per folder lane without registering a pointer widget.
-fn describe_folder_preview(ui: &Ui, s: &Session, track: &Track, ranges: &[Range], tl: Rect, bounds: Rect) {
+fn describe_folder_preview(
+    ui: &Ui,
+    s: &Session,
+    track: &Track,
+    members: &[FolderTrackSpans],
+    preview: &FolderPreview<'_>,
+    view: Range,
+    bounds: Rect,
+) {
     if !ui.is_visible() || !bounds.is_positive() {
         return;
     }
@@ -226,26 +274,50 @@ fn describe_folder_preview(ui: &Ui, s: &Session, track: &Track, ranges: &[Range]
     let ctx = ui.ctx();
     ctx.register_accesskit_parent(id, ui.unique_id());
     let _ = ctx.accesskit_node_builder(id, |node| {
-        let view = Range::new(sample_at(s, tl, bounds.left()), sample_at(s, tl, bounds.right()));
-        let visible = visible_folder_spans(ranges, view);
-        let description = if track.folder_open {
+        let mut description = if track.folder_open {
             crate::localization::text("Expanded folder. Clips are shown on their tracks.").to_owned()
-        } else if ranges.is_empty() {
-            crate::localization::text("Collapsed folder. No clips on the active playlists.").to_owned()
-        } else if visible.is_empty() {
-            crate::localization::text("Collapsed folder. No clips in view.").to_owned()
         } else {
-            let times = visible
+            let times = preview
+                .rows
                 .iter()
-                .map(|span| {
-                    let start = s.format_position(span.start.max(view.start), s.edit.main_counter);
-                    let end = s.format_position(span.end.min(view.end), s.edit.main_counter);
-                    crate::localized_format!("From {start} to {end}.", start = start, end = end)
+                .map(|row| {
+                    let spans = row
+                        .spans
+                        .iter()
+                        .map(|span| {
+                            let start = s.format_position(span.start.max(view.start), s.edit.main_counter);
+                            let end = s.format_position(span.end.min(view.end), s.edit.main_counter);
+                            crate::localized_format!("From {start} to {end}.", start = start, end = end)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let times = if spans.is_empty() { crate::localization::text("None") } else { &spans };
+                    format!("{}: {times}", row.member.name)
                 })
                 .collect::<Vec<_>>()
-                .join(" ");
-            crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
+                .join("\n");
+            if preview.rows.iter().any(|row| !row.spans.is_empty()) {
+                crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
+            } else {
+                let summary = if members.iter().all(|member| member.ranges.is_empty()) {
+                    crate::localization::text("Collapsed folder. No clips on the active playlists.")
+                } else if members.iter().any(|member| !visible_folder_spans(&member.ranges, view).is_empty()) {
+                    crate::localization::text("Collapsed folder. Clips in view are on hidden preview rows.")
+                } else {
+                    crate::localization::text("Collapsed folder. No clips in view.")
+                };
+                if times.is_empty() { summary.to_owned() } else { format!("{summary} {times}") }
+            }
         };
+        if !preview.omitted.is_empty() {
+            let names = preview.omitted.iter().filter_map(|row| s.track(row.track)).map(|track| track.name.as_str()).collect::<Vec<_>>().join(", ");
+            description.push('\n');
+            description.push_str(&crate::localized_format!(
+                "Preview rows not shown ({count}): {names}.",
+                count = preview.omitted.len(),
+                names = names
+            ));
+        }
         node.set_role(egui::accesskit::Role::Image);
         node.set_label(crate::localized_format!("{name} clip preview", name = track.name));
         node.set_description(description);
@@ -271,6 +343,14 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let main_h = app.engine.shown_height(track).points();
     let lane = lane_rect(&s, track, row, tl);
+    let bounds = lane.intersect(ui.clip_rect());
+    let spans = (track.is_folder() && !track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
+    let members = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
+    let folder = track.is_folder().then(|| {
+        let view = Range::new(sample_at(&s, tl, bounds.left()), sample_at(&s, tl, bounds.right()));
+        (fit_folder_preview(&s, members, view, lane, bounds), view)
+    });
+
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
@@ -278,10 +358,11 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if track.is_folder() {
         paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);
     }
-    track_header(app, ui, track, head, selected, head_bg);
+    let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
+    track_header(app, ui, track, head, selected, head_bg, omitted_rows);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
-    let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+    let painter = ui.painter().with_clip_rect(bounds);
     painter.rect_filled(lane, 0.0, lane_bg);
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
@@ -289,15 +370,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
-    if track.is_folder() {
-        let spans = (!track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
-        let ranges = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
-        draw_folder_preview(&painter, &s, visible_folder_spans(ranges, view), tl, lane);
-        describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
+    if let Some((preview, preview_view)) = &folder {
+        draw_folder_preview(&painter, &s, preview, tl);
+        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.
     app.edit_layout.marker_lines.draw(&painter, lane);
-    let auto_view = AutoParam::parse(&track.view);
+    let auto_view = soundcraft_model::parse_auto_param(&track.view);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);
@@ -525,8 +604,8 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
 }
 
 pub(super) fn view_label(v: &str) -> String {
-    match AutoParam::parse(v) {
-        Some(p) => p.label(),
+    match soundcraft_model::parse_auto_param(v) {
+        Some(p) => soundcraft_model::auto_param_label(&p),
         None => v.to_string(),
     }
 }
@@ -545,31 +624,84 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
             let _ = app.run("track.view", json!({"track": id, "view": o}));
         }
     }
+    send_views(app, ui, track);
     for (slot, ins) in track.mixer.inserts.iter().enumerate() {
         let Some(ins) = ins else { continue };
-        let Some(info) = soundcraft_dsp::plugin_info(&ins.plugin) else { continue };
+        let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { continue };
         ui.menu_button(info.name, |ui| {
-            for p in info.params {
-                let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
-                if ui.button(p.name).clicked() {
-                    let _ = app.run("track.view", json!({"track": id, "view": v}));
+            // A hosted plugin can report hundreds of parameters; bound the list to the window.
+            let max_h = (ui.ctx().content_rect().height() - 40.0).max(120.0);
+            egui::ScrollArea::vertical().id_salt((id, slot)).max_height(max_h).show(ui, |ui| {
+                for p in info.params.iter().filter(|p| p.automatable) {
+                    let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
+                    if ui.button(p.name).clicked() {
+                        let _ = app.run("track.view", json!({"track": id, "view": v}));
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The lanes of the sends in use, each only where playback follows it: a send's pan is automated from mono to stereo,
+/// and its mute on all routes but ambisonic ones.
+fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    if !track.kind.is_audio_path() || track.kind == TrackKind::Master {
+        return;
+    }
+    let s = app.engine.session_arc();
+    let from = soundcraft_mix::strip_processing_format(track, soundcraft_mix::main_channels(&s));
+    for (letter, send) in ('a'..).zip(&track.mixer.sends) {
+        let Some(soundcraft_model::Route::Bus(bus)) = send.as_ref().map(|x| &x.target) else { continue };
+        let Some(to) = s.busses.iter().find(|b| b.id == *bus).map(|b| b.format) else { continue };
+        let panned = from.channels() == 1 && to == soundcraft_model::ChannelFormat::Stereo;
+        let gated = !from.is_ambisonic() && !to.is_ambisonic();
+        ui.menu_button(crate::localized_format!("Send {letter}", letter = letter.to_ascii_uppercase()), |ui| {
+            for (name, what, followed) in [("Level", "level", true), ("Pan", "pan", panned), ("Mute", "mute", gated)] {
+                let view = format!("send_{letter}_{what}");
+                if followed && ui.selectable_label(track.view == view, crate::localization::text(name)).clicked() {
+                    let _ = app.run("track.view", json!({"track": track.id.0, "view": view}));
                 }
             }
         });
     }
 }
 
+/// The VCA Master that the tracks in `selection` follow: its fader, mute and solo act on them. The mixer asks no VCA for
+/// a Master, a VCA or a Video track, so for those alone, and without a VCA Master, there is no menu.
+fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
+    let s = app.engine.session();
+    let vcas: Vec<(u64, String)> = s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| (t.id.0, t.name.clone())).collect();
+    let follows = |t: &&Track| !matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video) && selection.contains(&t.id.0);
+    // A track still names the VCA Master it had when that one is deleted, and follows none then.
+    let current = |t: &Track| t.mixer.vca.filter(|id| vcas.iter().any(|(vca, _)| vca == id));
+    let followers: Vec<(u64, Option<u64>)> = s.tracks.iter().filter(follows).map(|t| (t.id.0, current(t))).collect();
+    if followers.is_empty() || vcas.is_empty() {
+        return;
+    }
+    ui.menu_button(crate::localization::text("Assign to VCA"), |ui| {
+        let none = (None, crate::localization::text("None").to_owned());
+        for (vca, name) in std::iter::once(none).chain(vcas.into_iter().map(|(vca, name)| (Some(vca), name))) {
+            if ui.selectable_label(followers.iter().all(|(_, current)| *current == vca), name).clicked() {
+                let tracks: Vec<u64> = followers.iter().map(|(track, _)| *track).collect();
+                let _ = app.run("track.vca", json!({"tracks": tracks, "vca": vca}));
+            }
+        }
+    });
+}
+
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
     let tid = id.0;
-    let items: [(&str, &str); 10] = [
+    let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
         ("Make Inactive", "track.make_inactive"),
         ("Hide", "track.hide"),
         ("Delete", "track.delete"),
         ("Split into Mono", "track.split_into_mono"),
+        ("Merge into Stereo", "track.merge_to_stereo"),
         ("Commit...", "track.commit"),
         ("Freeze", "track.freeze"),
         ("Move to New Folder...", "track.move_to_new_folder"),
@@ -585,7 +717,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         } else {
             label
         };
-        if ui.button(label).clicked() {
+        let on = cmd != "track.merge_to_stereo" || soundcraft_engine::cmd::can_merge_to_stereo(app.engine.session(), &selection);
+        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -626,6 +759,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
+    vca_menu(app, ui, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.button(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
