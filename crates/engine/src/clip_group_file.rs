@@ -160,6 +160,10 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
     let rate = e.session().sample_rate.hz();
     let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
+    // Nothing to place (video only, or no lanes): leave the session as it is, with no sources or tracks added.
+    if file.lanes.is_empty() {
+        return Ok(Vec::new());
+    }
     let src_rate = f64::from(file.sample_rate.max(1));
     let s = e.session_mut();
     let ratio = f64::from(s.sample_rate.hz()) / src_rate;
@@ -191,13 +195,18 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
                 crate::no_input::assign_first_input(s, t)
             }
         };
+        let target_kind = s.track(target).map(|t| t.kind);
         let mut prepared = Vec::new();
         for mut c in lane {
             if let ClipContent::Audio { source, offset } = &mut c.content {
+                // A lane comes from one track; in a file edited by hand it may mix kinds, and the track plays one.
+                if target_kind != Some(TrackKind::Audio) {
+                    continue;
+                }
                 let Some(n) = map.get(&source.0) else { continue };
                 *source = *n;
                 *offset = scale(*offset);
-            } else if !matches!(c.content, ClipContent::Midi { .. }) {
+            } else if !matches!(c.content, ClipContent::Midi { .. }) || !target_kind.is_some_and(TrackKind::is_midi) {
                 continue;
             }
             c.id = s.new_clip_id();
@@ -336,12 +345,29 @@ mod tests {
         s.tracks[..=at].rotate_right(1);
         for (from, to) in [(&["Movie", "Kick"][..], &["Bass"][..]), (&["Movie"], &[])] {
             let (dir, path) = group_of(&mut e, "movie", from);
-            let before = e.session().tracks.len();
+            let before = e.session().clone();
             let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Bass"})).unwrap();
             assert_eq!(tracks_of(&e, &r), to);
-            assert_eq!(e.session().tracks.len(), before);
+            assert_eq!(e.session().tracks.len(), before.tracks.len());
+            // A group with nothing to place leaves the session as it was.
+            if to.is_empty() {
+                assert_eq!(e.session().sources.len(), before.sources.len());
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_lane_that_mixes_audio_and_midi_places_only_what_the_track_plays() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "mixed", &["Kick"]);
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let content = json!({"Midi": {"sequence": {"notes": [], "ctrls": []}}});
+        file["lanes"][0].as_array_mut().unwrap().push(json!({"id": 99, "name": "m", "start": 0, "length": 100, "content": content}));
+        std::fs::write(&path, file.to_string()).unwrap();
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Bass"})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Bass"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
