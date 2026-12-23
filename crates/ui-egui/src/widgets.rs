@@ -649,7 +649,8 @@ impl<'a> FineSlider<'a> {
         self
     }
 
-    /// Whole numbers only, as `egui::Slider::integer`.
+    /// Whole numbers only, as `egui::Slider::integer`. Does nothing with [`Self::curve`]: egui would round the travel,
+    /// which is 0 to 1, and only the two ends could be reached.
     pub fn integer(mut self) -> Self {
         self.integer = true;
         self
@@ -657,6 +658,7 @@ impl<'a> FineSlider<'a> {
 
     pub fn show(self, ui: &mut Ui) -> Response {
         let Self { value, range, text, id_salt, show_value, logarithmic, integer, default, suffix, curve } = self;
+        let integer = integer && curve.is_none();
         let id = ui.scope_id().with(("fine_slider", id_salt.unwrap_or(text)));
         let before = *value;
         let (fine, x) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.pointer.interact_pos().map(|p| p.x)));

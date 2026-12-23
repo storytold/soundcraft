@@ -365,7 +365,7 @@ fn audiosuite_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
 
 /// A hosted plug-in's own curve sets where the handle sits (#1801): the middle of the rail is the
 /// plug-in's middle, the arrow keys move along the rail, and a screen reader still reads and sets
-/// the value itself.
+/// the value itself. Asking for whole numbers as well must not round the travel to its two ends.
 #[test]
 fn a_slider_follows_the_plugins_own_curve() {
     use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
@@ -373,13 +373,13 @@ fn a_slider_follows_the_plugins_own_curve() {
     use soundcraft_dsp::{ParamInfo, Taper, Unit};
     let points: Vec<f32> = (0..=128).map(|i| 5000.0 * (i as f32 / 128.0).powi(3)).collect();
     let taper = Taper::Curve(Box::leak(points.into_boxed_slice()));
-    let p = ParamInfo { id: "1", name: "Time", min: 0.0, max: 5000.0, default: 0.0, unit: Unit::Ms, taper, choices: &[] };
+    let p = ParamInfo { id: "1", name: "Time", min: 0.0, max: 5000.0, default: 0.0, unit: Unit::Ms, taper, choices: &[], automatable: true };
     let shown = p.clone();
     let changes = std::rc::Rc::new(std::cell::Cell::new(0));
     let counted = changes.clone();
     let mut h = Harness::builder().with_size(egui::vec2(400.0, 100.0)).build_ui_state(
         move |ui, value: &mut f64| {
-            let r = soundcraft_ui_egui::widgets::FineSlider::new(value, 0.0..=5000.0).text("Time").curve(&shown).show(ui);
+            let r = soundcraft_ui_egui::widgets::FineSlider::new(value, 0.0..=5000.0).text("Time").curve(&shown).integer().show(ui);
             counted.set(counted.get() + u32::from(r.changed()));
         },
         40.0,
