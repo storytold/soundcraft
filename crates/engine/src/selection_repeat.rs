@@ -215,17 +215,17 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     if range == c.range() {
         return Ok(());
     }
-    // Per-clip effect, elastic and saved-performance settings describe the whole clip,
-    // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
-        return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
+    // Per-clip effect and elastic settings describe the whole clip, so a piece can't carry them.
+    if s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
+        return Err(unsupported("a piece of a clip with clip effects cannot be copied or split safely"));
     }
     Ok(())
 }
 
 /// The part of `c` inside `range`, placed at `start`. Source offset, stretch and gain follow
 /// the trim; a fade at a cut edge is dropped. MIDI is assigned in the source before rebasing.
-fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
+/// The same part of the clip's saved performance goes into `plan`.
+fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, plan: &mut Plan) -> Result<Clip> {
     if range.is_empty() || range.start < c.start || range.end > c.end() {
         return Err(unsupported("fragment lies outside its clip"));
     }
@@ -265,6 +265,19 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             let sample = s.tempo.tick_to_samples(source_tick, s.sample_rate).max(c.start);
             (range.start..range.end).contains(&sample).then_some(source_tick.saturating_sub(piece_base).max(0))
         };
+        if let Some(played) = s.midi_originals.get(&c.id.0) {
+            // Notes hidden past the clip's end stay with the piece that ends there.
+            let open = range.end == c.end();
+            let keep = |tick: i64| {
+                in_piece(tick).is_some() || (open && s.tempo.tick_to_samples(source_base.saturating_add(tick), s.sample_rate) >= range.end)
+            };
+            let base = piece_base.saturating_sub(source_base);
+            let cut = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(source_base);
+            let end = (!open).then(|| cut.saturating_sub(base));
+            let shown = crate::edit::shown_starts(played, sequence, &[base, cut]);
+            let piece = crate::edit::performance_piece(played, &shown, keep, base, end);
+            plan.performances.push((id.0, piece));
+        }
         sequence.notes.retain_mut(|n| {
             let Some(tick) = in_piece(n.start) else { return false };
             n.start = tick;
@@ -615,8 +628,7 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
         add(end, destination.len())?;
         return Ok(());
     }
-    // In Slip a piece that keeps the clip's own identity keeps its per-clip settings and saved
-    // performance, as when Clear or Paste trim a clip. Only a piece that gets a new identity (the
+    // In Slip a piece that keeps the clip's own identity keeps its per-clip settings, as when Clear or Paste trim a clip. Only a piece that gets a new identity (the
     // suffix of a clip the destination cuts in two, or the one Shuffle moves) must be copyable.
     if shuffle || (c.start < destination.start && end > destination.end) {
         let start = if shuffle { destination.start } else { destination.end };
@@ -670,9 +682,9 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
             check_clip(s, &moved)?;
             clips.push(moved);
         } else {
-            clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id)?);
+            clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, plan)?);
             let fresh = ids.take()?;
-            clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh)?);
+            clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh, plan)?);
             plan.mappings.push((c.id, fresh));
         }
         return Ok(());
@@ -684,11 +696,11 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
     let left = c.start < destination.start;
     let right = c.end() > destination.end;
     if left {
-        clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id)?);
+        clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, plan)?);
     }
     if right {
         let retained = if left { ids.take()? } else { c.id };
-        clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained)?);
+        clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained, plan)?);
         if retained != c.id {
             plan.mappings.push((c.id, retained));
         }
@@ -707,7 +719,7 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
         let fresh = ids.take()?;
         let start = add(*at, piece.start - span.range.start)?;
         add(start, piece.len())?;
-        let mut copied = fragment(s, c, piece, start, fresh)?;
+        let mut copied = fragment(s, c, piece, start, fresh, plan)?;
         if piece == c.range()
             && let ClipContent::Midi { sequence } = &mut copied.content
         {
@@ -723,7 +735,9 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
 }
 
 /// Give every new clip identity the per-clip settings and saved performance of the clip it came from.
+/// A piece of a clip already has its part of the performance (see [`fragment`]).
 fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
+    let pieces: BTreeSet<u64> = plan.performances.iter().map(|(id, _)| *id).collect();
     for (old, new) in &plan.mappings {
         for (key, value) in &s.edit.values {
             if let Some(template) = metadata_suffix(key, *old) {
@@ -735,7 +749,9 @@ fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
                 plan.flags.push(template.replacen("{id}", &new.0.to_string(), 1));
             }
         }
-        if let Some(sequence) = s.midi_originals.get(&old.0) {
+        if !pieces.contains(&new.0)
+            && let Some(sequence) = s.midi_originals.get(&old.0)
+        {
             plan.performances.push((new.0, sequence.clone()));
         }
     }

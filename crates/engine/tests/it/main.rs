@@ -17,6 +17,7 @@ mod hostile_sessions;
 mod long_renders;
 mod media_catalog;
 mod midi_offset;
+mod midi_performance;
 mod min_secs_with_timecode_counter;
 mod mix_required_params;
 mod new_track_rows;

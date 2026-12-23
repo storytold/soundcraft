@@ -5,9 +5,10 @@
 //! Placing a clip overwrites whatever is under it (like the incumbent's Slip mode); Shuffle
 //! mode also ripples later clips.
 
+use soundcraft_midi::Sequence;
 use soundcraft_model::{AutoParam, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
-use soundcraft_time::{Range, SampleRate, Samples, TempoMap};
-use std::collections::{HashMap, HashSet};
+use soundcraft_time::{Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Edit-state flag: the Edit cursor and selections snap to the grid in Shuffle, Slip and Spot.
 pub const SNAP_TO_GRID: &str = "edit.snap_to_grid";
@@ -87,6 +88,89 @@ pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<
     }
 }
 
+/// Kept performances (`Session::midi_originals`), by clip id.
+type Performances = BTreeMap<u64, Sequence>;
+
+/// Where each note of `played`, the kept performance of a clip that now shows `shown`, is shown: the start
+/// of the note it was quantized to. Each played note claims the shown place of its pitch and channel nearest
+/// to it, and a place takes as many claims as it has notes, the nearest first. A note left without one,
+/// because the clip was edited since, counts as shown when it was played. So does one too far from every
+/// tick in `cuts` for the difference to put it on the other side, which keeps many cuts of a long clip cheap.
+pub(crate) fn shown_starts(played: &Sequence, shown: &Sequence, cuts: &[i64]) -> Vec<i64> {
+    // A place is at most a quarter note away from the notes that claim it.
+    let by_cut = |at: i64, quarters: i64| cuts.iter().any(|cut| cut.abs_diff(at) <= (TICKS_PER_QUARTER * quarters).unsigned_abs());
+    let mut places: HashMap<(u8, u8), BTreeMap<i64, usize>> = HashMap::new();
+    for n in shown.notes.iter().filter(|n| by_cut(n.start, 3)) {
+        *places.entry((n.pitch, n.channel)).or_default().entry(n.start).or_default() += 1;
+    }
+    let mut claims: HashMap<(u8, u8, i64), Vec<(u64, usize)>> = HashMap::new();
+    for (i, n) in played.notes.iter().enumerate().filter(|(_, n)| by_cut(n.start, 2)) {
+        let Some(places) = places.get(&(n.pitch, n.channel)) else { continue };
+        let near = [places.range(..n.start).next_back(), places.range(n.start..).next()];
+        let nearest = near.into_iter().flatten().map(|(&at, _)| (at.abs_diff(n.start), at)).min_by_key(|&(away, _)| away);
+        if let Some((away, at)) = nearest.filter(|&(away, _)| away <= TICKS_PER_QUARTER.unsigned_abs()) {
+            claims.entry((n.pitch, n.channel, at)).or_default().push((away, i));
+        }
+    }
+    let mut starts: Vec<i64> = played.notes.iter().map(|n| n.start).collect();
+    for ((pitch, channel, at), mut claims) in claims {
+        claims.sort_unstable();
+        let room = places.get(&(pitch, channel)).and_then(|p| p.get(&at)).copied().unwrap_or(0);
+        for (_, i) in claims.into_iter().take(room) {
+            if let Some(start) = starts.get_mut(i).filter(|start| by_cut(**start, 1)) {
+                *start = at;
+            }
+        }
+    }
+    starts
+}
+
+/// The part of the kept performance `played` that belongs to a piece of its clip: the events `keep`
+/// accepts, timed from `base`. A note goes where it is shown (`shown`, from [`shown_starts`]), so one
+/// played just before a cut on the grid stays with the piece after the cut, from that piece's start, and
+/// one played just after a cut stays before `end`, the end of a piece that something was cut off after.
+pub(crate) fn performance_piece(played: &Sequence, shown: &[i64], keep: impl Fn(i64) -> bool, base: i64, end: Option<i64>) -> Sequence {
+    let mut out = Sequence::default();
+    out.notes.extend(played.notes.iter().zip(shown).filter(|&(_, &at)| keep(at)).map(|(n, _)| {
+        let start = n.start.saturating_sub(base);
+        let early = start.min(0);
+        // A short note played before the cut stays long enough to hear.
+        let length = n.length.saturating_add(early).max(n.length.min(TICKS_PER_QUARTER / 16));
+        // One played inside the piece stays put, also when the piece ends within the note's own tick.
+        let last = end.filter(|_| !keep(n.start)).map_or(i64::MAX, |end| end.saturating_sub(1).max(0));
+        soundcraft_midi::Note { start: start.clamp(0, last), length, ..*n }
+    }));
+    out.ctrls.extend(played.ctrls.iter().filter(|c| keep(c.tick)).cloned());
+    out.ctrls.iter_mut().for_each(|c| c.tick = c.tick.saturating_sub(base).max(0));
+    out.sysex.extend(played.sysex.iter().filter(|e| keep(e.tick)).cloned());
+    out.sysex.iter_mut().for_each(|e| e.tick = e.tick.saturating_sub(base).max(0));
+    out.sort();
+    out
+}
+
+/// Split the kept performance of `clip`, if it has one, as [`split_clip`] splits its notes.
+fn split_performance(performances: &mut Performances, clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) {
+    let ClipContent::Midi { sequence } = &clip.content else { return };
+    let Some(played) = performances.remove(&clip.id.0) else { return };
+    let boundary = t.ticks(at) - t.ticks(clip.start);
+    let shown = shown_starts(&played, sequence, &[boundary]);
+    performances.insert(clip.id.0, performance_piece(&played, &shown, |tick| tick < boundary, 0, Some(boundary)));
+    performances.insert(new_id.0, performance_piece(&played, &shown, |tick| tick >= boundary, boundary, None));
+}
+
+/// Trim the kept performance of `clip`, if it has one, as [`rebase_midi_start`] trims its notes once the
+/// clip starts at `start`. Takes the clip as it was before the trim.
+fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples, t: TimeCtx<'_>) {
+    let ClipContent::Midi { sequence } = &clip.content else { return };
+    let delta = t.ticks(start) - t.ticks(clip.start);
+    if delta != 0
+        && let Some(played) = performances.get_mut(&clip.id.0)
+    {
+        let shown = shown_starts(played, sequence, &[delta]);
+        *played = performance_piece(played, &shown, |tick| tick >= delta, delta, None);
+    }
+}
+
 /// Split every clip on a track's active playlist that spans `at`, except time- or edit-locked ones.
 /// The piece before `at` keeps the clip's name. The piece after it is a new clip, and takes the next
 /// name of the clip's Auto Rename scheme when it has one.
@@ -116,8 +200,10 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
         ids.push(s.new_clip_id());
     }
     let mut schemes = std::mem::take(&mut s.auto_names);
+    let mut performances = std::mem::take(&mut s.midi_originals);
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else {
         s.auto_names = schemes;
+        s.midi_originals = performances;
         return 0;
     };
     let mut out = Vec::with_capacity(pl.clips.len() + ids.len());
@@ -129,6 +215,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
             && let Some(id) = ids.pop()
             && let Some((l, mut r)) = split_clip(&c, at, id, t)
         {
+            split_performance(&mut performances, &c, at, id, t);
             if auto_name(&r) {
                 take_auto_name(&mut schemes, &mut r);
             }
@@ -142,6 +229,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.clips = out;
     pl.sort();
     s.auto_names = schemes;
+    s.midi_originals = performances;
     count
 }
 
@@ -163,7 +251,11 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
     };
     let n_split: usize = s.track(track).map_or(0, |tr| tr.clips().iter().map(|c| within(c).len()).sum());
     let mut ids: Vec<ClipId> = (0..n_split).map(|_| s.new_clip_id()).collect();
-    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    let mut performances = std::mem::take(&mut s.midi_originals);
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else {
+        s.midi_originals = performances;
+        return 0;
+    };
     let mut out = Vec::with_capacity(pl.clips.len() + n_split);
     for c in pl.clips.drain(..) {
         let mut rest = c;
@@ -171,6 +263,7 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
             let Some(id) = ids.pop() else { break };
             match split_clip(&rest, *p, id, t) {
                 Some((l, r)) => {
+                    split_performance(&mut performances, &rest, *p, id, t);
                     out.push(l);
                     rest = r;
                 }
@@ -181,6 +274,7 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
     }
     pl.clips = out;
     pl.sort();
+    s.midi_originals = performances;
     n_split
 }
 
@@ -238,6 +332,7 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
         return Vec::new();
     }
     let separate = if keep_locked { separate_at } else { separate_all_at };
+    let fresh = s.next_id;
     separate(s, track, range.start);
     separate(s, track, range.end);
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return Vec::new() };
@@ -252,6 +347,10 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
             true
         }
     });
+    // A piece cut off only to be removed takes its part of the kept performance with it.
+    for c in removed.iter().filter(|c| c.id.0 >= fresh) {
+        s.midi_originals.remove(&c.id.0);
+    }
     // Like Shuffle's ripple, a locked clip still in the range keeps the clips after it where they are.
     if shuffle && !holds_locked(s, track, range) {
         let moved = ripple(s, track, range.end, -range.len());
@@ -519,7 +618,11 @@ pub fn make_room(s: &mut Session, track: TrackId, at: Samples, len: Samples) -> 
 pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
     let tempo = s.tempo.clone();
     let tc = TimeCtx { tempo: &tempo, sr: s.sample_rate };
-    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    let mut performances = std::mem::take(&mut s.midi_originals);
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else {
+        s.midi_originals = performances;
+        return 0;
+    };
     let mut n = 0;
     for c in &mut pl.clips {
         // Locked clips keep their extent, like they don't move for nudge.
@@ -530,6 +633,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
             && i != c.range()
         {
             let old = c.start;
+            trim_performance(&mut performances, c, i.start, tc);
             c.trim_start_to(i.start);
             rebase_midi_start(c, old, tc);
             c.trim_end_to(i.end);
@@ -537,6 +641,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
         }
     }
     pl.sort();
+    s.midi_originals = performances;
     n
 }
 
@@ -544,7 +649,11 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
 pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     let tempo = s.tempo.clone();
     let tc = TimeCtx { tempo: &tempo, sr: s.sample_rate };
-    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    let mut performances = std::mem::take(&mut s.midi_originals);
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else {
+        s.midi_originals = performances;
+        return 0;
+    };
     let mut n = 0;
     for c in &mut pl.clips {
         if locked(c) {
@@ -552,11 +661,13 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         }
         if c.range().contains(at) && at > c.start {
             let old = c.start;
+            trim_performance(&mut performances, c, at, tc);
             c.trim_start_to(at);
             rebase_midi_start(c, old, tc);
             n += 1;
         }
     }
+    s.midi_originals = performances;
     n
 }
 
@@ -1191,7 +1302,13 @@ pub fn grid_delta(s: &Session, clip: &Clip, raw: Samples, relative: bool, moving
 /// change, up to a locked clip; otherwise a trim stops at the neighbouring clips.
 pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
     let (track, old_start, old_end) = s.find_clip(id).map(|(t, c)| (t, c.start, c.end()))?;
-    let c = trimmed_clip(s, id, start, end, shuffle)?;
+    let (c, cut) = trim_from(s, id, start, end, shuffle)?;
+    if let Some((_, old)) = s.find_clip(id).filter(|_| s.midi_originals.contains_key(&id.0)) {
+        let old = old.clone();
+        let mut performances = std::mem::take(&mut s.midi_originals);
+        trim_performance(&mut performances, &old, cut, TimeCtx::of(s));
+        s.midi_originals = performances;
+    }
     let pl = s.track_mut(track).and_then(|t| t.playlist_mut())?;
     *pl.clip_mut(id)? = c.clone();
     pl.sort();
@@ -1205,6 +1322,11 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
 /// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
 /// before release. None for a missing or edit-locked clip.
 pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
+    trim_from(s, id, start, end, shuffle).map(|(c, _)| c)
+}
+
+/// [`trimmed_clip`], with where the clip's start was cut, which Shuffle then moves back to where it was.
+fn trim_from(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<(Clip, Samples)> {
     let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
     let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
     if shuffle {
@@ -1230,9 +1352,11 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
     };
     let t = TimeCtx::of(s);
     let mut c = old.clone();
+    let mut cut = old.start;
     if let Some(at) = start {
         c.trim_start_to(at.max(file(&c).map_or(lo, |(f, _)| lo.max(f))));
         rebase_midi_start(&mut c, old.start, t);
+        cut = c.start;
         if shuffle {
             c.start = old.start;
         }
@@ -1240,7 +1364,7 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
     if let Some(at) = end {
         c.trim_end_to(at.min(file(&c).map_or(hi, |(_, f)| hi.min(f))));
     }
-    Some(c)
+    Some((c, cut))
 }
 
 /// Length of the file or movie under a clip; None for MIDI, which has no end.
