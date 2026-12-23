@@ -326,19 +326,20 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
 /// The clipboard for a paste, with the Auto Rename schemes of its clips put into the session first
 /// ([`Clipboard::adopt_auto_names`]) and their audio sources ([`Clipboard::adopt_sources`]). A paste
 /// that succeeds stores it back in `e.clipboard`, so later pastes find its schemes and sources under
-/// their session keys; a refused paste leaves the clipboard as it was. Audio copied at another sample
-/// rate is refused: its positions count samples, and a paste doesn't convert them or the audio.
-pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str) -> Result<Clipboard> {
+/// their session keys; a refused paste leaves the clipboard as it was. `dest` is how many tracks the
+/// paste goes to: only the audio it places counts, so only that audio is added to the session, and
+/// only that audio can make the paste refused ([`Clipboard::paste_refusal`]: another sample rate, or
+/// a linked file the session couldn't open again).
+pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize) -> Result<Clipboard> {
     let mut cb = e.clipboard.clone();
-    let rate = e.session().sample_rate.hz();
-    if let Some(from) = cb.source_rate.filter(|from| *from != rate) {
-        return Err(bad(id, format!("the audio was copied at {from} Hz and this session is at {rate} Hz")));
+    if let Some(why) = cb.paste_refusal(e.session(), e.path.as_deref(), dest) {
+        return Err(bad(id, why));
     }
     if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
         cb.adopt_auto_names(e.session_mut());
     }
     if !cb.sources.is_empty() {
-        cb.adopt_sources(e.session_mut());
+        cb.adopt_sources(e.session_mut(), dest);
     }
     Ok(cb)
 }
@@ -347,7 +348,7 @@ pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str) -> Result<Clipboard>
 fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.paste", p)?;
     let given = position_param(e, "edit.paste", p, "at")?;
-    let cb = clipboard_for_paste(e, "edit.paste")?;
+    let cb = clipboard_for_paste(e, "edit.paste", tracks.len())?;
     let s = e.session();
     let at = match given {
         Some(at) => at,
@@ -459,7 +460,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let range = range_param(e, "edit.paste_repeat_to_fill", p)?;
     let len = e.clipboard.length.max(1);
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
-    let cb = clipboard_for_paste(e, "edit.paste_repeat_to_fill")?;
+    let cb = clipboard_for_paste(e, "edit.paste_repeat_to_fill", tracks.len())?;
     let s = e.session_mut();
     let mut at = range.start;
     let mut n = 0;
@@ -1535,5 +1536,67 @@ mod tests {
         let n = s.sources.len();
         e.execute("edit.paste", &json!({"tracks": [track], "at": at + len + 48_000})).unwrap();
         assert_eq!(e.session().sources.len(), n);
+    }
+
+    /// An offline source of the same name and path is another recording when its digest differs.
+    #[test]
+    fn an_offline_source_with_another_digest_is_not_reused_by_a_paste() {
+        let mut e = crate::demo::demo_engine();
+        let t = e.session().track_by_name("Kick").unwrap();
+        let (track, start, len) = (t.id, t.clips()[0].start, t.clips()[0].length);
+        let source = t.clips()[0].source().unwrap();
+        e.session_mut().pool.discard(source);
+        e.execute("edit.copy", &json!({"tracks": [track], "start": start, "end": start + len})).unwrap();
+        let s = e.session_mut();
+        for src in s.sources.iter_mut().filter(|src| src.id == source) {
+            src.reference.digest = Some([7; 32]);
+        }
+        let n = s.sources.len();
+        let at = s.content_end() + 48_000;
+        e.execute("edit.paste", &json!({"tracks": [track], "at": at})).unwrap();
+        let s = e.session();
+        let new = s.track(track).unwrap().clips().iter().find(|c| c.start == at).unwrap().source().unwrap();
+        assert_ne!(new, source);
+        assert_eq!(s.sources.len(), n + 1);
+    }
+
+    /// Only the audio a paste places joins the session: the clipboard's other tracks stay out of it
+    /// until a paste reaches them.
+    #[test]
+    fn a_paste_adds_only_the_sources_of_the_clips_it_places() {
+        let mut e = crate::demo::demo_engine();
+        let s = e.session();
+        let (kick, snare) = (s.track_by_name("Kick").unwrap(), s.track_by_name("Snare").unwrap());
+        let (start, len) = (kick.clips()[0].start, kick.clips()[0].length);
+        let ids = [kick.clips()[0].source().unwrap(), snare.clips()[0].source().unwrap()];
+        e.execute("edit.copy", &json!({"tracks": ["Kick", "Snare"], "start": start, "end": start + len})).unwrap();
+        // The other session holds other files under these numbers.
+        let rate = e.session().sample_rate.hz();
+        for id in ids {
+            let other = craft_audio::AudioBuffer { sample_rate: rate, channels: vec![vec![0.25; 4_800]] };
+            e.session_mut().pool.insert(id, std::sync::Arc::new(soundcraft_model::SourceAudio::new(other)));
+        }
+        let n = e.session().sources.len();
+        let at = e.session().content_end() + 48_000;
+        e.execute("edit.paste", &json!({"tracks": ["Hats"], "at": at})).unwrap();
+        assert_eq!(e.session().sources.len(), n + 1, "only the first copied track was placed");
+        let at = at + len + 48_000;
+        e.execute("edit.paste", &json!({"tracks": ["Hats", "Bass"], "at": at})).unwrap();
+        assert_eq!(e.session().sources.len(), n + 2, "the second track's source joins when it is placed");
+    }
+
+    /// Audio that a paste doesn't place doesn't make it refuse: a MIDI-only paste works at any rate.
+    #[test]
+    fn a_paste_of_midi_is_not_refused_for_audio_it_does_not_place() {
+        let mut e = crate::demo::demo_engine();
+        let s = e.session();
+        let (keys, kick) = (s.track_by_name("Keys").unwrap(), s.track_by_name("Kick").unwrap());
+        let start = keys.clips()[0].start.max(kick.clips()[0].start);
+        e.execute("edit.copy", &json!({"tracks": ["Keys", "Kick"], "start": start, "end": start + 4_800})).unwrap();
+        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        let at = e.session().content_end() + 48_000;
+        e.execute("edit.paste", &json!({"tracks": ["Lead"], "at": at})).unwrap();
+        let err = e.execute("edit.paste", &json!({"tracks": ["Lead", "Hats"], "at": at + 48_000})).unwrap_err();
+        assert!(err.to_string().contains("96000 Hz"), "{err}");
     }
 }

@@ -166,6 +166,24 @@ fn same_audio(a: &soundcraft_model::PoolAudio, b: &soundcraft_model::PoolAudio) 
     }
 }
 
+/// Whether `s` already holds the copied source under its number: the very same audio, or, offline,
+/// the same recording at the same path.
+fn held_in(copied: &CopiedSource, s: &Session) -> bool {
+    let old = copied.source.id;
+    s.source(old).is_some_and(|h| match &copied.audio {
+        Some(audio) => s.pool.media(old).is_some_and(|a| same_audio(a, audio)),
+        None => {
+            let c = &copied.source;
+            h.name == c.name
+                && h.channels == c.channels
+                && h.frames == c.frames
+                && h.media_identity == c.media_identity
+                && h.reference.digest == c.reference.digest
+                && anchored(h, s, false).path == c.path
+        }
+    })
+}
+
 impl PartialEq for CopiedSource {
     fn eq(&self, other: &Self) -> bool {
         let audio = match (&self.audio, &other.audio) {
@@ -232,30 +250,63 @@ impl Clipboard {
         }
     }
 
-    /// Before a paste into `s`: point the copied audio clips at sources that `s` holds. A source
-    /// numbered the same in `s` that has the very same audio (or, offline, names the same file) is
-    /// used as it is; any other goes into `s` under a new number, because a number only means
-    /// something in the session it came from.
-    pub fn adopt_sources(&mut self, s: &mut Session) {
+    /// The clipboard tracks that a paste onto `dest` tracks places clips from: the destination
+    /// tracks take them in turn, starting over when there are more of them.
+    fn placed_tracks(&self, dest: usize) -> std::collections::BTreeSet<usize> {
+        let n = self.tracks.len();
+        if n == 0 { Default::default() } else { (0..dest).map(|i| i % n).collect() }
+    }
+
+    /// The sources of the audio clips that a paste onto `dest` tracks places.
+    fn placed_sources(&self, dest: usize) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
+        self.placed_tracks(dest).into_iter().flat_map(|i| self.tracks[i].iter().filter_map(Clip::source)).collect()
+    }
+
+    /// Why the audio that a paste onto `dest` tracks places can't go into `s`, the session of the
+    /// file `file`: it was copied at another sample rate (positions count samples, and a paste
+    /// doesn't convert them or the audio), or it is a linked file without an identity whose stored
+    /// path `s` would refuse to open again ([`crate::io::stored_path`]). Audio on tracks that the
+    /// paste doesn't reach, and sources `s` already holds, don't count.
+    pub fn paste_refusal(&self, s: &Session, file: Option<&str>, dest: usize) -> Option<String> {
+        let placed = self.placed_sources(dest);
+        if placed.is_empty() {
+            return None;
+        }
+        let rate = s.sample_rate.hz();
+        if let Some(from) = self.source_rate.filter(|from| *from != rate) {
+            return Some(format!("the audio was copied at {from} Hz and this session is at {rate} Hz"));
+        }
+        self.sources.iter().filter(|c| placed.contains(&c.source.id) && c.audio.is_some() && !held_in(c, s)).find_map(|c| {
+            if !crate::io::linked(&c.source) || c.source.media_identity.is_some() {
+                return None;
+            }
+            let why = crate::io::stored_path(&c.source.path, std::path::Path::new(file.unwrap_or_default())).err()?;
+            Some(format!("this session couldn't open {} again ({why}): import it instead of pasting it", c.source.path))
+        })
+    }
+
+    /// Before a paste onto `dest` tracks into `s`: point the copied audio clips at sources that `s`
+    /// holds. A source numbered the same in `s` that has the very same audio (or, offline, names the
+    /// same recording) is used as it is; any other goes into `s` under a new number, because a
+    /// number only means something in the session it came from. Only the sources of clips that the
+    /// paste places go into `s`; the other clips get numbers `s` doesn't hold, so a later paste of
+    /// them adds their sources then.
+    pub fn adopt_sources(&mut self, s: &mut Session, dest: usize) {
+        let placed = self.placed_sources(dest);
         let mut ids = std::collections::BTreeMap::new();
         for copied in &mut self.sources {
             let old = copied.source.id;
-            let held = s.source(old).is_some_and(|h| match &copied.audio {
-                Some(audio) => s.pool.media(old).is_some_and(|a| same_audio(a, audio)),
-                None => {
-                    let c = &copied.source;
-                    h.name == c.name && h.channels == c.channels && h.frames == c.frames && anchored(h, s, false).path == c.path
-                }
-            });
-            if !held {
+            if !held_in(copied, s) {
                 let id = soundcraft_model::SourceId(s.alloc());
                 copied.source.id = id;
-                let mut src = copied.source.clone();
-                // A linked file stays linked; other loaded audio is copied into this session on Save.
-                src.unsaved = copied.audio.is_some() && !crate::io::linked(&src);
-                s.sources.push(src);
-                if let Some(audio) = &copied.audio {
-                    s.pool.insert(id, audio.clone());
+                if placed.contains(&old) {
+                    let mut src = copied.source.clone();
+                    // A linked file stays linked; other loaded audio is copied into this session on Save.
+                    src.unsaved = copied.audio.is_some() && !crate::io::linked(&src);
+                    s.sources.push(src);
+                    if let Some(audio) = &copied.audio {
+                        s.pool.insert(id, audio.clone());
+                    }
                 }
             }
             ids.insert(old, copied.source.id);
