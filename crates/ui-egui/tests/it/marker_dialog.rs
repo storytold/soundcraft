@@ -174,6 +174,21 @@ fn going_to_a_marker_out_of_view_scrolls_to_it() {
     assert_eq!(view(&r, far).0, far - 5_000);
 }
 
+/// A script can go to a marker, open another session and move the playhead before the next frame.
+#[test]
+fn a_marker_gone_to_does_not_scroll_the_session_opened_after_it() {
+    let mut r = Rig::new();
+    let far = 48_000 * 600;
+    r.app.run("markers.add", json!({"name": "Outro", "at": far, "number": 9})).unwrap();
+    r.app.run("markers.recall", json!({"number": 9})).unwrap();
+    r.app.run("session.new", json!({})).unwrap();
+    r.app.run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    r.app.run("view.scroll", json!({"to": 0})).unwrap();
+    r.app.run("transport.locate", json!({"at": far})).unwrap();
+    r.frames(2);
+    assert_eq!(view(&r, far), (0, false));
+}
+
 // ---- the dialog's own widgets, driven through the accessibility tree -----------------------------
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
