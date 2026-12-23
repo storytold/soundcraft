@@ -116,8 +116,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         if !clip.is_audio() {
             continue;
         }
-        let mut audio = soundcraft_mix::render_clips(e.session(), track, clip.range());
-        // Render without the clip's own fades: re-render a copy without fades so they stay editable.
+        // Render a copy without the clip's fades so they stay editable.
         let mut tmp = e.session().clone();
         if let Some(c) = tmp.find_clip_mut(id) {
             c.fade_in = Default::default();
@@ -125,10 +124,13 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             c.gain_db = 0.0;
             c.gain_env.clear();
         }
-        if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
+        let render_session = if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
             pl.clips.retain(|c| c.id == id);
-            audio = soundcraft_mix::render_clips(&tmp, track, clip.range());
-        }
+            &tmp
+        } else {
+            e.session()
+        };
+        let mut audio = crate::io::render_track_checked(render_session, track, clip.range(), &clip.name, soundcraft_mix::render_clips)?;
         let srf = sr.as_f64() as f32;
         let out: Vec<Vec<f32>> = match name.as_str() {
             "normalize" => {

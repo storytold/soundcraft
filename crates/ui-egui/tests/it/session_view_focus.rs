@@ -150,8 +150,10 @@ fn a_press_in_the_session_view_takes_the_keyboard_from_a_toolbar_button() {
     assert_eq!(focused(&h), edit_view(), "the click");
     let markers = h.state().engine.session().markers.len();
     press(&mut h, Modifiers::NONE, Key::Enter);
-    assert_eq!(h.state().engine.session().markers.len(), markers + 1, "Enter adds a marker");
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "Enter opens the new-marker dialog");
     assert_eq!(h.state().engine.session().edit.tool, tool, "and leaves the button alone");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().engine.session().markers.len(), markers, "the cancelled dialog adds nothing");
     button(&mut h, at, true);
     button(&mut h, at, false);
     assert_eq!(focused(&h), edit_view(), "a press in the focused view");
@@ -297,4 +299,88 @@ fn the_shortcuts_run_with_the_session_view_focused() {
     press(&mut h, Modifiers::NONE, Key::ArrowDown);
     press(&mut h, Modifiers::NONE, Key::Escape);
     assert_eq!(focused(&h), edit_view(), "the arrows and Escape leave the focus in the view");
+}
+
+#[test]
+fn home_reveals_the_session_start_without_changing_zoom_or_undo() {
+    let mut h = harness();
+    let scroll = 480_000;
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 20.0})).unwrap();
+    h.state_mut().run("view.scroll", json!({"to": scroll})).unwrap();
+    select(&mut h, json!({"tracks": ["Kick"], "start": scroll + 1000, "end": scroll + 2000, "exact": true}));
+    let engine = &h.state().engine;
+    let zoom = engine.session().edit.zoom.samples_per_px;
+    let tracks = engine.session().edit.selected_tracks.clone();
+    let undo = engine.undo_history();
+    let dirty = engine.is_dirty();
+    let start_on_screen = |h: &AppHarness| {
+        let app = h.state();
+        let timeline = edit_window::rect(app.edit_layout.timeline);
+        let x = edit_window::x_of(app.engine.session(), timeline, 0);
+        timeline.is_positive() && (timeline.min.x..=timeline.max.x).contains(&x)
+    };
+    assert!(!start_on_screen(&h), "the fixture puts session start off-screen");
+
+    press(&mut h, Modifiers::NONE, Key::Home);
+    let engine = &h.state().engine;
+    let edit = &engine.session().edit;
+    assert!(start_on_screen(&h), "Home reveals session start in the Edit timeline");
+    assert_eq!(edit.playhead, 0);
+    assert_eq!((edit.selection.start, edit.selection.end), (0, 0));
+    assert_eq!(edit.selected_tracks, tracks);
+    assert_eq!(edit.zoom.samples_per_px, zoom);
+    assert_eq!(engine.undo_history(), undo);
+    assert_eq!(engine.is_dirty(), dirty);
+    assert_eq!(focused(&h), edit_view());
+
+    select(&mut h, json!({"start": 100, "exact": true}));
+    press(&mut h, Modifiers::NONE, Key::Home);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!((edit.playhead, edit.zoom.scroll, edit.zoom.samples_per_px), (0, 0, zoom), "Home keeps the view when zero is already visible");
+
+    h.state_mut().run("view.scroll", json!({"to": scroll})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at": scroll + 1000})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at": 0})).unwrap();
+    h.run_steps(3);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!((edit.playhead, edit.zoom.scroll), (0, scroll), "ordinary Locate still leaves the view in place");
+}
+
+#[test]
+fn space_then_home_in_one_pass_reveals_the_start_only_once_the_transport_has_stopped() {
+    let mut h = harness();
+    let scroll = 480_000;
+    // No Scrolling: playback itself never moves the view, so any scroll below is Return to Zero's.
+    h.state_mut().run("options.scrolling", json!({"mode": "none"})).unwrap();
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 20.0})).unwrap();
+    h.state_mut().run("view.scroll", json!({"to": scroll})).unwrap();
+    select(&mut h, json!({"tracks": ["Kick"], "start": scroll + 1000, "exact": true}));
+    let zoom = h.state().engine.session().edit.zoom.samples_per_px;
+    let undo = h.state().engine.undo_history();
+    // Both presses go in one raw input, so the shortcuts see them in the same pass; the harness's
+    // own key presses would give each its own frame.
+    let space_then_home = |h: &mut AppHarness| {
+        for key in [Key::Space, Key::Home] {
+            for pressed in [true, false] {
+                h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+            }
+        }
+        h.run_steps(3);
+    };
+
+    space_then_home(&mut h);
+    let app = h.state();
+    assert!(app.is_playing(), "Space starts playback before Home is applied");
+    assert_eq!(app.engine.session().edit.playhead, 0);
+    assert_eq!(app.engine.session().edit.zoom.scroll, scroll, "a Return to Zero that finds the transport playing keeps the view");
+
+    space_then_home(&mut h);
+    let app = h.state();
+    let edit = &app.engine.session().edit;
+    assert!(!app.is_playing(), "Space stops playback before Home is applied");
+    assert_eq!(edit.playhead, 0);
+    assert_eq!(edit.zoom.scroll, 0, "a Return to Zero that finds the transport stopped reveals the start");
+    assert_eq!(edit.zoom.samples_per_px, zoom);
+    assert_eq!(app.engine.undo_history(), undo);
+    assert_eq!(focused(&h), edit_view());
 }

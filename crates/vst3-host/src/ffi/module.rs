@@ -306,6 +306,11 @@ fn register_exit_hook() {
 }
 
 impl Bundle {
+    /// Whether `path` is loaded (and so kept loaded for the rest of the process).
+    pub fn is_loaded(path: &Path) -> bool {
+        loaded().lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(p, _)| p == path)
+    }
+
     /// Loads (once per path, then cached for the life of the process) a `.vst3`.
     pub fn load(path: &Path) -> Result<Arc<Bundle>, Vst3Error> {
         let mut cache = loaded().lock().unwrap_or_else(PoisonError::into_inner);

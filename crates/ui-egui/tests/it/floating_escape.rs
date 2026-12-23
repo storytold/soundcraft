@@ -3,7 +3,10 @@
 
 use egui::accesskit::Role;
 use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use soundcraft_ui_egui::{Services, SoundApp};
 
 type AppHarness = Harness<'static, SoundApp>;
@@ -81,4 +84,32 @@ fn search_takes_the_escape_before_the_windows() {
     escape(&mut h);
     assert!(!h.state().ui.show_search, "Escape closes Search");
     assert!(shown(&h, "Transport") && shown(&h, "Big Counter"), "and no window under it");
+}
+
+/// A text field that has the keyboard takes the Escape, one in a floating window too. With the focus elsewhere, Escape
+/// closes the window.
+#[test]
+fn a_text_field_takes_the_escape_before_the_windows() {
+    let mut h = harness();
+    let (track, slot) = {
+        let s = h.state().engine.session();
+        let t = s.tracks.iter().find(|t| t.mixer.inserts.iter().flatten().any(|i| i.plugin == "compressor")).unwrap();
+        (t.id, t.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| i.plugin == "compressor")).unwrap())
+    };
+    h.state_mut().ui.plugin_windows.push((track, slot));
+    h.run_steps(3);
+    let windows = |h: &AppHarness| h.state().ui.plugin_windows.len();
+    assert_eq!(windows(&h), 1);
+    let field = h
+        .get_all_by_role(Role::SpinButton)
+        .chain(h.get_all_by_role(Role::TextInput))
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Threshold")));
+    field.expect("the plugin's Threshold has a value field").focus();
+    h.run_steps(3);
+    escape(&mut h);
+    assert_eq!(windows(&h), 1, "the field takes the Escape");
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    h.run_steps(3);
+    escape(&mut h);
+    assert_eq!(windows(&h), 0, "without it the window closes");
 }
