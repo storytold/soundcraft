@@ -789,7 +789,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     if c.time_locked || c.edit_locked {
         return Err(bad(id, "the clip is locked"));
     }
-    let folder = crate::io::LargeImport::for_session(e, None);
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let Some(src) = render_stretched(s, folder.as_ref(), id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
     let ratio = target.len() as f64 / c.length.max(1) as f64;

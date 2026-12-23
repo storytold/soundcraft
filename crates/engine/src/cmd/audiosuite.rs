@@ -166,7 +166,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
         let new_name = format!("{}-{}", clip.name, short(&name));
-        let folder = crate::io::LargeImport::for_session(e, None);
+        let folder = crate::io::RenderFolder::for_session(e);
         let s = e.session_mut();
         let src = crate::io::add_rendered(s, folder.as_ref(), &new_name, buf);
         let mut nc: Clip = clip.clone();
@@ -213,7 +213,7 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
         let clip_name = format!("{}-{}", t.name, short(name));
         let mut audio = vec![vec![0.0; frames]; channels];
         apply(name, params, &mut audio, sr.as_f64() as f32)?;
-        let folder = crate::io::LargeImport::for_session(e, None);
+        let folder = crate::io::RenderFolder::for_session(e);
         let s = e.session_mut();
         let src = crate::io::add_rendered(s, folder.as_ref(), &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio });
         let id = s.new_clip_id();

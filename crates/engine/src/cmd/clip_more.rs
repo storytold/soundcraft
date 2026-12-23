@@ -291,7 +291,7 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.remove_pitch_shift";
     let ids = clip_ids_param(e, p);
-    let folder = crate::io::LargeImport::for_session(e, None);
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut n = 0;
     for cid in ids {

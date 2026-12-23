@@ -3,6 +3,7 @@ use super::{
     Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Result, Samples, Session, Source, SourceAudio,
     SourceId, TrackId, TrackKind, Value, file_found, file_key, json, read_file, stored_path,
 };
+use std::collections::HashSet;
 
 /// Largest import we accept (samples per channel × channels), ~4 GiB of f32.
 pub(crate) const MAX_IMPORT_SAMPLES: usize = 1 << 30;
@@ -219,19 +220,25 @@ pub(crate) fn end_rendered(mark: usize, failed: bool) {
 
 /// Registers audio just rendered for the session, at its rate, as a new source. Audio long enough
 /// for a saved session to play from disk is written into the session's `Audio Files` folder at
-/// once (`folder`, from [`LargeImport::for_session`]) and plays from there, as a long take does, so
+/// once (`folder`, from [`RenderFolder::for_session`]) and plays from there, as a long take does, so
 /// neither the session nor Undo holds it in memory. Shorter audio, a session never saved, and
 /// audio that can't be written there keep it in memory, for the next save to write.
-pub(crate) fn add_rendered(s: &mut Session, folder: Option<&LargeImport>, name: &str, buf: AudioBuffer) -> SourceId {
+pub(crate) fn add_rendered(s: &mut Session, folder: Option<&RenderFolder>, name: &str, buf: AudioBuffer) -> SourceId {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(folder) = folder
         && (buf.frames() as u64).saturating_mul(buf.num_channels() as u64) >= super::session::stream_min_samples()
     {
         // A name the session already uses is not taken even when its file is missing: that clip
         // would come back playing this audio.
-        let used: std::collections::HashSet<String> =
-            s.sources.iter().filter_map(|src| Path::new(&src.path).file_name()?.to_str().map(str::to_lowercase)).collect();
-        match store_rendered(folder, name, &buf, &|file| used.contains(&file.to_lowercase())) {
+        let used = file_names(s.sources.iter().map(|src| src.path.as_str()));
+        // (most of these documents have the same sources)
+        let kept: HashSet<&str> = folder.kept.iter().flat_map(|s| s.sources.iter().map(|src| src.path.as_str())).collect();
+        let kept = file_names(kept);
+        let taken = |file: &str| {
+            let file = file.to_lowercase();
+            used.contains(&file) || kept.contains(&file)
+        };
+        match store_rendered(&folder.files, name, &buf, &taken) {
             Ok((path, audio)) => {
                 drop(buf);
                 RENDERED.with_borrow_mut(|r| {
@@ -249,8 +256,42 @@ pub(crate) fn add_rendered(s: &mut Session, folder: Option<&LargeImport>, name: 
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = folder;
+    // (there are no files there)
+    let _ = folder.map(|f| (&f.files, &f.kept));
     add_source(s, name, buf, None, FileFormat::Wav)
+}
+
+/// Where a render of the session goes ([`add_rendered`]).
+pub(crate) struct RenderFolder {
+    files: LargeImport,
+    /// The documents that Undo, Redo or opening the saved session again bring back.
+    kept: Vec<Arc<Session>>,
+}
+
+impl RenderFolder {
+    /// The `Audio Files` folder of `e`'s session. None when it was never saved.
+    pub(crate) fn for_session(e: &Engine) -> Option<RenderFolder> {
+        let files = LargeImport::for_session(e, None)?;
+        Some(RenderFolder { files, kept: e.kept_doc_arcs().map(Arc::clone).collect() })
+    }
+}
+
+/// The file names in `paths`, in lower case.
+fn file_names<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    paths.into_iter().filter_map(|p| Path::new(p).file_name()?.to_str().map(str::to_lowercase)).collect()
+}
+
+/// Removes the file when dropped, unless it was taken out: also when writing it panics.
+#[cfg(not(target_arch = "wasm32"))]
+struct Unfinished(Option<PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            super::remove_written(path);
+        }
+    }
 }
 
 /// Writes `buf` to a new file in `folder`, under a name that is not `taken`, and opens it to play
@@ -262,8 +303,11 @@ fn store_rendered(folder: &LargeImport, name: &str, buf: &AudioBuffer, taken: &d
     let dir = std::path::absolute(&folder.dir).map_err(|err| io(err.to_string()))?;
     // Where the automation roots allow writing but not reading, it could not be played again.
     crate::file_access::check_read(&dir).map_err(EngineError::Io)?;
+    // Declared before the writer, which closes the file first.
+    let mut unfinished = Unfinished(None);
     let mut sink = WavSink::create(&LargeImport { dir, ..folder.clone() }, name, buf.sample_rate, buf.sample_rate, buf.channels.len(), taken)?;
     let path = sink.path.clone();
+    unfinished.0 = Some(path.clone());
     let stored = sink
         .push_chunked(&buf.channels, &folder.cancel)
         .and_then(|()| sink.finish())
@@ -272,10 +316,8 @@ fn store_rendered(folder: &LargeImport, name: &str, buf: &AudioBuffer, taken: &d
             Some(audio) if soundcraft_mix::source_frames(&audio) == buf.frames() => Ok((stored, audio)),
             _ => Err("the file written can't be played from disk".to_string()),
         });
-    let stored = stored.map_err(|why| {
-        super::remove_written(&path);
-        io(why)
-    })?;
+    let stored = stored.map_err(io)?;
+    unfinished.0 = None;
     // The next save finds the file written already, and syncs only the folders it writes to.
     super::sync_dir(&folder.dir);
     Ok(stored)

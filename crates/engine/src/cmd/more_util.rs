@@ -153,7 +153,13 @@ fn max_render(s: &Session) -> Samples {
 /// Render the audio a clip plays, time-stretched (pitch preserved) to `out_len` samples, into a new
 /// source, played from `folder` when it is long ([`crate::io::add_rendered`]). Returns `Ok(None)`
 /// for MIDI clips or missing audio.
-pub fn render_stretched(s: &mut Session, folder: Option<&crate::io::LargeImport>, cmd: &str, c: &Clip, out_len: Samples) -> Result<Option<SourceId>> {
+pub(crate) fn render_stretched(
+    s: &mut Session,
+    folder: Option<&crate::io::RenderFolder>,
+    cmd: &str,
+    c: &Clip,
+    out_len: Samples,
+) -> Result<Option<SourceId>> {
     let ClipContent::Audio { source, offset } = c.content else { return Ok(None) };
     let Some(audio) = s.pool.get(source).cloned() else { return Ok(None) };
     let max = max_render(s);

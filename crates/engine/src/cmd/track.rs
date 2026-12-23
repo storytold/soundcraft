@@ -996,7 +996,7 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
-    let folder = crate::io::LargeImport::for_session(e, None);
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();

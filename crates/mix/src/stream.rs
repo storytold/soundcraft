@@ -111,6 +111,8 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    /// [`prime_streams`] couldn't read it since playback started, and leaves it to the worker.
+    prime_failed: AtomicBool,
     whole_reads: AtomicU64,
     playback_error: AtomicBool,
     overview: Vec<Vec<(f32, f32)>>,
@@ -370,7 +372,8 @@ impl StreamedAudio {
     /// Keeps the blocks from `frame` cached while the stream plays elsewhere: where playback
     /// starts, or a loop starts again. Takes the next free of [`CUES`] slots unless the block is
     /// cued already; false when it is, or every slot is taken. [`cue_streams`] clears the slots
-    /// before a new round, and reads the cued blocks.
+    /// before a new round, and reads the cued blocks. [`prime_streams`] takes one for a stream that
+    /// has none in this round.
     fn cue(&self, frame: u64) -> bool {
         let at = frame / STREAM_BLOCK as u64;
         let cued = |h: &AtomicU64| {
@@ -691,6 +694,7 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
         for (_, st) in streams.iter() {
             st.cues.iter().for_each(|h| h.store(IDLE, Ordering::Relaxed));
             st.next_cue.store(0, Ordering::Relaxed);
+            st.prime_failed.store(false, Ordering::Relaxed);
         }
         // (place, about to start, stream, frame) for every clip near each place.
         let mut near: Vec<(usize, bool, Arc<StreamedAudio>, u64)> = Vec::new();
@@ -732,8 +736,9 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
 /// Reads what a playhead at `at` needs now or within a block, on this thread and for up to
 /// [`CUE_READ_BUDGET`] (the worker reads the rest). Called before a session changed during
 /// playback goes to the audio thread, so audio just rendered to disk under the playhead plays on
-/// without a gap. `loop_start` is where a loop starts again: a stream with a free cue slot keeps
-/// that place cached too. What is cached already costs a look-up.
+/// without a gap. `loop_start` is where a loop starts again: a stream with nothing cued yet keeps
+/// that place cached too. Muted clips and inactive tracks are not read, as nothing plays them,
+/// and a stream that can't be read is tried once, not at every edit. What is cached already costs a look-up.
 pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples, loop_start: Option<soundcraft_time::Samples>) {
     // As in [`cue_streams`], the registry is let go of before any file is read.
     let mut wanted: Vec<(Arc<StreamedAudio>, u64)> = Vec::new();
@@ -743,11 +748,12 @@ pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples
             return;
         }
         for (pos, looped) in std::iter::once((at, false)).chain(loop_start.map(|l| (l, true))) {
-            for c in s.tracks.iter().flat_map(|t| t.clips()).filter(|c| c.start < pos.saturating_add(STREAM_BLOCK as i64) && pos < c.end()) {
+            let clips = s.tracks.iter().filter(|t| !t.inactive).flat_map(|t| t.clips()).filter(|c| !c.muted);
+            for c in clips.filter(|c| c.start < pos.saturating_add(STREAM_BLOCK as i64) && pos < c.end()) {
                 let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
                 let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
                 let frame = clip_frame(c, offset, pos);
-                if !looped || st.cue(frame) {
+                if !looped || (st.next_cue.load(Ordering::Relaxed) == 0 && st.cue(frame)) {
                     wanted.push((st, frame / STREAM_BLOCK as u64));
                 }
             }
@@ -760,7 +766,10 @@ pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples
             if start.elapsed() >= CUE_READ_BUDGET {
                 return;
             }
-            let _ = st.load(block.saturating_add(k));
+            let block = block.saturating_add(k);
+            if block.saturating_mul(STREAM_BLOCK as u64) < st.frames && !st.prime_failed.load(Ordering::Relaxed) && st.load(block).is_none() {
+                st.prime_failed.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -962,6 +971,7 @@ fn register(
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        prime_failed: AtomicBool::new(false),
         whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
         overview,
@@ -1478,6 +1488,10 @@ mod tests {
         let range = Range::new(at, at + 1024);
         let live = |s: Session| on_audio_thread(move || render_clips(&s, t, range));
         assert!(live(disk.clone()).iter().flatten().all(|&v| v == 0.0), "a new stream has nothing to play");
+        let mut silent = disk.clone();
+        silent.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().for_each(|c| c.muted = true);
+        prime_streams(&silent, at, None);
+        assert_eq!(st.cached_bytes(), 0, "a muted clip needs nothing");
         prime_streams(&disk, at, Some(4 * STREAM_BLOCK as i64));
         assert_eq!(live(disk.clone()), render_clips(&full, t, range));
         let looped = clip_frame(&disk.track(t).unwrap().clips()[1], 2 * STREAM_BLOCK as i64 - 50, 4 * STREAM_BLOCK as i64);

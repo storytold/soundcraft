@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::FileFormat;
-use super::import::LargeImport;
+use super::import::RenderFolder;
 #[cfg(test)]
 use super::import::add_source;
 pub(crate) use super::import::{add_rendered, begin_rendered, end_rendered};
@@ -48,7 +48,7 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     }
     let name = format!("{}_consolidated", tr.name);
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
-    let folder = LargeImport::for_session(e, None);
+    let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
     let src = add_rendered(s, folder.as_ref(), &name, buf);
     crate::edit::clear_range(s, t, r, false);
@@ -88,7 +88,7 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     }
     let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
-    let folder = LargeImport::for_session(e, None);
+    let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
     let src = add_rendered(s, folder.as_ref(), &format!("{}_gain", c.name), buf);
     if let Some(cl) = s.find_clip_mut(id) {
@@ -136,7 +136,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let name = format!("{}.cm", tr.name);
     let mixer = tr.mixer.clone();
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
-    let folder = LargeImport::for_session(e, None);
+    let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
     let src = add_rendered(s, folder.as_ref(), &name, buf);
     let nt = s.add_track(TrackKind::Audio, fmt, Some(&name));
@@ -595,6 +595,23 @@ mod long_render_tests {
         consolidate_all(&mut e, t);
         assert!(soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).is_some());
         assert!(!lost.exists(), "the render took the missing file's name");
+    }
+
+    /// So does one that only the saved session, or an undone step, still plays.
+    #[test]
+    fn a_long_render_never_takes_a_name_the_saved_session_uses() {
+        let dir = Dir::new("undone");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let path = |e: &Engine| soundcraft_mix::streamed(&audio(e, e.session().sources.last().unwrap().id)).unwrap().path().to_path_buf();
+        let saved = path(&e);
+        e.undo();
+        std::fs::remove_file(&saved).unwrap();
+        consolidate_all(&mut e, t);
+        assert_ne!(path(&e), saved, "the saved session would come back playing this render");
     }
 
     /// With nowhere to write it (a session never saved, or a folder that can't be written), a long
