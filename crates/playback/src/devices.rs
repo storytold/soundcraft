@@ -72,20 +72,27 @@ impl AudioConfig {
     }
 
     /// This choice as it is to be kept, when it replaces `before` in a run whose audio system the
-    /// command line named (`forced`). The devices offered then are that system's. Kept with the
-    /// system saved earlier, an id of theirs would name nothing in the next run, so a newly chosen
-    /// one brings its own system along, and the other device goes if it is of the old one.
+    /// command line named (`forced`). What is chosen then (a device by id or name, or Default) is
+    /// that system's: kept with the system saved earlier, it would mean another device in the next
+    /// run. So it brings its system along, unless the choice names another system itself. The
+    /// device of the other direction stays as it was: its own system may still open there, when
+    /// this one has no device for that direction.
     #[must_use]
     pub fn kept_with_its_system(mut self, before: &AudioConfig, forced: Option<&str>) -> AudioConfig {
         let Some(forced) = forced else { return self };
+        let key = |cfg: &AudioConfig| cfg.system.as_deref().and_then(crate::host::host_key);
+        let same_system = key(&self) == key(before);
         let own = format!("{forced}:");
-        let theirs = |id: &str| id.starts_with(&own) || (forced == "jack" && id.starts_with(crate::host::JACK_PORTS));
-        let chosen = |new: &Option<String>, old: &Option<String>| new != old && new.as_deref().is_some_and(theirs);
-        let edited = chosen(&self.output, &before.output) || chosen(&self.input, &before.input);
-        if edited && self.system.as_deref().and_then(crate::host::host_key).as_deref() != Some(forced) {
+        let theirs = |device: Option<&str>| match device {
+            Some(id) if id.starts_with(&own) || (forced == "jack" && id.starts_with(crate::host::JACK_PORTS)) => true,
+            // The id of a device of another system.
+            Some(id) if id.starts_with(crate::host::JACK_PORTS) || id.parse::<cpal::DeviceId>().is_ok() => false,
+            // A name, or Default: of the system in use, if no other was chosen along with it.
+            _ => same_system,
+        };
+        let chosen = |new: &Option<String>, old: &Option<String>| new != old && theirs(new.as_deref());
+        if chosen(&self.output, &before.output) || chosen(&self.input, &before.input) {
             self.system = Some(forced.to_string());
-            self.output = self.output.filter(|id| theirs(id));
-            self.input = self.input.filter(|id| theirs(id));
         }
         self
     }
@@ -636,10 +643,22 @@ mod tests {
         let alsa = AudioConfig { system: some("alsa"), output: some("alsa:hw:0"), input: some("alsa:hw:1"), ..Default::default() };
         let picked = AudioConfig { output: some("jack-ports:Scarlett"), ..alsa.clone() };
         let kept = picked.clone().kept_with_its_system(&alsa, Some("jack"));
-        assert_eq!(kept, AudioConfig { system: some("jack"), output: some("jack-ports:Scarlett"), ..Default::default() }, "no ALSA input on JACK");
+        assert_eq!(kept, AudioConfig { system: some("jack"), ..picked.clone() }, "the input nobody changed stays");
         // The same for a system whose devices have ids of its own, with nothing saved before.
         let picked_input = AudioConfig { input: some("pipewire:mic"), ..Default::default() };
         assert_eq!(picked_input.kept_with_its_system(&AudioConfig::default(), Some("pipewire")).system, some("pipewire"));
+        // A device given by name (`setup.hardware`), and Default, mean the system in use as well.
+        for output in [some("Speakers"), None] {
+            let kept = AudioConfig { output: output.clone(), ..alsa.clone() }.kept_with_its_system(&alsa, Some("pipewire"));
+            assert_eq!((kept.system, kept.output), (some("pipewire"), output));
+        }
+        // Not when another system is chosen with it, as the window's system list does, or the id
+        // is of another system.
+        let system = AudioConfig { system: some("coreaudio"), ..Default::default() };
+        assert_eq!(system.clone().kept_with_its_system(&alsa, Some("jack")), system);
+        let other = cpal::ALL_HOSTS.iter().map(ToString::to_string).find(|host| host != "jack").unwrap();
+        let elsewhere = AudioConfig { output: Some(format!("{other}:x")), ..alsa.clone() };
+        assert_eq!(elsewhere.clone().kept_with_its_system(&alsa, Some("jack")), elsewhere);
         // Another setting changed, or no host forced: the saved system and devices stay.
         let rate = AudioConfig { sample_rate: Some(48_000), ..alsa.clone() };
         assert_eq!(rate.clone().kept_with_its_system(&alsa, Some("jack")), rate);

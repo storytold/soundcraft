@@ -285,9 +285,6 @@ impl Recorder {
             }
             None => None,
         };
-        let wired = grouped.as_ref().and(audio.input.as_deref());
-        let default_ports = if wired.is_none() { crate::host::default_ports(crate::host::Direction::Input, &host) } else { None };
-        let name = crate::host::stream_name(name, wired, default_ports);
         let at_rate = grouped.or_else(|| configured_rate_config(&configs, audio.sample_rate, &host.id().to_string()));
         let cfg = match at_rate {
             Some(c) => c,
@@ -333,6 +330,8 @@ impl Recorder {
         // Before it starts (its ports are there once it is built), so the monitor never hears
         // the system ports first.
         crate::host::wire_stream(crate::host::Direction::Input, &host, audio.input.as_deref())?;
+        // Named only now: an interface that was plugged in meanwhile is wired too.
+        let name = crate::host::stream_name(name, audio.input.as_deref(), crate::host::default_ports(crate::host::Direction::Input, &host));
         stream.play().map_err(|e| e.to_string())?;
         log::info!("audio input: {name} ({host_name}) @ {} Hz, {channels} ch, {format}", config.sample_rate);
         let seen = (0, Instant::now());
