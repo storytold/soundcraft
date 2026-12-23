@@ -332,8 +332,11 @@ pub struct Engine {
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
     /// True while `execute_merged` runs a command that continues the current gesture, whose
-    /// step it will drop (see `merge_snapshot_mut`).
+    /// step it will drop (see `update_merge_snapshot`).
     merge_continuing: bool,
+    /// While such a command runs, the gesture's `undo_before_zoom_cancel` backup, moved out of the
+    /// gesture's saved start so the command can patch it along with the live snapshot.
+    merge_backup: Option<Vec<HistoryEntry>>,
     /// Times (ms) of the current tap-tempo series, oldest first (see `event.tap_tempo`).
     tap_times: Vec<f64>,
     /// The document the tap series' undo step restores and the one its last change left: later taps join that step
@@ -506,6 +509,7 @@ impl Engine {
             merge_key: None,
             merge_hold: None,
             merge_continuing: false,
+            merge_backup: None,
             tap_times: Vec::new(),
             tap_step: None,
             tap_event: None,
@@ -1192,7 +1196,12 @@ impl Engine {
         }
         let journaled = self.journaled;
         self.merge_continuing = continuing && before_len > 0;
+        // The gesture's saved start is out of `self` while the command runs: hand the backup over.
+        self.merge_backup = start.as_mut().and_then(|s| s.undo_before_zoom_cancel.take());
         let r = self.execute(id, params);
+        if let (Some(s), Some(backup)) = (&mut start, self.merge_backup.take()) {
+            s.undo_before_zoom_cancel = Some(backup);
+        }
         self.merge_continuing = false;
         self.history_limit = limit;
         // The first tick's step, if it pushed one, took the capture.
@@ -1247,13 +1256,21 @@ impl Engine {
 
     /// The pre-gesture document of the merge the running command continues, if any: only inside
     /// an `execute_merged` call whose own undo step will be dropped. A plain `execute`, or a merged
-    /// call that starts a new gesture, gets `None` even while an earlier gesture's key is set.
-    pub(crate) fn merge_snapshot_mut(&mut self) -> Option<&mut Session> {
+    /// call that starts a new gesture, does nothing and returns false even while an earlier gesture's
+    /// key is set. Otherwise `change` is applied to that document and to the same entry in the
+    /// backup a Cancel Zoom Toggle tick in the gesture keeps for a rollback (see `cancel_merge`),
+    /// so a rollback restores the change too, and the result is true.
+    pub(crate) fn update_merge_snapshot(&mut self, mut change: impl FnMut(&mut Session)) -> bool {
         if !self.merge_continuing {
-            return None;
+            return false;
         }
-        let entry = self.undo.last_mut()?;
-        Some(Arc::make_mut(&mut entry.doc))
+        let Some(entry) = self.undo.last_mut() else { return false };
+        change(Arc::make_mut(&mut entry.doc));
+        // The backup was copied from the history while this entry was its newest one.
+        if let Some(backup) = self.merge_backup.as_mut().and_then(|b| b.last_mut()) {
+            change(Arc::make_mut(&mut backup.doc));
+        }
+        true
     }
 
     /// End a gesture started with `execute_merged`.
