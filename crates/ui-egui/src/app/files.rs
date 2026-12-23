@@ -7,6 +7,7 @@ impl SoundApp {
     pub(crate) fn document_replaced(&mut self) {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
+        self.editor_instrument_params.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -17,6 +18,7 @@ impl SoundApp {
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
         self.pending_open = None;
+        self.pending_editors.clear();
         self.dialogs.session_replaced(self.doc_epoch);
         self.ops.clear_beat_analysis_range();
         // A plan kept from a Stop that couldn't read a take is the old session's.
@@ -26,12 +28,17 @@ impl SoundApp {
             self.media.search_after_load();
             self.imports.cancel_links();
         }
+        // A newer status, including a device warning, may have replaced the old command error.
+        if self.document_command_status.take().is_some_and(|status| status == self.ui.status) {
+            self.ui.status.clear();
+        }
     }
 
-    /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
-    /// taken (see `editor_states_due`): both read the plugins' states before autosaving.
+    /// The session is modified, a plugin editor gesture still holds a state the session hasn't
+    /// taken (see `editor_states_due`), or held instrument parameters are still queued outside
+    /// the document. Closing must not discard that queue.
     pub(crate) fn has_unsaved_changes(&self) -> bool {
-        self.engine.is_dirty() || !self.editor_states.is_empty()
+        self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
     /// Every two minutes, copy a modified session to the autosave folder (not while recording).
@@ -140,7 +147,7 @@ impl SoundApp {
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording;
         if recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {

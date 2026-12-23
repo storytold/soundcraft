@@ -307,6 +307,23 @@ fn run_value_flags_take_a_separate_or_inline_value() {
 }
 
 #[test]
+fn bounce_output_is_only_replaced_with_explicit_permission() {
+    let dir = sandbox("bounce-replace");
+    let path = dir.join("Mix.wav");
+    std::fs::write(&path, b"previous mix").unwrap();
+    let mut args = vec!["run", "--demo", "--bounce", "Mix.wav", "--start", "0", "--end", "0.1"];
+    let refused = invoke(&dir, &args);
+    assert_ne!(refused.code, 0, "{}", refused.stdout);
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous mix");
+    args.push("--replace");
+    let replaced = invoke(&dir, &args);
+    assert_eq!(replaced.code, 0, "{}", replaced.stderr);
+    assert!(replaced.stdout.contains(r#""path":"Mix.wav""#), "{}", replaced.stdout);
+    assert_ne!(std::fs::read(&path).unwrap(), b"previous mix");
+    assert_usage_error(&invoke(&dir, &["run", "--replace"]), "the following required arguments were not provided:\n  --bounce <OUT>");
+}
+
+#[test]
 fn a_saved_template_starts_a_new_session_headless() {
     let dir = sandbox("template");
     let saved = invoke(&dir, &["run", "--demo", "--cmd", r#"session.save_template={"path":"band.scraft"}"#]);
@@ -331,6 +348,40 @@ fn a_saved_template_starts_a_new_session_headless() {
 }
 
 #[test]
+fn run_imports_a_midi_file_and_bounces_audible_wav() {
+    let dir = sandbox("midi-wav");
+    // Original format-0 Standard MIDI fixture (see ATTRIBUTION.md): one quarter-note middle C.
+    let midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0";
+    std::fs::write(dir.join("song.mid"), midi).unwrap();
+
+    // Run the command-file recipe from docs/cli.md without shell-specific JSON quoting.
+    std::fs::write(dir.join("render-midi.txt"), r#"file.import_midi {"path":"song.mid"}"#).unwrap();
+    let got = invoke(&dir, &["script", "render-midi.txt", "--bounce", "song.wav"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    let wav = std::fs::read(dir.join("song.wav")).unwrap();
+    assert!(wav.starts_with(b"RIFF") && wav.get(8..12) == Some(&b"WAVE"[..]));
+    let (info, audio) = craft_audio::decode(&wav, None).unwrap();
+    let rate = usize::try_from(info.sample_rate).unwrap();
+    let note_end = rate / 2; // A quarter note at the default 120 BPM lasts half a second.
+    assert_eq!(audio.frames(), note_end, "the default bounce ends at the last note");
+    // Stay above a dither-only signal while allowing changes to the default synth patch.
+    let audible = |sample: &f32| sample.is_finite() && sample.abs() > 0.001;
+    assert!(audio.channels.iter().flatten().any(audible), "the imported note rendered silence");
+
+    let import = r#"file.import_midi={"path":"song.mid"}"#;
+    let got = invoke(&dir, &["run", "--cmd", import, "--bounce", "with-tail.wav", "--start", "0", "--end", "1"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    let wav = std::fs::read(dir.join("with-tail.wav")).unwrap();
+    let (tail_info, tail_audio) = craft_audio::decode(&wav, None).unwrap();
+    assert_eq!(tail_info.sample_rate, info.sample_rate);
+    assert_eq!(tail_audio.frames(), rate, "the explicit bounce lasts one second");
+    // Check 15–70 ms after note-off, within the default synth's 300 ms release.
+    let release = note_end + rate * 15 / 1000..note_end + rate * 70 / 1000;
+    assert!(tail_audio.channels.iter().flat_map(|channel| &channel[release.clone()]).any(audible), "the synth release rendered silence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
     let dir = sandbox("run-repeat");
     assert_eq!(invoke(&dir, &["run", "--cmd", "track.new", "--cmd=track.new"]).stdout, "track.new: {\"tracks\":[1]}\ntrack.new: {\"tracks\":[2]}\n");
@@ -340,8 +391,8 @@ fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
 fn negative_times_are_values_but_other_dash_words_are_not() {
     let dir = sandbox("negative-time");
     // The engine counts a position before 0, so the bounce starts a second ahead of the session.
-    for args in [&["--start", "-1"][..], &["--start=-1"]] {
-        let mut full = vec!["run", "--demo", "--end", "0.1", "--bounce", "b.wav"];
+    for (path, args) in [("spaced.wav", &["--start", "-1"][..]), ("inline.wav", &["--start=-1"][..])] {
+        let mut full = vec!["run", "--demo", "--end", "0.1", "--bounce", path];
         full.extend(args);
         let got = invoke(&dir, &full);
         assert_eq!(got.code, 0, "{}", got.stderr);
@@ -486,6 +537,33 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
     );
 }
 
+/// `--save s` writes `s.scraft`, so that is the file that may not be the session.
+#[test]
+fn a_save_without_its_extension_is_refused_too_when_it_would_replace_the_session() {
+    let dir = sandbox_with_session("out-is-in-short");
+    let session = std::fs::read(dir.join("s.scraft")).unwrap();
+    for (args, out) in [
+        (&["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "s"][..], "s.scraft"),
+        (&["script", "s.txt", "--in", "./s.scraft", "--save", "./s"], "./s.scraft"),
+    ] {
+        assert_usage_error(&invoke(&dir, args), &format!("--save {out} is the --in session"));
+    }
+    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+}
+
+/// The bounce makes a file `mix`, and then `--save mix` would write that one instead of `mix.scraft`.
+#[test]
+fn a_bounce_and_a_save_with_the_same_name_are_refused_without_an_extension_too() {
+    let dir = sandbox_with_session("one-name-for-both");
+    for (args, name) in [
+        (&["run", "--demo", "--cmd", "track.new", "--bounce", "mix", "--save", "./mix"][..], "./mix"),
+        (&["script", "s.txt", "--bounce", "mix.scraft", "--save", "mix"], "mix.scraft"),
+    ] {
+        assert_usage_error(&invoke(&dir, args), &format!("--bounce and --save both name {name}"));
+    }
+    assert!(!dir.join("mix").exists() && !dir.join("mix.scraft").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn an_output_linked_to_the_input_is_refused() {
@@ -555,8 +633,10 @@ fn in_place_through_a_link_replaces_the_linked_input() {
     assert_eq!(rate_of(&dir, "in.wav"), 44_100);
     let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link.scraft", "--in-place"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    // s.scraft holds that track, so the next one is the second.
-    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[2]}\n");
+    // s.scraft holds that track, so the next one is the second. The save adds the extension that is left out here.
+    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link", "--in-place"]);
+    assert_eq!(got.stdout.lines().next(), Some("track.new: {\"tracks\":[2]}"), "{}", got.stderr);
+    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[3]}\n");
     for link in ["link.wav", "link.scraft"] {
         assert!(dir.join(link).symlink_metadata().unwrap().file_type().is_symlink(), "{link}");
     }

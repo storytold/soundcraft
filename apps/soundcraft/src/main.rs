@@ -32,7 +32,6 @@ mod switch;
 use env::Env;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
-use std::sync::Arc;
 
 struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
 
@@ -116,7 +115,7 @@ impl eframe::App for App {
         // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
         // returns: release the player's plugin instances and shut plugin hosting down here, and
         // start the helper of an update that waits for the app to close.
-        self.0.player = None;
+        self.0.set_player(None);
         soundcraft_engine::shutdown_plugin_hosts();
         self.0.start_pending_update();
         // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
@@ -175,23 +174,30 @@ fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter(name, extensions)
 }
 
+/// The files an open dialog offers for `purpose`, a command that reads one: what they are called, and their extensions.
+fn open_filter(purpose: &str) -> (&'static str, &'static [&'static str]) {
+    match purpose {
+        "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
+        "file.import_aaf" => ("AAF session data", &["aaf"]),
+        "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
+        "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
+        "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
+    }
+}
+
 fn services() -> Services {
     Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
-            let d = match purpose {
-                "session.open" | "session.new" => open_dialog("SoundCraft Session", &["scraft"]),
-                "file.import_aaf" => open_dialog("AAF session data", &["aaf"]),
-                "file.import_midi" => open_dialog("MIDI", &["mid", "midi", "smf"]),
-                _ => open_dialog("Audio", craft_audio::DECODE_EXTENSIONS),
-            };
-            d.pick_file()
+            let (name, extensions) = open_filter(purpose);
+            open_dialog(name, extensions).pick_file()
         })),
         pick_open_many: Some(Box::new(|_purpose: &str| open_dialog("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default())),
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
-            let mut d = match purpose {
-                "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", craft_audio::ENCODE_EXTENSIONS),
-                _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
-            };
+            let mut d = rfd::FileDialog::new();
+            if let Some((name, extensions)) = save_filter(purpose) {
+                d = d.add_filter(name, extensions);
+            }
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
                 d = d.set_directory(dir);
             }
@@ -202,6 +208,19 @@ fn services() -> Services {
         })),
         pick_folder: Some(Box::new(|start: &std::path::Path| rfd::FileDialog::new().set_directory(start).pick_folder())),
         ..Services::default()
+    }
+}
+
+/// The files `purpose`, a command that writes one, makes: what the save dialog calls them, and their extensions. A track
+/// preset has no extension of its own.
+fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match purpose {
+        "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
+        "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
+        "file.print_score" => Some(("SVG", &["svg"])),
+        "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "track.save_preset" => None,
+        _ => Some(("SoundCraft Session", &["scraft"])),
     }
 }
 
@@ -477,8 +496,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-            let player =
-                if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
+            let player = if no_audio {
+                None
+            } else {
+                Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
+            };
             let mut app = SoundApp::new(engine, player, services());
             // Nightly is updated by ArtCraft Launcher only, never from inside the app.
             app.set_startup_update_check(!launch_profile::current().is_nightly());
@@ -565,6 +587,26 @@ mod tests {
         assert!(patterns.iter().all(|p| extensions.iter().any(|ext| p.eq_ignore_ascii_case(ext))));
     }
 
+    /// Browse in File > Import offers what the command reads: only Audio… reads any audio file (#728).
+    #[test]
+    fn each_import_offers_the_files_it_reads() {
+        let imports: Vec<_> = soundcraft_engine::command_specs().iter().filter(|c| c.menu == ["File", "Import"]).map(|c| c.id).collect();
+        for (id, ext) in [
+            ("file.import_audio", "wav"),
+            ("file.import_midi", "mid"),
+            ("file.import_video", "mov"),
+            ("file.import_video", "mkv"),
+            ("file.import_session_data", "scraft"),
+            ("file.import_clip_groups", "scgrp"),
+        ] {
+            assert!(imports.contains(&id), "{id} is in the menu");
+            assert!(super::open_filter(id).1.contains(&ext), "{id} offers .{ext} files");
+        }
+        for id in imports {
+            assert_eq!(super::open_filter(id).1.contains(&"wav"), id == "file.import_audio", "{id}");
+        }
+    }
+
     #[test]
     fn the_title_is_sent_only_when_it_changes() {
         let ctx = egui::Context::default();
@@ -576,6 +618,29 @@ mod tests {
         assert_eq!(titles("Song — SoundCraft"), 1);
         assert_eq!(titles("Song — SoundCraft"), 0);
         assert_eq!(titles("Song * — SoundCraft"), 1);
+    }
+
+    /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.
+    #[test]
+    fn each_save_dialog_offers_the_kind_of_file_its_command_writes() {
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+        for id in [
+            "session.save_as",
+            "session.save_copy",
+            "session.save_template",
+            "file.export_selected_tracks_as_session",
+            "file.export_sibelius",
+            "file.print_score",
+            "file.export_clip_groups",
+            "track.save_preset",
+        ] {
+            assert!(app.dialogs.open_for_command(&app.engine, id), "{id}");
+            let Some(soundcraft_ui_egui::dialogs::Dialog::PathPrompt { path, .. }) = &app.dialogs.open else {
+                panic!("{id}: {:?}", app.dialogs.open)
+            };
+            let suggested = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str);
+            assert_eq!(super::save_filter(id).map_or(&[][..], |(_, extensions)| extensions), suggested.as_slice(), "{id}");
+        }
     }
 }
 
