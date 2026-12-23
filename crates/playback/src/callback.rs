@@ -156,7 +156,8 @@ pub(crate) struct AudioState {
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
     midi: Option<Arc<midi::MidiFeed>>,
-    /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
+    /// Live MIDI events not played yet, of this callback and earlier ones ([`MIDI_WAITING`] at most): frames (session
+    /// rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
     /// The delay every live event gets so that all keep their spacing: one callback (frames).
     midi_delay: i64,
