@@ -200,5 +200,15 @@ fn alt_and_alt_shift_clicks_leave_video_tracks_alone() {
             click(&mut h, &at("Keys"), modifiers);
             assert!(on(&h, pick).is_empty(), "{button}: and both turn off again");
         }
+
+        click(&mut h, &at("Movie"), Modifiers::NONE);
+        click(&mut h, &at("Keys"), Modifiers::NONE);
+        assert_eq!(on(&h, pick), ["Movie", "Keys"], "{button}: a Video track armed by hand");
+        click(&mut h, &at("Keys"), ALT);
+        assert!(on(&h, pick).is_empty(), "{button}: Alt-click on a lit button clears the Video track too: {:?}", on(&h, pick));
+        click(&mut h, &at("Movie"), Modifiers::NONE);
+        click(&mut h, &at("Keys"), Modifiers::NONE);
+        click(&mut h, &at("Keys"), ALT_SHIFT);
+        assert!(on(&h, pick).is_empty(), "{button}: Alt-Shift-click on a lit selected track clears the selected ones, Video included");
     }
 }

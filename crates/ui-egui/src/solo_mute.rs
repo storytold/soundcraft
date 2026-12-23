@@ -3,7 +3,8 @@
 //! state the clicked one is switching to, so Alt-clicking a lit Solo clears every solo. Shift-click
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
 //! (Command on macOS) on Solo toggles the track's Solo Safe. Record Enable and TrackInput take Alt
-//! the same way, over the tracks that record, and Alt-Shift on a selected track sets the selected ones.
+//! the same way, over the tracks that record (a Video track is switched off by it, never on), and
+//! Alt-Shift on a selected track sets the selected ones.
 
 use egui::{Modifiers, Response, Stroke, Ui, pos2};
 use serde_json::json;
@@ -58,16 +59,24 @@ pub(crate) fn mute_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
     };
 }
 
-pub(crate) fn record_input_hint() -> String {
-    crate::localization::text("Alt-click: all tracks · Alt-Shift-click: selected tracks").to_string()
+/// The hover hint of a Record Enable or TrackInput button; `video` is whether its track is a Video
+/// track, where Alt and Alt-Shift act as a plain click.
+pub(crate) fn record_input_hint(video: bool) -> String {
+    let source = if video {
+        "Alt-click and Alt-Shift-click: this track only"
+    } else {
+        "Alt-click: all tracks · Alt-Shift-click: selected tracks · Video tracks are not switched on"
+    };
+    crate::localization::text(source).to_string()
 }
 
 /// Alt sets every track that records, Alt-Shift on a selected track the selected ones; mix groups add none.
-/// A Video track records nothing: neither click sets it, and on its own buttons they are plain clicks.
+/// A Video track records nothing: neither click switches it on, and on its own buttons they are plain
+/// clicks. Switching off still takes it in, so a Video track armed by hand does not stay armed.
 pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modifiers, cmd: &str, lit: bool) {
     let s = app.engine.session();
     let video = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind == TrackKind::Video);
-    let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist()) && !video(id);
+    let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist()) && (lit || !video(id));
     let tracks: Option<Vec<u64>> = if !mods.alt || video(&track) {
         None
     } else if !mods.shift {
