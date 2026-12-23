@@ -525,20 +525,23 @@ fn refused(ui: &Ui, name: &str) -> Entry {
     Entry::Refused(said)
 }
 
-/// Folder for a plugin's user presets.
-/// The settings of a built-in plugin's preset that recall applies: the ones the plugin still has, with a number for a
-/// value. Old presets can carry others; the rest still apply without them.
+/// The settings of a built-in plugin's preset that recall applies: a value for every setting the plugin has. An old
+/// preset can carry settings the plugin no longer has, which are left out, and lack ones it has gained, which go to their
+/// defaults: left as they are, the insert's own would change how the preset sounds.
 pub(crate) fn recallable(
     info: &soundcraft_dsp::PluginInfo,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    params
+    info.params
         .iter()
-        .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
-        .map(|(k, val)| (k.clone(), val.clone()))
+        .map(|p| {
+            let saved = params.get(p.id).filter(|value| value.as_f64().is_some_and(f64::is_finite));
+            (p.id.to_string(), saved.cloned().unwrap_or_else(|| json!(p.default)))
+        })
         .collect()
 }
 
+/// Folder for a plugin's user presets.
 pub(crate) fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
     app.preset_dir.as_ref().map(|d| d.join(crate::preset_folder_name(plugin)))
 }
@@ -675,7 +678,7 @@ fn preset_menu(
                 && let Ok(text) = std::fs::read_to_string(file)
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
             {
-                // Old presets may carry parameters the plugin no longer exposes; drop them so recall succeeds.
+                // An old preset may name other parameters than the plugin has now.
                 let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
             }
@@ -711,6 +714,19 @@ fn preset_menu(
 
 #[cfg(test)]
 mod tests {
+    /// A preset saved before its plugin gained a setting loads the same whatever the insert was set to.
+    #[test]
+    fn an_older_preset_puts_the_settings_it_lacks_at_their_defaults() {
+        let info = soundcraft_dsp::plugin_info("eq_7band").unwrap();
+        let saved = serde_json::json!({"mid_gain": 6.0, "gone": 1.0, "mid_freq": "loud"});
+        let applied = super::recallable(info, saved.as_object().unwrap());
+        assert_eq!(applied["mid_gain"], 6.0);
+        assert!(!applied.contains_key("gone"));
+        for p in info.params.iter().filter(|p| p.id != "mid_gain") {
+            assert_eq!(applied[p.id].as_f64(), Some(f64::from(p.default)), "{}", p.id);
+        }
+    }
+
     /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
     #[test]
     fn a_preset_copied_to_its_new_name_never_replaces_one_there() {
