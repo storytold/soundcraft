@@ -530,6 +530,12 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     if !edit {
         app.mix_find.out_of_sight = layout.panel_state(&Panel::Tracks) != PanelState::Front;
     }
+    // A picker that isn't drawn can't have the keyboard: the mark its last draw left must not hold Escape back.
+    let other = layout_shown(app, !edit).then(|| if edit { app.ui.mix_docking.layout() } else { app.ui.docking.layout() });
+    let in_front = |p: Panel| layout.panel_state(&p) == PanelState::Front || other.is_some_and(|l| l.panel_state(&p) == PanelState::Front);
+    let (browser, slot) = (in_front(Panel::PluginBrowser), in_front(Panel::PluginSlot));
+    app.plugin_browser.line_focused &= browser;
+    app.plugin_slot.item_focused &= slot;
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
     // A plugin window put back by docking reads the marks again, as opening it from the menu does.

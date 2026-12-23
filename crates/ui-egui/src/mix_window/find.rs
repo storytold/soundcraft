@@ -207,16 +207,14 @@ pub(super) fn update(app: &mut SoundApp, ctx: &egui::Context) -> Vec<TrackId> {
         // The heading may have been drawn already in this pass.
         ctx.request_repaint();
     }
-    let focused = ctx.memory(egui::Memory::focused);
-    let other_field = ctx.text_edit_focused() && focused != Some(field_id());
+    let other_field = ctx.text_edit_focused() && ctx.memory(egui::Memory::focused) != Some(field_id());
     app.mix_find.escape_taken = other_field
         || crate::framework::overlay_open(app, ctx)
         || ctx.input(|i| i.pointer.any_down())
         // Drawn over the main window: a Mix window of its own has its own Escape.
         || (ctx.viewport_id() == egui::ViewportId::ROOT && (app.ui.send_window.is_some() || app.ui.output_window.is_some()))
-        // Both keep their mark while they aren't drawn, such as behind another tab: then nothing has the focus.
-        || (focused.is_some() && app.ui.show_plugin_slot && app.plugin_slot.item_focused)
-        || (focused.is_some() && app.ui.show_plugin_browser && app.plugin_browser.line_focused);
+        || (app.ui.show_plugin_slot && app.plugin_slot.item_focused)
+        || (app.ui.show_plugin_browser && app.plugin_browser.line_focused);
     let ids = shown(&session, &app.mix_find);
     say(app, ctx, &session, ids.len());
     ids

@@ -216,6 +216,27 @@ fn putting_another_tab_over_the_tracks_panel_shows_every_strip() {
     assert_eq!(strips(&h), ALL);
 }
 
+/// A plugin panel keeps Escape for itself while one of its lines has the keyboard, but not once another tab covers it.
+#[test]
+fn escape_ends_a_spill_with_a_plugin_panel_behind_the_tracks_panel() {
+    let mut h = mix();
+    for panel in ["pluginBrowser", "pluginSlot"] {
+        run(&mut h, "ui.dock", json!({"operation": "open", "panel": panel}));
+        run(&mut h, "ui.dock", json!({"operation": "move", "panel": panel, "target": "tracks", "zone": "tab"}));
+        run(&mut h, "ui.dock", json!({"operation": "activate", "panel": panel}));
+        key(&mut h, Key::ArrowDown);
+        let line = h.ctx.memory(egui::Memory::focused);
+        assert!(line.is_some() && !h.ctx.text_edit_focused(), "{panel}: a line has the keyboard");
+        run(&mut h, "view.mix_spill", json!({"track": "Drums"}));
+        assert_eq!(strips(&h), ["Drums", "Kick", "Main", "Snare"], "{panel}");
+        h.get_by_role_and_label(Role::Slider, "Kick level").focus();
+        h.run_steps(2);
+        key(&mut h, Key::Escape);
+        assert_eq!(strips(&h), ALL, "{panel}");
+        run(&mut h, "ui.dock", json!({"operation": "close", "panel": panel}));
+    }
+}
+
 /// Undo hands a removed track's id to the next one made.
 #[test]
 fn a_spill_ends_with_its_track_even_while_the_edit_window_shows() {
