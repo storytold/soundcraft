@@ -139,10 +139,11 @@ fn dropping_audio_without_a_path_reads_its_bytes() {
 
 /// With Loop on, the loop's start "L" is drawn over the sample's start "S" as long as both are at the beginning, and
 /// over a part of it when "S" is a little further on: a press right behind the line of "S" is one on the flag "L". The
-/// drag is a quick one: it counts as a drag only when the pointer is well past the flag.
+/// drag is a quick one: it counts as a drag only when the pointer is well past the flag. A second button pressed
+/// below the flags, right of the line of "S", before the drag counts does not move where it was pressed.
 #[test]
 fn a_drag_moves_the_flag_that_shows_where_it_was_pressed() {
-    for sample_start in [0.0, 1.0] {
+    for (sample_start, chord) in [(0.0, false), (1.0, false), (1.0, true)] {
         let (mut h, keys) = harness();
         drop_on_window(&mut h, keys, Dropped { path: PathBuf::from("web drop.wav"), bytes: wav(0.25) });
         for r in h.state_mut().take_sample_reads() {
@@ -163,10 +164,16 @@ fn a_drag_moves_the_flag_that_shows_where_it_was_pressed() {
         let flag = looped.iter().find(near).expect("L over S").center();
         let start = start.iter().find(|s| s.center().distance(flag) < 9.0).unwrap().center();
         // A flag stands to the right of its line, and is 12 points wide.
-        let at = start - vec2(5.0, 0.0);
+        // Low on the flag for the chord, so that the second press below it is too close to count as a drag.
+        let at = start + vec2(if chord { -2.0 } else { -5.0 }, if chord { 4.0 } else { 0.0 });
         assert!((at.x - flag.x).abs() < 6.0, "on the flag L: {at:?}, {flag:?}");
-        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let press = |button, pos, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        let button = |pos, pressed| press(PointerButton::Primary, pos, pressed);
         let mut events = vec![Event::PointerMoved(at), button(at, true)];
+        if chord {
+            let second = start + vec2(2.0, 8.0);
+            events.extend([Event::PointerMoved(second), press(PointerButton::Secondary, second, true)]);
+        }
         events.extend((1..=5).map(|i| Event::PointerMoved(at + vec2(20.0 * i as f32, 0.0))));
         events.push(button(at + vec2(100.0, 0.0), false));
         for event in events {

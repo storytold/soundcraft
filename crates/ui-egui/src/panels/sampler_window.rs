@@ -243,9 +243,25 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
+    // Where the primary button went down: `press_origin` is that of the latest press of any button.
+    let press_id = grab_id.with("press");
+    let pressed = ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    if let Some(pos) = pressed {
+        ui.ctx().data_mut(|d| d.insert_temp(press_id, pos));
+    }
     // The marker that was pressed on: a quick drag is past it before it counts as one.
     if resp.drag_started()
-        && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
+        && let Some(pos) = ui
+            .input(|i| i.pointer.primary_down())
+            .then(|| ui.ctx().data(|d| d.get_temp::<egui::Pos2>(press_id)))
+            .flatten()
+            .or_else(|| ui.input(|i| i.pointer.press_origin()))
+            .or(resp.interact_pointer_pos())
     {
         let grabbed = marker_at(pos).map(str::to_string);
         ui.ctx().data_mut(|d| d.insert_temp(grab_id, grabbed));
