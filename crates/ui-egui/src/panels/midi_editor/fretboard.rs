@@ -13,15 +13,18 @@
 //! focused fret into view when the panel is too narrow for all of it. Enter writes the
 //! note, and what was written is announced through the editor's live region. Space stays Play/Stop,
 //! and Undo and Redo work, as from a step of the Step Sequencer (see [`has_keyboard`]).
+//!
+//! Frets sound on the track's instrument ([`super::audition`]): a fret pressed with the pointer
+//! sounds while the button is down on it, and one written from the keyboard sounds for a moment.
 
-use super::announce;
+use super::{announce, audition};
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use egui::{Align2, Id, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Id, Key, Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_engine::cmd::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
 use soundcraft_midi::Note;
-use soundcraft_model::ClipId;
+use soundcraft_model::{ClipId, TrackId};
 use std::collections::BTreeMap;
 
 /// The width of the column of open-string names left of the neck.
@@ -226,7 +229,7 @@ pub(crate) fn has_keyboard(ctx: &egui::Context) -> bool {
 }
 
 /// Draw the Fretboard view in `body` and write a fret into `cid` when one is clicked or chosen by keyboard.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, notes: &[Note], at: i64) {
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (TrackId, ClipId), notes: &[Note], at: i64) {
     let base = ui.scope_id().with("midi_fretboard");
     keyboard(app, ui, base);
     // "Near" reaches back a bar of the meter at the insertion point.
@@ -238,38 +241,54 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
     // A short editor scrolls the body up and down, so the keyboard and status line stay reachable;
     // the neck scrolls sideways inside it.
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
-    let chosen = egui::ScrollArea::vertical()
+    let (pressed, chosen) = egui::ScrollArea::vertical()
         .id_salt(base.with("body"))
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), BODY_H), Sense::hover());
-            let (chosen, bottom) = draw_body(app, ui, area, base, &marks);
+            let (pressed, chosen, bottom) = draw_body(app, ui, area, base, &marks);
             // A status line wrapped onto more lines in a narrow editor makes the body taller.
             let extra = bottom + GAP - area.max.y;
             if extra > 0.0 {
                 ui.allocate_space(vec2(area.width(), extra));
             }
-            chosen
+            (pressed, chosen)
         })
         .inner;
-    if let Some(at) = chosen {
+    if let Some(at) = pressed {
+        audition::hold(app, track, at.pitch());
+    }
+    if let Some((at, by_keyboard)) = chosen {
         app.midi.fret = at;
         ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
-        if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
-            write(app, cid, at);
-        } else {
-            // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
-            announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
-        }
+        choose(app, (track, cid), at, by_keyboard);
     }
     // Kept now, so the next frame's shortcuts already see a clicked fret as the neck's.
     let cell = cell_id(base, app.midi.fret);
     ui.data_mut(|d| d.insert_temp(cursor_cell_key(), cell));
 }
 
-/// Draw the neck, the keyboard and the status line in `body`; returns the fret clicked, if any,
-/// and the status line's bottom edge.
-fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -> (Option<FretCursor>, f32) {
+/// Sound the fret chosen with a click or, `by_keyboard`, with Enter, and write it.
+fn choose(app: &mut SoundApp, (track, cid): (TrackId, ClipId), at: FretCursor, by_keyboard: bool) {
+    // A pointer heard the fret while it held it, unless it pressed and let go in one frame; Enter
+    // hears it now.
+    if by_keyboard {
+        audition::tap(app, track, at.pitch(), 100);
+    } else {
+        audition::clicked(app, track, at.pitch());
+    }
+    if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
+        write(app, cid, at);
+    } else {
+        // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
+        announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
+    }
+}
+
+/// Draw the neck, the keyboard and the status line in `body`. Returns the fret the pointer holds
+/// down, if any, the fret chosen, with whether the keyboard chose it, and the status line's
+/// bottom edge.
+fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -> (Option<FretCursor>, Option<(FretCursor, bool)>, f32) {
     let t = Tokens::current();
     let cursor = app.midi.fret;
     let view = Rect::from_min_size(pos2(body.min.x + LABEL_W, body.min.y + GAP), vec2((body.width() - LABEL_W - 2.0 * GAP).max(1.0), NECK_VIEW_H));
@@ -280,6 +299,7 @@ fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -
     }
     let mut hovered = None;
     let mut chosen = None;
+    let mut pressed = None;
     let mut focused_cell = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view).layout(egui::Layout::left_to_right(egui::Align::Min)));
     egui::ScrollArea::horizontal().id_salt(base.with("scroll")).auto_shrink([false, true]).show(&mut child, |ui| {
@@ -311,8 +331,13 @@ fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -
                 if resp.hovered() {
                     hovered = Some(at);
                 }
-                if resp.on_hover_text(name).clicked() {
-                    chosen = Some(at);
+                // The pointer holds the fret while the button is down on it and it is still over it.
+                if resp.is_pointer_button_down_on() && resp.contains_pointer() {
+                    pressed = Some(at);
+                }
+                let resp = resp.on_hover_text(name);
+                if resp.clicked() {
+                    chosen = Some((at, !resp.clicked_by(PointerButton::Primary)));
                 }
             }
         }
@@ -328,7 +353,7 @@ fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -
     draw_keyboard(ui, keys, shown.pitch(), &marks.pitches);
     let status = Rect::from_min_size(pos2(view.min.x, keys.max.y + GAP), vec2(view.width(), STATUS_H));
     let bottom = status_line(app, ui, status, shown, marks.frets.get(&shown).copied());
-    (chosen, bottom)
+    (pressed, chosen, bottom)
 }
 
 /// Arrow keys, Home and End on the focused cursor cell move the cursor and the focus with it.
@@ -348,9 +373,6 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 }
 
 /// Write the note `at` plays into `cid` at the insertion point and say what happened.
-///
-/// The note is not heard: there is no way yet to send a single note to a track's instrument from
-/// the editor (the piano roll can't audition either).
 ///
 /// `SoundApp::run` carries the piano roll's selection over the new note and remembers its string,
 /// for every caller.
@@ -549,6 +571,36 @@ fn status_line(app: &SoundApp, ui: &Ui, at: Rect, shown: FretCursor, written: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Locate resets the instruments and cancels the notes sounding: the write moves the
+    /// insertion point without one while playing, so the fret's own note is heard in full.
+    #[test]
+    fn a_fret_written_during_playback_still_sounds() {
+        for by_keyboard in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 192_000})).unwrap()["clip"].as_u64().unwrap();
+            app.run("transport.locate", json!({"at": 0})).unwrap();
+            let clip = ClipId(clip);
+            let track = app.engine.session().find_clip(clip).unwrap().0;
+            let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+            player.silent = false;
+            // The player really plays: a transport that shows playing over a player that is not
+            // would count as playback that ended by itself, and that Stop cuts the note.
+            player.play(0, None, None);
+            app.player = Some(player);
+            app.engine.live_audio = true;
+            app.engine.transport_requests.clear();
+            app.last_rev = app.engine.revision;
+            app.engine.transport.playing = true;
+            let at = FretCursor { string: 1, fret: 2 };
+            choose(&mut app, (track, clip), at, by_keyboard);
+            // The rest of the frame: the transport, the session update, then the auditions.
+            app.handle_transport(0.0);
+            app.last_rev = app.engine.revision;
+            app.forward_auditions_in_frame();
+            assert_eq!(app.midi.audition.sounding(track), Some(at.pitch()), "by keyboard {by_keyboard}: the write cut its own note");
+        }
+    }
 
     #[test]
     fn the_keyboard_holds_every_pitch_the_neck_shows() {
