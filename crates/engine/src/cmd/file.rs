@@ -57,6 +57,11 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"path": file}))
         }),
+        cmd!("session.comments", "Session Comments", [], None, "{comments}", always, |e, p| {
+            let comments = str_param(p, "comments").ok_or_else(|| bad("session.comments", "`comments` required"))?.to_string();
+            e.session_mut().comments = comments;
+            Ok(json!({}))
+        }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
             crate::io::open_session(e, &path)?;
@@ -106,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 crate::io::import_video_bytes(e, &path, bytes, at)
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = range_param(e, "file.bounce_stems", p)?;
@@ -128,8 +133,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let files = crate::io::bounce_stems_with(e, &dir, r, &craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true)), fold)?;
             Ok(json!({"files": files}))
         }),
-        cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?}", always, |e, p| {
+        cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_midi", "`path` required"))?.to_string();
+            refuse_replacing(e, "file.export_midi", std::path::Path::new(&path), p)?;
             let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "file.export_midi", p)?) } else { None };
             let bytes = crate::io::export_midi(e, only.as_deref())?;
             crate::io::write_file(&path, &bytes)?;
@@ -167,13 +173,13 @@ pub fn specs() -> Vec<CommandSpec> {
             let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
             Ok(with_warning(json!({"path": path}), &why))
         }),
-        cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
+        cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?, replace?: false} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
             write_score(e, p, "file.export_sibelius", false)
         }),
-        cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?} — writes MusicXML for a notation program (to the temp folder when no `path`)", always, |e, p| {
+        cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?, replace?: false} — writes MusicXML for a notation program (to the temp folder when no `path`)", always, |e, p| {
             write_score(e, p, "file.send_to_sibelius", false)
         }),
-        cmd!(noundo "file.print_score", "Print Score...", ["File"], Some("Cmd+P"), "{path?, tracks?} — engraves the MIDI tracks as a printable SVG page", always, |e, p| {
+        cmd!(noundo "file.print_score", "Print Score...", ["File"], Some("Cmd+P"), "{path?, tracks?, replace?: false} — engraves the MIDI tracks as a printable SVG page", always, |e, p| {
             write_score(e, p, "file.print_score", true)
         }),
         cmd!(
@@ -203,21 +209,34 @@ pub fn specs() -> Vec<CommandSpec> {
                 )
             }
         ),
-        cmd!(noundo "file.export_clip_groups", "Export Clip Groups...", [], None, "{path, clips?} — writes a .scgrp clip group file with its audio", always, |e, p| {
+        cmd!(noundo "file.export_clip_groups", "Export Clip Groups...", [], None, "{path, clips?, replace?: false} — writes a .scgrp clip group file with its audio", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_clip_groups", "`path` required"))?.to_string();
+            refuse_replacing(e, "file.export_clip_groups", &crate::io::written_file("file.export_clip_groups", &path), p)?;
             let ids = clip_ids_param(e, p);
             let n = crate::clip_group_file::export(e, &ids, &path)?;
             Ok(json!({"path": path, "clips": n}))
         }),
-        cmd!("file.import_clip_groups", "Clip Groups...", ["File", "Import"], None, "{path, track?: first target track, at?}", always, |e, p| {
-            let id = "file.import_clip_groups";
-            let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
-            let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
-            let first = tracks_param(e, id, p)?.first().copied();
-            let placed = crate::clip_group_file::import(e, &path, first, at)?;
-            e.session_mut().edit.selected_clips.clone_from(&placed);
-            Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
-        }),
+        cmd!(
+            "file.import_clip_groups",
+            "Clip Groups...",
+            ["File", "Import"],
+            None,
+            "{path, track?: first target track (default: the selected one; new tracks when it can't play the clips), at?}",
+            always,
+            |e, p| {
+                let id = "file.import_clip_groups";
+                let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
+                let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
+                let tracks = tracks_param(e, id, p)?;
+                let named = ["track", "tracks"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
+                let placed = crate::clip_group_file::import(e, &path, &tracks, named, at)?;
+                // A group with nothing to place changes nothing: no dirty session, no undo step, the selection stays.
+                if !placed.is_empty() {
+                    e.session_mut().edit.selected_clips.clone_from(&placed);
+                }
+                Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
+            }
+        ),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
         #[cfg(any(unix, windows))]
         cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders} (this computer's Media Folders)", always, configure_media),
@@ -236,8 +255,8 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Writing a session over an existing file needs `replace: true` (see `io::replaces`).
-fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: &Value) -> Result<()> {
+/// Writing over an existing file needs `replace: true` (see `io::replaces`).
+pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: &Value) -> Result<()> {
     // First, so a path outside the write root is refused as such and never reported as existing.
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     if crate::io::replaces(e, id, file) && !bool_or(p, "replace", false) {
@@ -613,8 +632,11 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let fold = fold_down_param(p, "file.bounce_mix")?;
     let bus = bounce_bus(e, p)?;
     let target = loudness_target(p)?;
+    let path = std::path::Path::new(&path);
+    let replace = bool_or(p, "replace", false);
+    crate::io::preflight_bounce_destination(e, path, replace)?;
     let job = match p.get("sample_rate") {
-        None => crate::io::Bounce::new(e.session_arc(), std::path::Path::new(&path), r, &opts, bus, normalize, fold)?,
+        None => crate::io::Bounce::new(e.session_arc(), path, r, &opts, bus, normalize, fold)?,
         Some(value) => {
             let hz = value
                 .as_u64()
@@ -623,7 +645,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
             let sample_rate = SampleRate::new(hz).map_err(|err| bad("file.bounce_mix", err.to_string()))?;
             crate::io::Bounce::new_at_rate(
                 e.session_arc(),
-                std::path::Path::new(&path),
+                path,
                 r,
                 &opts,
                 bus,
@@ -631,6 +653,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
             )?
         }
     };
+    let job = job.with_replace(replace);
     Ok(match target {
         Some(t) => job.with_loudness(t),
         None => job,
@@ -651,7 +674,10 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
         (crate::score::musicxml(&parts, &setup).map_err(|m| bad(id, m))?, "musicxml")
     };
     let path = match str_param(p, "path") {
-        Some(p) => p.to_string(),
+        Some(path) => {
+            refuse_replacing(e, id, std::path::Path::new(path), p)?;
+            path.to_string()
+        }
         None => std::env::temp_dir().join(format!("{}.{ext}", crate::io::sanitize_name(&setup.title))).to_string_lossy().to_string(),
     };
     crate::io::write_file(&path, text.as_bytes())?;

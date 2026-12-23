@@ -87,6 +87,73 @@ fn export_session_text_needs_replace_to_overwrite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The exports and a track preset write over an existing file only with `replace: true`.
+#[test]
+fn exports_need_replace_to_overwrite() {
+    let dir = std::env::temp_dir().join(format!("sc-export-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    for (id, written) in [
+        ("file.export_midi", "midi"),
+        ("file.export_sibelius", "score"),
+        ("file.send_to_sibelius", "sent"),
+        ("file.print_score", "page"),
+        // This one adds its extension to a name that has none.
+        ("file.export_clip_groups", "clips.scgrp"),
+        ("track.save_preset", "preset"),
+    ] {
+        let file = dir.join(written);
+        let path = file.with_extension("");
+        e.execute(id, &json!({"path": path})).unwrap();
+        std::fs::write(&file, "keep me").unwrap();
+        let err = e.execute(id, &json!({"path": path})).unwrap_err();
+        assert!(err.to_string().contains("replace: true"), "{id}: {err}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep me", "{id}");
+        e.execute(id, &json!({"path": path, "replace": true})).unwrap();
+        assert_ne!(std::fs::read(&file).unwrap(), b"keep me", "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clip group's audio goes to a folder that another group can share, where the same source has the same file
+/// name. What is there stays, and audio that is there already isn't written again.
+#[test]
+fn exporting_a_clip_group_leaves_the_audio_of_another_alone() {
+    let dir = std::env::temp_dir().join(format!("sc-export-group-audio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    let mut export = |name: &str, replace: bool| {
+        e.execute("file.export_clip_groups", &json!({"path": dir.join(name), "clips": [clip.0], "replace": replace})).unwrap()
+    };
+    let audio = || std::fs::read_dir(dir.join("Take Audio")).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    export("Take.scgrp", false);
+    let [wav] = audio().try_into().unwrap();
+    export("Take.scgrp", true);
+    assert_eq!(audio(), std::slice::from_ref(&wav));
+    std::fs::write(&wav, "another group's audio").unwrap();
+    export("Take.out", false);
+    assert_eq!(std::fs::read(&wav).unwrap(), b"another group's audio");
+    let import = |name: &str| Engine::default().execute("file.import_clip_groups", &json!({"path": dir.join(name), "at": 0}));
+    assert!(import("Take.out").is_ok(), "the group doesn't name the audio it wrote");
+    assert!(import("Take.scgrp").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a path a score goes to a temporary file of the session's name, which the next one replaces.
+#[test]
+fn a_score_sent_without_a_path_goes_to_the_same_file_again() {
+    let mut e = crate::demo::demo_engine();
+    e.session_mut().name = format!("sc-send-score-{}", std::process::id());
+    let first = e.execute("file.send_to_sibelius", &json!({})).unwrap();
+    assert_eq!(e.execute("file.send_to_sibelius", &json!({})).unwrap(), first);
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+}
+
 #[test]
 fn import_audio_honours_new_tracks() {
     let dir = std::env::temp_dir().join(format!("sc-import-new-tracks-{}", std::process::id()));
@@ -290,6 +357,36 @@ fn session_open_reports_missing_media() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Missing audio is named by its old folder in the saved copy. A folder whose name isn't Unicode can't be
+/// written as text without naming another file, so that save is refused and nothing is written.
+#[test]
+fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"old-\xff").to_os_string();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x6F, 0xD800]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let root = std::env::temp_dir().join(format!("soundcraft-save-non-unicode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut e, _) = tone_engine();
+    e.execute("session.save_as", &json!({"path": root.join("old").join("S.scraft").to_string_lossy()})).unwrap();
+    let old = root.join(name);
+    if std::fs::rename(root.join("old"), &old).is_err() {
+        // The file system takes no such name here.
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    remove_media(&old);
+    let mut r = Engine::default();
+    crate::io::open_session(&mut r, old.join("S.scraft")).unwrap();
+    let copy = root.join("new").join("S.scraft");
+    let err = crate::io::save_session_copy(&r, &copy.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    assert!(!copy.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
@@ -332,6 +429,30 @@ fn same_named_clips_export_as_separate_files() {
     wavs.sort();
     assert_eq!(wavs, vec!["Take-2.wav".to_string(), "Take.wav".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_exported_clip_does_not_contain_a_clip_that_overlaps_it() {
+    let (mut e, track) = tone_engine();
+    let first = e.session().tracks[0].clips()[0].id;
+    let src = e.session().tracks[0].clips()[0].source().unwrap();
+    let second = e.session_mut().new_clip_id();
+    // pushed directly: place_clip would trim the first clip, and overlaps come from imports and takes over locked clips
+    let overlapping = soundcraft_model::Clip::audio(second, "other", src, 0, 2_400, 4_800);
+    if let Some(pl) = e.session_mut().track_mut(soundcraft_model::TrackId(track)).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(overlapping);
+        pl.sort();
+    }
+    e.session_mut().find_clip_mut(first).unwrap().name = "Alone".into();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    e.execute("file.export_clips", &json!({"dir": dir.to_string_lossy(), "clips": [first.0]})).unwrap();
+    let bytes = std::fs::read(dir.join("Alone.wav")).unwrap();
+    let (_, decoded) = craft_audio::decode(&bytes, None).unwrap();
+    let expected: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let got = &decoded.channels[0];
+    assert_eq!(got.len(), expected.len());
+    assert!(got.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-3), "overlapping clip leaked into the file");
 }
 
 #[test]
