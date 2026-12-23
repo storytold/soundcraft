@@ -1,7 +1,7 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{Recording, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{Recording, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
@@ -611,10 +611,12 @@ fn media_folders(e: &Engine) -> Vec<PathBuf> {
 }
 
 /// The folders a recording in `left`'s session writes its takes into: the `Audio Files` next to
-/// the session file, or, never saved, the one in its folder under the autosave root.
+/// the session file, or, never saved, the one in its folder under the autosave root. That folder had
+/// no `_` in front of a device's name (`AUX`) before [`sanitize_name`] put it there.
 fn take_folders(left: &Leftover) -> Vec<PathBuf> {
     let saved = left.origin.as_deref().and_then(|o| Path::new(o).parent()).map(|d| d.join("Audio Files"));
-    let unsaved = left.dir.parent().map(|root| root.join(sanitize_name(&left.name)).join("Audio Files"));
+    let unsaved =
+        left.dir.parent().into_iter().flat_map(|root| [sanitize_name(&left.name), name_part(&left.name)].map(|n| root.join(n).join("Audio Files")));
     saved.into_iter().chain(unsaved).filter_map(|d| std::fs::canonicalize(d).ok()).collect()
 }
 
@@ -1113,6 +1115,30 @@ mod tests {
         let mut again = Engine::default();
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash in a version that recorded a session named AUX into a folder called AUX. Windows can't
+    /// make that folder.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_take_in_a_folder_named_like_a_device_is_placed_on_recovery() {
+        let dir = folder("autosave-device-take");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        e.execute("session.new", &json!({"name": "AUX"})).unwrap();
+        let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(track);
+        let take = root.join("AUX/Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 480).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
+        let takes = vec![crate::io::Take { track, path: take, channels: 1 }];
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes }));
+        drop(w);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        assert_eq!(r.session().track(track).unwrap().clips().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -160,7 +160,7 @@ pub fn sanitize_name(n: &str) -> String {
 }
 
 /// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
-pub(super) fn name_part(n: &str) -> String {
+pub(crate) fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
     let s: String = s.trim().trim_start_matches('.').chars().take(100).collect();
     if s.is_empty() { "untitled".into() } else { s }
