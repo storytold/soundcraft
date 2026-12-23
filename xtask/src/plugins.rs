@@ -6,6 +6,7 @@
 //! the sessions are the run's own: the user's are neither read nor changed.
 
 use serde_json::{Value, json};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -17,8 +18,6 @@ const RATE: u32 = 48_000;
 const FRAMES: usize = 3 * RATE as usize;
 /// How far apart two renders may be, sample by sample, and still count as the same.
 const SAME: f32 = 1e-4;
-/// The folder of the run's own files, inside the one named: emptied by each run.
-const WORK: &str = "soundcraft-plugin-check";
 /// How far the sound may be moved before it is looked for no further.
 const MAX_LAG: usize = 8_192;
 
@@ -78,6 +77,12 @@ impl Runner {
     fn run(&self, from: Option<&str>, commands: &[(&str, Value)], save: Option<&str>, timeout: Duration) -> Result<Ended, String> {
         let mut c = Command::new(&self.cli);
         c.arg("run").current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file("settings")).env("SOUNDCRAFT_NO_PREFS", "0");
+        // The CLI runs in another folder: one named from here would be looked for there.
+        for var in ["CLAP_PATH", "VST3_PATH"] {
+            if let Some(folders) = std::env::var_os(var).and_then(|v| whole_paths(&v)) {
+                c.env(var, folders);
+            }
+        }
         if let Some(from) = from {
             c.arg("--in").arg(self.file(from));
         }
@@ -111,6 +116,11 @@ impl Runner {
         let read = |p: &Path| std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         Ok(ended(status, read(&out), &replace_folder(&read(&err), &self.dir.to_string_lossy())))
     }
+}
+
+/// A list of folders, as `PATH` has them, with each written out from the root.
+fn whole_paths(list: &OsStr) -> Option<OsString> {
+    std::env::join_paths(std::env::split_paths(list).filter(|p| !p.as_os_str().is_empty()).map(|p| std::path::absolute(&p).unwrap_or(p))).ok()
 }
 
 /// Ends `child` and what it started: a plugin is first loaded in a helper process, and that one can
@@ -548,15 +558,33 @@ fn built(messages: &str) -> Option<PathBuf> {
 pub fn run(args: &[String]) -> Result<(), String> {
     let o = Options::parse(args)?;
     let dir = std::path::absolute(&o.out).map_err(|e| e.to_string())?;
-    let table = dir.join("results.md");
-    let r = Runner { cli: cli(o.cli)?, dir: dir.join(WORK), timeout: o.timeout };
-    // Begun anew: with the last run's scan, a plugin that couldn't load then would be left out now.
-    match std::fs::remove_dir_all(&r.dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", r.dir.display())),
-        _ => {}
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let r = Runner { cli: cli(o.cli.clone())?, dir: work_folder(&dir)?, timeout: o.timeout };
+    let done = check_all(&r, &o, &dir.join("results.md"));
+    let _ = std::fs::remove_dir_all(&r.dir);
+    done
+}
+
+/// A new folder in `dir` for the run's own files. Never one that is there: that may be somebody's,
+/// or of a run still going, and an old scan would leave out a plugin that couldn't load then.
+fn work_folder(dir: &Path) -> Result<PathBuf, String> {
+    for n in 1..1_000 {
+        let work = dir.join(format!("run-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&work) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", work.display())),
+            Ok(()) => {
+                std::fs::create_dir(work.join("settings")).map_err(|e| format!("{}: {e}", work.display()))?;
+                return Ok(work);
+            }
+        }
     }
-    std::fs::create_dir_all(r.file("settings")).map_err(|e| format!("{}: {e}", r.dir.display()))?;
-    let dry = prepare(&r)?;
+    Err(format!("{} is full of old runs", dir.display()))
+}
+
+/// Finds the plugins, runs each through its steps and writes `table`.
+fn check_all(r: &Runner, o: &Options, table: &Path) -> Result<(), String> {
+    let dry = prepare(r)?;
     // The first scan loads every plugin file; its result is kept for the processes that follow.
     println!("scanning");
     let scan = r.run(None, &[("plugins.list", json!({"all": true, "scan": true}))], None, o.timeout.max(Duration::from_secs(3_600)))?;
@@ -576,7 +604,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut suspects = Vec::new();
     let count = plugins.len();
     for (i, p) in plugins.iter().enumerate() {
-        let row = check(&r, p, &dry).unwrap_or_else(|e| Row {
+        let row = check(r, p, &dry).unwrap_or_else(|e| Row {
             loads: format!("couldn't be checked: {}", without_folders(&replace_folder(&e, &r.dir.to_string_lossy()), p)),
             ..Row::default()
         });
@@ -587,7 +615,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             suspects.push(line);
         }
         // Written as it goes: a run stopped halfway keeps what it has.
-        std::fs::write(&table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
+        std::fs::write(table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
     }
     let failures: Vec<&Value> = list["failures"].as_array().into_iter().flatten().collect();
     let _ = write!(text, "\n{count} plugins, {} to look at, {} files that didn't load in the scan.\n", suspects.len(), failures.len());
@@ -598,7 +626,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let name = f["path"].as_str().map(Path::new).and_then(Path::file_name).map(|n| n.to_string_lossy()).unwrap_or_default();
         let _ = write!(text, "\n- {} `{name}` didn't load.", f["format"].as_str().unwrap_or_default());
     }
-    std::fs::write(&table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
+    std::fs::write(table, &text).map_err(|e| format!("{}: {e}", table.display()))?;
     println!("{count} plugins, {} to look at: {}", suspects.len(), table.display());
     Ok(())
 }
@@ -766,6 +794,19 @@ mod tests {
         c.arg("--no-such-option");
         assert!(matches!(r.wait(c, Duration::from_secs(30)).unwrap(), Ended::Crashed(_) | Ended::Error(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_has_a_folder_of_its_own_and_plugin_folders_are_whole() {
+        let dir = std::env::temp_dir().join(format!("xtask-plugins-work-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (work_folder(&dir).unwrap(), work_folder(&dir).unwrap());
+        assert_ne!(a, b, "one that is there is left alone");
+        assert!(a.join("settings").is_dir() && b.join("settings").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+        let here = std::env::current_dir().unwrap();
+        let list = std::env::join_paths([Path::new("ours"), &dir]).unwrap();
+        assert_eq!(std::env::split_paths(&whole_paths(&list).unwrap()).collect::<Vec<_>>(), [here.join("ours"), dir]);
     }
 
     #[test]
