@@ -138,7 +138,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     if crate::framework::widget_has_keyboard(ui.ctx()) || super::note_drag_held(app, ui) {
         return;
     }
-    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| g.roll.contains(*p));
+    // The part of the roll on screen: a small editor scrolls it, and the shortcuts go by what shows.
+    let shown = g.roll.intersect(ui.clip_rect());
+    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| shown.contains(*p));
     let windows = ui.ctx().os() == egui::os::OperatingSystem::Windows;
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // The browser reports Cut, Copy and Paste as their own events; the desktop as key presses.

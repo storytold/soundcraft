@@ -308,3 +308,159 @@ fn the_mac_clip_gain_chord_cuts_no_note() {
     press(&mut h, Key::X, Modifiers { mac_cmd: true, command: true, ctrl: true, ..Modifiers::NONE });
     assert_eq!(notes(&clip(&h).0).len(), before, "Cmd+Ctrl+X cut the selected notes");
 }
+
+/// A window that changes size on the very frame of a key: the key goes by where the roll is now, not where it was. Split
+/// with the pointer on the roll is the notes', and off it the clip's; so is Paste.
+#[test]
+fn a_key_on_the_frame_the_roll_moves_goes_by_its_new_place() {
+    let (small, large) = (vec2(1300.0, 800.0), vec2(1600.0, 1000.0));
+    let resized = |h: &mut Harness<'_, SoundApp>, size| {
+        h.set_size(size);
+        h.run_steps(3);
+        roll(h)
+    };
+    for (from, to) in [(small, large), (large, small)] {
+        // One place decides for every key: Paste need not go both ways.
+        for key in if from == small { [Some(Key::E), Some(Key::V)] } else { [Some(Key::E), None] }.into_iter().flatten() {
+            for on_roll in [true, false] {
+                let mut h = harness();
+                let (new, old) = (resized(&mut h, to), resized(&mut h, from));
+                // On the roll in only one of the two sizes, at the height the two share.
+                let (inside, outside) = if on_roll { (new, old) } else { (old, new) };
+                let y = inside.intersect(outside).center().y;
+                let at = [egui::pos2(inside.max.x - 2.0, y), egui::pos2(inside.min.x + 2.0, y), inside.center_bottom(), inside.center_top()]
+                    .into_iter()
+                    .map(|p| inside.shrink(2.0).clamp(p))
+                    .find(|p| !outside.contains(*p))
+                    .expect("the roll moved");
+                let (before, clips) = clip(&h);
+                // The insertion point inside the clip, where the Edit window's Split cuts it.
+                let middle = before.start + (before.end() - before.start) / 2;
+                h.state_mut().run("edit.select", json!({"clips": [before.id.0]})).unwrap();
+                h.state_mut().run("edit.copy", json!({})).unwrap();
+                h.state_mut().run("midi.notes_copy", json!({"clip": before.id.0, "indices": [0]})).unwrap();
+                h.state_mut().run("edit.select", json!({"tracks": ["Keys"], "start": middle, "end": middle})).unwrap();
+                h.run_steps(2);
+                // A long note under the pointer, wherever that is on the roll.
+                h.state_mut().run("midi.notes_set", json!({"clip": before.id.0, "indices": [0], "length_ticks": 1_000_000})).unwrap();
+                h.state_mut().midi.selected = vec![0];
+                send(&mut h, Event::PointerMoved(at));
+                let count = notes(&clip(&h).0).len();
+                let undo = h.state().engine.undo_history();
+                h.set_size(to);
+                press(&mut h, key, Modifiers::COMMAND);
+                let case = format!("{key:?} from {from:?} to {to:?}, on the roll: {on_roll}");
+                let steps = h.state().engine.undo_history();
+                assert_ne!(steps, undo, "{case}: something happened");
+                let edited = h.state().engine.session().find_clip(before.id).map(|(_, c)| notes(c).len());
+                if on_roll {
+                    assert_eq!((clip(&h).1, edited), (clips, Some(count + 1)), "{case}: the notes only");
+                } else {
+                    assert_ne!(edited, Some(count + 1), "{case}: not the notes");
+                    assert!(key != Key::E || clip(&h).1 == clips + 1, "{case}: the clip is cut");
+                }
+            }
+        }
+    }
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+/// Escape reaches the grip whichever widget has the focus, also when the button comes up in the same frame.
+#[test]
+fn escape_drops_a_clip_grip_drag() {
+    for focus in ["none", "tab", "as is"] {
+        for (escape, together) in [(false, false), (true, false), (true, true)] {
+            let mut h = harness();
+            let (before, _) = clip(&h);
+            let grip = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Clip End").rect().center();
+            send(&mut h, Event::PointerMoved(grip));
+            send(&mut h, button(grip, true));
+            for step in 1..=10 {
+                send(&mut h, Event::PointerMoved(grip - vec2(step as f32 * 20.0, 0.0)));
+            }
+            match focus {
+                "tab" => h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus(),
+                "none" => h.ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id))),
+                _ => {}
+            }
+            h.step();
+            assert!(h.state().midi.edge_drag.is_some(), "the drag under test is held");
+            let release = button(grip - vec2(200.0, 0.0), false);
+            if escape {
+                h.input_mut().events.push(Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+                if !together {
+                    h.step();
+                }
+            }
+            send(&mut h, release);
+            h.step();
+            assert_eq!(clip(&h).0.end() == before.end(), escape, "focus: {focus}, escape: {escape}, with the release: {together}");
+        }
+    }
+}
+
+/// While the panel's tab has the focus the framework takes Escape, so egui never sees it.
+#[test]
+fn escape_closes_note_properties_with_the_tab_focused() {
+    let mut h = harness();
+    let track = h.state().engine.session().tracks[0].id;
+    h.state_mut().ui.output_window = Some(track);
+    press(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(2);
+    h.get_by_label("Note Properties").click();
+    h.run_steps(2);
+    assert!(h.state().midi.properties.is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
+    h.step();
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().midi.properties.is_none(), "Escape closes Note Properties");
+    assert!(h.state().ui.output_window.is_some(), "and only that");
+    send(&mut h, Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().ui.output_window.is_none(), "the next one is the floating window's");
+}
+
+#[test]
+fn delete_during_a_held_note_trim_changes_no_other_note() {
+    let mut h = harness();
+    let (edited, _) = clip(&h);
+    h.state_mut().run("midi.editor_tool", json!({"tool": "select"})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(2);
+    let s = h.state().engine.session();
+    let ticks = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+    let length = (ticks(edited.end()) - ticks(edited.start)) as f32;
+    let r = roll(&h);
+    // A note's end is known across the roll; the resize cursor finds its row, if that is in view.
+    let ends = notes(&edited).iter().map(|n| r.min.x + (n.start + n.length) as f32 * r.width() / length - 1.0);
+    let from = ends
+        .flat_map(|x| (r.min.y as i32..r.max.y as i32).step_by(4).map(move |y| egui::pos2(x, y as f32)))
+        .find(|p| {
+            send(&mut h, Event::PointerMoved(*p));
+            h.output().platform_output.cursor_icon == egui::CursorIcon::ResizeHorizontal
+        })
+        .expect("a note's end is on the roll");
+    send(&mut h, button(from, true));
+    for step in 1..=10 {
+        send(&mut h, Event::PointerMoved(from + vec2(step as f32 * 10.0, 0.0)));
+    }
+    let held = h.state().midi.drag.as_ref().filter(|d| d.trim.is_some()).map(|d| d.index).expect("a trim is held");
+    h.state_mut().midi.selected = vec![held];
+    let before = notes(&clip(&h).0).to_vec();
+    press(&mut h, Key::Delete, Modifiers::NONE);
+    send(&mut h, button(from + vec2(100.0, 0.0), false));
+    h.step();
+    let after = notes(&clip(&h).0).to_vec();
+    let others: Vec<_> = before.iter().enumerate().filter(|(i, _)| *i != held).map(|(_, n)| *n).collect();
+    assert!(others.iter().all(|n| after.contains(n)), "a note that was not dragged changed");
+    assert_eq!(after.len(), before.len(), "and Delete waits for the drag to end");
+}
