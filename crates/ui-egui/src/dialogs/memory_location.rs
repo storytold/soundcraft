@@ -374,7 +374,9 @@ impl Location {
                 row
             }),
             // Enter in Comments starts a new line, so it does not press OK.
-            Param::new("comments", text("Comments"), ParamKind::text(self.comments.clone())).multiline(3),
+            Param::new("comments", text("Comments"), ParamKind::text(self.comments.clone()))
+                .multiline(3)
+                .max_chars(soundcraft_model::MAX_COMMENT_CHARS),
         ]
     }
 
