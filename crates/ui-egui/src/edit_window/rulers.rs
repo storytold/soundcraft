@@ -811,31 +811,31 @@ pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation)
     app.ui.announce_status();
 }
 
-/// Where the id of the marker that last had the keyboard is kept.
-fn focused_marker_key() -> egui::Id {
-    egui::Id::unique("marker_ruler_focused")
+/// What a key asks of the focused marker.
+enum MarkerKey {
+    /// One Nudge step: 1 later, -1 earlier.
+    Nudge(i64),
+    /// Undo or Redo, by command id: a nudge can be taken back from where it was made.
+    History(&'static str),
 }
 
-/// Whether a marker has the keyboard, which leaves Undo and Redo to the shortcuts: a nudge can be
-/// taken back from where it was made.
-pub(crate) fn marker_has_keyboard(ctx: &egui::Context) -> bool {
-    let marker = ctx.data(|d| d.get_temp::<egui::Id>(focused_marker_key()));
-    marker.is_some() && ctx.memory(|m| m.focused()) == marker
-}
-
-/// The Nudge steps this pass's keys ask of the focused marker, in order: 1 (later) for a press of
-/// plus, -1 (earlier) for minus. Shift doesn't matter (on many layouts plus is Shift and equals),
-/// and a held key counts once, as it does when it nudges the edit selection.
-fn nudge_presses(ui: &Ui) -> Vec<i64> {
+/// What this pass's keys ask of the focused marker, in order: a Nudge step for a press of plus or
+/// minus, and Undo and Redo. Shift doesn't matter for a step (on many layouts plus is Shift and
+/// equals), and a held key counts once, as it does when it nudges the edit selection.
+fn marker_keys(ui: &Ui) -> Vec<MarkerKey> {
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     ui.input(|i| {
         i.events
             .iter()
             .filter_map(|e| match e {
                 egui::Event::Key { key, pressed: true, repeat: false, modifiers: m, .. } if !m.command && !m.ctrl && !m.alt => match key {
-                    egui::Key::Plus | egui::Key::Equals => Some(1),
-                    egui::Key::Minus => Some(-1),
+                    egui::Key::Plus | egui::Key::Equals => Some(MarkerKey::Nudge(1)),
+                    egui::Key::Minus => Some(MarkerKey::Nudge(-1)),
                     _ => None,
                 },
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                    crate::shortcuts::history_command(*key, *modifiers, mac).map(MarkerKey::History)
+                }
                 _ => None,
             })
             .collect()
@@ -932,12 +932,16 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
             go_to_and_say(app, s, m);
         }
         if takes_keys {
-            for dir in nudge_presses(&group) {
-                nudge_marker(app, area, m.id, dir);
+            for key in marker_keys(&group) {
+                match key {
+                    MarkerKey::Nudge(dir) => nudge_marker(app, area, m.id, dir),
+                    MarkerKey::History(id) => {
+                        let _ = app.run(id, json!({}));
+                    }
+                }
             }
         }
         if control.has_focus() {
-            group.data_mut(|d| d.insert_temp(focused_marker_key(), control.id));
             // Inside the marker's edges, as the rows above and below leave no room outside them.
             crate::widgets::focus_ring(&group.painter().with_clip_rect(area), bounds.shrink(3.0));
         }

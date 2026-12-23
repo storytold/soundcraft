@@ -213,9 +213,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
     let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
     let transport_only = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
-    // A marker on the ruler leaves only Undo and Redo: Space and Enter go to it.
-    let marker = wants_keys && !transport_only && crate::edit_window::marker_has_keyboard(ctx);
-    if wants_keys && !transport_only && !marker {
+    if wants_keys && !transport_only {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -256,8 +254,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        let history = (note_grid || marker) && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
-        if (marker || (transport_only && key != Key::Space)) && !history {
+        let history = note_grid && history_command(key, mods, mac).is_some();
+        if transport_only && key != Key::Space && !history {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -438,6 +436,11 @@ fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
         .iter()
         .find(|c| c.shortcut.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
         .map(|c| c.id)
+}
+
+/// Undo or Redo, when that is what the chord runs: a focused control with no text of its own to undo lets them through.
+pub(crate) fn history_command(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    command_for(key, mods, mac).filter(|id| matches!(*id, "edit.undo" | "edit.redo"))
 }
 
 /// Keys with context-dependent meaning. Returns true when handled.

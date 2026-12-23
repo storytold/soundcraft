@@ -5873,6 +5873,13 @@ fn the_nudge_keys_move_the_focused_marker() {
     h.run_steps(4);
     assert_eq!(start(&h), verse, "and Redo");
     assert!(marker_control(&h, "Verse").is_focused());
+    // Undo in the same pass as a nudge takes back that nudge, not the edit before it.
+    let undo = h.state().engine.undo_history().len();
+    for (key, modifiers) in [(egui::Key::Equals, egui::Modifiers::NONE), (egui::Key::Z, egui::Modifiers::COMMAND)] {
+        h.event(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.step();
+    assert_eq!((start(&h), h.state().engine.undo_history().len()), (verse, undo));
 
     h.state_mut().run("view.nudge", json!({"value": {"seconds": 1000.0}})).unwrap();
     h.run_steps(2);

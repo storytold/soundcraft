@@ -57,7 +57,6 @@ use overlay::overlay;
 #[cfg(test)]
 use overlay::playhead_colour;
 pub(crate) use rulers::DEFAULT_MARKER_COLOR;
-pub(crate) use rulers::marker_has_keyboard;
 pub use rulers::ruler_height;
 #[cfg(test)]
 use rulers::{arrow_half, selection_marker_colour, selection_markers};
