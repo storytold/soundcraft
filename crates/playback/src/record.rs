@@ -268,7 +268,8 @@ impl Recorder {
             return Err(format!("unsupported input sample format {format:?}"));
         }
         let mut config = cfg.config();
-        config.buffer_size = crate::devices::buffer_size(audio.buffer_size, cfg.buffer_size());
+        let want = crate::devices::runnable_buffer(&device, audio.buffer_size, config.sample_rate);
+        config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
         let channels = usize::from(config.channels).max(1);
         let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
         let shared = Arc::new(Shared::new(ring));

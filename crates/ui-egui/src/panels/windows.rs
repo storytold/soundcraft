@@ -698,7 +698,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Buffer size"));
             // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
             // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
-            let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
+            // On the device default the output runs at the session's rate where it can.
+            let rate = draft.sample_rate.unwrap_or_else(|| app.engine.session().sample_rate.hz());
+            let buffers = out.map(|d| d.buffer_sizes(rate)).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
         });

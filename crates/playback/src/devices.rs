@@ -46,13 +46,54 @@ pub struct DeviceInfo {
     /// Buffer range the device reports (`None` when it does not say).
     pub buffer_min: Option<u32>,
     pub buffer_max: Option<u32>,
+    /// A sound server may stand behind the device ([`behind_server`]): the shortest sizes of the
+    /// range do not run.
+    pub server: bool,
 }
 
 impl DeviceInfo {
-    /// Standard buffer sizes inside the device's range (all of them when the range is unknown).
-    pub fn buffer_sizes(&self) -> Vec<u32> {
-        STANDARD_BUFFERS.iter().copied().filter(|b| self.buffer_min.is_none_or(|m| *b >= m) && self.buffer_max.is_none_or(|m| *b <= m)).collect()
+    /// Standard buffer sizes the device runs with at `rate`: those inside its range (all of them
+    /// when the range is unknown) that are not too short for a sound server.
+    pub fn buffer_sizes(&self, rate: u32) -> Vec<u32> {
+        let least = if self.server { server_buffer(rate) } else { 0 };
+        STANDARD_BUFFERS
+            .iter()
+            .copied()
+            .filter(|b| *b >= least && self.buffer_min.is_none_or(|m| *b >= m) && self.buffer_max.is_none_or(|m| *b <= m))
+            .collect()
     }
+}
+
+/// Whether a sound server may stand behind the device `id` of `host` (cpal's names): an ALSA
+/// device that names no card, such as `default` and `pipewire`.
+fn behind_server(host: &str, id: &str) -> bool {
+    host == "ALSA" && !id.contains("CARD=")
+}
+
+/// The shortest buffer a stream runs with behind a sound server at `rate`: 64 frames at 48 kHz.
+/// PipeWire's ALSA plugin takes any size, but wakes its client only once that much is free (or
+/// recorded), while cpal's stream holds two buffers and moves one at a time. With a shorter one
+/// the output fills its first buffer and waits forever, and the input loses part of what it
+/// records (half of it at 32 frames), neither with an error (measured with PipeWire 1.6.12).
+fn server_buffer(rate: u32) -> u32 {
+    u32::try_from((u64::from(rate) * 64).div_ceil(48_000)).unwrap_or(u32::MAX)
+}
+
+/// The buffer that runs on the device `id` of `host` at `rate` when `want` is chosen: `want`, or
+/// the next power of two that is long enough for a sound server.
+fn running_size(host: &str, id: &str, want: u32, rate: u32) -> u32 {
+    let least = server_buffer(rate);
+    if behind_server(host, id) && want < least { least.next_power_of_two() } else { want }
+}
+
+/// The buffer to ask `device` for when `want` is chosen at `rate` ([`running_size`]).
+pub(crate) fn runnable_buffer(device: &cpal::Device, want: Option<u32>, rate: u32) -> Option<u32> {
+    let (want, id) = (want?, device.id().ok());
+    let size = id.map_or(want, |id| running_size(id.host().name(), id.id(), want, rate));
+    if size != want {
+        log::warn!("a buffer of {want} samples is too short for the sound server at {rate} Hz; using {size}");
+    }
+    Some(size)
 }
 
 /// An audio system and its devices.
@@ -89,7 +130,8 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
             buffer_max = Some(buffer_max.map_or(*max, |m| m.max(*max)));
         }
     }
-    Some(DeviceInfo { is_default: default_name == Some(name.as_str()), name, max_channels, sample_rates, buffer_min, buffer_max })
+    let server = d.id().is_ok_and(|id| behind_server(id.host().name(), id.id()));
+    Some(DeviceInfo { is_default: default_name == Some(name.as_str()), name, max_channels, sample_rates, buffer_min, buffer_max, server })
 }
 
 /// Every audio system on this machine with its devices. Enumerating can take a moment (some
@@ -186,8 +228,8 @@ pub enum BufferNote {
     /// The driver refused the size although it reports no range, or one that holds the size; the
     /// device runs at its default buffer.
     Refused { want: u32, running: Option<u32> },
-    /// The device took the size, but the open stream runs at another one (a host may round a
-    /// fixed size to one the hardware supports).
+    /// The open stream runs at another size: the host rounded a fixed size to one the hardware
+    /// supports, or the chosen one was too short to run ([`runnable_buffer`]).
     Rounded { want: u32, running: u32 },
 }
 
@@ -210,12 +252,12 @@ impl BufferNote {
 }
 
 /// The note for a chosen buffer (`want`) the device did not take (`used`, `None` for its
-/// default), or took but runs at another size, given the range its driver reports and the size
-/// the open stream runs at.
+/// default), was opened with another size for, or took but runs at another size, given the range
+/// its driver reports and the size the open stream runs at.
 pub fn buffer_note(want: Option<u32>, used: Option<u32>, range: Option<(u32, u32)>, running: Option<u32>) -> Option<BufferNote> {
     let want = want?;
-    if used == Some(want) {
-        return running.filter(|&n| n != want).map(|running| BufferNote::Rounded { want, running });
+    if let Some(used) = used {
+        return Some(running.unwrap_or(used)).filter(|&n| n != want).map(|running| BufferNote::Rounded { want, running });
     }
     Some(match range {
         Some((min, max)) if !(min..=max).contains(&want) => BufferNote::OutsideRange { min, max, running },
@@ -383,10 +425,58 @@ mod tests {
             sample_rates: vec![48_000],
             buffer_min: Some(64),
             buffer_max: Some(1024),
+            server: false,
         };
-        assert_eq!(d.buffer_sizes(), [64, 128, 256, 512, 1024]);
+        assert_eq!(d.buffer_sizes(48_000), [64, 128, 256, 512, 1024]);
         let open = DeviceInfo { buffer_min: None, buffer_max: None, ..d };
-        assert_eq!(open.buffer_sizes().len(), STANDARD_BUFFERS.len());
+        assert_eq!(open.buffer_sizes(48_000).len(), STANDARD_BUFFERS.len());
+    }
+
+    /// Measured with PipeWire 1.6.12 (rate, buffer, whether a stream runs): the output of one that
+    /// does not stops after its first callback, so playback stood still at 96 kHz with 64 samples.
+    #[test]
+    fn a_buffer_too_short_for_the_sound_server_is_neither_offered_nor_opened() {
+        let measured = [
+            (44_100, 32, false),
+            (44_100, 64, true),
+            (48_000, 32, false),
+            (48_000, 64, true),
+            (88_200, 64, false),
+            (88_200, 128, true),
+            (96_000, 64, false),
+            (96_000, 128, true),
+            (192_000, 128, false),
+            (192_000, 256, true),
+        ];
+        let server = DeviceInfo {
+            name: "x".into(),
+            is_default: true,
+            max_channels: 2,
+            sample_rates: vec![],
+            buffer_min: Some(1),
+            buffer_max: Some(1 << 20),
+            server: true,
+        };
+        let card = DeviceInfo { server: false, ..server.clone() };
+        for (rate, size, runs) in measured {
+            assert_eq!(server.buffer_sizes(rate).contains(&size), runs, "{size} at {rate} Hz");
+            for id in ["default", "pipewire"] {
+                let used = running_size("ALSA", id, size, rate);
+                assert_eq!(used == size, runs, "{id}: {size} at {rate} Hz");
+                assert!(server.buffer_sizes(rate).contains(&used), "{id}: opens {used} at {rate} Hz");
+            }
+            // A card's own device, and any other system's, runs with what its driver allows.
+            assert!(card.buffer_sizes(rate).contains(&size));
+            assert_eq!(running_size("ALSA", "hw:CARD=USB,DEV=0", size, rate), size);
+            assert_eq!(running_size("CoreAudio", "default", size, rate), size);
+        }
+    }
+
+    #[test]
+    fn a_longer_buffer_opened_in_place_of_a_short_one_gets_a_note() {
+        let note = buffer_note(Some(64), Some(128), Some((1, 1 << 20)), Some(128)).unwrap();
+        assert_eq!(note, BufferNote::Rounded { want: 64, running: 128 });
+        assert_eq!(buffer_note(Some(64), Some(128), None, None), Some(note), "also when the stream does not say its size");
     }
 
     #[test]
