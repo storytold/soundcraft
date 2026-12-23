@@ -560,5 +560,6 @@ fn only_a_note_that_can_be_heard_ends_a_ringing_one() {
     assert_eq!(length_before(1920, 2, false), 1920);
     assert_eq!(length_before(1920, 2, true), 3840);
     assert_eq!(length_before(1920, 1, false), 3840, "in one clip they overlap");
+    assert_eq!(length_before(480, 1, false), 720, "one its own clip plays takes it over: both end together");
     assert_eq!(length_before(0, 2, false), 240, "of two that start together, the later clip's goes on to its own end");
 }

@@ -237,6 +237,10 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
     if range.is_empty() {
         return Vec::new();
     }
+    // What comes after the range moves up to its start.
+    if shuffle && !holds_locked(s, track, range) {
+        end_held_notes(s, track, range.start, keep_locked);
+    }
     let separate = if keep_locked { separate_at } else { separate_all_at };
     separate(s, track, range.start);
     separate(s, track, range.end);
@@ -268,6 +272,11 @@ pub fn remove_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     let mut n = 0;
     for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
         if shuffle {
+            // What comes after a clip that lifts moves up to its start.
+            let lifted = s.track(track).map(|t| t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start).collect::<Vec<_>>());
+            for at in lifted.unwrap_or_default() {
+                end_held_notes(s, track, at, true);
+            }
             n += lift_all(s, track, &ids).len();
         }
         // Locked clips don't lift; they go without closing up, as everything does outside Shuffle.
@@ -323,27 +332,23 @@ pub(crate) struct ClipNote {
 
 /// End the notes that are longer than their clip where they stop sounding once clips are put together
 /// in one sequence: at the next note of the same pitch from another clip. One that starts together with
-/// that note ends with it, so its end doesn't cut the note that sounds. Notes of one clip overlap as they
-/// always did.
+/// that note ends with it, so its end doesn't cut the note that sounds. The next note of its own clip takes
+/// it over: the two end together. Notes that end inside their clip overlap as they always did.
 pub(crate) fn end_overlong_notes(notes: &mut [ClipNote]) {
     notes.sort_by_key(|n| n.note.start);
-    // Going backwards, for each pitch: the nearest later note, and the nearest one from another clip
-    // than that.
-    let mut later: std::collections::HashMap<u8, [Option<(i64, ClipId, i64)>; 2]> = std::collections::HashMap::new();
+    // Going backwards, for each pitch: the start, clip and length of the nearest later note.
+    let mut later: std::collections::HashMap<u8, (i64, ClipId, i64)> = std::collections::HashMap::new();
     for ClipNote { note: n, clip, clip_end, muted } in notes.iter_mut().rev() {
-        let near = later.entry(n.pitch).or_default();
-        if n.start.saturating_add(n.length) > *clip_end
-            && let Some((next, _, length)) = near.iter().flatten().find(|(_, c, _)| c != clip)
+        let end = n.start.saturating_add(n.length);
+        if end > *clip_end
+            && let Some((next, next_clip, length)) = later.get(&n.pitch).filter(|(next, c, _)| *next < if c == clip { *clip_end } else { end })
         {
-            n.length = if *next == n.start { *length } else { n.length.min(next.saturating_sub(n.start)) };
+            let apart = next.saturating_sub(n.start);
+            n.length = if apart == 0 || next_clip == clip { apart.saturating_add(*length) } else { apart };
         }
-        if *muted {
-            continue;
+        if !*muted {
+            later.insert(n.pitch, (n.start, *clip, n.length));
         }
-        if near[0].is_some_and(|(_, c, _)| c != *clip) {
-            near[1] = near[0];
-        }
-        near[0] = Some((n.start, *clip, n.length));
     }
 }
 
@@ -413,16 +418,15 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     }
 }
 
-/// Place a recorded MIDI take. A note that is still held where the take begins ends there, rather
-/// than ringing over what was just played, whether the take cuts into its clip or comes after it.
-/// Locked clips stay as they are.
-pub fn place_midi_take(s: &mut Session, track: TrackId, take: Clip) {
-    let at = take.start;
+/// End the notes that are still held at `at` there, for an edit that puts other material after it:
+/// they would ring over it. Both a note whose clip goes on past `at` and one that rings on after
+/// its clip. With `keep_locked`, time- and edit-locked clips stay as they are.
+pub(crate) fn end_held_notes(s: &mut Session, track: TrackId, at: Samples, keep_locked: bool) {
     let mut ended: Vec<(ClipId, usize, soundcraft_midi::Note)> = Vec::new();
     if let Some(tr) = s.track(track) {
         let t = TimeCtx::of(s);
         let ringing = soundcraft_mix::notes_ringing_at(s, tr, at);
-        for c in tr.clips().iter().filter(|c| !locked(c) && c.start < at) {
+        for c in tr.clips().iter().filter(|c| !(keep_locked && locked(c)) && c.start < at) {
             let ClipContent::Midi { sequence } = &c.content else { continue };
             let end = t.ticks(at).saturating_sub(t.ticks(c.start));
             let cut = at < c.end();
@@ -442,6 +446,13 @@ pub fn place_midi_take(s: &mut Session, track: TrackId, take: Clip) {
             *n = note;
         }
     }
+}
+
+/// Place a recorded MIDI take. A note that is still held where the take begins ends there, rather
+/// than ringing over what was just played, whether the take cuts into its clip or comes after it.
+/// Locked clips stay as they are.
+pub fn place_midi_take(s: &mut Session, track: TrackId, take: Clip) {
+    end_held_notes(s, track, take.start, true);
     place_clip(s, track, take);
 }
 

@@ -69,14 +69,15 @@ const EVENTS: usize = 512;
 /// at. Never allocates after it is made.
 pub(crate) struct ClipNotes {
     pitches: Vec<u8>,
-    ends: [Option<NoteEnd>; PITCHES],
+    /// On the heap: a strip is moved in every block, and this is 4 KB.
+    ends: Box<[Option<NoteEnd>; PITCHES]>,
     /// The note events of the block being played, empty between blocks.
     events: Vec<NoteEvent>,
 }
 
 impl ClipNotes {
     pub(crate) fn new() -> Self {
-        Self { pitches: Vec::with_capacity(PITCHES), ends: [None; PITCHES], events: Vec::with_capacity(EVENTS) }
+        Self { pitches: Vec::with_capacity(PITCHES), ends: Box::new([None; PITCHES]), events: Vec::with_capacity(EVENTS) }
     }
 
     pub(crate) fn pitches(&self) -> &[u8] {
@@ -85,7 +86,7 @@ impl ClipNotes {
 
     pub(crate) fn clear(&mut self) {
         self.pitches.clear();
-        self.ends = [None; PITCHES];
+        self.ends.fill(None);
     }
 
     fn end(&self, pitch: u8) -> Option<NoteEnd> {

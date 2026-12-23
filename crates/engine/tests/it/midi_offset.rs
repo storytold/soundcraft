@@ -220,3 +220,92 @@ fn a_muted_track_makes_a_bounce_longer_only_through_a_send_before_its_fader() {
         assert_eq!(soundcraft_engine::io::sounding_end(e.session()), end);
     }
 }
+
+/// An instrument track with these notes `(pitch, start, length)`, in ticks, in one clip of `length` samples from 0.
+fn track_with(e: &mut Engine, length: i64, notes: &[(u8, i64, i64)]) -> u64 {
+    let track = e.execute("track.new", &json!({"kind": "instrument", "instrument": "subtractive_synth"})).unwrap()["tracks"][0].as_u64().unwrap();
+    add_clip(e, track, length, notes);
+    track
+}
+
+fn add_clip(e: &mut Engine, track: u64, length: i64, notes: &[(u8, i64, i64)]) {
+    let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": length})).unwrap()["clip"].as_u64().unwrap();
+    for (pitch, start, length) in notes {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": 100})).unwrap();
+    }
+}
+
+/// The notes of the first track as a MIDI export writes them, which is as they sound.
+fn exported(e: &Engine) -> Vec<(u8, i64, i64)> {
+    let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, None).unwrap()).unwrap();
+    let mut notes: Vec<_> = smf.tracks[0].sequence.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
+    notes.sort_unstable();
+    notes
+}
+
+// In the tests below a beat is 960 ticks and 24,000 samples, and two notes of four beats follow each other.
+const HELD: [(u8, i64, i64); 2] = [(60, 0, 3840), (62, 3840, 3840)];
+
+#[test]
+fn cut_time_takes_its_part_of_a_held_note_too() {
+    // Beats 3 and 4 are cut, also out of a locked clip.
+    for locked in [false, true] {
+        let mut e = Engine::default();
+        track_with(&mut e, 192_000, &HELD);
+        let id = e.session().tracks[0].clips()[0].id;
+        e.session_mut().find_clip_mut(id).unwrap().edit_locked = locked;
+        e.execute("event.cut_time", &json!({"start": 48_000, "end": 96_000})).unwrap();
+        assert_eq!(exported(&e), [(60, 0, 1920), (62, 1920, 3840)], "locked: {locked}");
+    }
+}
+
+#[test]
+fn deleting_a_range_ends_a_held_note_only_when_later_clips_move_up() {
+    for (mode, want) in [("shuffle", [(60, 0, 1920), (62, 1920, 3840)]), ("slip", [(60, 0, 3840), (62, 3840, 3840)])] {
+        let mut e = Engine::default();
+        let track = track_with(&mut e, 192_000, &HELD);
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        e.execute("edit.clear", &json!({"tracks": [track], "start": 48_000, "end": 96_000})).unwrap();
+        assert_eq!(exported(&e), want, "{mode}");
+    }
+}
+
+#[test]
+fn a_part_promoted_from_another_playlist_and_what_is_around_it_ring_into_neither() {
+    let mut e = Engine::default();
+    let track = track_with(&mut e, 192_000, &HELD);
+    e.execute("track.playlist_new", &json!({"track": track})).unwrap();
+    // One note from beat 3 that is held past the promoted part.
+    add_clip(&mut e, track, 192_000, &[(72, 1920, 4800)]);
+    e.execute("track.playlist_select", &json!({"track": track, "index": 0})).unwrap();
+    e.execute("track.playlist_promote", &json!({"track": track, "playlist": 1, "start": 48_000, "end": 96_000})).unwrap();
+    assert_eq!(exported(&e), [(60, 0, 1920), (62, 3840, 3840), (72, 1920, 1920)]);
+}
+
+#[test]
+fn deleting_a_selected_clip_ends_a_held_note_only_when_later_clips_move_up() {
+    for (mode, want) in [("shuffle", [(60, 480, 1440), (62, 1920, 960)]), ("slip", [(60, 480, 2880), (62, 3840, 960)])] {
+        let mut e = Engine::default();
+        // The first clip's note rings on after it, over the two that follow.
+        let track = track_with(&mut e, 48_000, &[(60, 480, 2880)]);
+        let mut next =
+            |start: i64| e.execute("midi.new_clip", &json!({"track": track, "start": start, "length": 48_000})).unwrap()["clip"].as_u64().unwrap();
+        let (middle, last) = (next(48_000), next(96_000));
+        e.execute("midi.note_add", &json!({"clip": last, "pitch": 62, "start_ticks": 0, "length_ticks": 960, "velocity": 100})).unwrap();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        e.execute("edit.clear", &json!({"clips": [middle]})).unwrap();
+        assert_eq!(exported(&e), want, "{mode}");
+    }
+}
+
+#[test]
+fn consolidate_keeps_two_overlapping_notes_of_a_trimmed_clip_as_they_sound() {
+    let mut e = Engine::default();
+    let track = track_with(&mut e, 192_000, &[(60, 0, 1920), (60, 480, 1920)]);
+    let id = e.session().tracks[0].clips()[0].id;
+    e.session_mut().find_clip_mut(id).unwrap().trim_end_to(24_000);
+    let before = render(&e);
+    e.execute("edit.consolidate", &json!({"tracks": [track], "start": 0, "end": 96_000})).unwrap();
+    assert_eq!(e.session().tracks[0].clips()[0].length, 96_000);
+    assert!(render(&e) == before, "the note rings on to the later end");
+}

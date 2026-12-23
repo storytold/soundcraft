@@ -307,8 +307,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 // last, leave the main playlist's material where it is.
                 let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
                 let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
-                crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
+                let part = soundcraft_time::Range::new(r.start + first, r.start + last);
+                // Neither playlist's held notes ring into the other's material.
+                crate::edit::end_held_notes(s, t, part.start, true);
+                crate::edit::clear_range(s, t, part, false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
+                crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
             }
         ),
