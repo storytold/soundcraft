@@ -73,12 +73,19 @@ impl AudioConfig {
 
     /// This choice as it is to be kept, when it replaces `before`: in a run whose audio system the
     /// command line named (`--audio-host`), together with that system (see [`Self::kept_with`]).
+    /// `opened` is the system the output opened on with this choice, empty for none.
     #[must_use]
-    pub fn kept_with_its_system(self, before: &AudioConfig) -> AudioConfig {
+    pub fn kept_with_its_system(self, before: &AudioConfig, opened: &str) -> AudioConfig {
+        use crate::host::{Direction, host_key, pick};
         let Some(forced) = crate::host::forced_host() else { return self };
         let choice = self.clone();
-        let serves = |direction| crate::host::pick(&choice, direction).is_some_and(|host| host.id().to_string() == forced);
-        self.kept_with(before, &forced, serves)
+        // The open output is the best witness: an ASIO driver in use hides the others.
+        let opened = host_key(opened);
+        let serving = |direction| match direction {
+            Direction::Output if opened.is_some() => opened.clone(),
+            _ => pick(&choice, direction).map(|host| host.id().to_string()),
+        };
+        self.kept_with(before, &forced, |direction| serving(direction).as_deref() == Some(forced.as_str()))
     }
 
     /// This choice with the system it was made on, when it replaces `before` while `forced` wins

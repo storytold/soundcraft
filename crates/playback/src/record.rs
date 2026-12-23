@@ -266,12 +266,12 @@ impl Recorder {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let host = crate::devices::host(audio, false);
         let host_name = host.id().name().to_string();
-        if crate::host::unreachable_interface(&host.id().to_string(), audio.input.as_deref()) {
+        let input = crate::host::interface_id(crate::host::Direction::Input, &host, audio.input.as_deref());
+        if let Some(chosen) = crate::host::input_elsewhere(&host.id().to_string(), input.as_deref()) {
             return Err(format!(
-                "the chosen input is a JACK interface and the audio system in use is {host_name}. Choose an input in Setup › Playback Engine"
+                "the chosen input ({chosen}) is not on {host_name}, the audio system in use. Choose an input in Setup › Playback Engine"
             ));
         }
-        let input = crate::host::interface_id(crate::host::Direction::Input, &host, audio.input.as_deref());
         let device = crate::devices::device(&host, input.as_deref(), false).ok_or("no audio input device")?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // At the chosen rate when the device offers it, so input and output run together: the

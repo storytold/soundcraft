@@ -84,14 +84,18 @@ pub(crate) fn server_config(ports: usize, rate: u32, buffer: u32) -> cpal::Suppo
     cpal::SupportedStreamConfigRange::new(channels, rate, rate, size, cpal::SampleFormat::F32)
 }
 
-/// The id of the interface listed as `name` now, if one is.
+/// The id of the interface listed as `name` now, if exactly one is: of two there is no telling
+/// which was meant.
 pub(super) fn id_of(direction: Direction, name: &str) -> Option<String> {
     let client = client().ok()?;
     id_among(&hardware_ports(&client, direction), name)
 }
 
 fn id_among(ports: &[String], name: &str) -> Option<String> {
-    grouped(ports).into_iter().find(|(group, _)| tidy_group(group) == name).map(|(group, _)| format!("{JACK_PORTS}{group}"))
+    let ports = grouped(ports);
+    let mut named = ports.iter().filter(|(group, _)| tidy_group(group) == name);
+    let (group, _) = named.next()?;
+    named.next().is_none().then(|| format!("{JACK_PORTS}{group}"))
 }
 
 /// How many ports the group `id` names has now; `None` when it has none (the interface is
@@ -352,6 +356,7 @@ mod tests {
         let ports = names(&["Webcam: Mono:capture_MONO", "Scarlett 2i2 Direct Scarlett 2i2 USB:capture_FL"]);
         assert_eq!(id_among(&ports, "Scarlett 2i2 Direct USB").as_deref(), Some("jack-ports:Scarlett 2i2 Direct Scarlett 2i2 USB"));
         assert_eq!(id_among(&ports, "Scarlett"), None);
+        assert_eq!(id_among(&names(&["Foo Foo:capture_1", "Foo:capture_1"]), "Foo"), None, "two are listed as this");
     }
 
     #[test]

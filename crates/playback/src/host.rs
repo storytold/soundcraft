@@ -181,7 +181,10 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
 pub(crate) fn has_default(host: &cpal::Host, direction: Direction, automatic: bool) -> bool {
     use cpal::traits::{DeviceTrait, HostTrait};
     match direction {
-        Direction::Input => host.default_input_device().is_some(),
+        // ASIO loads one driver at a time and lists nothing past it: while the output plays on any
+        // but the first, no input is found. Taken at its word, that is an error when the input
+        // opens; passed over, another system's microphone would be recorded instead.
+        Direction::Input => host.id().to_string() == "asio" || host.default_input_device().is_some(),
         Direction::Output if host.default_output_device().is_none() => false,
         Direction::Output if !automatic => true,
         Direction::Output => match host.id().to_string().as_str() {
@@ -241,11 +244,21 @@ fn tidy_group(group: &str) -> String {
     if out.is_empty() { group.to_string() } else { out.join(" ") }
 }
 
-/// Whether `device` is a JACK interface while the input opens on another host (`host`, its id):
-/// the JACK server is not running, or `--audio-host` names another system. That host's default
-/// input would be another microphone than the one that was chosen.
-pub(crate) fn unreachable_interface(host: &str, device: Option<&str>) -> bool {
-    host != "jack" && device.is_some_and(|id| id.starts_with(JACK_PORTS))
+/// What the chosen input (`device`, after [`interface_id`]) is, when it is certainly not on `host`
+/// (its id), where the input is about to open: it is the id of a device of another system (the chosen
+/// one is not running, or `--audio-host` names another), or, on JACK, a name no interface has.
+/// The host's default input would then record another microphone than the chosen one.
+pub(crate) fn input_elsewhere(host: &str, device: Option<&str>) -> Option<String> {
+    let device = device?;
+    if let Some(group) = device.strip_prefix(JACK_PORTS) {
+        return (host != "jack").then(|| format!("“{}” on JACK", tidy_group(group)));
+    }
+    match device.parse::<cpal::DeviceId>() {
+        // Not the id itself: it is long, and may hold a serial number.
+        Ok(id) if host == "jack" || id.host().to_string() != host => Some(format!("a device of {}", id.host().name())),
+        Err(_) if host == "jack" => Some(format!("“{device}”")),
+        _ => None,
+    }
 }
 
 /// True for the ids of the stand-ins cpal's PipeWire host makes for "the system default".
@@ -497,13 +510,20 @@ mod tests {
         assert_eq!(stream_name("Speakers".into(), None, None), "Speakers");
     }
 
-    /// With the JACK server stopped, the input opened on another system's default microphone.
+    /// With the chosen system stopped, or another one forced, the input opened on the default
+    /// microphone of the system in use.
     #[test]
-    fn a_jack_input_is_not_replaced_by_another_systems_default() {
+    fn a_chosen_input_is_not_replaced_by_another_systems_default() {
         let interface = Some("jack-ports:Scarlett 2i2");
-        assert!(unreachable_interface("alsa", interface) && unreachable_interface("pipewire", interface));
-        assert!(!unreachable_interface("jack", interface));
-        assert!(!unreachable_interface("alsa", None) && !unreachable_interface("alsa", Some("alsa:hw:CARD=0,DEV=0")));
+        let host = cpal::ALL_HOSTS.iter().map(ToString::to_string).find(|host| host != "jack").unwrap();
+        let device = format!("{host}:x");
+        let elsewhere = |host: &str, device| input_elsewhere(host, device).is_some();
+        assert!(elsewhere(&host, interface) && !elsewhere("jack", interface));
+        assert!(elsewhere("jack", Some(&device)) && elsewhere("another", Some(&device)));
+        assert!(!elsewhere(&host, Some(&device)));
+        // A name: JACK's were looked up already, on other systems the device may be unplugged.
+        assert!(elsewhere("jack", Some("Scarlett")) && !elsewhere(&host, Some("Scarlett")));
+        assert!(!elsewhere("jack", None) && !elsewhere(&host, None));
     }
 
     #[test]

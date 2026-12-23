@@ -23,12 +23,13 @@ impl SoundApp {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
-        self.ui.audio = cfg.kept_with_its_system(&self.ui.audio);
+        let before = std::mem::replace(&mut self.ui.audio, cfg);
         let at = self.position();
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
         let player = self.reopen_player();
+        self.ui.audio = std::mem::take(&mut self.ui.audio).kept_with_its_system(&before, &player.host_name);
         player.locate(at);
         self.set_player(Some(player));
         self.sync_live_audio();

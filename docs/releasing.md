@@ -117,10 +117,10 @@ builds a second tarball without them for the bundle, or the bundle manifest prov
   dialog picks the output and input device of that host. On JACK, a chosen output interface that
   is not there when the stream opens (it was unplugged) leaves playback on the server's default
   output, and one that goes away while the stream is being wired gives the silent clock. A chosen
-  input interface that cannot be wired to, or that belongs to JACK while another host is in use,
-  gives no input, not another interface. JACK does not report an interface that is unplugged while
-  its stream runs: the output is silent, or the input records silence, until *Reconnect audio
-  device*, and SoundCraft does not say so yet.
+  input that belongs to another host than the one in use, or a JACK interface that cannot be
+  wired to, gives no input and a message, not another device. JACK does not report an interface
+  that is unplugged while its stream runs: the output is silent, or the input records silence,
+  until *Reconnect audio device*, and SoundCraft does not say so yet.
 - **FreeBSD** playback and recording need a running PulseAudio-compatible server. If the
   output device cannot open, the transport continues using its silent clock.
 - **Flatpak**: alsa-lib and its PulseAudio plugin come with the freedesktop runtime; the
