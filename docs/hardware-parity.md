@@ -63,8 +63,8 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 |---|---|---|---|
 | Parallel mixing across cores | ✅ | ✅ | `soundcraft-mix` renders independent strips in parallel (rayon) |
 | Plugin delay compensation | ✅ | ✅ | Bounces of a bus that an aux returns onto are compensated like the main mix (#246). |
-| Disk streaming of long sources | ✅ | ❌ | Whole files decoded into the `SourcePool` |
-| Track count (Ultimate: 2,048 voices) | ✅ | unmeasured | No benchmark exists; add `cargo xtask bench` |
+| Disk streaming of long sources | ✅ | 🟡 | PCM WAV and AIFF recordings at the session's rate play from disk from 2²³ samples (all channels together) up; a test keeps opening and mixing them from loading them whole. Other files are decoded whole into the `SourcePool` |
+| Track count (Ultimate: 2,048 voices) | ✅ | 🟡 | `cargo xtask bench` measures it: 105 to 145 tracks of the demo song, plugins included, mix in time for every buffer of 256 samples at 48 kHz (four runs on Windows, Core i7-8700K, with other builds running, 2026-12-23). 16 mono recordings of 10 minutes open and mix in 94 MiB |
 | Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger |
 | Freeze / commit to save CPU | ✅ | 🟡 | `track.commit` renders; `track.freeze` only sets a flag (no CPU saved) |
 | GPU-accelerated UI | — | ✅ (wgpu/glow via eframe) | llvmpipe X11 issue #107 |
@@ -73,6 +73,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | `cargo xtask bench` measures track count and memory (#3107); disk streaming of long recordings updated to what is there |
 | 2026-12-11 | minor | MIDI input devices can be switched off with `setup.midi_input_devices` as in Setup › Playback Engine (#1753) |
 | 2026-12-08 | minor | Latency reporting: the Playback Engine, `ui.audio_device` and `setup.playback_engine` show the input and output latency cpal reports; record offset compensation remains |
 | 2026-11-25 | minor | Choosing the playback and input device verified on macOS; the Playback Engine shows a choice made by command; buffer sizes 16–2048 verified on Core Audio; a size the driver does not take is reported with its range (#1757) |

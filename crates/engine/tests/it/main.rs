@@ -1,6 +1,8 @@
 //! Integration tests, built as one test binary: each file is a module.
 
 mod armed_input_monitoring;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod commit_multichannel;

@@ -6721,6 +6721,7 @@ dependencies = [
  "craft-scraft-format",
  "craft-xml",
  "log",
+ "nix",
  "proptest",
  "rustix 1.1.6",
  "same-file",

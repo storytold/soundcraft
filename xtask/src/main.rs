@@ -1,4 +1,4 @@
-//! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates.
+//! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates, and `cargo xtask bench`.
 
 mod ico;
 mod unsafe_locations;
@@ -123,6 +123,13 @@ fn assets() -> Result<(), String> {
 
 fn parity() -> Result<(), String> {
     cargo(&["run", "-q", "-p", "soundcraft-cli", "--", "parity", "--write", "docs/parity-checklist.md"])
+}
+
+/// How many tracks play in time and how much memory long sessions take, on this computer. Not part
+/// of `ci`: the numbers depend on the machine.
+fn bench(args: &[String]) -> Result<(), String> {
+    let run = ["run", "--release", "-q", "-p", "soundcraft-engine", "--example", "session_bench", "--"];
+    cargo(&run.into_iter().chain(args.iter().map(String::as_str)).collect::<Vec<_>>())
 }
 
 /// Crates that must compile for the web.
@@ -274,9 +281,10 @@ fn main() -> ExitCode {
         Some("assets") => assets(),
         Some("parity") => parity(),
         Some("wasm") => wasm(),
+        Some("bench") => bench(args.get(1..).unwrap_or(&[])),
         Some("version") => version::run(args.get(1..).unwrap_or(&[])),
         Some("ico") => ico::run(args.get(1..).unwrap_or(&[])),
-        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|version>".into()),
+        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|bench|version>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
