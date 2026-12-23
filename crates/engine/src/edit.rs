@@ -250,8 +250,12 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
 }
 
 /// Gives each new piece, the second of a pair, the tempo that Conform to Tempo recorded for the clip it was cut from.
+/// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
 fn share_tempo(s: &mut Session, pieces: &[(ClipId, ClipId)]) {
     for (clip, piece) in pieces {
+        if s.edit.values.contains_key(&format!("elastic.{}.src", clip.0)) {
+            continue;
+        }
         if let Some(bpm) = s.edit.values.get(&format!("clip.bpm.{}", clip.0)).copied() {
             s.edit.values.insert(format!("clip.bpm.{}", piece.0), bpm);
         }

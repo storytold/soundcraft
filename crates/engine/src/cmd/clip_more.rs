@@ -651,6 +651,19 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_cut_from_a_warped_clip_is_not_stretched_a_second_time() {
+        let (mut e, t, id) = steady(96_000);
+        e.session_mut().track_mut(t).unwrap().elastic = Some("polyphonic".into());
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 90.0})).unwrap();
+        e.execute("clip.elastic_properties", &json!({"clip": id.0, "ratio": 1.5})).unwrap();
+        e.execute("edit.separate", &json!({"track": t.0, "at": 40_000})).unwrap();
+        let before = spans(&e, t);
+        let piece = *ids(&e, t).last().unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": piece})).unwrap();
+        assert_eq!(spans(&e, t), before);
+    }
+
+    #[test]
     fn conforming_one_piece_again_at_the_same_tempo_leaves_the_next_one_alone() {
         let (mut e, t, id) = steady(96_000);
         e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
