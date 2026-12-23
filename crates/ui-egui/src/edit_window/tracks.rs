@@ -112,7 +112,7 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, FOLDER_TAB_LIGHTEN), Stroke::NONE));
     let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
     ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
-    let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);
+    let ink = t.text.lerp_to_gamma(t.text_dim, 0.2);
     ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
