@@ -318,8 +318,14 @@ fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
         warnings.push(format!("No composition timecode: start=0, frame rate defaults to {}", s.frame_rate.label()));
         return Ok(s);
     }
-    // OMF writes 29.97 fps as 2997/100 (OMF 2.1): take the standard rate a rate this close stands for.
-    let rate = craft_aaf::time::FrameRate::from_f64(c.rate.as_f64());
+    // A rate that is exactly a session rate stays as it is: the shared library's rounding knows no
+    // 47.952 fps. OMF writes 29.97 fps as 2997/100 (OMF 2.1), so any other rate is rounded to the
+    // standard rate a rate this close stands for.
+    let exact = FrameRate::ALL.into_iter().any(|r| {
+        let (n, d) = r.rational();
+        i128::from(n) * i128::from(c.rate.den) == i128::from(d) * i128::from(c.rate.num)
+    });
+    let rate = if exact { c.rate } else { craft_aaf::time::FrameRate::from_f64(c.rate.as_f64()) };
     s.frame_rate = FrameRate::ALL
         .into_iter()
         .find(|r| {

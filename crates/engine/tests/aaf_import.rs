@@ -2111,6 +2111,20 @@ fn an_omf_at_2997_over_100_is_a_29_97_session() {
     assert!(standard.1 > 0, "the start timecode is kept");
 }
 
+/// 48000/1001 is a session rate the shared library's rounding does not know: it stays 47.952 fps.
+#[test]
+fn an_omf_at_47_952_fps_is_a_47_952_session() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let c = sound_composition("Rate", FrameRate { num: 48000, den: 1001 }, vec![cut(0, 0, 10)]);
+    let path =
+        write_omf(&f, &craft_aaf::model::Document { compositions: vec![c], sources: vec![f.source("Take", 48000, true)], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().frame_rate, soundcraft_time::FrameRate::Fps47_952);
+}
+
 /// OMF has no clip name of its own: only the shared writer adds one. Without it a clip takes its source's name.
 #[test]
 fn an_omf_clip_without_a_name_takes_its_sources() {
