@@ -119,6 +119,15 @@ fn a_copied_piece_takes_its_part_of_the_performance() {
 }
 
 #[test]
+fn a_note_as_far_from_where_it_is_shown_as_quantizing_moves_one_stays_with_it() {
+    let (mut e, track, _) = take(&[(60, 3000)], &[(60, 440)]);
+    e.execute("edit.separate", &json!({"tracks": [track], "at": at(1000)})).unwrap();
+    let clips = clip_ids(&e, track);
+    restore(&mut e, &clips);
+    assert_eq!(heard(&e, track), [(60, 999)]);
+}
+
+#[test]
 fn a_note_played_after_the_cut_stays_with_the_piece_that_shows_it() {
     // Shown at 1920, before the cut, but played at 2200, after it.
     let (mut e, track, _) = quantized_take(&[(60, 20), (62, 2200), (64, 2900)]);

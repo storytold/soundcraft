@@ -274,22 +274,26 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
             };
             let base = piece_base.saturating_sub(source_base);
             let cut = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(source_base);
-            let end = (!open).then(|| cut.saturating_sub(base));
             let shown = crate::edit::shown_starts(played, sequence, &[base, cut]);
-            let mut piece = crate::edit::performance_piece(played, &shown, keep, base, end);
+            // The last tick inside the copy, as playback places it.
+            let (to, stop) = (s.tempo.samples_to_ticks(start, s.sample_rate), start.saturating_add(range.len()));
+            let mut last = s.tempo.samples_to_ticks(stop, s.sample_rate).saturating_sub(to);
+            for _ in 0..4 {
+                if s.tempo.tick_to_samples(to.saturating_add(last), s.sample_rate) < stop {
+                    break;
+                }
+                last = last.saturating_sub(1);
+            }
+            // A note that belongs to the piece stays inside it, where the track's delay lets it play. One the
+            // clip's end already hid stays hidden.
+            let latest = |tick: i64| {
+                let plays = source_base.saturating_add(soundcraft_mix::delayed_tick(tick, delay));
+                let hidden = s.tempo.tick_to_samples(plays, s.sample_rate) >= c.end();
+                if open || hidden { i64::MAX } else { last.saturating_sub(delay) }
+            };
+            let mut piece = crate::edit::performance_piece(played, &shown, keep, base, latest);
             if open {
                 keep_hidden(s, &mut piece, range, start, delay);
-            } else {
-                // Likewise a note that belongs to the piece stays inside it, where the track's delay lets it play.
-                let (to, stop) = (s.tempo.samples_to_ticks(start, s.sample_rate), start.saturating_add(range.len()));
-                let mut last = s.tempo.samples_to_ticks(stop, s.sample_rate).saturating_sub(to);
-                for _ in 0..4 {
-                    if s.tempo.tick_to_samples(to.saturating_add(last), s.sample_rate) < stop {
-                        break;
-                    }
-                    last = last.saturating_sub(1);
-                }
-                piece.notes.iter_mut().for_each(|n| n.start = n.start.min(last.saturating_sub(delay).max(0)));
             }
             plan.performances.push((id.0, piece));
         }

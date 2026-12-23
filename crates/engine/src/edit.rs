@@ -189,7 +189,8 @@ fn pair_in_order(notes: &[(i64, usize)], places: &[(i64, usize)]) -> Vec<(usize,
         (from, above) = (low, row);
     }
     let left = |j: usize| ((places.len() - j) as u64).saturating_mul(ALONE);
-    let best = above.iter().zip(from..).min_by_key(|&(cost, j)| cost.saturating_add(left(j)));
+    // At the same cost a pair wins, as it does for each note above.
+    let best = above.iter().zip(from..).min_by_key(|&(cost, j)| (cost.saturating_add(left(j)), std::cmp::Reverse(j)));
     let mut j = best.map_or(0, |(_, j)| j);
     let mut pairs = Vec::new();
     for (&(_, note), (low, steps)) in notes.iter().zip(&rows).rev() {
@@ -206,18 +207,16 @@ fn pair_in_order(notes: &[(i64, usize)], places: &[(i64, usize)]) -> Vec<(usize,
 
 /// The part of the kept performance `played` that belongs to a piece of its clip: the events `keep`
 /// accepts, timed from `base`. A note goes where it is shown (`shown`, from [`shown_starts`]), so one
-/// played just before a cut on the grid stays with the piece after the cut, from that piece's start, and
-/// one played just after a cut stays before `end`, the end of a piece that something was cut off after.
-pub(crate) fn performance_piece(played: &Sequence, shown: &[i64], keep: impl Fn(i64) -> bool, base: i64, end: Option<i64>) -> Sequence {
+/// played just before a cut on the grid stays with the piece after the cut, from that piece's start.
+/// `latest` gives, for the tick a note was played at, the last tick it may start at in the piece.
+pub(crate) fn performance_piece(played: &Sequence, shown: &[i64], keep: impl Fn(i64) -> bool, base: i64, latest: impl Fn(i64) -> i64) -> Sequence {
     let mut out = Sequence::default();
     out.notes.extend(played.notes.iter().zip(shown).filter(|&(_, &at)| keep(at)).map(|(n, _)| {
         let start = n.start.saturating_sub(base);
         let early = start.min(0);
         // A short note played before the cut stays long enough to hear.
         let length = n.length.saturating_add(early).max(n.length.min(TICKS_PER_QUARTER / 16));
-        // One played inside the piece stays put, also when the piece ends within the note's own tick.
-        let last = end.filter(|_| !keep(n.start)).map_or(i64::MAX, |end| end.saturating_sub(1).max(0));
-        soundcraft_midi::Note { start: start.clamp(0, last), length, ..*n }
+        soundcraft_midi::Note { start: start.min(latest(n.start)).max(0), length, ..*n }
     }));
     out.ctrls.extend(played.ctrls.iter().filter(|c| keep(c.tick)).cloned());
     out.ctrls.iter_mut().for_each(|c| c.tick = c.tick.saturating_sub(base).max(0));
@@ -233,8 +232,10 @@ fn split_performance(performances: &mut Performances, clip: &Clip, at: Samples, 
     let Some(played) = performances.remove(&clip.id.0) else { return };
     let boundary = t.ticks(at) - t.ticks(clip.start);
     let shown = shown_starts(&played, sequence, &[boundary]);
-    performances.insert(clip.id.0, performance_piece(&played, &shown, |tick| tick < boundary, 0, Some(boundary)));
-    performances.insert(new_id.0, performance_piece(&played, &shown, |tick| tick >= boundary, boundary, None));
+    // One played just after the cut stays before it.
+    let latest = |_| boundary.saturating_sub(1);
+    performances.insert(clip.id.0, performance_piece(&played, &shown, |tick| tick < boundary, 0, latest));
+    performances.insert(new_id.0, performance_piece(&played, &shown, |tick| tick >= boundary, boundary, |_| i64::MAX));
 }
 
 /// Trim the kept performance of `clip`, if it has one, as [`rebase_midi_start`] trims its notes once the
@@ -246,7 +247,7 @@ fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples
         && let Some(played) = performances.get_mut(&clip.id.0)
     {
         let shown = shown_starts(played, sequence, &[delta]);
-        *played = performance_piece(played, &shown, |tick| tick >= delta, delta, None);
+        *played = performance_piece(played, &shown, |tick| tick >= delta, delta, |_| i64::MAX);
     }
 }
 

@@ -1077,6 +1077,28 @@ fn a_note_of_the_performance_stays_inside_the_copied_piece() {
     }
 }
 
+/// A copied piece plays a note of the performance when the original does, after the track's real-time delay, and
+/// a note the clip's end hides stays hidden.
+#[test]
+fn a_note_of_the_performance_plays_in_the_copied_piece_as_in_the_original() {
+    // The clip ends at tick 1000 and the piece at tick 950.
+    for (delay, played, plays) in [(200, 900, None), (-2, 951, Some(949)), (-2, 940, Some(938))] {
+        let (mut e, midi, id) = midi_fixture(48_000, 0, 25_000, &[900]);
+        let s = e.session_mut();
+        s.edit.values.insert(format!("rtp.{}.delay", midi.0), delay as f64);
+        let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        let mut performance = sequence.clone();
+        performance.notes[0].start = played;
+        s.midi_originals.insert(id.0, performance);
+        e.execute("edit.duplicate", &json!({"start": 0, "end": 23_750})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start == 23_750).unwrap();
+        let tick = soundcraft_mix::delayed_tick(s.midi_originals[&copy.id.0].notes[0].start, delay);
+        let inside = tick * 25 < copy.length;
+        assert_eq!(inside.then_some(tick), plays, "played at {played}, delay {delay}");
+    }
+}
+
 /// The track's real-time delay decides what is hidden, as in playback: with -1 tick the note at
 /// tick 4 plays inside the 98-sample clip and must still play inside the copy; with +1 the note at
 /// tick 3 plays past the end and must stay past the copy's end.
