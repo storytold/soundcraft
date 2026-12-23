@@ -357,6 +357,36 @@ fn session_open_reports_missing_media() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Missing audio is named by its old folder in the saved copy. A folder whose name isn't Unicode can't be
+/// written as text without naming another file, so that save is refused and nothing is written.
+#[test]
+fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"old-\xff").to_os_string();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x6F, 0xD800]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let root = std::env::temp_dir().join(format!("soundcraft-save-non-unicode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut e, _) = tone_engine();
+    e.execute("session.save_as", &json!({"path": root.join("old").join("S.scraft").to_string_lossy()})).unwrap();
+    let old = root.join(name);
+    if std::fs::rename(root.join("old"), &old).is_err() {
+        // The file system takes no such name here.
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    remove_media(&old);
+    let mut r = Engine::default();
+    crate::io::open_session(&mut r, old.join("S.scraft")).unwrap();
+    let copy = root.join("new").join("S.scraft");
+    let err = crate::io::save_session_copy(&r, &copy.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    assert!(!copy.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));

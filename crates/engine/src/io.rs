@@ -1516,7 +1516,14 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
             && Path::new(&src.path).is_relative()
             && let Some(f) = &from
         {
-            src.path = f.join(&src.path).to_string_lossy().into_owned();
+            // Not from the folder this program runs in, which only `f` may be relative to. It is empty for a bare file name.
+            let f = std::path::absolute(Path::new(".").join(f)).unwrap_or_else(|_| f.clone());
+            // A path that isn't Unicode can't be stored as it is: it would name another file once read back.
+            src.path = f
+                .join(&src.path)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| EngineError::Io("missing audio file path is not valid Unicode".into()))?;
         }
         let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && file_found(dir.join(&src.path));
         let shared = shared_paths.get(i).copied().unwrap_or(false);
