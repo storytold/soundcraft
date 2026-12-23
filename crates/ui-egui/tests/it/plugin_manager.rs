@@ -14,8 +14,12 @@ pub(crate) fn stable_hosts() -> std::sync::RwLockReadGuard<'static, ()> {
 }
 
 /// Includes installing a fixture and looking up a hosted plugin before the first scan.
+/// The scans leave out the machine's installed plugins.
 pub(crate) fn scanning_hosts() -> std::sync::RwLockWriteGuard<'static, ()> {
-    HOSTS.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let hosts = HOSTS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+    hosts
 }
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
