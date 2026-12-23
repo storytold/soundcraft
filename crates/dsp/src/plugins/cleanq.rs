@@ -359,11 +359,23 @@ impl Plugin for CleanQ {
         if nc == 0 {
             return;
         }
-        let has_audio = frames > 0 && io.iter().take(nc).any(|ch| !ch.is_empty());
-        if has_audio && !self.processed {
+        if frames == 0 || io.iter().take(nc).all(Vec::is_empty) {
+            // No audio: nothing changes, not even the topology. An empty callback with another
+            // channel count between two blocks must not reset the live filters' tails.
+            return;
+        }
+        let mono = nc == 1;
+        if !self.processed {
             // The first block with audio: every value pushed and seated at its target, so the
             // bands filter from sample zero (the original passes its first 15 samples dry).
             self.processed = true;
+            self.dsp.set_mono(mono);
+            self.live();
+        } else if self.dsp.mono() != mono {
+            // A played insert now given one channel, or two again (prepared anew for them, or a
+            // shorter `io`): its bands are decoded for that and seated before this block, as on a
+            // fresh insert, rather than a control step later.
+            self.dsp.set_mono(mono);
             self.live();
         } else {
             self.push_params();
