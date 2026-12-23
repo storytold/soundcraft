@@ -121,10 +121,11 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
     }
 }
 
-/// A tempo change held on its ruler: where it and the pointer started, where it would land, and
+/// A tempo change held on its ruler: its tempo, where it and the pointer started, where it would land, and
 /// whether the pointer has slid far enough sideways for it to follow.
 #[derive(Clone, Copy)]
 struct TempoGrab {
+    bpm: f64,
     start: Samples,
     from: Samples,
     origin_x: f32,
@@ -134,6 +135,11 @@ struct TempoGrab {
 
 /// What [`SoundApp::drag_origin`] holds while a tempo change is dragged.
 const TEMPO_DRAG: &str = "tempo change";
+
+/// The tempo of the tempo change drawn at `at`.
+fn tempo_change_at(s: &Session, at: Samples) -> Option<f64> {
+    s.tempo.tempos().iter().find(|x| s.tempo.tick_to_samples(x.tick, s.sample_rate) == at).map(|x| x.bpm)
+}
 
 /// Dragging a tempo change on its ruler, as [`marker_drag`] does a marker: a white flag shows where it
 /// lands (snapped to the grid), and the release moves it there with `event.tempo_move`.
@@ -150,8 +156,9 @@ fn tempo_drag(
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && let Some(start) = flag_at(origin)
+        && let Some(bpm) = tempo_change_at(s, start)
     {
-        let grab = TempoGrab { start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: start };
+        let grab = TempoGrab { bpm, start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: start };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
         app.drag_origin = Some((app.doc_epoch, TEMPO_DRAG.into()));
     }
@@ -171,7 +178,9 @@ fn tempo_drag(
         app.drag_origin = None;
         // Only the primary button's release drops it; Escape cancels.
         let released = !ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if resp.drag_stopped_by(egui::PointerButton::Primary) && released && grab.at != grab.start {
+        // A script may have put another tempo there meanwhile: that one isn't the one held.
+        let same = tempo_change_at(s, grab.start) == Some(grab.bpm);
+        if resp.drag_stopped_by(egui::PointerButton::Primary) && released && same && grab.at != grab.start {
             let _ = app.run("event.tempo_move", json!({"from": grab.start, "to": grab.at}));
         }
         return;

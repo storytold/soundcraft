@@ -4080,6 +4080,16 @@ fn dragging_a_tempo_change_on_its_ruler_moves_it() {
     h.step();
     assert_eq!(starts(&h), before, "Escape leaves the change where it was");
 
+    // A script puts another tempo there while it is held: that one stays.
+    start_drag(&mut h, pos2(x, y));
+    h.hover_at(pos2(x + 120.0, y));
+    h.step();
+    h.state_mut().run("event.tempo", json!({"at": 96_000, "bpm": 70.0})).unwrap();
+    h.step();
+    h.drop_at(pos2(x + 120.0, y));
+    h.step();
+    assert_eq!(starts(&h), before, "a tempo set meanwhile is not the one held");
+
     drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
     let moved = starts(&h);
     assert_eq!(moved.len(), before.len());

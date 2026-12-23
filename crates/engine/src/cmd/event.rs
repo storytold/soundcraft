@@ -170,7 +170,10 @@ fn tempo_move(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "the first tempo stays at the start of the session"));
     }
     let tick = s.tempo.samples_to_ticks(to, sr).max(0);
-    if tick != event.tick && events.iter().any(|x| x.tick == tick) {
+    if tick == event.tick {
+        return Ok(json!({"at": from, "bpm": event.bpm}));
+    }
+    if events.iter().any(|x| x.tick == tick) {
         return Err(bad(id, "another tempo change is already there"));
     }
     let tempo = &mut e.session_mut().tempo;
@@ -743,6 +746,12 @@ mod tests {
             assert!(e.execute("event.tempo_move", &json!({"from": a, "to": b})).is_err(), "bar {from} to {to}");
         }
         assert_eq!(ticks(&e), before, "a refused move changes nothing");
+
+        let (a, was) = (at(&e, 4), e.session_arc());
+        for to in [a, a + 1] {
+            e.execute("event.tempo_move", &json!({"from": a, "to": to})).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&was, &e.session_arc()), "a move to the same tick leaves no undo step");
+        }
     }
 
     /// Changing the initial meter keeps a later meter change at its bar (issue #250).
