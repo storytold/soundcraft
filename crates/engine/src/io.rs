@@ -1509,9 +1509,13 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
     Ok(path)
 }
 
+/// The audio files a save made, by their path from the session's folder, and the audio in each.
+type NewFiles = std::collections::HashMap<String, Arc<SourceAudio>>;
+
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
-/// files written and the final path.
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+/// files written and the final path. `given` gets each audio file as it is made, so a save that
+/// fails tells which names it used.
+fn write_session(session: &Session, path: &str, overwrite: bool, given: &mut NewFiles) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -1641,6 +1645,9 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
             }
+        }
+        if new {
+            given.insert(format!("Audio Files/{name}"), Arc::clone(audio));
         }
         written += usize::from(new);
     }
