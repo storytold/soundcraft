@@ -2411,7 +2411,7 @@ fn replace_resolved(
             Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
         };
         // If the old file's permissions can't be given to the new one, the old file is kept.
-        let kept = keep_permissions(&f, file, replaced);
+        let kept = keep_permissions(&f, file, held.as_ref());
         let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
         drop(f);
         let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
@@ -2595,20 +2595,20 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bo
 /// another. Set-id and sticky bits are not carried over. On Windows the one flag permissions
 /// carry, read-only, is refused before, and the swap keeps the rest.
 #[cfg(unix)]
-fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let Some(held) = replaced else { return Ok(()) };
+    let Some(Held(held, rules)) = replaced else { return Ok(()) };
     let mut mode = held.mode() & 0o777;
     let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
     if !same_group {
         mode &= !0o070;
     }
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    keep_access_rules(file, old, same_group)
+    keep_access_rules(file, old, rules, same_group)
 }
 
 #[cfg(not(unix))]
-fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&Held>) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -2637,12 +2637,14 @@ fn access_rules(_file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
     Ok(Vec::new())
 }
 
-/// Each of the [`ACCESS_RULES`] the old file has is given to the new file unless it already has
-/// the same. If it can't be, the save fails and the old file stays.
+/// Each of the `rules` the old file had when it was opened ([`access_rules`]) is given to the new
+/// file unless it already has the same: these are the ones [`Held::unchanged`] compares, so a list
+/// changed and changed back meanwhile is not copied halfway. If one can't be given, the save fails
+/// and the old file stays.
 #[cfg(target_os = "linux")]
-fn keep_access_rules(file: &std::fs::File, old: &Path, same_group: bool) -> std::io::Result<()> {
+fn keep_access_rules(file: &std::fs::File, old: &Path, rules: &[Option<Vec<u8>>], same_group: bool) -> std::io::Result<()> {
     let mut ours = vec![0u8; 64 * 1024];
-    for (name, rule) in ACCESS_RULES.into_iter().zip(access_rules(old)?) {
+    for (name, rule) in ACCESS_RULES.into_iter().zip(rules) {
         let Some(rule) = rule else { continue };
         if matches!(rustix::fs::fgetxattr(file, name, &mut ours[..]), Ok(n) if ours[..n] == rule[..]) {
             continue;
@@ -2652,7 +2654,7 @@ fn keep_access_rules(file: &std::fs::File, old: &Path, same_group: bool) -> std:
         if !same_group && name == "system.posix_acl_access" {
             return Err(std::io::Error::other("the file's group can't be kept, and its access list depends on it"));
         }
-        rustix::fs::fsetxattr(file, name, &rule, rustix::fs::XattrFlags::empty())?;
+        rustix::fs::fsetxattr(file, name, rule, rustix::fs::XattrFlags::empty())?;
     }
     keep_other_attributes(file, old, &ACCESS_RULES)
 }
@@ -2704,7 +2706,7 @@ fn keep_other_attributes(file: &std::fs::File, old: &Path, rules: &[&str]) -> st
 /// Other Unix systems replace a file in place ([`write_in_place`]), so it keeps its access rules
 /// and only a new file, which has none to copy, comes here.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn keep_access_rules(_file: &std::fs::File, _old: &Path, _same_group: bool) -> std::io::Result<()> {
+fn keep_access_rules(_file: &std::fs::File, _old: &Path, _rules: &[Option<Vec<u8>>], _same_group: bool) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -4067,6 +4069,14 @@ mod export_replacement_tests {
         let len = rustix::fs::getxattr(&path, LIST, &mut now[..]).unwrap();
         assert_eq!(now[..len], list(0));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        // The new file gets the list the old one had when it was opened, which is the one compared
+        // before the swap, and not the one it has at the moment of copying.
+        let held = Held::open(&path).unwrap();
+        rustix::fs::setxattr(&path, LIST, &list(6), rustix::fs::XattrFlags::empty()).unwrap();
+        let new = std::fs::File::create(dir.join("new.mid")).unwrap();
+        keep_permissions(&new, &path, Some(&held)).unwrap();
+        let len = rustix::fs::fgetxattr(&new, LIST, &mut now[..]).unwrap();
+        assert_eq!(now[..len], list(0));
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// Access taken away after the caller looked at the file and before the export opened it is
