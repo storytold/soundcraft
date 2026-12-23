@@ -3,10 +3,11 @@
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
 //!   (plain 0..2, linear, units dB), 3 "Mode" (3 steps: A/B/C), 12 "Freq" (20..20000 Hz, log),
-//!   9 hidden, 11 bypass. Starts at gain 0.5 (its state) although the declared default is 1.0.
+//!   9 hidden, 11 bypass, 15 "Shape" (0..1, flat at 0.5 over the middle half of its travel).
+//!   Starts at gain 0.5 (its state) although the declared default is 1.0.
 //!   Reports 3 samples of latency, 16 in mode C (at once, but never announced with
 //!   `restartComponent`, like a plugin that announces it later from a timer). State: the component stores the gain (one LE f64), the
-//!   controller the Freq value (one LE f64). Its controller has an editor view (`IPlugView`,
+//!   controller the Freq and Shape values (two LE f64; Shape may be left out). Its controller has an editor view (`IPlugView`,
 //!   320×240, no real drawing) supporting NSView/HWND/X11, resizable between 200×150 and
 //!   1200×900 (`canResize`, `checkSizeConstraint` clamps into that range).
 //! - "Fixture Synth" (`Instrument|Synth`): a single-component instrument (the component is also
@@ -96,6 +97,8 @@ thread_local! {
     /// The last normalized Freq (12) value the Fixture Gain processor received on this thread,
     /// from the default the parameter starts at.
     static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(0.5) };
+    /// The same for Shape (15).
+    static RECEIVED_SHAPE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
 /// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
@@ -280,6 +283,11 @@ impl IAudioProcessorTrait for GainProcessor {
                             log_call(format!("freq={v}"));
                         }
                     }
+                    15 => {
+                        if (RECEIVED_SHAPE.replace(v) - v).abs() > 1e-4 {
+                            log_call(format!("shape={v}"));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -310,6 +318,7 @@ impl IAudioProcessorTrait for GainProcessor {
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
+    shape: AtomicU64,
     /// The thread that created the instance; edit-controller methods are only legal there.
     thread: AtomicUsize,
     _live: Live,
@@ -411,7 +420,7 @@ fn check_controller_thread(thread: &AtomicUsize) {
     }
 }
 
-const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 7] = [
+const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 8] = [
     (7, "Gain", "dB", 0, 0.5, ParameterInfo_::ParameterFlags_::kCanAutomate),
     (9, "Secret", "", 0, 0.0, ParameterInfo_::ParameterFlags_::kIsHidden),
     (3, "Mode", "", 2, 0.0, ParameterInfo_::ParameterFlags_::kIsList),
@@ -422,6 +431,8 @@ const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 7] = [
     (13, "Level", "dB", 0, 0.375, ParameterInfo_::ParameterFlags_::kCanAutomate),
     // Identity too, but its text already carries the units (0..12 dB).
     (14, "Drive", "dB", 0, 0.0, ParameterInfo_::ParameterFlags_::kCanAutomate),
+    // Many normalized values share the plain value 0.5.
+    (15, "Shape", "", 0, 0.0, ParameterInfo_::ParameterFlags_::kCanAutomate),
 ];
 
 impl IEditControllerTrait for GainController {
@@ -443,14 +454,19 @@ impl IEditControllerTrait for GainController {
         if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
             self.freq.store(f64::from_le_bytes(bytes).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         }
+        if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
+            self.shape.store(f64::from_le_bytes(bytes).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
         kResultOk
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let mut bytes = f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes();
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes());
+        bytes[8..].copy_from_slice(&f64::from_bits(self.shape.load(Ordering::Relaxed)).to_le_bytes());
         let mut n = 0;
-        unsafe { s.write(bytes.as_mut_ptr().cast(), 8, &mut n) }
+        unsafe { s.write(bytes.as_mut_ptr().cast(), 16, &mut n) }
     }
     unsafe fn getParameterCount(&self) -> i32 {
         check_controller_thread(&self.thread);
@@ -501,6 +517,7 @@ impl IEditControllerTrait for GainController {
             7 => 2.0 * n,
             3 => (n * 2.0).round(),
             12 => 20.0 * 1000f64.powf(n),
+            15 => (2.0 * n).min(0.5) + (2.0 * n - 1.5).max(0.0),
             _ => n,
         }
     }
@@ -510,6 +527,13 @@ impl IEditControllerTrait for GainController {
             7 => v / 2.0,
             3 => v / 2.0,
             12 => (v / 20.0).ln() / 1000f64.ln(),
+            15 => {
+                if v <= 0.5 {
+                    v / 2.0
+                } else {
+                    v / 2.0 + 0.5
+                }
+            }
             _ => v,
         }
     }
@@ -518,6 +542,7 @@ impl IEditControllerTrait for GainController {
         match id {
             7 => f64::from_bits(self.gain.load(Ordering::Relaxed)),
             12 => f64::from_bits(self.freq.load(Ordering::Relaxed)),
+            15 => f64::from_bits(self.shape.load(Ordering::Relaxed)),
             _ => 0.0,
         }
     }
@@ -527,6 +552,8 @@ impl IEditControllerTrait for GainController {
             self.gain.store(v.to_bits(), Ordering::Relaxed);
         } else if id == 12 {
             self.freq.store(v.to_bits(), Ordering::Relaxed);
+        } else if id == 15 {
+            self.shape.store(v.to_bits(), Ordering::Relaxed);
         }
         kResultOk
     }
@@ -1041,6 +1068,7 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainController {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
+                shape: AtomicU64::new(0.0f64.to_bits()),
                 thread: AtomicUsize::new(0),
                 _live: Live::new(&OBJECTS),
             })

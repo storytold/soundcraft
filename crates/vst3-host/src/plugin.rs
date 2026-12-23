@@ -159,6 +159,11 @@ pub struct Vst3Plugin {
     /// others), so `normalized_from_plain` never calls the controller off the creating thread.
     curves: Vec<Curve>,
     values: Vec<f32>,
+    /// The normalized value behind each of `values` (same order): what the controller said when
+    /// the value was read from it, or what `set_param` last sent. Kept because a plain value may
+    /// not lead back to it: a stretch where the curve is flat has one plain value for many
+    /// settings.
+    normalized: Vec<Option<f64>>,
     /// Normalized values waiting for the next block (coalesced per id; bounded).
     pending: Vec<(u32, f64)>,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
@@ -224,7 +229,8 @@ impl Vst3Plugin {
         let units: Vec<String> = ids.iter().map(|id| reported.iter().find(|p| p.id == *id).map(|p| p.units.clone()).unwrap_or_default()).collect();
         let mut p = Vst3Plugin {
             info,
-            values: Vec::with_capacity(ids.len()),
+            values: info.params.iter().map(|p| p.default).collect(),
+            normalized: vec![None; ids.len()],
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             notes: Vec::with_capacity(EVENT_CAP),
@@ -248,13 +254,9 @@ impl Vst3Plugin {
             curves,
             inst,
         };
-        let values: Vec<f32> = (0..p.ids.len())
-            .map(|i| {
-                let (Some(pi), Some(&id)) = (p.info.params.get(i), p.ids.get(i)) else { return 0.0 };
-                p.inst.normalized_value(id).and_then(|n| p.plain_from_normalized(i, n)).map_or(pi.default, |v| pi.clamp(v))
-            })
-            .collect();
-        p.values = values;
+        for i in 0..p.ids.len() {
+            p.read_value(i);
+        }
         p
     }
 
@@ -307,6 +309,25 @@ impl Vst3Plugin {
         n.is_finite().then(|| n.clamp(0.0, 1.0))
     }
 
+    /// The normalized value to send for plain `v`: the one `v` was read from while the parameter
+    /// still has that value, else the curve's inverse. Never calls the controller.
+    fn normalized_for(&self, i: usize, v: f32) -> Option<f64> {
+        let kept = if self.values.get(i) == Some(&v) { self.normalized.get(i).copied().flatten() } else { None };
+        kept.or_else(|| self.normalized_from_plain(i, v))
+    }
+
+    /// Reads one parameter's value from the controller. It stays as it is when the controller has
+    /// no usable one.
+    fn read_value(&mut self, i: usize) {
+        let (Some(pi), Some(&id)) = (self.info.params.get(i), self.ids.get(i)) else { return };
+        let Some(n) = self.inst.normalized_value(id) else { return };
+        let Some(v) = self.plain_from_normalized(i, n) else { return };
+        if let (Some(value), Some(normalized)) = (self.values.get_mut(i), self.normalized.get_mut(i)) {
+            *value = pi.clamp(v);
+            *normalized = Some(n);
+        }
+    }
+
     /// The editor's size in pixels without opening it (creates and releases a view). For
     /// diagnostics and tests; real plugins expect this on the main thread.
     pub fn editor_size(&self) -> Result<(u32, u32), String> {
@@ -327,12 +348,7 @@ impl Vst3Plugin {
     /// changes still queued from before it.
     fn refresh_values(&mut self) {
         for i in 0..self.ids.len() {
-            let (Some(pi), Some(&id)) = (self.info.params.get(i), self.ids.get(i)) else { continue };
-            if let Some(v) = self.inst.normalized_value(id).and_then(|n| self.plain_from_normalized(i, n))
-                && let Some(slot) = self.values.get_mut(i)
-            {
-                *slot = pi.clamp(v);
-            }
+            self.read_value(i);
         }
         self.pending.clear();
         for u in self.unsynced.iter() {
@@ -345,7 +361,7 @@ impl Vst3Plugin {
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
-            if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
+            if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_for(i, v))) {
                 self.pending.push((id, n));
             }
         }
@@ -505,10 +521,14 @@ impl Plugin for Vst3Plugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
-        if let Some(slot) = self.values.get_mut(i) {
-            *slot = v;
+        // The mixer sends every stored value again after a state load. One that changes nothing
+        // keeps the exact setting the state restored.
+        let n = self.normalized_for(i, v);
+        if let (Some(value), Some(normalized)) = (self.values.get_mut(i), self.normalized.get_mut(i)) {
+            *value = v;
+            *normalized = n;
         }
-        let Some(n) = self.normalized_from_plain(i, v) else { return true };
+        let Some(n) = n else { return true };
         if let Some(u) = self.unsynced.get(i) {
             u.store(n.to_bits(), Ordering::Relaxed);
         }
@@ -534,7 +554,7 @@ impl Plugin for Vst3Plugin {
             return None;
         }
         let vid = *self.ids.get(i)?;
-        let text = self.inst.value_text(vid, self.normalized_from_plain(i, value)?)?;
+        let text = self.inst.value_text(vid, self.normalized_for(i, value)?)?;
         let units = self.units.get(i).map_or("", |u| u.trim());
         if units.is_empty() || text.trim_end().to_lowercase().ends_with(&units.to_lowercase()) { Some(text) } else { Some(format!("{text} {units}")) }
     }
