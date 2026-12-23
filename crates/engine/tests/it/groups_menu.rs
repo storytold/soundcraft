@@ -94,3 +94,15 @@ fn restore_opens_a_folder_closed_since() {
     let shown = |n: &str| e.session().track_shown(e.session().track_by_name(n).unwrap());
     assert!(shown("A") && shown("B"));
 }
+
+/// A folder made after the group command was not in the view to go back to: Restore leaves it closed.
+#[test]
+fn restore_leaves_a_folder_made_since_as_it_is() {
+    let mut e = engine();
+    e.execute("track.group_hide", &json!({"group": "First"})).unwrap();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["C"], "name": "New"})).unwrap();
+    e.execute("track.folder_toggle", &json!({"track": "New", "open": false})).unwrap();
+    e.execute("track.restore_shown", &json!({})).unwrap();
+    let folder = e.session().track(e.session().track_by_name("New").unwrap()).unwrap();
+    assert!(!folder.folder_open);
+}

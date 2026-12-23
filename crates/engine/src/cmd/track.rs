@@ -804,7 +804,8 @@ fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
 }
 
 /// The edit flag set while [`restore_shown_tracks`] has a view to go back to; `{SHOWN_BEFORE}.<track id>`
-/// marks each track that was hidden in it, and `{SHOWN_BEFORE}.closed.<track id>` each closed folder. Edit flags are saved with the session and undone with the edit.
+/// marks each track that was hidden in it, and `{SHOWN_BEFORE}.closed.<track id>` each closed folder. `{SHOWN_BEFORE}.last.<track id>` is the newest
+/// track it knows. Edit flags are saved with the session and undone with the edit.
 const SHOWN_BEFORE: &str = "groups_shown_before";
 
 /// Remembers which tracks are hidden, unless an earlier group command already did: a second one in a
@@ -814,6 +815,8 @@ fn remember_shown(s: &mut Session) {
         return;
     }
     s.edit.set_flag(SHOWN_BEFORE, true);
+    let last = s.tracks.iter().map(|t| t.id.0).max().unwrap_or(0);
+    s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{last}"), true);
     for t in s.tracks.iter().filter(|t| t.hidden) {
         s.edit.set_flag(&format!("{SHOWN_BEFORE}.{}", t.id.0), true);
     }
@@ -833,7 +836,9 @@ fn has_shown_before(e: &Engine) -> std::result::Result<(), String> {
 fn restore_shown_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     has_shown_before(e).map_err(|why| bad("track.restore_shown", why))?;
     let s = e.session_mut();
-    for t in &mut s.tracks {
+    // Ids only grow: a track made since has a higher one, and stays as it is.
+    let last = s.edit.flags.iter().find_map(|f| f.strip_prefix(SHOWN_BEFORE)?.strip_prefix(".last.")?.parse::<u64>().ok());
+    for t in s.tracks.iter_mut().filter(|t| last.is_none_or(|last| t.id.0 <= last)) {
         t.hidden = s.edit.flag(&format!("{SHOWN_BEFORE}.{}", t.id.0));
         // Show Only opened the folders holding the group's tracks, and others may have been closed since.
         if t.is_folder() {
