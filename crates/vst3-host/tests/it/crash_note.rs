@@ -24,12 +24,15 @@ fn a_plugin_that_ends_the_process_is_named_by_the_next_one() {
     let run = |crash: &str| {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("crash-note-{crash}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash_note::uses_the_plugin_when_started_as_the_process_that_crashes"])
             .env(DIR, &dir)
             .env("VST3_FIXTURE_CRASH_IN", crash)
-            .status()
+            .spawn()
             .unwrap();
+        let status = child.wait().unwrap();
+        // The process that crashes can't remove the fixture it installed.
+        let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("vst3-fixture-install-{}", child.id())));
         let notes = plugin_activity::take_previous(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         (status.success(), notes)

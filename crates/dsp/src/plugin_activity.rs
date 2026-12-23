@@ -98,7 +98,8 @@ impl Journal {
     }
 
     /// Writes the innermost activity of each thread. No flush to the disk itself: the system keeps what a
-    /// crashed program wrote.
+    /// crashed program wrote. The new text covers the old in one write, blank lines over what it leaves, and
+    /// only then is the file cut: another thread's plugin may end the program at any point here.
     fn write(&mut self) -> io::Result<()> {
         let mut text = String::new();
         for (i, a) in self.active.iter().enumerate() {
@@ -107,9 +108,22 @@ impl Journal {
             }
             text.push_str(&format!("{}\t{}\t{}\n", a.note.action.word(), a.note.format, a.note.plugin));
         }
-        self.file.set_len(0)?;
+        let len = text.len();
+        let old = usize::try_from(self.file.metadata()?.len()).unwrap_or(len);
+        text.extend(std::iter::repeat_n('\n', old.saturating_sub(len)));
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(text.as_bytes())
+        self.file.write_all(text.as_bytes())?;
+        self.file.set_len(len as u64)
+    }
+
+    /// Ends the journal and removes its file, emptied first while still locked: a file that can't be removed
+    /// then blames nothing.
+    fn close(self) {
+        let emptied = self.file.set_len(0);
+        drop(self.file);
+        if let Err(e) = emptied.and(std::fs::remove_file(&self.path)) {
+            log::debug!("plugin activity file not removed: {e}");
+        }
     }
 
     fn begin(&mut self, id: u64, note: Note) -> io::Result<()> {
@@ -173,11 +187,9 @@ pub fn start(dir: &Path) -> io::Result<()> {
 /// A normal exit: stops keeping notes and removes this process's file. Does nothing the second time.
 pub fn finish() {
     ON.store(false, Ordering::Release);
-    if let Some(Journal { file, path, .. }) = journal().take() {
-        drop(file);
-        if let Err(e) = std::fs::remove_file(&path) {
-            log::debug!("plugin activity file not removed: {e}");
-        }
+    let ended = journal().take();
+    if let Some(j) = ended {
+        j.close();
     }
 }
 
@@ -220,8 +232,14 @@ fn take_one(path: &Path, modified: SystemTime) -> io::Result<Vec<Note>> {
     if bytes.is_empty() && modified.elapsed().map_or(true, |age| age < SETTLED) {
         return Ok(Vec::new());
     }
-    drop(file);
-    std::fs::remove_file(path)?;
+    // Removed while still locked, so no other copy reads it too; emptied when it can't be removed, so it is not
+    // told again. What was read is told either way.
+    if let Err(e) = std::fs::remove_file(path) {
+        log::warn!("plugin activity file not removed: {e}");
+        if let Err(e) = file.set_len(0) {
+            log::warn!("plugin activity file not emptied: {e}");
+        }
+    }
     Ok(parse(&String::from_utf8_lossy(&bytes)))
 }
 
@@ -284,6 +302,32 @@ mod tests {
         j.end(2).unwrap();
         drop(j);
         assert!(take_previous(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file another program holds open without sharing its removal can still be read and written.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_removed_is_told_once_and_a_normal_exit_blames_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 1 | 2;
+        let hold = |path: &Path| OpenOptions::new().read(true).share_mode(SHARE_READ_WRITE).open(path).unwrap();
+        let dir = folder("held");
+        let mut crashed = Journal::create(&dir).unwrap();
+        crashed.begin(1, n("Bad Reverb", Action::Load)).unwrap();
+        let path = crashed.path.clone();
+        drop(crashed);
+        let held = hold(&path);
+        assert_eq!(take_previous(&dir), [n("Bad Reverb", Action::Load)]);
+        assert!(path.exists() && take_previous(&dir).is_empty(), "told once");
+        drop(held);
+
+        let mut quits = Journal::create(&dir).unwrap();
+        quits.begin(2, n("Open At Quit", Action::CloseWindow)).unwrap();
+        let held = hold(&quits.path);
+        quits.close();
+        assert!(take_previous(&dir).is_empty());
+        drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

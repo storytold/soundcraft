@@ -457,7 +457,6 @@ impl Plugin for ClapPlugin {
 
     fn close_editor(&mut self) {
         if let Some(link) = self.inst.gui() {
-            let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
             link.close();
         }
     }
@@ -493,7 +492,6 @@ impl PluginEditor for ClapEditor {
     }
 
     fn close(&mut self) {
-        let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
         self.link.close();
     }
 
@@ -502,10 +500,7 @@ impl PluginEditor for ClapEditor {
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
-        // The user closed the window: its teardown happens in this call.
-        let closing = self.link.close_pending().then(|| note(crate::FORMAT, self.info.name, Action::CloseWindow));
         let raw = self.link.idle();
-        drop(closing);
         let mut out: Vec<(String, f32)> = Vec::new();
         for (cid, v) in raw {
             let Some(i) = self.ids.iter().position(|&x| x == cid) else { continue };

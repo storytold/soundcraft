@@ -566,7 +566,6 @@ impl Plugin for Vst3Plugin {
 
     fn close_editor(&mut self) {
         if let Some(e) = self.inst.editor() {
-            let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
             e.close();
         }
     }
@@ -652,7 +651,6 @@ impl PluginEditor for Vst3Editor {
     }
 
     fn close(&mut self) {
-        let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
         self.link.close();
     }
 
@@ -661,10 +659,7 @@ impl PluginEditor for Vst3Editor {
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
-        // The user closed the window: its teardown happens in this call.
-        let closing = self.link.close_pending().then(|| note(crate::FORMAT, self.info.name, Action::CloseWindow));
         self.link.idle();
-        drop(closing);
         let mut out = Vec::new();
         for (vid, n) in self.host.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };

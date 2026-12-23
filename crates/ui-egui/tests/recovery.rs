@@ -219,12 +219,32 @@ fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() 
     assert!(h.query_by_label_contains("Bad Reverb").is_none(), "Escape closes a notice");
     assert!(h.query_by_label_contains("Bad Delay").is_some() && h.query_by_label("Recover").is_none(), "and only that one");
     assert_eq!(h.state().engine.path, None, "nothing is opened before every notice was seen");
-    h.get_by_label("OK").click();
-    h.run_steps(3);
+    // An agent's click, whose folders don't hold the session: the person gave it at launch.
+    let elsewhere = folder("recovery-plugin-agent");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[elsewhere.as_path()], &[]).unwrap();
+    soundcraft_engine::file_access::confine(roots.as_ref(), || {
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+    });
+    let _ = std::fs::remove_dir_all(&elsewhere);
     assert!(h.query_by_label_contains("Bad Delay").is_none() && h.query_by_label("Recover").is_some());
     assert_eq!(h.state().engine.path, Some(song.to_string_lossy().into_owned()));
     let told = h.state_mut().run("plugins.last_crash", json!({})).unwrap();
     assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "open_window"}]), "still told to automation");
     drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session opened while a crash notice is up is the later choice: closing the notice doesn't open the launch file over it.
+#[test]
+fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-later-choice");
+    let mut app = launch(&dir.join("Autosave"));
+    app.open_after_crash_notice = vec![dir.join("Launch.scraft")];
+    app.run("session.new", json!({})).unwrap();
+    assert!(app.open_after_crash_notice.is_empty());
+    drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
