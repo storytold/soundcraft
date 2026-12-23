@@ -192,6 +192,56 @@ fn synth_plays_notes_at_their_offsets() {
     assert!(mono[0].iter().all(|&x| (x - 1.0).abs() < 1e-6), "the note is still held");
 }
 
+/// The gain fixture with a constant input, so the output is its gain (plain, 0 to 2) at each
+/// sample. MIDI CC 5 drives the same parameter "7".
+fn gain_block(p: &mut Box<dyn soundcraft_dsp::Plugin>) -> Vec<f32> {
+    let mut io = vec![vec![1.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    io.remove(0)
+}
+
+fn prepared_gain() -> Box<dyn soundcraft_dsp::Plugin> {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p
+}
+
+/// A host value and a controller point for one parameter at the same sample: the later call wins,
+/// whichever of the two it is.
+#[test]
+fn at_a_shared_sample_the_later_of_host_value_and_controller_wins() {
+    let cc = 2.0 * 32.0 / 127.0;
+    let mut p = prepared_gain();
+    p.midi(0, [0xB0, 5, 32]);
+    assert!(p.set_param("7", 2.0));
+    let out = gain_block(&mut p);
+    assert!((out[0] - 2.0).abs() < 1e-6, "the newer host value lost to an older controller point: {}", out[0]);
+    assert!((gain_block(&mut p)[63] - 2.0).abs() < 1e-6, "the host value did not stay");
+
+    let mut p = prepared_gain();
+    assert!(p.set_param("7", 2.0));
+    p.midi(0, [0xB0, 5, 32]);
+    let out = gain_block(&mut p);
+    assert!((out[0] - cc).abs() < 1e-6, "the newer controller point lost to an older host value: {}", out[0]);
+    assert!((gain_block(&mut p)[63] - cc).abs() < 1e-6, "the older host value came back");
+}
+
+/// A host value and later controller points for one parameter in one block all reach the
+/// processor, each at its own offset.
+#[test]
+fn a_host_value_and_later_controller_points_in_one_block_all_arrive() {
+    let (cc1, cc2) = (2.0 * 32.0 / 127.0, 2.0 * 96.0 / 127.0);
+    let mut p = prepared_gain();
+    assert!(p.set_param("7", 2.0));
+    p.midi(20, [0xB0, 5, 32]);
+    p.midi(40, [0xB0, 5, 96]);
+    let out = gain_block(&mut p);
+    for (range, want) in [(0..20, 2.0), (20..40, cc1), (40..64, cc2)] {
+        assert!(out[range.clone()].iter().all(|x| (x - want).abs() < 1e-6), "{range:?} should be {want}: {out:?}");
+    }
+    assert!((gain_block(&mut p)[63] - cc2).abs() < 1e-6, "an older value came back");
+}
+
 #[test]
 fn reset_after_all_notes_off_still_releases_held_voices() {
     let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
@@ -310,6 +360,17 @@ fn state_saves_component_and_controller_and_restores_them() {
         assert!(!q.load_state(bad), "{bad:?}");
     }
     assert_eq!(q.param("7"), Some(1.0));
+}
+
+/// A controller point queued before a state load is dropped with the other queued changes, so it
+/// cannot overwrite the loaded value in the next block.
+#[test]
+fn a_controller_point_queued_before_a_state_load_is_dropped() {
+    let mut p = prepared_gain();
+    p.midi(0, [0xB0, 5, 32]);
+    assert!(p.load_state(&0.5f64.to_le_bytes()));
+    let out = gain_block(&mut p);
+    assert!(out.iter().all(|&x| (x - 1.0).abs() < 1e-6), "the older controller point replaced the loaded value: {:?}", &out[..4]);
 }
 
 #[test]
@@ -490,6 +551,22 @@ fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
     p.reactivate().unwrap();
     assert_eq!(block(&mut p), 1.5, "the saved value was queued again after the plugin reset itself");
     set_fixture_activation_mode(false, false);
+}
+
+/// The resend after a reactivation is the host value written before a controller point that came
+/// in meanwhile, so at their shared sample the controller point still wins.
+#[test]
+fn a_resent_host_value_does_not_beat_a_later_controller_point() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    assert!(Plugin::set_param(&mut p, "7", 2.0));
+    Plugin::midi(&mut p, 0, [0xB0, 5, 32]);
+    p.reactivate().unwrap();
+    let mut io = vec![vec![1.0f32; 64]; 2];
+    Plugin::process(&mut p, &mut io, 64);
+    let cc = 2.0 * 32.0 / 127.0;
+    assert!((io[0][0] - cc).abs() < 1e-6, "the resent value replaced the later controller point: {}", io[0][0]);
+    assert!((io[0][63] - cc).abs() < 1e-6, "the older host value came back: {}", io[0][63]);
 }
 
 #[test]

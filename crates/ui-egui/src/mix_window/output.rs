@@ -10,18 +10,9 @@ pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
     app.ui.output_window = (app.ui.output_window != Some(track)).then_some(track);
 }
 
-/// Draw the Output window; Escape closes it, unless a menu, a text field or a dialog takes it.
+/// Draw the Output window; Escape closes it when it is the topmost floating window ([`crate::panels::floating`]).
 pub(crate) fn output_window(app: &mut SoundApp, ctx: &egui::Context) {
-    // As for the Send window: whether this Escape was a menu's or a text field's comes from the
-    // last frame, because egui closes them before this runs.
-    let busy_id = egui::Id::unique("output_window_escape");
-    let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
-    if !busy && crate::framework::escape_pressed(ctx) {
-        app.ui.output_window = None;
-    }
     output_window_contents(app, ctx);
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
-    ctx.data_mut(|d| d.insert_temp(busy_id, busy));
 }
 
 /// The window for the remembered track; closes it when that track no longer exists.
@@ -37,7 +28,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     // never reaches a track of the new one with the same id.
     let doc = app.doc_epoch;
     let mut open = true;
-    egui::Window::new(format!("{name} · Output"))
+    let shown = egui::Window::new(format!("{name} · Output"))
         .id(egui::Id::unique("output_window"))
         .open(&mut open)
         .auto_sized()
@@ -133,6 +124,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if !open {
         app.ui.output_window = None;
     }
