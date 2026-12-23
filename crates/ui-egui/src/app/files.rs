@@ -114,18 +114,19 @@ impl SoundApp {
     /// Persist an unplaced take before the session holding its track IDs can be replaced.
     /// A failed write leaves the old session and plan in place; the caller must not switch.
     /// With no autosave folder nothing can keep the plan: it is dropped, with a status saying
-    /// so, instead of refusing every switch.
-    pub(crate) fn preserve_unplaced_take(&mut self) -> Result<bool, String> {
+    /// so, instead of refusing every switch. True when the plan was kept, and that status, for
+    /// a switch that has something to say of its own.
+    pub(crate) fn preserve_unplaced_take(&mut self) -> Result<(bool, Option<String>), String> {
         if self.take_plan.is_none() || self.engine.transport.recording {
-            return Ok(false);
+            return Ok((false, None));
         }
         if let Some(note) = self.drop_plan_without_autosave() {
-            self.ui.status = note;
-            return Ok(false);
+            self.ui.status.clone_from(&note);
+            return Ok((false, Some(note)));
         }
         self.capture_plugin_states();
         if self.write_autosave() {
-            return Ok(true);
+            return Ok((true, None));
         }
         let message = crate::localization::text("Could not preserve the unplaced recording. The session was not changed.").to_owned();
         self.ui.status = message.clone();
@@ -147,7 +148,7 @@ impl SoundApp {
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording;
         if recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {
@@ -218,7 +219,7 @@ impl SoundApp {
             self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
             self.ui.status.clone()
         })?;
-        let keep_current_take = self.preserve_unplaced_take()?;
+        let (keep_current_take, take_note) = self.preserve_unplaced_take()?;
         if !keep_current_take {
             self.close_autosave();
         }
@@ -269,12 +270,21 @@ impl SoundApp {
                     status = format!("{status} {failed}");
                     answer["autosave_error"] = e.into();
                 }
+                // The take of the session left behind won't be placed, and the user is told so too.
+                if let Some(note) = take_note {
+                    status = format!("{status} {note}");
+                }
                 self.ui.status = status;
                 Ok(answer)
             }
             Err(e) => {
-                self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
-                Err(self.ui.status.clone())
+                let mut status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
+                // The plan was dropped before the attempt, so the note holds whether or not it succeeded.
+                if let Some(note) = take_note {
+                    status = format!("{status} {note}");
+                }
+                self.ui.status.clone_from(&status);
+                Err(status)
             }
         }
     }

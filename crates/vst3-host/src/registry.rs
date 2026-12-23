@@ -26,10 +26,15 @@ struct Registry {
     extra_dirs: Vec<PathBuf>,
     /// The folders the user added (`set_search_dirs`), kept apart so setting them never drops the others.
     user_dirs: Vec<PathBuf>,
+    /// Set by a test harness through [`set_system_folders`]: scans read only `VST3_PATH` and the
+    /// added folders.
+    no_system_folders: bool,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     /// Each is kept with the file it was learned from: it describes that copy only.
     infos: HashMap<String, (Vst3Descriptor, &'static PluginInfo)>,
+    /// Ids in `infos` whose plugin makes stereo from mono.
+    mono_to_stereo: HashSet<String>,
     /// Ids in `infos` built off the main thread with choice parameters: the controller's text is
     /// main-thread only, so their labels are step numbers. The next lookup on the main thread
     /// builds the info again and replaces it.
@@ -423,8 +428,7 @@ fn plan_walked(
     walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk,
 ) -> (MutexGuard<'static, Registry>, ScanPlan, bool) {
     let r = wait_idle(r);
-    let mut fixed = paths::default_search_paths();
-    fixed.extend(r.extra_dirs.iter().cloned());
+    let fixed = scan_roots(&r);
     let dirs: Vec<PathBuf> = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().collect();
     let (r, w) = unlocked(r, force, || walk_with(&fixed, &dirs));
     let all = w.found.len();
@@ -595,7 +599,7 @@ pub fn scan_reporting(all: bool) -> crate::ScanRead {
 /// and the error says a restart is needed). Returns how many plugins it holds, or why it failed.
 pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
     let r = ensure_scanned_idle(lock());
-    let fixed = in_fixed_folder(path, paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()));
+    let fixed = in_fixed_folder(path, scan_roots(&r));
     if !fixed && !may_load(path) {
         return Err(Vst3Error::Load(path.display().to_string(), "it is outside the folders this caller may read".into()));
     }
@@ -686,7 +690,7 @@ pub fn set_search_dirs(dirs: Vec<PathBuf>) {
 /// Waits for a scan that is reading, which would otherwise publish the removed folder's plugins again.
 pub fn forget_unsearched() {
     let mut r = wait_idle(lock());
-    let mut searched = paths::default_search_paths();
+    let mut searched = standard_dirs(&r);
     searched.extend(added(&r));
     forget_outside(&mut r, &searched);
 }
@@ -705,7 +709,40 @@ fn forget_outside(r: &mut Registry, searched: &[PathBuf]) {
 /// The standard folders, then the added ones.
 pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let r = lock();
-    (paths::default_search_paths(), added(&r))
+    (standard_dirs(&r), added(&r))
+}
+
+/// The standard folders (unless a test harness turned them off), then `VST3_PATH`.
+fn standard_dirs(r: &Registry) -> Vec<PathBuf> {
+    if r.no_system_folders { paths::env_search_paths() } else { paths::default_search_paths() }
+}
+
+/// The folders a scan reads as its own: the standard ones (unless turned off), `VST3_PATH`, then the added ones.
+fn scan_roots(r: &Registry) -> Vec<PathBuf> {
+    let mut dirs = standard_dirs(r);
+    dirs.extend(r.extra_dirs.iter().cloned());
+    dirs
+}
+
+/// Waits while a scan runs, or while a background scan is queued and has not stored its list, so a
+/// change to the folders or the cache isn't overwritten by the list that scan publishes afterwards.
+fn wait_for_scan(mut r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
+    while r.scanning || (r.background && r.scanned.is_none()) {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
+    }
+    r
+}
+
+/// Whether scans read the machine's standard plugin folders (on until turned off). Test harnesses
+/// turn them off so a test never loads the installed plugins; the app never does. Changing it
+/// forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    // A scan running or queued would publish a list from the old folders after this dropped it.
+    let mut r = wait_for_scan(lock());
+    if r.no_system_folders == on {
+        r.no_system_folders = !on;
+        r.publish(None);
+    }
 }
 
 /// The added folders: `add_search_dir`'s, then the user's, each once.
@@ -802,13 +839,10 @@ impl Drop for BackgroundDone {
 }
 
 pub fn add_search_dir(dir: &Path) -> usize {
-    let mut r = lock();
     // Not while a scan reads: it would publish its own list afterwards and drop what this added.
     // Also while a background scan is queued but has not started: publishing this directory's
     // plugins as the scanned list would make that scan skip the default folders.
-    while r.scanning || (r.background && r.scanned.is_none()) {
-        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
-    }
+    let mut r = wait_for_scan(lock());
     if !r.extra_dirs.iter().any(|d| d == dir) {
         r.extra_dirs.push(dir.to_path_buf());
     }
@@ -841,9 +875,25 @@ pub fn add_search_dir(dir: &Path) -> usize {
             ids.extend(ds.into_iter().map(|d| d.id));
         }
     }
-    // One rebuild for the folder, not one per file.
-    r.publish_merged();
+    publish_added(&mut r);
+    // With no cached scan, the scan the next lookup would run reads every root now, the folder's files kept as just
+    // read: a caller that only reads the cache finds the folder's plugins at once, and no other root's is hidden.
+    if r.scanned.is_none() {
+        let force = std::mem::take(&mut r.force_next);
+        drop(scan_into(r, true, force));
+    }
     ids.len()
+}
+
+/// Publishes what a folder added to the cache, once for the folder rather than once per file. With no cached scan
+/// (none yet, or one dropped by `set_system_folders`) no list is published, only the change: publishing only this
+/// folder's plugins would hide the other roots' until a rescan, so `add_search_dir` then scans every root.
+fn publish_added(r: &mut Registry) {
+    if r.scanned.is_some() {
+        r.publish_merged();
+    } else {
+        r.publish(None);
+    }
 }
 
 fn leak(s: String) -> &'static str {
@@ -861,6 +911,44 @@ pub(crate) fn unit_from_label(units: &str) -> Unit {
         "st" | "semi" | "semitones" => Unit::Semitones,
         "ct" | "cent" | "cents" => Unit::Cents,
         _ => Unit::None,
+    }
+}
+
+/// Points kept of a plugin's own curve: close enough together that straight lines between them
+/// follow a frequency knob to a small part of a slider's point.
+const CURVE_POINTS: usize = 129;
+/// Evenly spaced points, less one, that tell a linear or logarithmic mapping from another curve.
+const CHECKS: u32 = 17;
+
+/// How the plugin's normalized value maps to its plain one over `lo..hi` (`plain` is the
+/// controller's `normalizedParamToPlain`): linear, logarithmic (frequency knobs), or the plugin's
+/// own curve. A stepped parameter (`smooth` false) whose steps lie on neither of the first two, or one
+/// whose value falls or stands still on the way, gets no curve: the travel could not be read back from the
+/// value. It is logarithmic when its middle is (a frequency in whole hertz strays from the exact curve
+/// where one step is a large part of the value), and linear otherwise.
+fn taper_of(plain: impl Fn(f64) -> Option<f64>, (lo, hi): (f64, f64), smooth: bool) -> Taper {
+    let close = |to: &dyn Fn(f64) -> f64, tolerance: &dyn Fn(f64) -> f64| {
+        (1..CHECKS).map(|i| f64::from(i) / f64::from(CHECKS)).all(|n| plain(n).is_some_and(|v| (v - to(n)).abs() <= tolerance(to(n))))
+    };
+    if close(&|n| lo + n * (hi - lo), &|_| 0.01 * (hi - lo)) {
+        return Taper::Linear;
+    }
+    if lo > 0.0 && close(&|n| lo * (hi / lo).powf(n), &|v| 0.01 * v) {
+        return Taper::Log;
+    }
+    let mean = (lo * hi).sqrt();
+    let no_curve = match plain(0.5) {
+        Some(mid) if lo > 0.0 && (mid - mean).abs() <= 0.01 * mean && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) => Taper::Log,
+        _ => Taper::Linear,
+    };
+    if !smooth {
+        return no_curve;
+    }
+    let points: Option<Vec<f32>> =
+        (0..CURVE_POINTS).map(|i| plain(i as f64 / (CURVE_POINTS - 1) as f64).map(|v| v as f32).filter(|v| v.is_finite())).collect();
+    match points {
+        Some(points) if points.is_sorted_by(|a, b| a < b) => Taper::Curve(Box::leak(points.into_boxed_slice())),
+        _ => no_curve,
     }
 }
 
@@ -897,17 +985,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     match (inst.to_plain(p.id, 0.0), inst.to_plain(p.id, 1.0)) {
         (Some(lo), Some(hi)) if hi > lo && (lo as f32).is_finite() && (hi as f32).is_finite() && (hi as f32) > (lo as f32) => {
             let default = inst.to_plain(p.id, p.default_normalized).map_or(lo, |d| d.clamp(lo, hi));
-            // A logarithmic plugin mapping (frequency knobs) shows its geometric mean at mid travel.
-            let taper = match inst.to_plain(p.id, 0.5) {
-                Some(mid)
-                    if lo > 0.0
-                        && ((mid - (lo * hi).sqrt()).abs() <= 0.01 * (lo * hi).sqrt())
-                        && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) =>
-                {
-                    Taper::Log
-                }
-                _ => Taper::Linear,
-            };
+            let taper = taper_of(|n| inst.to_plain(p.id, n), (lo, hi), p.step_count == 0);
             ParamInfo { min: lo as f32, max: hi as f32, default: default as f32, unit, taper, ..base }
         }
         _ => ParamInfo { default: p.default_normalized as f32, unit, ..base },
@@ -970,6 +1048,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                         r.provisional.remove(id);
                     }
                     r.infos.insert(id.to_string(), (desc.clone(), i));
+                    if inst.mono_to_stereo() {
+                        r.mono_to_stereo.insert(id.to_string());
+                    } else {
+                        r.mono_to_stereo.remove(id);
+                    }
                     i
                 }
             };
@@ -1036,6 +1119,10 @@ fn keep_provisional_on_failure(
     }
 }
 
+pub fn mono_to_stereo(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().mono_to_stereo.contains(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1085,6 +1172,47 @@ mod tests {
             Walk::default()
         });
         assert!(!r.scanning, "and no longer scanning after it");
+    }
+
+    /// Mid travel lands where the plugin puts it (#1801), whatever its curve.
+    #[test]
+    fn control_travel_follows_the_plugins_own_curve() {
+        let info = |plain: fn(f64) -> f64, smooth: bool| {
+            let (lo, hi) = (plain(0.0), plain(1.0));
+            let taper = taper_of(|n| Some(plain(n)), (lo, hi), smooth);
+            ParamInfo {
+                id: "1",
+                name: "P",
+                min: lo as f32,
+                max: hi as f32,
+                default: lo as f32,
+                unit: Unit::None,
+                taper,
+                choices: &[],
+                automatable: true,
+            }
+        };
+        assert_eq!(info(|n| 3.0 * n - 1.0, true).taper, Taper::Linear);
+        assert_eq!(info(|n| 20.0 * 1000f64.powf(n), true).taper, Taper::Log);
+        // Rounded to whole numbers, it strays from the exact curve near its low end, whether it reports steps or not.
+        for smooth in [true, false] {
+            assert_eq!(info(|n| 2000f64.powf(n).round(), smooth).taper, Taper::Log, "smooth: {smooth}");
+        }
+        // A time knob from zero, and a frequency knob that is logarithmic only at mid travel.
+        let curves: [fn(f64) -> f64; 2] = [|n| 5000.0 * n.powi(3), |n| 100.0 * 100f64.powf(n + 0.2 * (n * std::f64::consts::TAU).sin() / 2.0)];
+        for plain in curves {
+            let p = info(plain, true);
+            assert!(matches!(p.taper, Taper::Curve(_)), "{:?}", p.taper);
+            for n in [0.0, 0.1, 0.33, 0.5, 0.77, 1.0] {
+                let v = plain(n) as f32;
+                assert!((f64::from(p.to_normalized(v)) - n).abs() < 0.005, "{v} sits at {} not {n}", p.to_normalized(v));
+                assert!((p.to_normalized(p.from_normalized(n as f32)) - n as f32).abs() < 1e-3, "the round trip stays at {n}");
+            }
+        }
+        assert_eq!(info(|n| (n * 30.0).round().powi(2), false).taper, Taper::Linear, "steps have no curve");
+        assert!(matches!(info(|n| n + 0.03 * (n * 8.0 * std::f64::consts::PI).sin(), true).taper, Taper::Curve(_)), "linear only at the quarters");
+        assert_eq!(info(|n| (n - 0.5).max(0.0), true).taper, Taper::Linear, "a value that stands still can't be stepped through");
+        assert_eq!(info(|n| n + (n * 9.0).sin(), true).taper, Taper::Linear, "a value that falls on the way has none");
     }
 
     #[test]
@@ -1458,5 +1586,34 @@ mod tests {
         scan_found(&mut r, vec![path.clone()], &[], true, read, |_| false);
         assert_eq!(reads.get(), 1, "a file that failed itself is skipped while it is unchanged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scan's roots: the standard folders until a test harness turns them off, then only the
+    /// `VST3_PATH` entries; added folders either way.
+    #[test]
+    fn turning_the_system_folders_off_keeps_only_the_env_and_added_folders() {
+        let mut r = Registry::default();
+        r.extra_dirs.push(PathBuf::from("added"));
+        let on = scan_roots(&r);
+        assert!(paths::default_search_paths().iter().all(|d| on.contains(d)), "{on:?}");
+        assert!(on.contains(&PathBuf::from("added")));
+        r.no_system_folders = true;
+        assert_eq!(scan_roots(&r), [paths::env_search_paths(), vec![PathBuf::from("added")]].concat());
+    }
+
+    /// A folder added while there is no cached scan (none yet, or one just dropped) does not
+    /// become the whole cache: the next lookup still scans every root.
+    #[test]
+    fn adding_a_folder_without_a_cached_scan_leaves_none_cached() {
+        let mut r = Registry::default();
+        let path = PathBuf::from("no-such-folder").join("P.vst3");
+        r.files.insert(path.clone(), (at(1), vec![desc("p", &path)]));
+        let version = r.published;
+        publish_added(&mut r);
+        assert!(r.scanned.is_none(), "the next lookup scans every root");
+        assert_ne!(r.published, version, "the change is still announced");
+        r.scanned = Some(Vec::new());
+        publish_added(&mut r);
+        assert!(r.scanned.as_ref().is_some_and(|l| l.iter().any(|d| d.id == "p")), "a cached scan takes the folder's plugins");
     }
 }

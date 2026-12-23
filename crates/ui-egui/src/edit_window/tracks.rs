@@ -618,12 +618,19 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     } else if track.kind.has_playlist() {
         opts.extend(["waveform", "blocks", "clip_gain", "playlists"]);
     }
-    opts.extend(["volume", "pan", "mute"]);
+    opts.extend(["volume", "pan"]);
+    // A stereo track has a panner for each channel: `pan` is the left one's lane, `pan2` the right one's. The mix
+    // doesn't pan a master fader or a VCA.
+    if track.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(track.kind) {
+        opts.push("pan2");
+    }
+    opts.push("mute");
     for o in opts {
         if ui.selectable_label(track.view == o, crate::localization::text(&view_label(o))).clicked() {
             let _ = app.run("track.view", json!({"track": id, "view": o}));
         }
     }
+    send_views(app, ui, track);
     for (slot, ins) in track.mixer.inserts.iter().enumerate() {
         let Some(ins) = ins else { continue };
         let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { continue };
@@ -642,17 +649,65 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
+/// The lanes of the sends in use, each only where playback follows it: a send's pan is automated from mono to stereo,
+/// and its mute on all routes but ambisonic ones.
+fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    if !track.kind.is_audio_path() || track.kind == TrackKind::Master {
+        return;
+    }
+    let s = app.engine.session_arc();
+    let from = soundcraft_mix::strip_processing_format(track, soundcraft_mix::main_channels(&s));
+    for (letter, send) in ('a'..).zip(&track.mixer.sends) {
+        let Some(soundcraft_model::Route::Bus(bus)) = send.as_ref().map(|x| &x.target) else { continue };
+        let Some(to) = s.busses.iter().find(|b| b.id == *bus).map(|b| b.format) else { continue };
+        let panned = from.channels() == 1 && to == soundcraft_model::ChannelFormat::Stereo;
+        let gated = !from.is_ambisonic() && !to.is_ambisonic();
+        ui.menu_button(crate::localized_format!("Send {letter}", letter = letter.to_ascii_uppercase()), |ui| {
+            for (name, what, followed) in [("Level", "level", true), ("Pan", "pan", panned), ("Mute", "mute", gated)] {
+                let view = format!("send_{letter}_{what}");
+                if followed && ui.selectable_label(track.view == view, crate::localization::text(name)).clicked() {
+                    let _ = app.run("track.view", json!({"track": track.id.0, "view": view}));
+                }
+            }
+        });
+    }
+}
+
+/// The VCA Master that the tracks in `selection` follow: its fader, mute and solo act on them. The mixer asks no VCA for
+/// a Master, a VCA or a Video track, so for those alone, and without a VCA Master, there is no menu.
+fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
+    let s = app.engine.session();
+    let vcas: Vec<(u64, String)> = s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| (t.id.0, t.name.clone())).collect();
+    let follows = |t: &&Track| !matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video) && selection.contains(&t.id.0);
+    // A track still names the VCA Master it had when that one is deleted, and follows none then.
+    let current = |t: &Track| t.mixer.vca.filter(|id| vcas.iter().any(|(vca, _)| vca == id));
+    let followers: Vec<(u64, Option<u64>)> = s.tracks.iter().filter(follows).map(|t| (t.id.0, current(t))).collect();
+    if followers.is_empty() || vcas.is_empty() {
+        return;
+    }
+    ui.menu_button(crate::localization::text("Assign to VCA"), |ui| {
+        let none = (None, crate::localization::text("None").to_owned());
+        for (vca, name) in std::iter::once(none).chain(vcas.into_iter().map(|(vca, name)| (Some(vca), name))) {
+            if ui.selectable_label(followers.iter().all(|(_, current)| *current == vca), name).clicked() {
+                let tracks: Vec<u64> = followers.iter().map(|(track, _)| *track).collect();
+                let _ = app.run("track.vca", json!({"tracks": tracks, "vca": vca}));
+            }
+        }
+    });
+}
+
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
     let tid = id.0;
-    let items: [(&str, &str); 10] = [
+    let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
         ("Make Inactive", "track.make_inactive"),
         ("Hide", "track.hide"),
         ("Delete", "track.delete"),
         ("Split into Mono", "track.split_into_mono"),
+        ("Merge into Stereo", "track.merge_to_stereo"),
         ("Commit...", "track.commit"),
         ("Freeze", "track.freeze"),
         ("Move to New Folder...", "track.move_to_new_folder"),
@@ -668,7 +723,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         } else {
             label
         };
-        if ui.button(label).clicked() {
+        let on = cmd != "track.merge_to_stereo" || soundcraft_engine::cmd::can_merge_to_stereo(app.engine.session(), &selection);
+        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -709,6 +765,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
+    vca_menu(app, ui, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.button(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
