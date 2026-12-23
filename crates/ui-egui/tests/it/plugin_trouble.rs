@@ -123,6 +123,19 @@ fn the_plugins_of_the_next_session_are_named_in_place_of_the_last_ones() {
     assert_said(&h, "clap:org.soundcraft.test.not-here on Bass isn't installed or didn't load, so the session plays without it.");
 }
 
+/// The next session may have nothing to say, so nothing would take the message's place.
+#[test]
+fn what_was_said_about_the_plugins_goes_with_their_session() {
+    for newer in ["", "Audio input: it is gone."] {
+        let mut h = app();
+        open(&mut h, "outgoing", &[("Vox", Insert::new(NOT_INSTALLED))], newer);
+        assert!(h.state().ui.status.contains(NOT_INSTALLED));
+        h.state_mut().run("session.new", json!({})).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.status, newer);
+    }
+}
+
 #[test]
 fn an_opened_session_counts_several_plugins_that_do_not_play_as_saved() {
     let tracks = ["Kick", "Snare", "Bass", "Keys"];

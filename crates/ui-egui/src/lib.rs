@@ -564,9 +564,9 @@ pub struct SoundApp {
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
-    /// The status text of the last invalid-parameter error from a document edit command, which
-    /// a session replacement should clear. A later command error, an explicit status or a
-    /// replacement resets it.
+    /// The status text of the last invalid-parameter error from a document edit command, or about
+    /// the session's plugins, which a session replacement should clear. A later command error, an
+    /// explicit status or a replacement resets it.
     document_command_status: Option<String>,
     /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer.
     status_seen: String,

@@ -271,6 +271,7 @@ impl SoundApp {
         let trouble = self.player.as_ref().map(soundcraft_playback::Player::take_plugin_trouble).unwrap_or_default();
         if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
             let new = !self.ui.status.is_empty() && self.ui.status != self.status_seen;
+            self.document_command_status = Some(message.clone());
             self.ui.say(if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message });
         }
         if self.status_seen != self.ui.status {
