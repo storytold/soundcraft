@@ -114,12 +114,17 @@ impl SoundApp {
             return None;
         }
         // The new session would cut a take short, and a save could replace the file being read.
-        if id == "transport.record" || id.starts_with("session.save") {
+        // (the save before quitting goes ahead: the other session isn't opened after it)
+        let quitting = self.dialogs.saves_to_quit() && !self.remote_request;
+        if id == "transport.record" || (id.starts_with("session.save") && !quitting) {
             self.ui.say(crate::opening::wait_for_it().into());
             return Some(self.ui.status.clone());
         }
         // An agent's edit would land in the session about to be replaced.
-        let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
+        // (some commands write to the session without an undo step)
+        let writes = ["session.", "track.", "clip.", "mix.", "midi.", "event."].iter().any(|group| id.starts_with(group));
+        let edits =
+            matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes));
         (self.remote_request && edits)
             .then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }

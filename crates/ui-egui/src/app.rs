@@ -503,6 +503,7 @@ impl SoundApp {
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences;
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);
@@ -514,7 +515,7 @@ impl SoundApp {
         palette::show(self, ui);
         dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
-        opening::show(self, &ctx);
+        opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
         mix_window::announce_send_pre_fader_changes(self, &ctx);

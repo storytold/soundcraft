@@ -160,7 +160,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     // What finishes now belongs to the session about to open, not the one it replaces.
-    if app.opening.busy() {
+    if app.opening.pending() {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]

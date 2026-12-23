@@ -35,6 +35,27 @@ pub struct Opening {
     /// The session open when the last read was asked for ([`soundcraft_engine::Engine::session_serial`]):
     /// while it still is, the files in `after` have nowhere to go.
     leaving: u64,
+    /// The session read last, while a question about the open one's changes holds it back.
+    asked: Option<Asked>,
+}
+
+/// A read session that waits for the answer about the open one, so it isn't read twice.
+struct Asked {
+    id: String,
+    path: PathBuf,
+    /// An answer lets the command go on, but not outside the folders it was asked for with.
+    roots: Option<Arc<AutomationRoots>>,
+    loaded: Option<LoadedSession>,
+    /// The file as it was read ([`stamp`]): Save can have written to it since.
+    stamp: Option<Stamp>,
+}
+
+type Stamp = (std::time::SystemTime, u64);
+
+/// When `path` last changed, and its size.
+fn stamp(path: &Path) -> Option<Stamp> {
+    let file = std::fs::metadata(path).ok()?;
+    Some((file.modified().ok()?, file.len()))
 }
 
 struct Job {
@@ -55,6 +76,11 @@ impl Opening {
         self.job.is_some()
     }
 
+    /// Whether a session is being read, or was and waits for an answer: files opened now are for that one.
+    pub(crate) fn pending(&self) -> bool {
+        self.busy() || self.asked.is_some()
+    }
+
     /// What `ui.inspect` reports: null, or how far the session being opened got.
     pub(crate) fn inspect(&self) -> Value {
         let Some(job) = &self.job else { return Value::Null };
@@ -70,10 +96,10 @@ impl Opening {
 
     /// Keeps `path` for when the session being read is open. False when none is.
     pub(crate) fn hold(&mut self, path: &Path) -> bool {
-        if self.busy() {
+        if self.pending() {
             self.after.push((path.to_path_buf(), file_access::current()));
         }
-        self.busy()
+        self.pending()
     }
 }
 
@@ -92,17 +118,20 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if crate::bounce::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
     }
+    let asked = app.opening.asked.take_if(|a| a.id == id && a.path == path);
+    let (roots, worker) = match asked {
+        Some(a) => {
+            let same = a.stamp.is_some() && a.stamp == stamp(&path);
+            (a.roots, a.loaded.filter(|_| same).map(already_read))
+        }
+        None => (file_access::current(), None),
+    };
     app.opening.leaving = app.engine.session_serial();
-    app.opening.job = Some(Job {
-        id: id.to_owned(),
-        params,
-        path,
-        roots: file_access::current(),
-        leaving: app.engine.session_arc(),
-        progress: Arc::default(),
-        worker: None,
-    });
+    app.opening.job = Some(Job { id: id.to_owned(), params, path, roots, leaving: app.engine.session_arc(), progress: Arc::default(), worker });
     if let Some(done) = advance(app, QUICK) {
+        if done.is_err() {
+            app.opening.after.clear();
+        }
         return done;
     }
     if let Some(job) = &app.opening.job {
@@ -111,6 +140,13 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
         app.ui.announcements += 1;
     }
     Ok(Value::Null)
+}
+
+/// A worker that is done.
+fn already_read(loaded: LoadedSession) -> Worker {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(Ok(loaded));
+    rx
 }
 
 /// Whether a dialog waits for an answer about the open session. A window that floats over it asks nothing.
@@ -132,7 +168,12 @@ pub fn step(app: &mut SoundApp) {
     }
     // A session with changes made meanwhile asks about them, and where to save them, first: the
     // files wait for the answer.
-    if app.opening.busy() || asking(app) || app.opening.after.is_empty() {
+    if app.opening.busy() || asking(app) {
+        return;
+    }
+    // (an answer that lets the session in has taken it by now)
+    app.opening.asked = None;
+    if app.opening.after.is_empty() {
         return;
     }
     let after = std::mem::take(&mut app.opening.after);
@@ -142,7 +183,13 @@ pub fn step(app: &mut SoundApp) {
         return;
     }
     for (path, roots) in after {
+        let open = app.engine.session_serial();
         file_access::confine(roots.as_ref(), || crate::dialogs::open_path(app, &path));
+        // The rest were for a session that didn't open.
+        let session = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scraft"));
+        if session && !app.opening.pending() && !asking(app) && app.engine.session_serial() == open {
+            return;
+        }
     }
 }
 
@@ -169,8 +216,9 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     };
     let Job { id, params, path, roots, leaving, .. } = app.opening.job.take()?;
     let name = file_name(&path);
+    let mut loaded = None;
     match read {
-        Some(Ok(loaded)) => app.engine.offer_session(loaded),
+        Some(Ok(read)) => loaded = Some(read),
         Some(Err(e)) => {
             log::warn!("{}: {e}", path.display());
             app.ui.say(crate::localized_format!("Could not open {path}: {e}", path = name, e = crate::localization::error_text(&e)));
@@ -184,8 +232,12 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     }
     // Changes made since it was asked for (by a plugin's own window, an agent) are not lost.
     if app.engine.edited_since(&leaving) && crate::dialogs::ask_to_save(app, &id, &params) {
-        app.engine.drop_offered_session();
+        let stamp = stamp(&path);
+        app.opening.asked = Some(Asked { id, path, roots, loaded, stamp });
         return Some(Ok(Value::Null));
+    }
+    if let Some(loaded) = loaded {
+        app.engine.offer_session(loaded);
     }
     // What this module said about opening one is over.
     if [wait_for_it(), cancelled()].contains(&app.ui.status.as_str()) {
@@ -232,13 +284,14 @@ pub fn cancel(app: &mut SoundApp) -> bool {
 }
 
 /// Shows how far the read got, with Cancel (or Esc). Out of the way while a dialog asks something.
-pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+/// `esc_taken` when another window was open in this pass: an Esc then closed that one.
+pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
     let Some(job) = &app.opening.job else { return };
     ctx.request_repaint_after(REDRAW);
     if asking(app) {
         return;
     }
-    let mut stop = crate::framework::escape_pressed(ctx);
+    let mut stop = !esc_taken && crate::framework::escape_pressed(ctx);
     egui::Modal::new(egui::Id::unique("open_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
@@ -350,6 +403,7 @@ mod tests {
         // An agent's edit would be lost with the session it goes to; its other commands run.
         app.remote_request = true;
         assert!(app.run("track.new", json!({})).unwrap_err().contains("being opened"));
+        assert!(app.run("track.folder_toggle", json!({})).unwrap_err().contains("being opened"), "no undo step, but an edit");
         app.run("transport.stop", json!({})).unwrap();
         // The new session would cut a take short, and a save could replace the file being read.
         assert!(app.run("transport.record", json!({})).is_err());
@@ -393,6 +447,95 @@ mod tests {
         step(&mut app);
         assert_eq!(app.dialogs.open_name(), Some("save_changes"));
         assert!(app.engine.session().track_by_name("Mine").is_some());
+        // Don't Save opens what was read, without reading it again: its audio is gone from the disk by now.
+        std::fs::remove_dir_all(saved.0.join("Audio Files")).unwrap();
+        app.dialogs.open = None;
+        let opened = run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        assert_eq!(opened["missing"], json!([]));
+        assert!(app.engine.session().track_by_name("Kick").is_some());
+    }
+
+    /// Between the read and the answer the file can change (Save As over it), and the answer is the person's, not
+    /// the agent's that asked for the session.
+    #[test]
+    fn an_answer_reads_a_changed_file_again_and_stays_in_the_folders_it_was_asked_for_with() {
+        let saved = Saved::new("answer");
+        let question = |roots| {
+            let mut app = app();
+            let tx = start(&mut app, &saved.song());
+            app.opening.job.as_mut().unwrap().roots = roots;
+            app.run("track.new", json!({"name": "Mine"})).unwrap();
+            tx.send(saved.read()).unwrap();
+            step(&mut app);
+            app
+        };
+        let elsewhere = saved.0.join("agent");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut app = question(AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap());
+        app.dialogs.open = None;
+        let _ = run(&mut app, "session.open", json!({"path": saved.song()}));
+        settle(&mut app);
+        assert!(app.engine.session().track_by_name("Mine").is_some(), "an answer let an agent out of its folders");
+
+        let mut app = question(None);
+        app.run("session.save", json!({"path": saved.song(), "replace": true})).unwrap();
+        app.dialogs.open = None;
+        run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        settle(&mut app);
+        assert!(app.engine.session().track_by_name("Mine").is_some(), "the file from before the save was opened");
+    }
+
+    /// Space and Quit work while a session is read; the editing shortcuts don't.
+    #[test]
+    fn playback_can_be_stopped_and_quit_asked_for_while_a_session_is_read() {
+        let mut app = app();
+        app.run("track.new", json!({"name": "Mine"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let _tx = start(&mut app, Path::new("Song.scraft"));
+        let mut h = harness(app);
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert!(!h.state().engine.transport.playing && h.state().opening.busy());
+        assert!(h.state().engine.session().track_by_name("Mine").is_some());
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
+    }
+
+    /// Backing out of Save As is backing out of quitting: the session being read opens after all.
+    #[test]
+    fn quitting_can_be_given_up_in_save_as() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let saved = Saved::new("save-as");
+        let mut app = app();
+        app.run("track.new", json!({"name": "Mine"})).unwrap();
+        let tx = start(&mut app, &saved.song());
+        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+        let mut h = harness(app);
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Save").click();
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open_name(), Some("path"));
+        tx.send(saved.read()).unwrap();
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(!h.state().quit_requested);
+        assert!(h.state().engine.session().track_by_name("Kick").is_some());
+    }
+
+    fn harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.close_path(&ctx);
+                app.ui(ui);
+            },
+            app,
+        )
     }
 
     #[test]
@@ -434,24 +577,13 @@ mod tests {
         let mine = saved.0.join("Mine.scraft");
         let on_disk = || Session::from_json(&std::fs::read_to_string(&mine).unwrap()).unwrap().track_by_name("Late").is_some();
         for by_window in [false, true] {
-            for answer in ["Save", "Don't Save", "Cancel"] {
+            for answer in ["Save", "Don't Save", "Cancel", "Esc"] {
                 let case = format!("closed by the window: {by_window}, {answer}");
                 let mut app = app();
                 app.run("session.save", json!({"path": mine, "replace": true})).unwrap();
                 app.run("track.new", json!({"name": "Late"})).unwrap();
                 let tx = start(&mut app, &saved.song());
-                let mut h = egui_kittest::Harness::builder()
-                    .with_context_setup(crate::framework::install_headless)
-                    .with_size(egui::vec2(1600.0, 1000.0))
-                    .build_ui_state(
-                        |ui, app: &mut SoundApp| {
-                            let ctx = ui.ctx().clone();
-                            app.logic(&ctx);
-                            app.close_path(&ctx);
-                            app.ui(ui);
-                        },
-                        app,
-                    );
+                let mut h = harness(app);
                 h.run_steps(2);
                 if by_window {
                     h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
@@ -464,12 +596,17 @@ mod tests {
                 h.run_steps(3);
                 assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "{case}");
                 assert!(h.state().engine.session().track_by_name("Late").is_some(), "{case}: the session went from under the question");
-                h.get_by_role_and_label(Role::Button, answer).click();
+                if answer == "Esc" {
+                    h.key_press(egui::Key::Escape);
+                } else {
+                    h.get_by_role_and_label(Role::Button, answer).click();
+                }
                 h.run_steps(4);
+                let stays = ["Cancel", "Esc"].contains(&answer);
                 let app = h.state();
                 assert!(app.dialogs.open.is_none() && !app.opening.busy(), "{case}");
-                assert_eq!(app.quit_requested, answer != "Cancel", "{case}");
-                assert_eq!(app.engine.session().track_by_name("Kick").is_some(), answer == "Cancel", "{case}: which session is open");
+                assert_eq!(app.quit_requested, !stays, "{case}");
+                assert_eq!(app.engine.session().track_by_name("Kick").is_some(), stays, "{case}: which session is open");
                 assert_eq!(on_disk(), answer == "Save", "{case}: what was saved");
             }
         }
@@ -497,6 +634,9 @@ mod tests {
                 tx.send(saved.read()).unwrap();
                 step(&mut app);
                 assert!(!app.opening.after.is_empty(), "it waits for the answer");
+                // One dropped while the question is up waits too.
+                crate::dialogs::open_path(&mut app, &wav);
+                assert!(!app.imports.busy());
                 // Cancel in the question.
                 app.dialogs.open = None;
             } else {
@@ -505,6 +645,23 @@ mod tests {
             settle(&mut app);
             assert!(app.engine.session().sources.is_empty(), "asked {asked}: the file went into the open session");
         }
+    }
+
+    /// A file that came after a session that doesn't open was for that one.
+    #[test]
+    fn a_file_after_a_broken_session_stays_out_of_the_open_one() {
+        let saved = Saved::new("after-broken");
+        let (wav, broken) = (extra(&saved), saved.0.join("Broken.scraft"));
+        std::fs::write(&broken, b"{").unwrap();
+        let mut app = app();
+        let tx = start(&mut app, &saved.song());
+        crate::dialogs::open_path(&mut app, &broken);
+        crate::dialogs::open_path(&mut app, &wav);
+        tx.send(saved.read()).unwrap();
+        settle(&mut app);
+        let s = app.engine.session();
+        assert!(s.track_by_name("Kick").is_some() && !s.sources.iter().any(|x| x.name.contains("extra")));
+        assert!(app.ui.status.starts_with("Could not open Broken.scraft"), "{}", app.ui.status);
     }
 
     #[test]

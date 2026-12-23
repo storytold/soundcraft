@@ -541,6 +541,11 @@ impl Dialogs {
         true
     }
 
+    /// Whether the save that is asked for is the one before quitting.
+    pub(crate) fn saves_to_quit(&self) -> bool {
+        self.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit")
+    }
+
     /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
         // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
@@ -1426,8 +1431,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
-    // Quitting, saved or not: the session still being read isn't opened, and Save saves this one.
-    if (action.is_some() || save_first.is_some()) && matches!(&d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
+    // Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
+    if action.is_some() && matches!(&d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
         crate::opening::cancel(app);
     }
     if let Some(strip) = rename_from
@@ -1475,9 +1480,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
         && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
     {
-        app.ui.status = crate::localization::error_text(&e);
+        if then == "app.quit" {
+            crate::opening::cancel(app);
+        }
+        if let Err(e) = run_then(app, &then, params) {
+            app.ui.status = crate::localization::error_text(&e);
+        }
     }
     if keep {
         app.dialogs.open = Some(d);
