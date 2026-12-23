@@ -456,7 +456,8 @@ struct HistoryEntry {
 }
 
 /// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
-/// the plugin state the document holds for it. Absent means 0.
+/// the plugin state the document holds for it. Absent means 0. A send slot has an entry too, past any
+/// plugin slot (see [`Engine::send_generation`]).
 pub type StateGenerations = std::collections::BTreeMap<(TrackId, usize), u64>;
 
 /// What a merged gesture's undo step displaced when it was pushed, so cancelling the gesture
@@ -480,6 +481,9 @@ struct MergeStart {
 
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
+
+/// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `soundcraft_mix::INSTRUMENT_SLOT`.
+const SEND_GENERATION_BASE: usize = 1 << 20;
 
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
@@ -1034,6 +1038,21 @@ impl Engine {
         Arc::make_mut(&mut self.state_gens).insert((track, slot), g);
     }
 
+    /// Which send a send slot holds: it changes when the send in the slot is taken out or replaced by another one (a
+    /// removed send, a deleted bus, a preset that takes it out, a send moved or copied onto it), and not when the
+    /// same send is given a level or another destination. Never reused, and Undo and Redo bring back the one that
+    /// went with the document they restore, so a host that follows a send over time (an automation pass) can tell
+    /// the send it knew from one that has taken its slot, even when the slot was never seen empty. 0 when it never
+    /// changed.
+    pub fn send_generation(&self, track: TrackId, slot: usize) -> u64 {
+        self.state_generation(track, SEND_GENERATION_BASE.saturating_add(slot))
+    }
+
+    /// Marks the send now in a send slot as another one than the slot held before.
+    pub(crate) fn replace_send(&mut self, track: TrackId, slot: usize) {
+        self.replace_plugin_state(track, SEND_GENERATION_BASE.saturating_add(slot));
+    }
+
     /// Moves whenever a slot is given a state on purpose. A state given again with the bytes the
     /// slot already holds changes no document, so `revision` stays: watch this as well to hand the
     /// player its new generations.
@@ -1245,10 +1264,30 @@ impl Engine {
     }
 
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
-    /// session or quit under it.
+    /// session or quit under it, and the Track menu's commands that add, duplicate, delete or split
+    /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
+    /// New Folder, Merge into Stereo, Commit, Bounce) wait for Stop. An import onto new tracks still adds tracks; none is taken away.
+    /// An undo or redo that would take a track away waits for Stop too: it may be one being
+    /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
+    /// tracks, such as the previous take, goes on.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
-        self.transport.recording
-            && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open" | "app.quit")
+        if !self.transport.recording {
+            return false;
+        }
+        match id {
+            "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open" | "app.quit" => true,
+            "track.new" | "track.duplicate" | "track.delete" => true,
+            "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
+            "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
+            "edit.undo" => self.undo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
+            "edit.redo" => self.redo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
+            _ => false,
+        }
+    }
+
+    /// Whether going to the document `to` would take away a track.
+    fn removes_a_track(&self, to: &Session) -> bool {
+        self.doc.tracks.iter().any(|t| to.track(t.id).is_none())
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
