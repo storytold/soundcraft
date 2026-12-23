@@ -614,6 +614,32 @@ mod long_render_tests {
         assert_ne!(path(&e), saved, "the saved session would come back playing this render");
     }
 
+    /// A track preset's sampler finds its sample in a long render too, and plays it from memory.
+    #[test]
+    fn a_preset_finds_its_sample_in_a_long_render() {
+        let dir = Dir::new("preset");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = e.session().sources.last().unwrap().id;
+        let file = soundcraft_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
+        let preset = dir.0.join("preset.json");
+        let midi = |e: &mut Engine| {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            e.session().tracks.last().unwrap().id
+        };
+        let mut other = Engine::default();
+        let from = midi(&mut other);
+        other.execute("mix.sampler_load", &json!({"track": from, "path": file})).unwrap();
+        other.execute("track.save_preset", &json!({"track": from, "path": preset})).unwrap();
+
+        let to = midi(&mut e);
+        let r = e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render), "{r}");
+        assert!(audio(&e, render).buffer.frames() > 0, "the sampler has nothing to play");
+    }
+
     /// With nowhere to write it (a session never saved, or a folder that can't be written), a long
     /// render still works from memory, and the next save writes it.
     #[test]
