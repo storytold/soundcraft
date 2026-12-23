@@ -198,8 +198,8 @@ files it was given rather than guarding against other software on the computer.
 
 A headless session is autosaved after every change, on a thread of its own. Saving it,
 or replacing it with `session.new`, `session.open`, `session.close` or `session.revert`, drops the
-autosave. When the server is killed, crashes, or its client disconnects with changes unsaved, the
-autosave stays, and the next session can recover it:
+autosave (recovered work keeps it until it is saved). When the server is killed, crashes, or its
+client disconnects with changes unsaved, the autosave stays, and the next session can recover it:
 
 - `session.recovery.list` finds the unsaved work and deletes nothing. `session_file_newer` marks work
   whose session file was saved after it; the window deletes such work when it starts. Work a running
@@ -209,8 +209,9 @@ autosave stays, and the next session can recover it:
   changes, unless `replace: true`. `path` is null when the session file may have changed since: save
   it as a new session. The recovery folder goes once everything in it was found and is autosaved
   again; otherwise it stays (`removed: false`), and so does one opened by `soundcraft-cli run`. Files
-  that couldn't be deleted then go when a later session ends. When the recovered work couldn't be
-  autosaved, the answer's `autosave_error` says why.
+  that couldn't be deleted then go when a later session ends. Until the recovered work is saved,
+  replacing it with another session keeps its autosave, so it can be recovered again. When the
+  recovered work couldn't be autosaved, the answer's `autosave_error` says why.
 - `session.recovery.discard {dir}` deletes it for good.
 
 Without automation roots the autosaves are in the app's own `Autosave` folder, so the window offers a

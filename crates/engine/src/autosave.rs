@@ -794,28 +794,48 @@ impl Claim {
         Some(Claim { dir: dir.to_owned(), lock })
     }
 
-    /// Delete the autosave; `false` when some of it is still there. The folder an agent's session
-    /// made in its write root goes with the last one in it.
+    /// Delete the autosave; `false` when some of it is still there: with its session it is offered
+    /// again, without it a later cleanup ([`sweep`]) tries again. The folder an agent's session made in
+    /// its write root goes with the last one in it.
     pub fn discard(self) -> bool {
         let Claim { dir, lock } = self;
-        // Without its session no other process recovers the folder once the lock is released, which
-        // Windows needs before the folder can go.
+        // Without its session no other process recovers the folder once the lock is released. A session
+        // that can't be deleted keeps the audio it plays.
         let _ = std::fs::remove_file(dir.join(SESSION));
-        // Its lock file goes while it is still held: a new session waiting for the lock of this folder
-        // then finds the file gone and takes another folder, instead of writing into this one.
-        #[cfg(windows)]
-        {
+        if !dir.join(SESSION).exists() && clear(&dir) {
+            // Its lock file goes last, and while it is still held: a new session waiting for the lock of
+            // this folder then finds the file gone and takes another folder, instead of writing into
+            // this one. While anything else is left it stays, as a folder without one is nobody's autosave.
             let _ = std::fs::remove_file(dir.join(LOCK));
-            drop(lock);
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        #[cfg(not(windows))]
+        // Windows needs it released before the folder can go, which it does only when empty.
         drop(lock);
+        let _ = std::fs::remove_dir(&dir);
         if let Some(root) = dir.parent() {
             remove_if_unused(root);
         }
         !dir.exists()
     }
+}
+
+/// Delete all that is in the autosave folder `dir` but its lock; `false` when some of it is still there.
+fn clear(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut cleared = true;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if entry.file_name() == LOCK {
+            continue;
+        }
+        let path = entry.path();
+        // (a link is deleted, not followed; Windows deletes one to a folder as a folder)
+        let gone = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)),
+        };
+        cleared &= gone.is_ok();
+    }
+    cleared
 }
 
 /// The autosave folder of a session confined to automation roots, in one of its write roots.
@@ -1797,5 +1817,49 @@ mod tests {
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program may hold a file of it open (on Windows), or its folder may be read-only.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_discard_that_could_not_delete_everything_is_finished_by_a_later_cleanup() {
+        let root = folder("autosave-half-discarded");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        let held = a.dir.join("Held");
+        std::fs::create_dir(&held).unwrap();
+        let file = held.join("take.wav");
+        std::fs::write(&file, "audio").unwrap();
+        #[cfg(windows)]
+        let block = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap()
+        };
+        #[cfg(unix)]
+        let mode = |bits| std::fs::set_permissions(&held, std::os::unix::fs::PermissionsExt::from_mode(bits)).unwrap();
+        #[cfg(unix)]
+        {
+            mode(0o500);
+            if std::fs::write(held.join("try"), "").is_ok() {
+                // The administrator may delete anything.
+                std::fs::remove_dir_all(&root).unwrap();
+                return;
+            }
+        }
+        drop(a);
+        let left = leftovers(&root);
+        assert!(!discard(&left[0]));
+        assert!(file.exists());
+        assert!(leftovers(&root).is_empty(), "discarded work is not offered again");
+        assert!(file.exists());
+        #[cfg(windows)]
+        drop(block);
+        #[cfg(unix)]
+        mode(0o700);
+        sweep(&root);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

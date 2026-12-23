@@ -78,6 +78,29 @@ fn a_replaced_session_leaves_nothing_and_the_new_one_is_autosaved() {
 }
 
 #[test]
+fn recovered_work_can_be_recovered_again_until_it_is_saved() {
+    let dir = folder("again");
+    let root = dir.join("Autosave");
+    let mut e = session(&root);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    drop(e);
+    let mut e = session(&root);
+    let left = found(&mut e)[0]["dir"].clone();
+    run(&mut e, "session.recovery.open", json!({"dir": left}));
+    run(&mut e, "track.new", json!({"name": "Drums"}));
+    run(&mut e, "session.new", json!({}));
+    let left = found(&mut e);
+    assert_eq!(left.len(), 1);
+    run(&mut e, "session.recovery.open", json!({"dir": left[0]["dir"]}));
+    assert!(["Vocal", "Drums"].iter().all(|name| e.session().track_by_name(name).is_some()));
+    run(&mut e, "session.save", json!({"path": dir.join("Song.scraft")}));
+    run(&mut e, "track.new", json!({"name": "Bass"}));
+    run(&mut e, "session.new", json!({}));
+    assert!(found(&mut e).is_empty(), "the work is in its session file now");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn recovering_never_drops_unsaved_changes_unasked() {
     let dir = folder("unasked");
     let mut first = session(&dir);
@@ -125,20 +148,25 @@ fn listing_keeps_work_older_than_its_session_file() {
 fn the_autosave_in_the_old_folder_stays_until_the_new_one_has_the_work() {
     let dir = folder("moved");
     let (old, new) = (dir.join("Old"), dir.join("New"));
-    let kept = |root: &Path| std::fs::read_dir(root).map_or(0, |d| d.flatten().filter(|d| d.path().join("session.scraft").is_file()).count());
+    // Which of the two tracks each autosave under a folder has.
+    let kept = |root: &Path| -> Vec<[bool; 2]> {
+        let sessions = std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("session.scraft"));
+        let sessions = sessions.filter_map(|file| std::fs::read(file).ok()).map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
+        sessions.map(|s| ["Vocal", "Drums"].map(|name| s["tracks"].as_array().unwrap().iter().any(|t| t["name"] == name))).collect()
+    };
     let mut e = session(&old);
     run(&mut e, "track.new", json!({"name": "Vocal"}));
     run(&mut e, "session.recovery.list", json!({}));
-    assert_eq!(kept(&old), 1);
+    assert_eq!(kept(&old), [[true, false]]);
     std::fs::write(&new, "a file where the folder should go").unwrap();
     e.recovery.folder = Some(new.clone());
     run(&mut e, "track.new", json!({"name": "Drums"}));
     run(&mut e, "session.recovery.list", json!({}));
-    assert_eq!(kept(&old), 1, "nothing else holds the work");
+    assert_eq!(kept(&old), [[true, false]], "nothing else holds the work");
     std::fs::remove_file(&new).unwrap();
     // The end of the session tries once more.
     drop(e);
-    assert_eq!((kept(&old), kept(&new)), (0, 1));
+    assert_eq!((kept(&old), kept(&new)), (vec![], vec![[true, true]]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

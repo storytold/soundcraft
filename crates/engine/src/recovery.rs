@@ -44,6 +44,9 @@ pub struct Recovery {
     newest: Option<(Arc<Session>, Option<String>)>,
     error: Option<String>,
     tried: Option<Instant>,
+    /// The open session is recovered work that hasn't been saved since. Its autosave is the only copy,
+    /// so replacing the session keeps it.
+    recovered: bool,
 }
 
 impl Recovery {
@@ -68,6 +71,22 @@ impl Recovery {
         self.release_before();
         self.newest = None;
         self.error = None;
+        self.recovered = false;
+    }
+
+    /// The open session is replaced, but its autosave stays for `session.recovery.open`.
+    fn leave(&mut self) {
+        self.settle();
+        if let Some((_, saver)) = &self.saver {
+            saver.close(true);
+        }
+        if self.error.is_some() {
+            // What an earlier folder has is the newest that was written.
+            for saver in self.before.drain(..) {
+                saver.close(true);
+            }
+        }
+        self.release();
     }
 
     /// The autosaves in the folders used before aren't needed any more.
@@ -156,7 +175,9 @@ pub fn keep_changes(e: &mut Engine) {
     let replaced = e.recovery.seen.is_some_and(|(serial, _)| serial != now.0);
     e.recovery.seen = Some(now);
     let dirty = e.is_dirty();
-    if replaced || !dirty {
+    if replaced && e.recovery.recovered {
+        e.recovery.leave();
+    } else if replaced || !dirty {
         e.recovery.release();
     }
     if !dirty {
@@ -282,7 +303,10 @@ pub fn target(e: &Engine, cmd: &str, p: &Value, unsaved: bool) -> Result<Leftove
 pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     let claim = autosave::claim(left)?;
     let (missing, kept) = autosave::recover_with_status(e, left)?;
+    // Unsaved work in the session before was dropped on request (`replace`).
+    e.recovery.recovered = false;
     keep_changes(e);
+    e.recovery.recovered = e.recovery.keeper == Keeper::Commands;
     e.recovery.settle();
     let safe = e.recovery.keeper == Keeper::Commands && e.recovery.error.is_none();
     let removed = safe && kept.is_none() && missing.is_empty() && claim.discard();
