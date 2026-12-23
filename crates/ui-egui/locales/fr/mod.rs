@@ -631,6 +631,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Main output" => "Sortie principale",
         "Main Output Format" => "Format de la sortie principale",
         "Main output: {}" => "Sortie principale : {}",
+        "Make Active" => "Rendre active",
         "Make Inactive" => "Rendre inactive",
         "Makeup" => "Gain de compensation",
         "Manual" => "Manuel",
@@ -1098,8 +1099,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send to Back" => "Mettre à l'arrière-plan",
         "Send To..." => "Envoyer vers...",
         "Send {which}" => "Départ {which}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Départ {which} vers {name} : {db} dB\nCliquez pour le fader du départ · glissez verticalement pour régler · Maj-glisser pour un réglage fin · Alt-clic pour 0 dB · clic droit pour les options"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Départ {which} vers {name} : {db} dB\nCliquez pour le fader du départ · glissez verticalement pour régler · {fine_drag} ou Maj-glisser pour un réglage fin · Alt-clic pour 0 dB · clic {mute_key} pour couper le départ · clic droit pour les options"
         }
         "Send {which} · Choose destination" => "Départ {which} · Choisir la destination",
         "Send {} · {}" => "Départ {} · {}",

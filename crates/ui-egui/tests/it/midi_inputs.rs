@@ -16,8 +16,13 @@ fn names(list: &[&str]) -> Vec<String> {
 
 /// The app with the Playback Engine window open and two MIDI devices, none of them real.
 fn harness(disabled: &[&str]) -> Harness<'static, SoundApp> {
+    harness_with(disabled, &["Keys", "Drum Pad"])
+}
+
+/// The app with the Playback Engine window open and the given MIDI devices, none of them real.
+fn harness_with(disabled: &[&str], devices: &[&str]) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-    app.midi_inputs = Some(MidiInputs::with_port_names(names(disabled), names(&["Keys", "Drum Pad"])));
+    app.midi_inputs = Some(MidiInputs::with_port_names(names(disabled), names(devices)));
     app.ui.midi_inputs_off = names(disabled);
     app.ui.show_playback_engine = true;
     let mut h =
@@ -86,6 +91,29 @@ fn a_switch_works_from_the_keyboard_and_is_kept_in_the_preferences() {
     press(&mut h, Key::Space);
     assert_eq!(port(&h, "Keys"), Some((true, true)));
     assert!(h.state().ui.midi_inputs_off.is_empty());
+}
+
+/// #399: a quick drag from the first of three switched-off devices to the third, in one pointer
+/// move, passes over the second too, and every device it passed is switched on.
+#[test]
+fn a_quick_drag_across_the_switches_turns_on_every_device_it_crosses() {
+    let devices = ["Keys", "Drum Pad", "Launchkey"];
+    let mut h = harness_with(&devices, &devices);
+    let from = h.get_by_role_and_label(Role::CheckBox, "Keys").rect().center();
+    let to = h.get_by_role_and_label(Role::CheckBox, "Launchkey").rect().center();
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(button(from, true));
+    h.run_steps(2);
+    h.event(Event::PointerMoved(to));
+    h.run_steps(2);
+    h.event(button(to, false));
+    h.run_steps(2);
+    for d in devices {
+        assert_eq!(port(&h, d), Some((true, true)), "{d} was crossed by the drag and is on");
+    }
+    assert!(h.state().ui.midi_inputs_off.is_empty(), "the preferences keep every device on");
 }
 
 #[test]

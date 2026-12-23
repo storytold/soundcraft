@@ -116,6 +116,7 @@ pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("File > Sign In", "no", "os", "online account service"),
     ("Edit > Automation > ", "no", "engine-gap", "automation copies could be commands"),
     ("View > ", "no", "window", "shows or hides part of a desktop window"),
+    ("View > Mix Window Views > Object", "no", "engine-gap", "object routing isn't implemented: no immersive renderer yet"),
     ("Track > Change Track Width > Show / Hide...", "no", "window", "a desktop dialog"),
     ("Track > ARA Plugins > ", "no", "engine-gap", "no plug-in extension host in the engine yet"),
     ("Clip > ARA Plugins > ", "no", "engine-gap", "no plug-in extension host in the engine yet"),

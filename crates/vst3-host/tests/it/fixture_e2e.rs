@@ -15,7 +15,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.len(), 7, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -44,11 +44,23 @@ fn info_exposes_visible_params_with_plain_ranges() {
     assert_eq!(ids, vec!["7", "3", "12", "13", "14"], "hidden 9 and bypass 11 are skipped");
     let g = info.param("7").unwrap();
     assert_eq!((g.name, g.min, g.max, g.default, g.unit, g.taper), ("Gain", 0.0, 2.0, 1.0, Unit::Db, Taper::Linear));
+    assert!(g.automatable);
     let mode = info.param("3").unwrap();
     assert_eq!((mode.unit, mode.min, mode.max), (Unit::Choice, 0.0, 2.0));
-    assert_eq!(mode.choices, &["A", "B", "C"]);
+    // Choice labels come from the controller's text, which is main-thread only wherever editors
+    // are hosted: macOS, Windows and X11 (Linux, BSDs). No test thread here is the main thread,
+    // so the labels are step numbers. That info is provisional: the first lookup on the main
+    // thread replaces it with the real labels (`editor_main_thread`). Elsewhere the host's check
+    // is a stub and the labels are real.
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert_eq!(mode.choices, &["0", "1", "2"], "test threads are not the main thread");
+    } else {
+        assert_eq!(mode.choices, &["A", "B", "C"]);
+    }
+    assert!(!mode.automatable, "kIsList alone does not set kCanAutomate");
     let f = info.param("12").unwrap();
     assert_eq!((f.unit, f.taper), (Unit::Hz, Taper::Log));
+    assert!(!f.automatable);
     assert!((f.min - 20.0).abs() < 1e-3 && (f.max - 20_000.0).abs() < 1e-1, "{f:?}");
     // Cached: the same leaked info every time.
     assert!(std::ptr::eq(info, soundcraft_vst3_host::plugin_info(&gain).unwrap()));
@@ -66,9 +78,16 @@ fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the main thread");
+        assert_eq!(soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
+        assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
     } else {
         assert_eq!(ed.value_text("13", 0.375).as_deref(), Some("\u{2212}6.0 dB"));
+        let shown = soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375).expect("level text");
+        let back = soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &shown).expect("round trip");
+        assert!((back - 0.375).abs() < 1e-6, "{shown} -> {back}");
     }
+    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
+    assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
 }
 
 #[test]
@@ -194,6 +213,29 @@ fn reset_after_all_notes_off_still_releases_held_voices() {
     p.reset();
     p.process(&mut io, 64);
     assert!(io[0].iter().all(|x| x.abs() < 1e-6), "voice still sounding after reset: {}", io[0][63]);
+}
+
+/// A reset (stop, locate, play) drops what an effect still holds from before it (#2011): the
+/// next block starts from silence, not from the old tail.
+#[test]
+fn reset_drops_what_an_effect_still_holds() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Echo")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][0] > 0.1, "the fixture carries its input into the next block");
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    p.reset();
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io.iter().flatten().all(|x| x.abs() < 1e-6), "the old tail after a reset: {}", io[0][0]);
+    // And it plays on as before once reset.
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][1] > 0.1);
 }
 
 #[test]
@@ -384,6 +426,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     assert!(ed.idle().is_empty());
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");
+        assert!(p.editor_resize(640, 480).unwrap_err().contains("main thread"), "no view is created off the main thread");
     } else {
         assert!(ed.open().is_err(), "unsupported elsewhere");
     }
@@ -391,6 +434,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     // The synth's controller has no view.
     let synth = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
     assert!(synth.editor_size().is_err());
+    assert!(synth.editor_resize(640, 480).is_err());
 }
 
 fn block_of(p: &mut soundcraft_vst3_host::Vst3Plugin, sample: f32) -> f32 {
