@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim Folder Block",
             [],
             None,
-            "{track: folder, at: position inside the block, start?: position, end?: position, clips?: [[id, start, end]] (the clips the block must still have, where they must still be, or it is refused)} — moves an edge of the block (see edit.move_block) by trimming the clips that reach it, all to the same place and no further than each of them can go. Refused in Shuffle, and when one of those is locked",
+            "{track: folder, at: position inside the block, start?: position, end?: position, clips?: [[id, start, end]] (the clips the block must still have, where they must still be, or it is refused)} — moves an edge of the block (see edit.move_block) by trimming the clips that reach it, all to the same place and no further than each of them can go. Refused in Shuffle, and when one of those is Edit Locked (a Time Locked clip can be trimmed, as on its own track)",
             has_tracks,
             trim_block
         ),
@@ -377,6 +377,12 @@ mod tests {
             assert_eq!(e.session().tracks, before.tracks, "{cmd} changed nothing");
         }
         e.session_mut().find_clip_mut(room).unwrap().edit_locked = false;
+        // Time Lock only keeps a clip from moving: it is trimmed here as it is on its own track.
+        e.session_mut().find_clip_mut(room).unwrap().time_locked = true;
+        assert!(e.execute("edit.move_block", &json!({"track": drums, "at": 12_000, "by": 500})).unwrap_err().to_string().contains("locked"));
+        let trimmed = e.execute("edit.trim_block", &json!({"track": drums, "at": 12_000, "end": 29_000})).unwrap();
+        assert!(trimmed["trimmed"].as_u64() > Some(0), "{trimmed}");
+        e.session_mut().find_clip_mut(room).unwrap().time_locked = false;
         e.session_mut().edit.edit_mode = EditMode::Shuffle;
         assert!(e.execute("edit.move_block", &json!({"track": drums, "at": 12_000, "by": 500})).unwrap_err().to_string().contains("Shuffle"));
     }
