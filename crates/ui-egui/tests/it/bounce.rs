@@ -104,6 +104,37 @@ fn a_bounce_renders_across_frames_with_progress_until_its_file_is_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn publication_has_its_own_frame_and_escape_does_not_cancel_it() {
+    let dir = scratch("bounce-publish-frame");
+    let mut h = harness();
+    let path = dir.join("Mix.wav");
+    bounce_from_dialog(&mut h, &path);
+    let mut calls = 0;
+    while !h.state().bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+        assert!(h.state().bounce.is_some(), "publication was not deferred to another frame");
+        h.step();
+        calls += 1;
+        assert!(calls < MAX_FRAMES);
+    }
+    h.get_by_label("Writing the finished file");
+    assert_eq!(h.state().ui.announcement, "Publishing Mix.wav");
+    // Run the modal without polling the worker; Esc must not discard a partially published file.
+    let ctx = h.ctx.clone();
+    let raw = egui::RawInput {
+        events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        ..Default::default()
+    };
+    ctx.run_ui(raw, |ui| soundcraft_ui_egui::bounce::show(h.state_mut(), ui.ctx())).textures_delta.clear();
+    assert!(h.state().bounce.is_some());
+    finish_bounce(&mut h);
+    assert!(h.state().ui.status.starts_with("Bounced Mix.wav"));
+    assert!(path.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_bounce_keeps_going_while_the_window_is_hidden() {
     let dir = scratch("bounce-hidden");
@@ -209,7 +240,7 @@ fn bounce_with(h: &mut Harness<'_, SoundApp>, file: &Path, bit_depth: &str, dith
     }
     h.get_by_label("Bounce").click();
     h.run_steps(3);
-    h.run();
+    finish_bounce(h);
     assert!(h.state().bounce.is_none());
     assert!(file.exists(), "{}", h.state().ui.status);
 }
