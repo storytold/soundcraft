@@ -7,15 +7,31 @@ use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::{MAX_EVENTS, Note, Sequence};
-use soundcraft_model::ClipContent;
+use soundcraft_model::{ClipContent, ClipId};
 use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "midi.notes_copy", "Copy Notes", [], None, "{clip, indices: [n]}", always, copy),
         cmd!("midi.notes_cut", "Cut Notes", [], None, "{clip, indices: [n]}", always, cut),
-        cmd!("midi.notes_paste", "Paste Notes", [], None, "{clip, at_ticks} (the first copied note lands there)", always, paste),
-        cmd!("midi.notes_duplicate", "Duplicate Notes", [], None, "{clip, indices: [n], ticks?: the notes' own span}", always, duplicate),
+        cmd!(
+            "midi.notes_paste",
+            "Paste Notes",
+            [],
+            None,
+            "{clip, at_ticks} (the first copied note lands there; past_end in the reply counts notes after the clip's end, which don't sound)",
+            always,
+            paste
+        ),
+        cmd!(
+            "midi.notes_duplicate",
+            "Duplicate Notes",
+            [],
+            None,
+            "{clip, indices: [n], ticks?: the notes' own span} (past_end in the reply counts notes after the clip's end, which don't sound)",
+            always,
+            duplicate
+        ),
     ]
 }
 
@@ -28,11 +44,12 @@ fn seq_mut<'a>(e: &'a mut Engine, p: &Value, cmd: &str) -> Result<&'a mut Sequen
     }
 }
 
-fn indices(p: &Value) -> BTreeSet<usize> {
+/// The note numbers in `indices`. A missing list or an entry that is not one is refused, never read as "none".
+fn indices(p: &Value, cmd: &str) -> Result<BTreeSet<usize>> {
     p.get("indices")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect())
-        .unwrap_or_default()
+        .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
+        .ok_or_else(|| bad(cmd, "`indices` must be a list of note numbers"))
 }
 
 /// The notes at `p`'s indices, without changing the clip.
@@ -43,7 +60,7 @@ fn chosen(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<Note>> {
         Some(_) => return Err(bad(cmd, "not a MIDI clip")),
         None => return Err(bad(cmd, "no such clip")),
     };
-    let notes: Vec<Note> = indices(p).iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
+    let notes: Vec<Note> = indices(p, cmd)?.iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
     if notes.is_empty() {
         return Err(bad(cmd, "`indices` names no note"));
     }
@@ -90,6 +107,15 @@ fn moved(notes: &[Note], by: i64, cmd: &str) -> Result<Vec<Note>> {
         .collect()
 }
 
+/// How many of `notes` start at or after the clip's end. They are stored, but don't sound until the clip is extended.
+fn past_end(e: &Engine, id: ClipId, notes: &[Note]) -> usize {
+    let s = e.session();
+    let Some((_, clip)) = s.find_clip(id) else { return 0 };
+    let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+    // Playback compares samples too (`crates/mix/src/midi.rs`).
+    notes.iter().filter(|n| s.tempo.tick_to_samples(base.saturating_add(n.start), s.sample_rate) >= clip.end()).count()
+}
+
 fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
     copy_as(e, p, "midi.notes_copy")
 }
@@ -106,7 +132,7 @@ fn copy_as(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
 fn cut(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_cut";
     let r = copy_as(e, p, CMD)?;
-    let idx = indices(p);
+    let idx = indices(p, CMD)?;
     let seq = seq_mut(e, p, CMD)?;
     let mut i = 0;
     seq.notes.retain(|_| {
@@ -125,7 +151,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "no notes have been copied"));
     }
     let indices = add(seq_mut(e, p, CMD)?, &notes, CMD)?;
-    Ok(json!({"pasted": notes.len(), "indices": indices}))
+    Ok(json!({"pasted": notes.len(), "indices": indices, "past_end": past_end(e, clip_id(p, CMD)?, &notes)}))
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -133,10 +159,14 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let source = chosen(e, p, CMD)?;
     let (start, length) = span(&source);
     // A copy may go earlier, but not before the clip's first tick.
-    let by = p.get("ticks").and_then(Value::as_i64).unwrap_or(length).max(start.saturating_neg());
+    let by = match p.get("ticks") {
+        None | Some(Value::Null) => length,
+        Some(v) => v.as_i64().ok_or_else(|| bad(CMD, "`ticks` must be a whole number"))?,
+    }
+    .max(start.saturating_neg());
     let notes = moved(&source, by, CMD)?;
     let indices = add(seq_mut(e, p, CMD)?, &notes, CMD)?;
-    Ok(json!({"duplicated": notes.len(), "indices": indices}))
+    Ok(json!({"duplicated": notes.len(), "indices": indices, "past_end": past_end(e, clip_id(p, CMD)?, &notes)}))
 }
 
 #[cfg(test)]
@@ -180,6 +210,51 @@ mod tests {
         let other = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
         e.execute("midi.notes_paste", &json!({"clip": other, "at_ticks": 1000})).unwrap();
         assert_eq!(starts(&mut e, other), [(1000, 60), (1150, 64)]);
+    }
+
+    #[test]
+    fn cut_and_paste_are_one_undo_step_each() {
+        let (mut e, clip) = clip_with(&[(100, 60), (250, 64)]);
+        let before = starts(&mut e, clip);
+        e.execute("midi.notes_cut", &json!({"clip": clip, "indices": [0]})).unwrap();
+        let cut = starts(&mut e, clip);
+        e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 1000})).unwrap();
+        assert_eq!(starts(&mut e, clip).len(), 2);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(starts(&mut e, clip), cut);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(starts(&mut e, clip), before);
+    }
+
+    #[test]
+    fn notes_put_past_the_clips_end_are_reported() {
+        let (mut e, clip) = clip_with(&[(0, 60), (200, 64)]);
+        let end = {
+            let s = e.session();
+            let (_, c) = s.find_clip(ClipId(clip)).unwrap();
+            s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate)
+        };
+        let all = json!([0, 1]);
+        e.execute("midi.notes_copy", &json!({"clip": clip, "indices": all})).unwrap();
+        for (at, past) in [(end - 300, 0), (end - 100, 1), (end + 10, 2)] {
+            let r = e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": at})).unwrap();
+            assert_eq!(r["past_end"], past, "pasted at {at}, clip end {end}");
+        }
+        let r = e.execute("midi.notes_duplicate", &json!({"clip": clip, "indices": all, "ticks": end})).unwrap();
+        assert_eq!(r["past_end"], 2);
+    }
+
+    #[test]
+    fn malformed_requests_are_refused() {
+        let (mut e, clip) = clip_with(&[(0, 60), (200, 64)]);
+        for (cmd, p) in [
+            ("midi.notes_copy", json!({"clip": clip, "indices": [0, "1"]})),
+            ("midi.notes_cut", json!({"clip": clip, "indices": [0, -1]})),
+            ("midi.notes_duplicate", json!({"clip": clip, "indices": [0], "ticks": "480"})),
+        ] {
+            assert!(e.execute(cmd, &p).is_err(), "{cmd} {p}");
+        }
+        assert_eq!(starts(&mut e, clip).len(), 2);
     }
 
     #[test]
