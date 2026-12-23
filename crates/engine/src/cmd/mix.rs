@@ -1,12 +1,12 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
-    tracks_required,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, range_param, str_param,
+    track_param, tracks_required, validate_automation_target,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackPlugins};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -48,22 +48,26 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.record_arm",
-            |s, t, v| set_grouped(s, t, "record", |tr| if tr.kind.has_playlist() {
+        cmd!(
+            noundo "mix.record_arm",
+            "Record Enable",
+            [],
+            Some("Shift+R"),
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks",
+            has_selection,
+            |e, p| toggle_runtime(e, p, "mix.record_arm", "record", |tr, v| if tr.kind.has_playlist() {
                 tr.mixer.record_arm = v
-            }),
-            |tr| tr.mixer.record_arm
-        )),
-        cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.input_monitor",
-            |s, t, v| set_grouped(s, t, "input_monitor", |tr| tr.mixer.input_monitor = v),
-            |tr| tr.mixer.input_monitor
-        )),
+            }, |tr| tr.mixer.record_arm)
+        ),
+        cmd!(
+            noundo "mix.input_monitor",
+            "Input Monitoring",
+            [],
+            Some("Shift+I"),
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks",
+            has_selection,
+            |e, p| toggle_runtime(e, p, "mix.input_monitor", "input_monitor", |tr, v| tr.mixer.input_monitor = v, |tr| tr.mixer.input_monitor)
+        ),
         cmd!("mix.phase_invert", "Phase Invert", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
             e,
             p,
@@ -101,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Plugin",
             [],
             None,
-            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {id: value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}",
+            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: index from 0 | letter from a, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot (one track only), and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Unknown keys and invalid values are errors; two keys that resolve to the same id are an error and nothing is stored.",
             has_selection,
             insert
         ),
@@ -111,17 +115,25 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bypass Insert",
             [],
             None,
-            "{track? (absent: the first selected track) | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [0..9 | a..j], value?: bool (set all; absent flips each)} (empty slots are skipped)",
+            "{track? (absent: the first selected track) | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [index from 0 | letter from a], value?: bool (set all; absent flips each)} (empty slots are skipped)",
             has_selection,
             insert_bypass
         ),
-        cmd!("mix.insert_param", "Set Plugin Parameter", [], None, "{track?, slot, param, value}", has_selection, insert_param),
+        cmd!(
+            "mix.insert_param",
+            "Set Plugin Parameter",
+            [],
+            None,
+            "{track?, slot: 0..9 | a..j | \"instrument\", param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works)}. The session stores the id.",
+            has_selection,
+            insert_param
+        ),
         cmd!(
             "mix.insert_params",
             "Set Plugin Parameters",
             [],
             None,
-            "{track?, slot, params: {id: value}, preset?: name} (unknown ids and non-numeric values are errors)",
+            "{track?, slot: 0..9 | a..j | \"instrument\", params: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}, preset?: name}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Every key is resolved before anything is stored. Unknown keys, invalid values and two keys that resolve to the same id are errors; nothing is stored if any key fails.",
             has_selection,
             insert_params
         ),
@@ -187,12 +199,28 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id>, at, value, from?}",
+            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
-        cmd!("automation.write_range", "Write Automation", [], None, "{track?, param, start?, end?, value}", has_selection, write_range),
-        cmd!("automation.clear", "Clear Automation", [], None, "{track?, param?, start?, end?}", has_selection, clear_lane),
+        cmd!(
+            "automation.write_range",
+            "Write Automation",
+            [],
+            None,
+            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            has_selection,
+            write_range
+        ),
+        cmd!(
+            "automation.clear",
+            "Clear Automation",
+            [],
+            None,
+            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            has_selection,
+            clear_lane
+        ),
         cmd!("automation.thin", "Thin", ["Edit", "Automation"], Some("Cmd+Alt+T"), "{tracks?, tolerance?: 0.1}", has_selection, |e, p| thin(
             e, p, false
         )),
@@ -391,14 +419,21 @@ fn toggle_runtime(
     e: &mut Engine,
     p: &Value,
     cmd: &str,
-    set: fn(&mut Session, TrackId, bool),
+    attr: &str,
+    set: fn(&mut soundcraft_model::Track, bool),
     get: fn(&soundcraft_model::Track) -> bool,
 ) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
+    // `"false"` read as the default would change tracks the caller meant to leave out.
+    let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, cmd, "follow_groups")?;
     let s = e.runtime_session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
     for t in &tracks {
-        set(s, *t, v);
+        if follow_groups {
+            set_grouped(s, *t, attr, |tr| set(tr, v));
+        } else if let Some(tr) = s.track_mut(*t) {
+            set(tr, v);
+        }
     }
     Ok(json!({"value": v}))
 }
@@ -462,7 +497,12 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.pan", p)?;
+    let mut tracks = tracks_required(e, "mix.pan", p)?;
+    // A track without a pan is passed over among others.
+    tracks.retain(|t| e.session().track(*t).is_some_and(|tr| soundcraft_mix::has_pan_and_sends(tr.kind)));
+    if tracks.is_empty() {
+        return Err(bad("mix.pan", "no pan on this kind of track"));
+    }
     let v = (p.get("pan").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.pan", "`pan` (number) required"))? as f32)
         .clamp(-1.0, 1.0);
     // A stereo track has one panner per channel, so it must say which: moving only the left one
@@ -549,7 +589,7 @@ fn automation_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"mode": m}))
 }
 
-fn slot_of(p: &Value, key: &str, max: usize) -> Option<usize> {
+pub(super) fn slot_of(p: &Value, key: &str, max: usize) -> Option<usize> {
     slot_value(p.get(key)?, max)
 }
 
@@ -566,14 +606,51 @@ fn slot_value(v: &Value, max: usize) -> Option<usize> {
     (i < max).then_some(i)
 }
 
-fn slot_error(cmd: &str, max: usize) -> EngineError {
-    bad(cmd, format!("`slot` must be 0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char))
+/// The slots a command takes, as its errors name them: `0..9 or a..j` for ten.
+fn slot_range(max: usize) -> String {
+    format!("0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char)
 }
 
-fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
+pub(super) fn slot_error(cmd: &str, max: usize) -> EngineError {
+    bad(cmd, format!("`slot` must be {}", slot_range(max)))
+}
+
+pub(super) fn track_slot(e: &Engine, p: &Value, cmd: &str, max: usize) -> Result<(TrackId, usize)> {
     let t = tracks_required(e, cmd, p)?.first().copied().ok_or_else(|| bad(cmd, "no track"))?;
     let slot = slot_of(p, "slot", max).ok_or_else(|| slot_error(cmd, max))?;
     Ok((t, slot))
+}
+
+/// The plugin a parameter command addresses: an insert slot, or the instrument of an
+/// instrument or MIDI track (`slot: "instrument"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PluginSlot {
+    Insert(usize),
+    Instrument,
+}
+
+pub(super) fn track_plugin_slot(e: &Engine, p: &Value, cmd: &str) -> Result<(TrackId, PluginSlot)> {
+    if p.get("slot").and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("instrument")) {
+        let t = tracks_required(e, cmd, p)?.first().copied().ok_or_else(|| bad(cmd, "no track"))?;
+        return Ok((t, PluginSlot::Instrument));
+    }
+    track_slot(e, p, cmd, INSERT_SLOTS).map(|(t, i)| (t, PluginSlot::Insert(i)))
+}
+
+fn plugin_mut<'a>(s: &'a mut Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a mut Insert> {
+    let tr = s.track_mut(t).ok_or_else(|| bad(cmd, "no track"))?;
+    match slot {
+        PluginSlot::Insert(i) => tr.mixer.inserts.get_mut(i).and_then(Option::as_mut).ok_or_else(|| bad(cmd, "empty slot")),
+        PluginSlot::Instrument => tr.instrument.as_mut().ok_or_else(|| bad(cmd, "the track has no instrument")),
+    }
+}
+
+fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a Insert> {
+    let tr = s.track(t).ok_or_else(|| bad(cmd, "no track"))?;
+    match slot {
+        PluginSlot::Insert(i) => tr.mixer.inserts.get(i).and_then(Option::as_ref).ok_or_else(|| bad(cmd, "empty slot")),
+        PluginSlot::Instrument => tr.instrument.as_ref().ok_or_else(|| bad(cmd, "the track has no instrument")),
+    }
 }
 
 /// An optional `slot`: absent (or null) means "first free"; a present but invalid value is
@@ -583,6 +660,523 @@ fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
         None | Some(Value::Null) => Ok(None),
         Some(_) => slot_of(p, "slot", max).map(Some).ok_or_else(|| slot_error(cmd, max)),
     }
+}
+
+/// Text longer than this never reaches plugin FFI. The cap is in Unicode scalar values.
+const MAX_PARAM_TEXT_CHARS: usize = 256;
+
+pub(super) fn plugin_slot_index(slot: PluginSlot) -> usize {
+    match slot {
+        PluginSlot::Insert(index) => index,
+        PluginSlot::Instrument => soundcraft_mix::INSTRUMENT_SLOT,
+    }
+}
+
+/// What the live instance made of parameter text.
+enum LiveParse {
+    Parsed(f32),
+    /// The live instance read the text and refused it.
+    Rejected,
+    /// No matching live instance, or it could not be asked.
+    Unavailable,
+}
+
+pub(super) struct ParameterValueResolver<'a> {
+    cmd: &'static str,
+    insert: Insert,
+    sample_rate: f32,
+    instance: Option<Box<dyn soundcraft_dsp::Plugin>>,
+    tried_instance: bool,
+    track: TrackId,
+    slot: usize,
+    live: Option<&'a mut dyn crate::LivePlugins>,
+    /// Whether a temporary instance may be loaded (off in the desktop app).
+    may_load: bool,
+}
+
+impl<'a> ParameterValueResolver<'a> {
+    /// Takes the caller's copy of the plugin's `Insert` (its state blob can be large): the session
+    /// cannot stay borrowed while the live plugins are, so a copy is needed, but only one.
+    pub(super) fn new(cmd: &'static str, insert: Insert, sample_rate: f32, track: TrackId, slot: usize, sources: crate::PluginSources<'a>) -> Self {
+        let crate::PluginSources { live, temporary: may_load } = sources;
+        Self { cmd, insert, sample_rate, instance: None, tried_instance: false, track, slot, live, may_load }
+    }
+
+    /// The live instance in this slot when it is the same plugin. A mismatch (the slot still holds
+    /// the previous plugin) is not a live source.
+    fn live_matches(&mut self) -> bool {
+        let Some(live) = self.live.as_mut() else { return false };
+        live.plugin_id(self.track, self.slot).as_deref() == Some(self.insert.plugin.as_str())
+    }
+
+    fn live_value_from_text(&mut self, param: &soundcraft_dsp::ParamInfo, text: &str) -> LiveParse {
+        if !self.live_matches() {
+            return LiveParse::Unavailable;
+        }
+        let at = crate::LiveSlot { track: self.track, slot: self.slot, plugin: &self.insert.plugin };
+        let Some(live) = self.live.as_mut() else { return LiveParse::Unavailable };
+        if let Some(parsed) = live.value_from_text(at, param.id, text).filter(|parsed| parsed.is_finite()) {
+            return LiveParse::Parsed(parsed);
+        }
+        // The hosts answer `None` both for text they refuse and when they cannot be asked (not on
+        // the main thread). An instance that still renders this parameter's text was asked.
+        if live.value_text(at, param.id, param.default).is_some() { LiveParse::Rejected } else { LiveParse::Unavailable }
+    }
+
+    fn live_display(&mut self, param: &soundcraft_dsp::ParamInfo, value: f32) -> String {
+        let at = crate::LiveSlot { track: self.track, slot: self.slot, plugin: &self.insert.plugin };
+        self.live.as_mut().and_then(|live| live.value_text(at, param.id, value)).map_or_else(|| param.format(value), |text| shown_text(&text))
+    }
+
+    /// One temporary instance per resolver. Created only when a string needs the plugin's parser,
+    /// then reused for every later string in the same command. Stored parameters are applied first.
+    fn instance(&mut self) -> Result<&mut (dyn soundcraft_dsp::Plugin + 'static)> {
+        if !self.may_load && self.instance.is_none() {
+            let plugin = &self.insert.plugin;
+            return Err(bad(
+                self.cmd,
+                format!(
+                    "`{plugin}` is not running in this slot yet, and the app does not load a plugin just to read text; pass a number, or send the text again once it runs"
+                ),
+            ));
+        }
+        if !self.tried_instance {
+            self.tried_instance = true;
+            let state = self.insert.state_bytes();
+            if let Some(mut created) = soundcraft_mix::create_instance(&self.insert.plugin, state.as_deref(), self.sample_rate, 512, 2) {
+                for (id, value) in &self.insert.params {
+                    created.plugin.set_param(id, *value);
+                }
+                self.instance = Some(created.plugin);
+            }
+        }
+        let cmd = self.cmd;
+        let plugin = self.insert.plugin.clone();
+        self.instance.as_deref_mut().ok_or_else(move || bad(cmd, format!("could not instantiate plugin `{plugin}` to parse parameter text")))
+    }
+
+    /// Built-in processors have no text of their own (they keep the trait's `None`), so a
+    /// temporary instance of one would only cost time: their strings go to the plain-number
+    /// fallback. Hosted plugins, and an instance already at hand, are asked.
+    fn uses_plugin_text(&self) -> bool {
+        self.instance.is_some() || soundcraft_mix::is_third_party(&self.insert.plugin)
+    }
+
+    /// Every command stores values the same way: clamped, toggles and choices rounded.
+    fn store(&self, param: &soundcraft_dsp::ParamInfo, value: f32) -> f32 {
+        param.clamp(value)
+    }
+
+    pub(super) fn resolve(&mut self, param: &soundcraft_dsp::ParamInfo, value: &Value) -> Result<f32> {
+        if let Some(number) = value.as_f64().filter(|number| number.is_finite()) {
+            return Ok(self.store(param, number as f32));
+        }
+        let text = value.as_str().ok_or_else(|| bad(self.cmd, format!("{} must be a finite number or string", param_label(param))))?;
+        let trimmed = text.trim();
+        if let Some(labelled) = labelled_value(param, trimmed) {
+            return Ok(self.store(param, labelled));
+        }
+        // Cap before any FFI. Label matching above does not call the plugin.
+        if text_too_long(text) {
+            return Err(self.invalid_text(param, text, false));
+        }
+        // The plugin's parser is not a guarantee: some units report success and return 0 for
+        // any string. Keep the value only when the plugin's own text for it agrees with what
+        // was typed, and refuse a number outside the displayed range instead of clamping it.
+        // The live instance is asked first; its display text is the round trip.
+        // A live refusal is final: a temporary instance of the same plugin would refuse it too, and
+        // loading one for bad text is slow (or fails with an unrelated error).
+        match self.live_value_from_text(param, text) {
+            LiveParse::Parsed(parsed) => return self.accept_plugin_text(param, text, parsed),
+            LiveParse::Rejected => {}
+            LiveParse::Unavailable => {
+                // A temporary CLAP or VST3 instance parses text on the main thread only. Anywhere
+                // else it can only say "no value", which would read as a typo in the user's text
+                // (rule 15). Only reached when no live instance answered.
+                if soundcraft_mix::is_third_party(&self.insert.plugin) && !soundcraft_mix::param_text_on_this_thread(&self.insert.plugin) {
+                    let (shown, id, plugin) = (shown_text(text), param.id, &self.insert.plugin);
+                    return Err(bad(
+                        self.cmd,
+                        format!("`{shown}` for `{id}` needs `{plugin}` to parse it, which it does only on the main thread; pass a number instead"),
+                    ));
+                }
+                if self.uses_plugin_text()
+                    && let Some(parsed) = self.instance()?.value_from_text(param.id, text).filter(|parsed| parsed.is_finite())
+                {
+                    return self.accept_plugin_text(param, text, parsed);
+                }
+            }
+        }
+        if !soundcraft_mix::is_third_party(&self.insert.plugin)
+            && let Some(parsed) = built_in_display_value(param, trimmed)
+        {
+            return Ok(self.store(param, parsed));
+        }
+        Err(self.invalid_text(param, text, true))
+    }
+
+    fn invalid_text(&mut self, param: &soundcraft_dsp::ParamInfo, text: &str, allow_instance: bool) -> EngineError {
+        let examples = self.examples(param, allow_instance);
+        let shown = shown_text(text);
+        bad(self.cmd, format!("`{shown}` is not a value of {}; examples: {examples}", param_label(param)))
+    }
+
+    /// `value_from_text` succeeded. Accept `parsed` only when `text` round-trips through the
+    /// plugin's display, or report a range error when `text` is a number outside that display.
+    /// A live instance supplies that display; otherwise the temporary instance does.
+    fn accept_plugin_text(&mut self, param: &soundcraft_dsp::ParamInfo, text: &str, parsed: f32) -> Result<f32> {
+        let rendered = self.rendered_text(param, parsed)?;
+        let min_text = self.rendered_text(param, param.min)?;
+        let max_text = self.rendered_text(param, param.max)?;
+        if text_outside_display_range(text, &min_text, &max_text) {
+            let shown = shown_text(text);
+            let (min_text, max_text) = (shown_text(&min_text), shown_text(&max_text));
+            return Err(bad(self.cmd, format!("`{shown}` is out of range for {} ({min_text} … {max_text})", param_label(param))));
+        }
+        if !plugin_text_matches(text, &rendered) && !text_matches_across_units(text, &rendered, &min_text, &max_text) {
+            return Err(self.invalid_text(param, text, true));
+        }
+        Ok(self.store(param, parsed))
+    }
+
+    /// Plugin display for `value`: the live instance when it is this plugin, otherwise the
+    /// temporary instance, or [`soundcraft_dsp::ParamInfo::format`] when neither has text.
+    fn rendered_text(&mut self, param: &soundcraft_dsp::ParamInfo, value: f32) -> Result<String> {
+        if self.live_matches() {
+            return Ok(self.live_display(param, value));
+        }
+        Ok(match self.instance()?.value_text(param.id, value) {
+            Some(text) => text,
+            None => param.format(value),
+        })
+    }
+
+    /// Display text at min, default and max: the live instance when it is this plugin, otherwise
+    /// the plugin's own text when a temporary instance already exists or this failure is allowed
+    /// to create one, otherwise SoundCraft's formatting.
+    fn examples(&mut self, param: &soundcraft_dsp::ParamInfo, allow_instance: bool) -> String {
+        let min = param.min;
+        let default = param.default;
+        let max = param.max;
+        if self.live_matches() {
+            let min = self.live_display(param, min);
+            let default = self.live_display(param, default);
+            let max = self.live_display(param, max);
+            return format!("{min}, {default}, {max}");
+        }
+        if ((allow_instance && self.uses_plugin_text()) || self.instance.is_some())
+            && let Ok(plugin) = self.instance()
+        {
+            let min = plugin.value_text(param.id, min).map_or_else(|| param.format(min), |text| shown_text(&text));
+            let default = plugin.value_text(param.id, default).map_or_else(|| param.format(default), |text| shown_text(&text));
+            let max = plugin.value_text(param.id, max).map_or_else(|| param.format(max), |text| shown_text(&text));
+            return format!("{min}, {default}, {max}");
+        }
+        format!("{}, {}, {}", param.format(min), param.format(default), param.format(max))
+    }
+
+    /// Test seam: the next string parse uses `instance` instead of loading the insert's plugin.
+    #[cfg(test)]
+    fn with_instance(cmd: &'static str, insert: &Insert, sample_rate: f32, instance: Box<dyn soundcraft_dsp::Plugin>) -> Self {
+        Self {
+            cmd,
+            insert: insert.clone(),
+            sample_rate,
+            instance: Some(instance),
+            tried_instance: true,
+            track: TrackId(0),
+            slot: 0,
+            live: None,
+            may_load: true,
+        }
+    }
+}
+
+/// `Name (id)` for errors and results that echo a parameter.
+fn param_label(param: &soundcraft_dsp::ParamInfo) -> String {
+    format!("{} ({})", param.name, param.id)
+}
+
+/// Toggle labels are Off/On (and true/false). Choice labels are the parameter's `choices`.
+fn labelled_value(param: &soundcraft_dsp::ParamInfo, text: &str) -> Option<f32> {
+    match param.unit {
+        soundcraft_dsp::Unit::Toggle => {
+            if text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("false") {
+                Some(0.0)
+            } else if text.eq_ignore_ascii_case("on") || text.eq_ignore_ascii_case("true") {
+                Some(1.0)
+            } else {
+                None
+            }
+        }
+        soundcraft_dsp::Unit::Choice => param.choices.iter().position(|choice| text.eq_ignore_ascii_case(choice)).map(|index| index as f32),
+        _ => None,
+    }
+}
+
+/// A built-in's value read from the text its `display` shows ([`soundcraft_dsp::ParamInfo::format`]):
+/// a number, optionally followed by that unit's suffix (`-3 dB`, `1.2 kHz`, `50%`, `2.0:1`).
+/// So a string means the same thing for every plugin: the value in the units `display` shows.
+/// A built-in's display units are its stored units, except kHz.
+fn built_in_display_value(param: &soundcraft_dsp::ParamInfo, text: &str) -> Option<f32> {
+    use soundcraft_dsp::Unit;
+    let lower = text.to_lowercase();
+    if param.unit == Unit::Db && matches!(lower.as_str(), "-inf" | "-inf db" | "\u{2212}inf db") {
+        return Some(param.min);
+    }
+    let lead = leading_float(text)?;
+    let suffix = text.get(lead.end..)?.trim().to_lowercase();
+    let scale = match (param.unit, suffix.as_str()) {
+        (_, "") => 1.0,
+        (Unit::Db, "db") | (Unit::Hz, "hz") | (Unit::Ms, "ms") | (Unit::Percent, "%") | (Unit::Ratio, ":1") => 1.0,
+        (Unit::Semitones, "st") | (Unit::Cents, "ct") | (Unit::Seconds, "s") => 1.0,
+        (Unit::Hz, "khz") => 1000.0,
+        _ => return None,
+    };
+    Some((lead.value * scale) as f32).filter(|value| value.is_finite())
+}
+
+fn text_too_long(text: &str) -> bool {
+    text.chars().nth(MAX_PARAM_TEXT_CHARS).is_some()
+}
+
+/// Text as it may appear in an error or a response: typed input or a plugin's own display.
+/// At most [`MAX_PARAM_TEXT_CHARS`] characters (then `...`), and control characters such as
+/// newlines and escapes become U+FFFD so one string cannot fake extra log lines or terminal output.
+pub(super) fn shown_text(text: &str) -> String {
+    let mut shown = String::new();
+    let mut truncated = false;
+    for (i, ch) in text.chars().enumerate() {
+        if i >= MAX_PARAM_TEXT_CHARS {
+            truncated = true;
+            break;
+        }
+        shown.push(if ch.is_control() { char::REPLACEMENT_CHARACTER } else { ch });
+    }
+    if truncated {
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// A number written at the start of `text`: optional sign (`+`, `-` or Unicode minus U+2212),
+/// digits and one decimal point. `step` is the place of the last written digit (1, 0.1, …).
+struct LeadingNumber {
+    value: f64,
+    step: f64,
+    /// Bytes consumed in the trimmed input.
+    end: usize,
+}
+
+impl LeadingNumber {
+    fn scaled(self, ratio: f64) -> Self {
+        Self { value: self.value * ratio, step: self.step * ratio, end: self.end }
+    }
+}
+
+fn split_first(text: &str) -> Option<(char, &str)> {
+    let mut chars = text.chars();
+    Some((chars.next()?, chars.as_str()))
+}
+
+fn decimal_step(frac_digits: u32) -> f64 {
+    let mut step = 1.0_f64;
+    for _ in 0..frac_digits.min(12) {
+        step /= 10.0;
+    }
+    step
+}
+
+fn leading_float(text: &str) -> Option<LeadingNumber> {
+    let s = text.trim();
+    let mut rest = s;
+    let mut buf = String::new();
+    if let Some((c, next)) = split_first(rest)
+        && (c == '+' || c == '-' || c == '\u{2212}')
+    {
+        rest = next;
+        buf.push(if c == '\u{2212}' { '-' } else { c });
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    let mut frac: u32 = 0;
+    while let Some((c, next)) = split_first(rest) {
+        if c.is_ascii_digit() {
+            rest = next;
+            buf.push(c);
+            saw_digit = true;
+            if saw_dot {
+                frac = frac.saturating_add(1);
+            }
+        } else if c == '.' && !saw_dot {
+            rest = next;
+            buf.push('.');
+            saw_dot = true;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if buf.ends_with('.') {
+        buf.pop();
+    }
+    let value = buf.parse::<f64>().ok().filter(|value| value.is_finite())?;
+    let step = if frac == 0 { 1.0 } else { decimal_step(frac) };
+    Some(LeadingNumber { value, step, end: s.len().saturating_sub(rest.len()) })
+}
+
+/// The whole trimmed string is one number, not a number plus a unit.
+fn entire_number(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let lead = leading_float(trimmed)?;
+    (lead.end == trimmed.len()).then_some(lead.value)
+}
+
+/// Trim, Unicode-lowercase and collapse inner whitespace.
+fn normalize_param_text(text: &str) -> String {
+    super::param_key::normalize_key(text)
+}
+
+/// `rendered` is `text` plus one trailing unit or label (`29` vs `29 ms`, `50` vs `50%`).
+fn display_has_one_extra_suffix(text: &str, rendered: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let Some(rest) = rendered.strip_prefix(text) else {
+        return false;
+    };
+    let suffix = rest.trim_start();
+    if suffix.is_empty() || suffix.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let sep = rest.len().saturating_sub(suffix.len());
+    if sep > 1 {
+        return false;
+    }
+    match suffix.chars().next() {
+        Some(c) if c.is_ascii_digit() || c == '.' => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn numbers_agree(input: f64, display: f64, display_step: f64) -> bool {
+    let diff = (input - display).abs();
+    // Half the last displayed digit, a 0.5% relative slack, and a floor for tiny values.
+    let tolerance = 1e-6_f64.max(0.5 * display_step.max(0.0)).max(0.005 * display.abs());
+    diff <= tolerance
+}
+
+/// True when the plugin's display `rendered` is a faithful reading of `text`.
+fn plugin_text_matches(text: &str, rendered: &str) -> bool {
+    let normalized = normalize_param_text(text);
+    let shown = normalize_param_text(rendered);
+    if normalized == shown || display_has_one_extra_suffix(&normalized, &shown) {
+        return true;
+    }
+    match (leading_float(text), leading_float(rendered)) {
+        (Some(input), Some(display)) => numbers_agree(input.value, display.value, display.step),
+        _ => false,
+    }
+}
+
+/// The unit after the number at the start of `text`, normalized: `khz` for `20.00 kHz`, empty for a
+/// bare number.
+fn unit_after(text: &str, number: &LeadingNumber) -> String {
+    normalize_param_text(text.trim().get(number.end..).unwrap_or_default())
+}
+
+/// How many of `to` one `from` is, for units a display switches between as the value grows:
+/// `Hz` and `kHz`, `ms` and `s`, or a bare number and `k`. `None` when they aren't related so.
+fn unit_ratio(from: &str, to: &str) -> Option<f64> {
+    let thousand = |small: &str, large: &str| large.strip_prefix('k') == Some(small) || (!large.is_empty() && small.strip_prefix('m') == Some(large));
+    if from == to {
+        Some(1.0)
+    } else if thousand(to, from) {
+        Some(1000.0)
+    } else if thousand(from, to) {
+        Some(0.001)
+    } else {
+        None
+    }
+}
+
+/// The smaller of the units at the parameter's endpoints, which a bare number is taken to be in
+/// (`500` between `20.0 Hz` and `20.00 kHz` is 500 Hz).
+fn smaller_unit(a: String, b: String) -> String {
+    if unit_ratio(&a, &b).is_some_and(|r| r > 1.0) { b } else { a }
+}
+
+/// As [`plugin_text_matches`], for a display that shows the value in another unit than `text`:
+/// `5000` or `5000 Hz`, shown as `5.00 kHz`.
+fn text_matches_across_units(text: &str, rendered: &str, min_text: &str, max_text: &str) -> bool {
+    let (Some(input), Some(display)) = (leading_float(text), leading_float(rendered)) else {
+        return false;
+    };
+    let mut unit = unit_after(text, &input);
+    if unit.is_empty() {
+        let (Some(min_n), Some(max_n)) = (leading_float(min_text), leading_float(max_text)) else {
+            return false;
+        };
+        unit = smaller_unit(unit_after(min_text, &min_n), unit_after(max_text, &max_n));
+    }
+    unit_ratio(&unit, &unit_after(rendered, &display))
+        .is_some_and(|ratio| ratio != 1.0 && numbers_agree(input.value * ratio, display.value, display.step))
+}
+
+/// `text` is a bare number outside the numeric display at the parameter's endpoints. Endpoints in
+/// related units (`20.0 Hz` and `20.00 kHz`) are compared in the smaller one; in unrelated units
+/// they say nothing about a bare number, so there is no range error.
+/// The slack is half the endpoint's last digit (so `30.4` is still inside a `30` that has no
+/// decimals) and not the round-trip's relative tolerance, which would widen the legal range.
+fn text_outside_display_range(text: &str, min_text: &str, max_text: &str) -> bool {
+    let Some(number) = entire_number(text) else {
+        return false;
+    };
+    let (Some(mut min_n), Some(mut max_n)) = (leading_float(min_text), leading_float(max_text)) else {
+        return false;
+    };
+    let (min_unit, max_unit) = (unit_after(min_text, &min_n), unit_after(max_text, &max_n));
+    match unit_ratio(&min_unit, &max_unit) {
+        Some(ratio) if ratio > 1.0 => min_n = min_n.scaled(ratio),
+        Some(ratio) if ratio < 1.0 => max_n = max_n.scaled(1000.0),
+        Some(_) => {}
+        // `0` and `100 %`: one end without its unit is still the same scale.
+        None if min_unit.is_empty() || max_unit.is_empty() => {}
+        None => return false,
+    }
+    let (lo, lo_step, hi, hi_step) = if min_n.value <= max_n.value {
+        (min_n.value, min_n.step, max_n.value, max_n.step)
+    } else {
+        (max_n.value, max_n.step, min_n.value, min_n.step)
+    };
+    let lo_tol = 1e-6_f64.max(0.5 * lo_step.max(0.0));
+    let hi_tol = 1e-6_f64.max(0.5 * hi_step.max(0.0));
+    number < lo - lo_tol || number > hi + hi_tol
+}
+
+/// One parameter key: an id, a whole number, or a name. The result is the parameter to store.
+pub(super) fn lookup_param<'a>(cmd: &str, info: &'a soundcraft_dsp::PluginInfo, key: &str) -> Result<&'a soundcraft_dsp::ParamInfo> {
+    super::param_key::resolve_param(info, key).map_err(|err| bad(cmd, err.to_string()))
+}
+
+/// Every key of a `params` object, resolved before any value is parsed or stored.
+pub(super) fn bind_param_values<'a>(
+    cmd: &str,
+    info: &'a soundcraft_dsp::PluginInfo,
+    obj: &'a serde_json::Map<String, Value>,
+) -> Result<Vec<(&'a soundcraft_dsp::ParamInfo, &'a Value)>> {
+    let bound = super::param_key::resolve_unique_params(info, obj.keys().map(String::as_str)).map_err(|err| bad(cmd, err.to_string()))?;
+    let mut out = Vec::with_capacity(bound.len());
+    for (key, param) in bound {
+        let Some(value) = obj.get(key) else {
+            return Err(bad(cmd, format!("`{key}` has no value")));
+        };
+        out.push((param, value));
+    }
+    Ok(out)
 }
 
 /// Which tracks `mix.insert` fills: one (`track`, or the first selected track, as before), or
@@ -644,18 +1238,27 @@ fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track
 }
 
 /// The plugin with its default parameters and any `params` given, checked before anything changes.
-fn new_insert(p: &Value, info: &soundcraft_dsp::PluginInfo) -> Result<Insert> {
+/// `at` is the one track and slot it goes to; parameter text is then parsed by the live instance
+/// there when the app has the same plugin loaded. Many tracks have no single instance to ask.
+fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate: f32, at: Option<(TrackId, usize)>) -> Result<Insert> {
     let mut ins = Insert::new(info.id);
     for pi in info.params {
         ins.params.insert(pi.id.to_string(), pi.default);
     }
-    if let Some(obj) = p.get("params").and_then(Value::as_object) {
-        for (k, v) in obj {
-            let Some(pi) = info.params.iter().find(|x| x.id == k) else {
-                return Err(bad("mix.insert", format!("`{}` has no parameter `{k}`", info.id)));
-            };
-            let val = v.as_f64().map_or(pi.default, |f| (f as f32).clamp(pi.min, pi.max));
-            ins.params.insert(k.clone(), val);
+    if let Some(params) = p.get("params") {
+        let obj = params.as_object().ok_or_else(|| bad("mix.insert", "`params` must be an object"))?;
+        // Every key resolves before a value is parsed or the slot is written.
+        let bound = bind_param_values("mix.insert", info, obj)?;
+        let (t, slot) = at.unwrap_or((TrackId(0), 0));
+        let mut sources = e.plugin_sources();
+        if at.is_none() {
+            sources.live = None;
+        }
+        // `ins` takes each value as it resolves, so the resolver keeps its own copy of the defaults.
+        let mut resolver = ParameterValueResolver::new("mix.insert", ins.clone(), rate, t, slot, sources);
+        for (pi, v) in bound {
+            let val = resolver.resolve(pi, v)?;
+            ins.params.insert(pi.id.to_string(), val);
         }
     }
     Ok(ins)
@@ -671,18 +1274,21 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", format!("unknown plugin `{plugin}`")))?;
     let targets = insert_targets(e, p)?;
     let explicit = optional_slot(p, "mix.insert", INSERT_SLOTS)?;
-    let ins = new_insert(p, info)?;
+    let rate = e.session().sample_rate.as_f64() as f32;
     let ids = match targets {
         InsertTargets::One(t) => {
-            let s = e.session_mut();
-            let tr = s.track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
-            // As for many tracks: a track that can't take the plugin is refused, not given an insert that does nothing.
-            if let Some(reason) = insert_unsuitable(tr, info) {
-                return Err(bad("mix.insert", reason));
-            }
-            let slot = explicit
-                .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
-                .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;
+            let slot = {
+                let tr = e.session().track(t).ok_or_else(|| bad("mix.insert", "no track"))?;
+                // As for many tracks: a track that can't take the plugin is refused, not given an insert that does nothing.
+                if let Some(reason) = insert_unsuitable(tr, info) {
+                    return Err(bad("mix.insert", reason));
+                }
+                explicit
+                    .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
+                    .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?
+            };
+            let ins = new_insert(e, p, info, rate, Some((t, slot)))?;
+            let tr = e.session_mut().track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 *sl = Some(ins);
             }
@@ -692,6 +1298,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         InsertTargets::Many(ids) => ids,
     };
+    let ins = new_insert(e, p, info, rate, None)?;
     let s = e.session();
     let tracks: Vec<&soundcraft_model::Track> = ids.iter().filter_map(|t| s.track(*t)).collect();
     let slot = explicit.or_else(|| shared_free_slot(tracks.iter().copied().filter(|tr| insert_unsuitable(tr, info).is_none())));
@@ -780,11 +1387,11 @@ fn bypass_slots(p: &Value) -> Result<Vec<usize>> {
         (Some(_), Some(_)) => return Err(bad(BYPASS, "pass `slot` or `slots`, not both")),
         (Some(_), None) => return slot_of(p, "slot", INSERT_SLOTS).map(|s| vec![s]).ok_or_else(|| slot_error(BYPASS, INSERT_SLOTS)),
         (None, Some(Value::Array(a))) if !a.is_empty() => a,
-        _ => return Err(bad(BYPASS, "`slot` or `slots` (a non-empty list of 0..9 or a..j) required")),
+        _ => return Err(bad(BYPASS, format!("`slot` or `slots` (a non-empty list of {}) required", slot_range(INSERT_SLOTS)))),
     };
     let mut out = Vec::with_capacity(list.len());
     for v in list {
-        let s = slot_value(v, INSERT_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be 0..9 or a..j, not {v}")))?;
+        let s = slot_value(v, INSERT_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be {}, not {v}", slot_range(INSERT_SLOTS))))?;
         if !out.contains(&s) {
             out.push(s);
         }
@@ -863,22 +1470,41 @@ fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+/// A finite JSON number as a stored value; `None` for text (or anything else) the resolver reads.
+pub(super) fn finite_number(value: &Value) -> Option<f32> {
+    value.as_f64().filter(|number| number.is_finite()).map(|number| number as f32)
+}
+
 fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.insert_param", INSERT_SLOTS)?;
-    let param = str_param(p, "param").ok_or_else(|| bad("mix.insert_param", "`param` required"))?.to_string();
-    let value =
-        p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.insert_param", "`value` must be a number"))? as f32;
-    let s = e.session_mut();
-    let ins =
-        s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad("mix.insert_param", "empty slot"))?;
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_param", "unknown plugin"))?;
-    let pi =
-        info.params.iter().find(|x| x.id == param).ok_or_else(|| bad("mix.insert_param", format!("`{}` has no parameter `{param}`", info.id)))?;
-    let v = value.clamp(pi.min, pi.max);
-    ins.params.insert(param.clone(), v);
+    let (t, slot) = track_plugin_slot(e, p, "mix.insert_param")?;
+    let param = param_id("mix.insert_param", p, "param")?;
+    let value = p.get("value").ok_or_else(|| bad("mix.insert_param", "`value` must be a finite number or string"))?;
+    let plugin = plugin_ref(e.session(), t, slot, "mix.insert_param")?.plugin.clone();
+    let index = plugin_slot_index(slot);
+    let Some(info) = super::clap::plugin_info(&plugin) else {
+        return Err(bad("mix.insert_param", format!("unknown plugin `{plugin}`")));
+    };
+    let pi = lookup_param("mix.insert_param", info, &param)?;
+    // A knob drag sends a number on every tick: store it without copying the insert (and its
+    // state blob). Only text needs the resolver, and with it one copy.
+    let v = if let Some(number) = finite_number(value) {
+        pi.clamp(number)
+    } else {
+        let ins = plugin_ref(e.session(), t, slot, "mix.insert_param")?.clone();
+        let rate = e.session().sample_rate.as_f64() as f32;
+        let sources = e.plugin_sources();
+        let mut resolver = ParameterValueResolver::new("mix.insert_param", ins, rate, t, index, sources);
+        resolver.resolve(pi, value)?
+    };
+    let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_param")?;
+    ins.params.insert(pi.id.to_string(), v);
     let plugin = ins.plugin.clone();
-    let (linked, skipped) = link_plugin_controls(s, t, slot, &plugin, &[(param, v)], None);
-    Ok(json!({"value": v, "linked": linked, "skipped": skipped}))
+    // Linked controls belong to an insert slot; an instrument has none.
+    let (linked, skipped) = match slot {
+        PluginSlot::Insert(i) => link_plugin_controls(e.session_mut(), t, i, &plugin, &[(pi.id.to_string(), v)], None),
+        PluginSlot::Instrument => (Vec::new(), 0),
+    };
+    Ok(json!({"value": v, "param": pi.id, "id": pi.id, "name": pi.name, "linked": linked, "skipped": skipped}))
 }
 
 /// Linked plugin controls: siblings holding the same plugin in the same slot take the same values,
@@ -914,43 +1540,30 @@ fn link_plugin_controls(
     (linked, skipped)
 }
 
-/// Apply many parameters at once (preset recall); values are clamped. Unknown ids and
-/// non-numeric values are errors, not silent no-ops: a typo must not look like success.
+/// Apply many parameters at once (preset recall); values are clamped. Unknown keys and
+/// invalid values are errors, not silent no-ops: a typo must not look like success.
 fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.insert_params", INSERT_SLOTS)?;
+    let (t, slot) = track_plugin_slot(e, p, "mix.insert_params")?;
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let preset = str_param(p, "preset").map(str::to_string);
-    let s = e.session_mut();
-    let ins = s
-        .track_mut(t)
-        .and_then(|tr| tr.mixer.inserts.get_mut(slot))
-        .and_then(Option::as_mut)
-        .ok_or_else(|| bad("mix.insert_params", "empty slot"))?;
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", "unknown plugin"))?;
-    let mut unknown: Vec<&str> = Vec::new();
-    let mut non_numeric: Vec<&str> = Vec::new();
-    for (k, v) in &obj {
-        if !info.params.iter().any(|x| x.id == k.as_str()) {
-            unknown.push(k.as_str());
-        } else if v.as_f64().is_none_or(|f| !f.is_finite()) {
-            non_numeric.push(k.as_str());
+    let ins = plugin_ref(e.session(), t, slot, "mix.insert_params")?.clone();
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", format!("unknown plugin `{}`", ins.plugin)))?;
+    // Keys first, including duplicates, so a later failure cannot store an earlier value.
+    let bound = bind_param_values("mix.insert_params", info, &obj)?;
+    let index = plugin_slot_index(slot);
+    let rate = e.session().sample_rate.as_f64() as f32;
+    let mut values = Vec::with_capacity(bound.len());
+    {
+        let sources = e.plugin_sources();
+        let mut resolver = ParameterValueResolver::new("mix.insert_params", ins, rate, t, index, sources);
+        for (pi, value) in bound {
+            values.push((pi.id.to_string(), resolver.resolve(pi, value)?));
         }
     }
-    if !unknown.is_empty() {
-        unknown.sort_unstable();
-        return Err(bad("mix.insert_params", format!("`{}` has no parameter(s): {}", info.id, unknown.join(", "))));
-    }
-    if !non_numeric.is_empty() {
-        non_numeric.sort_unstable();
-        return Err(bad("mix.insert_params", format!("parameter(s) need a numeric value: {}", non_numeric.join(", "))));
-    }
-    let mut set: Vec<(String, f32)> = Vec::new();
-    for (k, v) in obj {
-        if let (Some(pi), Some(f)) = (info.params.iter().find(|x| x.id == k), v.as_f64().filter(|f| f.is_finite())) {
-            let v = (f as f32).clamp(pi.min, pi.max);
-            ins.params.insert(k.clone(), v);
-            set.push((k, v));
-        }
+    let set: Vec<(String, f32)> = values;
+    let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_params")?;
+    for (k, value) in &set {
+        ins.params.insert(k.clone(), *value);
     }
     if let Some(name) = &preset {
         ins.preset = name.clone();
@@ -958,7 +1571,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = ins.plugin.clone();
     // Naming a preset without setting values (a save) stays on this insert: a linked member may hold
     // other settings, and the name must not be put on them.
-    let (linked, skipped) = if set.is_empty() { (Vec::new(), 0) } else { link_plugin_controls(s, t, slot, &plugin, &set, preset.as_deref()) };
+    let (linked, skipped) = match slot {
+        PluginSlot::Insert(i) if !set.is_empty() => link_plugin_controls(e.session_mut(), t, i, &plugin, &set, preset.as_deref()),
+        _ => (Vec::new(), 0),
+    };
     Ok(json!({"set": set.len(), "linked": linked, "skipped": skipped}))
 }
 
@@ -979,17 +1595,13 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
         "mix.instrument_transfer" => {
             let from = tracks_required(e, id, p).ok().and_then(|t| t.first().copied());
             let to = track_param(e, id, p, "to_track").ok().flatten();
-            let instrument_track = |t| e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::Instrument);
+            let has_slot = |t| super::instrument::has_instrument_slot(e, t);
             let has_instrument = |t| e.session().track(t).is_some_and(|tr| tr.instrument.is_some());
             match (from, to) {
                 // The instrument it replaces is named too: Undo brings that one back with the state
                 // it last stored, so a host must store its live state first or refuse.
                 (Some(from), Some(to))
-                    if from != to
-                        && instrument_track(from)
-                        && instrument_track(to)
-                        && has_instrument(from)
-                        && super::flag_param(p, id, "copy").is_ok() =>
+                    if from != to && has_slot(from) && has_slot(to) && has_instrument(from) && super::flag_param(p, id, "copy").is_ok() =>
                 {
                     vec![(from, soundcraft_mix::INSTRUMENT_SLOT), (to, soundcraft_mix::INSTRUMENT_SLOT)]
                 }
@@ -1033,7 +1645,7 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     const CMD: &str = "mix.insert_transfer";
     let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
     let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
-    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`to_slot` must be 0..9 or a..j"))?;
+    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, format!("`to_slot` must be {}", slot_range(INSERT_SLOTS))))?;
     let copy = super::flag_param(p, CMD, "copy")?;
     if (t, from) == (to_t, to) {
         return Err(bad(CMD, "the insert is already in that slot"));
@@ -1110,12 +1722,17 @@ pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>
     Ok((t, optional_slot(p, "mix.send", SEND_SLOTS)?))
 }
 
+const NO_SENDS: &str = "no sends on this kind of track";
+
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").ok_or_else(|| bad("mix.send", "`bus` required"))?.to_string();
     let (t, explicit) = send_slot_target(e, p)?;
     let s = e.session_mut();
     let bid = s.bus_by_name(&bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?;
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
+    if !soundcraft_mix::has_pan_and_sends(tr.kind) {
+        return Err(bad("mix.send", NO_SENDS));
+    }
     let slot = explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?;
     // Re-targeting an existing send keeps its level, pan, mute and pre/post setting.
     let old_level = tr.mixer.sends.get(slot).and_then(Option::as_ref).map(|old| old.level_db);
@@ -1195,23 +1812,80 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"send": out}))
 }
 
-fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
-    str_param(p, "param").map_or(Ok(AutoParam::Volume), |s| AutoParam::parse(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
+fn parsed_lane(p: &Value, cmd: &str) -> Result<AutoParam> {
+    str_param(p, "param")
+        .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
-/// Refuses a plug-in lane whose parameter the plug-in in that slot doesn't have, on any of
-/// `tracks`: a typo must not look like success. An empty slot, and a plug-in whose parameters
-/// aren't known here, can't be checked and pass.
-fn check_plugin_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
-    let AutoParam::Plugin { slot, param: name } = param else {
-        return Ok(());
+/// A `plugin:<slot>:<key>` lane against the plugin in that slot: the lane of the parameter whose
+/// id or name (case-insensitive) is `key`, stored under the parameter's id. A key the plugin
+/// doesn't have is an error.
+///
+/// An empty slot, and a plugin whose parameters aren't known here (not installed, say), have
+/// nothing to resolve against: the key is kept as given, so a session's lanes on a missing plugin
+/// can still be edited by their id. Every key is capped at
+/// [`super::param_key::MAX_PARAM_KEY_CHARS`]. AU and VST3 have no group separate from the name;
+/// CLAP names already include `Module/Name`.
+pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &str) -> Result<AutoParam> {
+    let AutoParam::Plugin { slot, param: key } = param else {
+        return Ok(param.clone());
     };
+    // Before the early return: a slot with nothing to resolve against must not store a key the resolver would reject.
+    if key.chars().nth(super::param_key::MAX_PARAM_KEY_CHARS).is_some() {
+        return Err(bad(cmd, super::param_key::ResolveError::TooLong.to_string()));
+    }
+    let Some(info) = tr.plugin_at(*slot).and_then(|insert| super::clap::plugin_info(&insert.plugin)) else {
+        return Ok(param.clone());
+    };
+    let resolved = super::param_key::resolve_automation_param(info, key).map_err(|err| bad(cmd, err.to_string()))?;
+    Ok(AutoParam::Plugin { slot: *slot, param: resolved.id.to_string() })
+}
+
+/// The view string `tr` stores for `view`. A plugin parameter given by name is stored by its id, the
+/// key its lane has, so the lane on show is the one that gets written.
+pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -> Result<String> {
+    let Some(param @ AutoParam::Plugin { .. }) = soundcraft_model::parse_auto_param(view) else {
+        return Ok(view.to_string());
+    };
+    let lane = match resolve_automation_lane(tr, &param, cmd) {
+        // A lane left behind by a plugin since replaced goes by its exact stored id.
+        Err(_) if tr.lane(&param).is_some() => param,
+        resolved => resolved?,
+    };
+    Ok(match lane {
+        AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param } => format!("plugin:instrument:{param}"),
+        AutoParam::Plugin { slot, param } => format!("plugin:{}:{param}", char::from(b'a'.saturating_add(slot))),
+        _ => view.to_string(),
+    })
+}
+
+/// A resolved lane the plug-in doesn't offer for automation is refused, before any track is written.
+fn validate_automation_lanes(e: &Engine, cmd: &str, lanes: &[(TrackId, AutoParam)]) -> Result<()> {
+    for (t, lane) in lanes {
+        validate_automation_target(e, cmd, &[*t], lane)?;
+    }
+    Ok(())
+}
+
+fn resolve_automation_lanes(session: &Session, tracks: &[TrackId], param: &AutoParam, cmd: &str) -> Result<Vec<(TrackId, AutoParam)>> {
+    let mut out = Vec::with_capacity(tracks.len());
+    for id in tracks {
+        let tr = session.track(*id).ok_or_else(|| bad(cmd, "no track"))?;
+        out.push((*id, resolve_automation_lane(tr, param, cmd)?));
+    }
+    Ok(out)
+}
+
+/// An instrument lane (`plugin:instrument:<id>`) needs an instrument on every track. The resolver
+/// lets an empty slot through, so without this the lane would be written and silently drive
+/// nothing (rule 15). An unknown parameter is refused by [`resolve_automation_lanes`].
+fn check_instrument_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
+    if !matches!(param, AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, .. }) {
+        return Ok(());
+    }
     for t in tracks {
-        let ins = e.session().track(*t).and_then(|tr| tr.mixer.inserts.get(usize::from(*slot))).and_then(Option::as_ref);
-        if let Some(info) = ins.and_then(|i| super::clap::plugin_info(&i.plugin))
-            && !info.params.iter().any(|x| x.id == name.as_str())
-        {
-            return Err(bad(cmd, format!("`{}` has no parameter `{name}`", info.id)));
+        if e.session().track(*t).is_none_or(|tr| tr.instrument.is_none()) {
+            return Err(bad(cmd, format!("track {} has no instrument", t.0)));
         }
     }
     Ok(())
@@ -1220,16 +1894,20 @@ fn check_plugin_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoPara
 /// With `from` (a write pass's previous point), the points between `from` and `at` are removed first.
 /// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "automation.set_point", p)?;
-    let param = lane_param(p, "automation.set_point")?;
-    check_plugin_lane(e, "automation.set_point", &tracks, &param)?;
-    let at = position_param(e, "automation.set_point", p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
-    let from = position_param(e, "automation.set_point", p, "from")?;
-    let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.set_point", "`value` required"))? as f32;
+    let cmd = "automation.set_point";
+    let tracks = tracks_required(e, cmd, p)?;
+    let parsed = parsed_lane(p, cmd)?;
+    let at = position_param(e, cmd, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
+    let from = position_param(e, cmd, p, "from")?;
+    let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
+    // Resolve every track before writing, so one unknown name leaves the others untouched.
+    check_instrument_lane(e, cmd, &tracks, &parsed)?;
+    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
+    validate_automation_lanes(e, cmd, &lanes)?;
     let s = e.session_mut();
-    for t in &tracks {
+    for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
-            let lane = tr.lane_mut(&param);
+            let lane = tr.lane_mut(param);
             if let Some(from) = from {
                 lane.clear_range(from.saturating_add(1), at);
             }
@@ -1241,16 +1919,19 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "automation.write_range", p)?;
-    let param = lane_param(p, "automation.write_range")?;
-    check_plugin_lane(e, "automation.write_range", &tracks, &param)?;
-    let r = range_param(e, "automation.write_range", p)?;
-    let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.write_range", "`value` required"))? as f32;
+    let cmd = "automation.write_range";
+    let tracks = tracks_required(e, cmd, p)?;
+    let parsed = parsed_lane(p, cmd)?;
+    let r = range_param(e, cmd, p)?;
+    let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
+    check_instrument_lane(e, cmd, &tracks, &parsed)?;
+    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
+    validate_automation_lanes(e, cmd, &lanes)?;
     let s = e.session_mut();
-    for t in &tracks {
+    for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
-            let def = current_value(tr, &param);
-            tr.lane_mut(&param).write_range(r.start, r.end, v, def);
+            let def = current_value(tr, param);
+            tr.lane_mut(param).write_range(r.start, r.end, v, def);
         }
     }
     Ok(json!({}))
@@ -1265,20 +1946,43 @@ pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> 
         AutoParam::SendLevel(i) => tr.mixer.sends.get(usize::from(*i)).and_then(Option::as_ref).map_or(-144.0, |s| s.level_db),
         AutoParam::SendPan(i) => tr.mixer.sends.get(usize::from(*i)).and_then(Option::as_ref).map_or(0.0, |s| s.pan),
         AutoParam::SendMute(i) => tr.mixer.sends.get(usize::from(*i)).and_then(Option::as_ref).map_or(0.0, |s| f32::from(u8::from(s.mute))),
-        AutoParam::Plugin { slot, param } => {
-            tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref).and_then(|i| i.params.get(param).copied()).unwrap_or(0.0)
-        }
+        // A parameter the session holds no value for (a hosted instrument made by `track.new`)
+        // starts from the plugin's default, not 0.
+        AutoParam::Plugin { slot, param } => tr.plugin_at(*slot).map_or(0.0, |i| {
+            i.params
+                .get(param)
+                .copied()
+                .or_else(|| super::clap::plugin_info(&i.plugin).and_then(|info| info.param(param)).map(|pi| pi.default))
+                .unwrap_or(0.0)
+        }),
     }
 }
 
 fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "automation.clear", p)?;
-    let param = if str_param(p, "param").is_some() { Some(lane_param(p, "automation.clear")?) } else { None };
-    let r = range_param(e, "automation.clear", p)?;
+    let cmd = "automation.clear";
+    let tracks = tracks_required(e, cmd, p)?;
+    let parsed = if str_param(p, "param").is_some() { Some(parsed_lane(p, cmd)?) } else { None };
+    let r = range_param(e, cmd, p)?;
     let (a, b) = if r.is_empty() { (i64::MIN, i64::MAX) } else { (r.start, r.end) };
+    let lanes: Vec<(TrackId, Option<AutoParam>)> = match &parsed {
+        Some(param) => {
+            let mut out = Vec::with_capacity(tracks.len());
+            for id in &tracks {
+                let tr = e.session().track(*id).ok_or_else(|| bad(cmd, "no track"))?;
+                let lane = match resolve_automation_lane(tr, param, cmd) {
+                    // A lane left behind by a plugin since replaced goes by its exact stored id.
+                    Err(_) if tr.lane(param).is_some() => param.clone(),
+                    resolved => resolved?,
+                };
+                out.push((*id, Some(lane)));
+            }
+            out
+        }
+        None => tracks.iter().copied().map(|t| (t, None)).collect(),
+    };
     let s = e.session_mut();
     let mut n = 0;
-    for t in &tracks {
+    for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
             for l in &mut tr.automation {
                 if param.as_ref().is_none_or(|x| x == &l.param) {
@@ -1306,23 +2010,35 @@ fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
 }
 
 fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
-    let tracks = tracks_required(e, "automation.write_to_current", p)?;
-    let r = range_param(e, "automation.write_to_current", p)?;
-    let s = e.session_mut();
+    let cmd = "automation.write_to_current";
+    let tracks = tracks_required(e, cmd, p)?;
+    let r = range_param(e, cmd, p)?;
+    // The shown lane may name a plugin parameter. Existing lanes are already stored keys.
+    let mut plan = Vec::with_capacity(tracks.len());
     for t in &tracks {
+        let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
+        let params = if all {
+            let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
+            v.extend(tr.automation.iter().map(|l| l.param.clone()));
+            v.sort();
+            v.dedup();
+            v
+        } else {
+            let parsed = soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
+            // The lane written is the one in the track's view, which can name a parameter the plug-in
+            // in that slot has since stopped offering for automation.
+            let lane = resolve_automation_lane(tr, &parsed, cmd)?;
+            validate_automation_target(e, cmd, &[*t], &lane)?;
+            vec![lane]
+        };
+        plan.push((*t, params));
+    }
+    let s = e.session_mut();
+    for (t, params) in &plan {
         if let Some(tr) = s.track_mut(*t) {
-            let params: Vec<AutoParam> = if all {
-                let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
-                v.extend(tr.automation.iter().map(|l| l.param.clone()));
-                v.sort();
-                v.dedup();
-                v
-            } else {
-                vec![AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume)]
-            };
             for param in params {
-                let v = current_value(tr, &param);
-                tr.lane_mut(&param).write_range(r.start, r.end, v, v);
+                let v = current_value(tr, param);
+                tr.lane_mut(param).write_range(r.start, r.end, v, v);
             }
         }
     }

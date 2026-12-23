@@ -122,12 +122,13 @@ where things are.
 - **Automation:** volume, pan, mute, send and every plugin parameter; Write, Touch, Latch and
   Trim passes recorded live from the faders; thin, glide, coalesce and convert to clip gain.
 - **Plugins:** 7-band and 1-band EQ, compressor/limiter, expander/gate, de-esser, maximizer,
-  channel strip, room and plate reverbs, mod delay, auto pan, chorus, flanger, phaser, ring
-  modulator, frequency shifter, saturator, lo-fi, rectifier, subharmonic, pitch shifter, time
-  shift, gain, trim, invert, DC removal, signal generator, dither, a subtractive synth, a drum
-  synth and a sampler (plays any WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
-  **CLAP plugins** load too. Any processor runs offline as AudioSuite, and user presets save
-  per plugin.
+  channel strip, room and plate reverbs, an IR reverb (convolution with an impulse response from an
+  audio file), mod delay, auto pan, chorus, flanger, phaser, ring modulator, frequency shifter,
+  saturator, lo-fi, rectifier, subharmonic, pitch shifter, time shift, gain, trim, invert, DC
+  removal, signal generator, dither, a subtractive synth, a drum synth and a sampler (plays any
+  WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
+  **CLAP plugins** load too. Any processor but the IR reverb runs offline as AudioSuite, and user
+  presets save per plugin.
 - **MIDI:** instrument and MIDI tracks, a piano-roll MIDI editor with a velocity lane, an event
   list, a score view, step input, quantize, transpose, real-time properties, Standard MIDI Files,
   and Audio-to-MIDI from a sung or played melody. MIDI keyboards play the instruments live and
@@ -178,6 +179,18 @@ On macOS, **⌘←/→** changes the active row's format, **⌘↑/↓** its typ
 and **⌥⌘↑/↓** its timebase. **⇧⌃⌘↓/↑** adds/removes the active row, also with **⌥**;
 **⇧⌘↓/↑** works too. Windows/Linux use **Ctrl** for **⌘**. The active row follows the
 field you click. A new row starts with its count focused and selected; Enter creates and Escape cancels.
+
+### Render a MIDI file to WAV
+
+1. Start with an empty session. Choose **File › Import › MIDI…** and open your `.mid` file.
+   SoundCraft creates instrument tracks with built-in synths. Play the session to check the sound.
+2. To capture a synth's release or an effect tail, use the **Selector** tool in the Edit window to
+   drag a time selection from the start to a point past the last note, leaving enough time for the
+   sound to decay. Without a time selection, the bounce ends with the session content.
+3. Choose **File › Bounce Mix…**, choose the output file with **Browse…**, then check that the format
+   is **WAV** and click **Bounce**.
+
+For use without the app window, see the [command-line example](docs/cli.md#render-a-midi-file-to-wav).
 
 ### MIDI keyboards
 

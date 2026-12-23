@@ -569,3 +569,32 @@ fn quantize_to_grid_carries_each_clip_its_own_curve() {
     assert_eq!(starts, [54_000, 102_000], "both clips snap onto the grid: {all:?}");
     assert!(same(&heard_by(&e, t, &ids), &heard), "each clip hears {:?}, it heard {heard:?}", heard_by(&e, t, &ids));
 }
+
+/// Move to Track Below keeps the clip's time, so it takes the same curve as a move by the mouse: read before any of
+/// it leaves the old track, and pinned on the new one. A locked clip on the new track hears what it did.
+#[test]
+fn moving_to_the_next_track_carries_the_curve_the_clip_hears() {
+    let (mut e, t, id) = setup(true);
+    let below = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    let lock = s.new_clip_id();
+    let mut locked = Clip::audio(lock, "locked", SourceId(8), 0, 90_000, 60_000);
+    locked.edit_locked = true;
+    s.track_mut(below).and_then(|t| t.playlist_mut()).unwrap().clips = vec![locked];
+    for (at, v) in [(70_000, -3.0), (140_000, -9.0)] {
+        run(&mut e, "automation.set_point", json!({"track": below.0, "param": "volume", "at": at, "value": v}));
+    }
+    let heard = |e: &Engine, t: TrackId, at: &[i64]| -> Vec<f32> { at.iter().map(|at| value(e, t, *at)).collect() };
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| close(*a, *b));
+    let (under_clip, under_lock, around) = ([48_000, 54_000, 72_000, 89_999], [90_000, 95_999, 120_000, 149_999], [10_000, 47_999, 96_000, 110_000]);
+    let (clip, lock, rest) = (heard(&e, t, &under_clip), heard(&e, below, &under_lock), heard(&e, t, &around));
+    let edges = (value(&e, t, CLIP.0), value(&e, t, CLIP.1));
+    run(&mut e, "edit.move_clips_down", json!({"clips": [id.0]}));
+    assert_eq!(e.session().find_clip(id).unwrap().0, below);
+    let now = heard(&e, below, &under_clip);
+    assert!(same(&now, &clip), "the moved clip hears {now:?}, not {clip:?}");
+    let now = heard(&e, below, &under_lock);
+    assert!(same(&now, &lock), "the locked clip hears {now:?}, not {lock:?}");
+    assert!(same(&heard(&e, t, &around), &rest), "the curve around the old place changed");
+    assert_flat(&e, t, CLIP, edges, "the old place");
+}

@@ -69,6 +69,9 @@ pub enum Unit {
 pub enum Taper {
     Linear,
     Log,
+    /// A hosted plugin's own curve: its values at evenly spaced travel, from `min` to `max`, always
+    /// rising. At least two.
+    Curve(#[serde(skip)] &'static [f32]),
 }
 
 /// Static description of one plugin parameter.
@@ -83,6 +86,8 @@ pub struct ParamInfo {
     pub taper: Taper,
     /// Labels for `Unit::Choice` parameters (value is the index).
     pub choices: &'static [&'static str],
+    /// Selectable as an automation lane (hosted plugins can opt a writable param out).
+    pub automatable: bool,
 }
 
 impl ParamInfo {
@@ -106,6 +111,14 @@ impl ParamInfo {
         }
         match self.taper {
             Taper::Log if self.min > 0.0 => ((v / self.min).ln() / (self.max / self.min).ln()).clamp(0.0, 1.0),
+            Taper::Curve(points) if points.len() >= 2 => {
+                // The first point at or above the value; the travel lies in the step that ends there.
+                let hi = points.partition_point(|p| *p < v).min(points.len() - 1);
+                let lo = hi.saturating_sub(1);
+                let (Some(&a), Some(&b)) = (points.get(lo), points.get(hi)) else { return 0.0 };
+                let into = if b > a { ((v - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+                (lo as f32 + into) / (points.len() - 1) as f32
+            }
             _ => ((v - self.min) / span).clamp(0.0, 1.0),
         }
     }
@@ -115,6 +128,12 @@ impl ParamInfo {
         let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         let v = match self.taper {
             Taper::Log if self.min > 0.0 => self.min * (self.max / self.min).powf(t),
+            Taper::Curve(points) if points.len() >= 2 => {
+                let at = t * (points.len() - 1) as f32;
+                let lo = (at as usize).min(points.len() - 2);
+                let (Some(&a), Some(&b)) = (points.get(lo), points.get(lo + 1)) else { return self.default };
+                a + (b - a) * (at - lo as f32)
+            }
             _ => self.min + (self.max - self.min) * t,
         };
         self.clamp(v)
@@ -246,14 +265,28 @@ pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
-    /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`): some
-    /// use better algorithms then, or wait for what they load instead of playing on without it.
+    /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`, Audio
+    /// Unit `OfflineRender`): some use better algorithms then, or wait for what they load instead
+    /// of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
     /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
     fn param(&self, id: &str) -> Option<f32>;
+    /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
+    /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:
+    /// the CLAP host answers `None` on any other thread.
+    fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
+        None
+    }
+    /// Parses the plugin's own text into a parameter value in SoundCraft units. Threading as
+    /// for [`Plugin::value_text`]. `text` is hostile input: the hosts refuse an embedded NUL and
+    /// more than 256 Unicode scalars before it crosses FFI (VST3 also refuses text that does not
+    /// fit its 128-unit UTF-16 string).
+    fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
+        None
+    }
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
     /// Processing latency in samples (for delay compensation).
@@ -291,6 +324,13 @@ pub trait Plugin: Send {
     /// The previous sample is dropped here, so hosts keep their own reference to it (the
     /// session's source pool does) to keep deallocation off the audio thread.
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
+        false
+    }
+    /// Effects that play an impulse response (the IR Reverb): the recorded response to
+    /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
+    /// transforms the response, so it is for the thread that makes and prepares plugins, never for
+    /// steady-state audio processing. The response is copied: the caller's stays its own.
+    fn load_impulse(&mut self, _impulse: Option<&dyn SampleSource>) -> bool {
         false
     }
     /// The plugin's complete internal state as an opaque blob (third-party plugins), as its
@@ -356,6 +396,21 @@ pub trait PluginEditor: Send {
     /// yourself".
     fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
         None
+    }
+    /// Parses the plugin's own text for a parameter into a value in SoundCraft units. Main thread
+    /// only; `None` means the text is not a value of that parameter (or the instance is gone).
+    fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
+        None
+    }
+    /// The parameter's current value on the live instance, in SoundCraft units. Main thread only;
+    /// `None` when the instance is gone or the id is unknown.
+    fn param(&self, _id: &str) -> Option<f32> {
+        None
+    }
+    /// Whether this handle can open a window. Parameter-only handles (an Audio Unit without a
+    /// Cocoa view) return false so the UI does not offer an editor button.
+    fn has_window(&self) -> bool {
+        true
     }
 }
 

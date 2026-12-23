@@ -12,6 +12,23 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// Hands the auditions among `reqs` to `push`, oldest first, and takes them out; the other
+/// requests stay, in order. Stops at the first one `push` could not queue: the queue then flags
+/// the loss and the audio thread releases every auditioned note, and a note sent after the
+/// failure could get in after that release and never be released. The rest are dropped unsent.
+/// False when one was dropped.
+fn send_until_full(reqs: &mut Vec<TransportRequest>, mut push: impl FnMut(TrackId, Option<u8>, u8) -> bool) -> bool {
+    let mut all = true;
+    reqs.retain(|r| match *r {
+        TransportRequest::Audition { track, note, velocity } => {
+            all = all && push(track, note, velocity);
+            false
+        }
+        _ => true,
+    });
+    all
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -30,6 +47,11 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        // Started over while playing (Play Edit, Half-Speed): the pass leaves the playhead's place
+        // as at a locate.
+        if self.engine.transport.playing {
+            self.leave_pass(self.engine.transport.position);
+        }
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -57,6 +79,11 @@ impl SoundApp {
     /// Move the transport to `at`; a playing one goes on from there.
     fn locate_transport(&mut self, at: Samples) {
         if self.is_playing() {
+            // The automation pass's lanes end where the playhead leaves (see `leave_pass`).
+            self.leave_pass(self.engine.transport.position);
+            // The locate command left a running pass's undo step open (see `Engine::execute`) for
+            // `leave_pass` to close the departed ride in it; the pass goes on in a step of its own.
+            self.engine.end_merge();
             if let Some(p) = &self.player {
                 // One round for both places, so the loop start keeps the destination's cue.
                 match self.play_loop.filter(|looped| looped.start != at) {
@@ -71,6 +98,21 @@ impl SoundApp {
             self.last_write_at = i64::MIN;
         }
         self.engine.transport.position = at;
+    }
+
+    /// Stop for a reason that is no transport request (playback ran to its end, the audio device
+    /// went, a file action ended a recording). The player's Stop resets the instruments, so a note
+    /// the editor shows as sounding is not heard any more: its key goes dark, as after a Stop
+    /// request ([`crate::panels::midi_editor::audition_cancelled`]). A note-on still waiting among
+    /// the transport requests goes out after the Stop, so that note stays held.
+    pub(crate) fn stop_play_unasked(&mut self) {
+        let cuts = self.audition_cuts();
+        self.stop_play();
+        if self.audition_cuts() != cuts {
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
+        }
     }
 
     pub(crate) fn stop_play(&mut self) {
@@ -88,6 +130,9 @@ impl SoundApp {
         self.sim = None;
         self.play_loop = None;
         self.engine.transport.recording = false;
+        // An automation pass ends here, not on the next frame: a Play queued after this Stop
+        // starts a new pass instead of carrying this one on.
+        self.write_automation();
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -97,7 +142,11 @@ impl SoundApp {
         };
         if follow_insertion {
             let pos = self.engine.transport.position;
-            self.engine.session_mut().edit.selection = Range::point(pos);
+            let edit = &mut self.engine.session_mut().edit;
+            edit.selection = Range::point(pos);
+            if edit.link_timeline_edit {
+                edit.timeline_selection = edit.selection;
+            }
         }
         if after_playback {
             // After Playback never scrolls while playing, so bring the stopped
@@ -379,26 +428,95 @@ impl SoundApp {
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
-    /// dragged during it, its fader included, are one undo step.
+    /// dragged during it, its fader included, are one undo step; a locate while playing ends that
+    /// step, so a pass with a locate is one step each side of it. The points that close the ride
+    /// where the playhead leaves are in the step before the locate.
+    ///
+    /// How writing ends: a lane let go of in Touch returns to the curve it had before the pass over
+    /// [`TOUCH_RETURN`]; at Stop a Touch or Latch lane steps straight back to that curve just after
+    /// the stop point (a glide back still running is cut there too); a Write track switches to
+    /// Latch. At a loop wrap each Touch or Latch lane ends with that step at the loop end and the
+    /// next round writes only where it is touched again (a fader still held over the wrap counts
+    /// once it is let go and grabbed again). Where a locate leaves from, each Touch or Latch lane
+    /// ends with the same step, and one written again after landing steps back to the curve as it
+    /// was there, this pass's ride included (see [`Self::leave_pass`]). Before its first written
+    /// point a lane keeps the curve, or for a lane with no points the level, it had before the pass.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
-        const PASS: &str = "automation_pass";
         let playing = self.is_playing();
         let may_write =
             playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
         self.engine.hold_merge(may_write.then_some(PASS));
-        if !playing && self.touched.is_empty() && self.touched_sends.is_empty() {
+        if !self.pointer_down {
+            self.write_pass.held_over_wrap = false;
+        }
+        if !playing && self.touched.is_empty() && self.touched_sends.is_empty() && !self.write_pass.wrote {
             self.last_write_at = i64::MIN;
+            self.write_pass = crate::WritePass::default();
             return;
+        }
+        if may_write && self.write_pass.levels.is_empty() {
+            self.remember_levels();
         }
         let pos = self.engine.transport.position;
         let step = self.engine.session().sample_rate.samples(0.02);
         if playing && !automation_step_due(pos, self.last_write_at, step) {
             return;
         }
-        let from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
+        let mut from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
+        if let Some(round) = self.play_loop.filter(|_| playing && from != i64::MIN && pos < from) {
+            self.end_round(round.end, from);
+            from = i64::MIN;
+        }
+        let points = self.pass_points();
+        self.write_pass.wrote |= !points.is_empty();
+        if playing {
+            self.release_lanes(&points, pos, from);
+        }
+        for (t, param, v, _) in &points {
+            // A lane that starts here has nothing of this pass to erase before its first point.
+            let since = if self.begin_lane(*t, param, pos) { i64::MIN } else { from };
+            self.put_point(*t, param, pos, *v, since);
+        }
+        if !playing {
+            self.finish_pass(&points, pos, from);
+        }
+    }
+
+    /// The pointer is up: a gesture's undo merge ends, unless a running automation pass has
+    /// written, which keeps itself and what is dragged during it one step until Stop.
+    pub(crate) fn end_idle_merge(&mut self) {
+        if !self.wants_keyboard
+            && self.touched.is_empty()
+            && self.touched_sends.is_empty()
+            && !self.write_pass.wrote
+            // A gesture in the separate Mix window has a pointer of its own; once that window
+            // is gone, nothing else will end its merge.
+            && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
+        {
+            self.engine.end_merge();
+        }
+    }
+
+    /// Each track's fader and send levels as the pass starts: what its lanes with no points play.
+    fn remember_levels(&mut self) {
+        let levels = &mut self.write_pass.levels;
+        for t in &self.engine.session().tracks {
+            levels.insert((t.id, "volume".to_string()), t.mixer.volume_db);
+            for (slot, s) in t.mixer.sends.iter().enumerate() {
+                if let Some(s) = s {
+                    levels.insert((t.id, send_lane(slot)), s.level_db);
+                }
+            }
+        }
+    }
+
+    /// The lanes this pass writes now, each with its track's level and mode, by the rules of
+    /// [`Self::write_automation`]. Marks them touched, so Latch keeps writing them.
+    fn pass_points(&mut self) -> Vec<(TrackId, String, f32, soundcraft_model::AutomationMode)> {
+        use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
-        let dragging = self.pointer_down;
+        let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
         let fader_track = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
             _ => None,
@@ -407,72 +525,256 @@ impl SoundApp {
             Some(Gesture::SendFader { track, slot }) => Some((*track, *slot)),
             _ => None,
         };
-        let writes: Vec<(TrackId, f32)> = self
-            .engine
-            .session()
-            .tracks
-            .iter()
-            .filter_map(|t| {
-                let m = t.mixer.automation_mode;
-                let touched_now = dragging && fader_track == Some(t.id);
-                let write = match m {
-                    M::Write => true,
-                    M::Touch => touched_now,
-                    M::Latch | M::TouchLatch => touched_now || self.touched.contains(&t.id),
-                    _ => false,
-                };
-                write.then_some((t.id, t.mixer.volume_db))
-            })
-            .collect();
-        let send_writes: Vec<(TrackId, usize, f32)> = self
-            .engine
-            .session()
-            .tracks
-            .iter()
-            .flat_map(|t| {
-                let m = t.mixer.automation_mode;
-                t.mixer.sends.iter().enumerate().filter_map(move |(slot, s)| s.as_ref().map(|s| (t.id, m, slot, s.level_db)))
-            })
-            .filter(|&(t, m, slot, _)| {
-                let touched_now = dragging && send_fader == Some((t, slot));
-                match m {
-                    M::Write => true,
-                    M::Touch => touched_now,
-                    M::Latch | M::TouchLatch => touched_now || self.touched_sends.contains(&(t, slot)),
-                    _ => false,
-                }
-            })
-            .map(|(t, _, slot, db)| (t, slot, db))
-            .collect();
-        let points: Vec<(TrackId, String, f32)> = writes
-            .iter()
-            .map(|&(t, v)| (t, "volume".to_string(), v))
-            .chain(send_writes.iter().map(|&(t, slot, v)| (t, format!("send_{}_level", (b'a' + slot as u8) as char), v)))
-            .collect();
-        for &(t, _) in &writes {
-            self.touched.insert(t);
-        }
-        for &(t, slot, _) in &send_writes {
-            self.touched_sends.insert((t, slot));
-        }
-        for (t, param, v) in points {
-            let mut point = serde_json::json!({"track": t.0, "param": param, "at": pos, "value": v});
-            if from != i64::MIN {
-                point["from"] = from.into();
+        let writes = |m: M, touched_now: bool, touched: bool| match m {
+            M::Write => true,
+            M::Touch => touched_now,
+            M::Latch | M::TouchLatch => touched_now || touched,
+            _ => false,
+        };
+        let mut points = Vec::new();
+        for t in &self.engine.session().tracks {
+            let m = t.mixer.automation_mode;
+            if writes(m, dragging && fader_track == Some(t.id), self.touched.contains(&t.id)) {
+                points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
+                self.touched.insert(t.id);
             }
-            let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
+            for (slot, s) in t.mixer.sends.iter().enumerate() {
+                let Some(s) = s else { continue };
+                if writes(m, dragging && send_fader == Some((t.id, slot)), self.touched_sends.contains(&(t.id, slot))) {
+                    points.push((t.id, send_lane(slot), s.level_db, m));
+                    self.touched_sends.insert((t.id, slot));
+                }
+            }
         }
-        if !playing {
-            self.touched.clear();
-            self.touched_sends.clear();
-            self.engine.end_merge();
+        points
+    }
+
+    /// Starts writing a lane at `at`: keeps the curve it has now (or, grabbed again after a Touch
+    /// release this round, the one it had before that), to step or glide back to, and pins that
+    /// curve just before `at`, so what plays before the first written point stays as it was. A lane
+    /// with no points is pinned at the level it played. Grabbed again while its glide back is still
+    /// running, the glide is cut at `at` as Stop cuts it: it keeps the value it reached just before
+    /// `at`, and the old curve's points it cleared after `at` come back for the new ride to replace
+    /// as it goes. Returns whether the lane starts here.
+    fn begin_lane(&mut self, t: TrackId, param: &str, at: Samples) -> bool {
+        let key = (t, param.to_string());
+        if self.write_pass.writing.contains_key(&key) {
+            return false;
         }
+        let Some(p) = soundcraft_model::AutoParam::parse(param) else { return false };
+        let (lane, cut) = match self.write_pass.returning.iter().position(|r| r.0 == key) {
+            Some(i) => {
+                let (_, lane, back) = self.write_pass.returning.remove(i);
+                let cut = self.cut_glide(t, param, &lane, back, at);
+                (lane, cut)
+            }
+            None => (
+                self.engine.session().track(t).and_then(|tr| tr.lane(&p)).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p)),
+                false,
+            ),
+        };
+        self.write_pass.began.insert(key.clone(), at);
+        self.write_pass.writing.insert(key, lane);
+        if !cut
+            && at > 0
+            && let Some(curve) = self.curve_before(t, param, at - 1)
+        {
+            self.put_point(t, param, at - 1, curve, i64::MIN);
+        }
+        true
+    }
+
+    /// The value a lane had at `at` before this pass wrote it.
+    fn curve_before(&self, t: TrackId, param: &str, at: Samples) -> Option<f32> {
+        let key = (t, param.to_string());
+        let lane = self.write_pass.writing.get(&key)?;
+        let level = self.write_pass.levels.get(&key).copied().or_else(|| self.level_now(t, param))?;
+        Some(lane.value_at(at, level))
+    }
+
+    /// A track's fader or send level now.
+    fn level_now(&self, t: TrackId, param: &str) -> Option<f32> {
+        let mixer = &self.engine.session().track(t)?.mixer;
+        match soundcraft_model::AutoParam::parse(param)? {
+            soundcraft_model::AutoParam::Volume => Some(mixer.volume_db),
+            soundcraft_model::AutoParam::SendLevel(i) => mixer.sends.get(usize::from(i))?.as_ref().map(|s| s.level_db),
+            _ => None,
+        }
+    }
+
+    /// Writes one point of the pass; with `from`, the points after `from` up to it go first.
+    fn put_point(&mut self, t: TrackId, param: &str, at: Samples, value: f32, from: Samples) {
+        let mut point = serde_json::json!({"track": t.0, "param": param, "at": at, "value": value});
+        if from != i64::MIN {
+            point["from"] = from.into();
+        }
+        let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
+    }
+
+    /// Lanes no longer written while playing (a Touch fader let go): back to the curve they had
+    /// before the pass, over [`TOUCH_RETURN`], and nothing after.
+    fn release_lanes(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
+        let released: Vec<(TrackId, String)> =
+            self.write_pass.writing.keys().filter(|(t, param)| !points.iter().any(|p| p.0 == *t && p.1 == *param)).cloned().collect();
+        let back = pos.saturating_add(self.engine.session().sample_rate.samples(TOUCH_RETURN));
+        for (t, param) in released {
+            if let (Some(held), Some(curve)) = (self.level_now(t, &param), self.curve_before(t, &param, back)) {
+                self.put_point(t, &param, pos, held, from);
+                self.put_point(t, &param, back, curve, pos);
+            }
+            let key = (t, param);
+            if let Some(lane) = self.write_pass.writing.remove(&key) {
+                self.write_pass.returning.push((key, lane, back));
+            }
+        }
+    }
+
+    /// Stop, a locate while playing or the loop end at `step` cuts the Touch glides still running
+    /// there: each holds the value it reached on the sample before `step` and steps back to the
+    /// curve from before the pass at `step`, with that curve's points restored up to where the
+    /// glide would have ended.
+    fn cut_glides(&mut self, step: Samples) {
+        for ((t, param), lane, back) in std::mem::take(&mut self.write_pass.returning) {
+            self.cut_glide(t, &param, &lane, back, step);
+        }
+    }
+
+    /// Cuts one Touch glide back to `lane` (the curve from before the pass) that would end at
+    /// `back`, at `step`: see [`Self::cut_glides`]. Returns false if the glide had already ended.
+    fn cut_glide(&mut self, t: TrackId, param: &str, lane: &soundcraft_model::AutomationLane, back: Samples, step: Samples) -> bool {
+        let last = step.saturating_sub(1);
+        let Some(p) = soundcraft_model::AutoParam::parse(param).filter(|_| back >= step) else { return false };
+        let Some(level) = self.write_pass.levels.get(&(t, param.to_string())).copied().or_else(|| self.level_now(t, param)) else { return false };
+        let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
+        let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});
+        let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
+        self.put_point(t, param, last, reached, i64::MIN);
+        self.put_point(t, param, step, lane.value_at(step, level), i64::MIN);
+        for pt in lane.points.iter().filter(|pt| pt.at > step && pt.at <= back) {
+            self.put_point(t, param, pt.at, pt.value, i64::MIN);
+        }
+        true
+    }
+
+    /// Stop at `pos`: a lane let go of since the last write (still being written, but no longer
+    /// touched) holds its value to `pos`, from `from`, so it then steps back like a Latch lane.
+    fn release_at_stop(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
+        let released: Vec<(TrackId, String)> =
+            self.write_pass.writing.keys().filter(|(t, param)| !points.iter().any(|p| p.0 == *t && p.1 == *param)).cloned().collect();
+        let after = pos.saturating_add(1);
+        for (t, param) in released {
+            if let Some(held) = self.level_now(t, &param) {
+                self.put_point(t, &param, pos, held, from);
+            }
+            if let Some(curve) = self.curve_before(t, &param, after) {
+                self.put_point(t, &param, after, curve, i64::MIN);
+            }
+            self.write_pass.writing.remove(&(t, param));
+        }
+    }
+
+    /// The loop wrapped: every lane being written holds its value to the loop `end`; Touch and
+    /// Latch lanes then step back to the curve they had there, and stop being written until touched
+    /// again. A fader still held writes nothing more until it is let go.
+    fn end_round(&mut self, end: Samples, from: Samples) {
+        use soundcraft_model::AutomationMode as M;
+        let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
+        self.cut_glides(end);
+        let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
+        for (t, param) in keys {
+            if let Some(held) = self.level_now(t, &param) {
+                self.put_point(t, &param, end.saturating_sub(1).max(from), held, from);
+            }
+            if mode(self.engine.session(), t) == Some(M::Write) {
+                continue;
+            }
+            if let Some(curve) = self.curve_before(t, &param, end) {
+                self.put_point(t, &param, end, curve, i64::MIN);
+            }
+            self.write_pass.writing.remove(&(t, param));
+        }
+        let s = self.engine.session();
+        self.touched.retain(|t| mode(s, *t) == Some(M::Write));
+        self.touched_sends.retain(|(t, _)| mode(s, *t) == Some(M::Write));
+        self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
+    }
+
+    /// The playhead leaves `at` while playing (a locate, Play From, or Play Edit or Half-Speed
+    /// starting over): every lane being written holds its value to `at`, and Touch and Latch lanes
+    /// step back there to the curve they had, as at a loop end; a Touch glide still running is cut
+    /// there. Latch lanes stay latched: one written again after landing starts afresh from the
+    /// curve as it is then, this pass's ride included, so Stop or a release later steps back to
+    /// that ride instead of over it, and a span the locate skipped keeps the curve it had.
+    fn leave_pass(&mut self, at: Samples) {
+        use soundcraft_model::AutomationMode as M;
+        let mut from = std::mem::replace(&mut self.last_write_at, i64::MIN);
+        // The loop wrapped since the last write: that round ends at the loop end first.
+        if let Some(round) = self.play_loop.filter(|_| from != i64::MIN && at < from) {
+            self.end_round(round.end, from);
+            from = i64::MIN;
+        }
+        self.cut_glides(at);
+        let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
+        let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
+        for (t, param) in keys {
+            if let Some(held) = self.level_now(t, &param) {
+                let last = at.saturating_sub(1);
+                let writes_on = mode(self.engine.session(), t) == Some(M::Write);
+                if writes_on || self.write_pass.began.get(&(t, param.clone())) == Some(&at) {
+                    // A Write lane goes on from here; one that started on this very write has the
+                    // sample before as its pin to the old curve.
+                    self.put_point(t, &param, last.max(from), held, from);
+                } else {
+                    // The held value goes in the sample before `at`, which the step back keeps; a
+                    // last write at `at` or `last` leaves nothing before it to erase.
+                    self.put_point(t, &param, last, held, if from < last { from } else { i64::MIN });
+                }
+            }
+            if mode(self.engine.session(), t) == Some(M::Write) {
+                continue;
+            }
+            if let Some(curve) = self.curve_before(t, &param, at) {
+                self.put_point(t, &param, at, curve, i64::MIN);
+            }
+            self.write_pass.writing.remove(&(t, param));
+        }
+    }
+
+    /// Stop ended the pass at `pos`: Touch and Latch lanes step back to the curve they had just
+    /// after it (a lane let go of since the last write too, and a Touch glide still running is cut
+    /// there), and Write tracks switch to Latch so the next pass doesn't write over everything.
+    fn finish_pass(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
+        use soundcraft_model::AutomationMode as M;
+        let after = pos.saturating_add(1);
+        self.release_at_stop(points, pos, from);
+        self.cut_glides(after);
+        let mut written = Vec::new();
+        for (t, param, _, m) in points {
+            if *m == M::Write {
+                if !written.contains(t) {
+                    written.push(*t);
+                }
+            } else if let Some(curve) = self.curve_before(*t, param, after) {
+                self.put_point(*t, param, after, curve, i64::MIN);
+            }
+        }
+        for t in written {
+            let _ = self.engine.execute_merged("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}), PASS);
+        }
+        self.touched.clear();
+        self.touched_sends.clear();
+        self.write_pass = crate::WritePass::default();
+        self.engine.end_merge();
     }
 
     /// Play from the selection, honouring loop playback and selection end.
     pub fn play_from_selection(&mut self) {
+        self.play_range(self.engine.session().edit.selection);
+    }
+
+    /// Play `sel` in a loop or to its end, or on from an insertion point.
+    fn play_range(&mut self, sel: Range) {
         let s = self.engine.session();
-        let sel = s.edit.selection;
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
         if s.edit.loop_playback && !sel.is_empty() {
@@ -484,11 +786,93 @@ impl SoundApp {
         }
     }
 
+    /// `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
+    pub(crate) fn sync_live_audio(&mut self) {
+        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
+    }
+
+    /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
+    /// frame: the editor's piano keys and frets sound as they are pressed. Not while the player
+    /// has an older session than the engine (a command just added the track, say): the audition
+    /// would reach the audio thread before the session that has its track, so it waits for the
+    /// frame's session update ([`Self::logic`]) to go after it.
+    ///
+    /// False when one of them did not fit in the player's audition queue and was dropped (the
+    /// engine then releases every auditioned note); true when all went out, or they wait.
+    pub(crate) fn forward_auditions(&mut self) -> bool {
+        if self.engine.revision != self.last_rev {
+            return true;
+        }
+        self.send_auditions()
+    }
+
+    /// Whether an audition queued now would go straight to the player: the player has the
+    /// engine's session and no other transport request waits before it (a Stop asked for first
+    /// has to reach the player first, or it would cancel the note).
+    pub(crate) fn auditions_can_go_now(&self) -> bool {
+        self.engine.revision == self.last_rev && self.engine.transport_requests.iter().all(|r| matches!(r, TransportRequest::Audition { .. }))
+    }
+
+    /// The frame's forward, after the transport and the session update: a note dropped here was
+    /// told to its caller as pending, so the editor's lit key goes dark and the status says why.
+    pub(crate) fn forward_auditions_in_frame(&mut self) {
+        if !self.forward_auditions() {
+            crate::panels::midi_editor::audition_dropped(self);
+        }
+    }
+
+    fn send_auditions(&mut self) -> bool {
+        let mut reqs = std::mem::take(&mut self.engine.transport_requests);
+        let all = send_until_full(&mut reqs, |track, note, velocity| self.send_audition(track, note, velocity));
+        // Nothing else adds requests meanwhile; keep any that came before, in order.
+        reqs.append(&mut self.engine.transport_requests);
+        self.engine.transport_requests = reqs;
+        all
+    }
+
+    /// How many times the player has cancelled the auditions sent before a Play, Stop or Locate.
+    fn audition_cuts(&self) -> Option<u64> {
+        self.player.as_ref().map(soundcraft_playback::Player::audition_cuts)
+    }
+
+    /// The player cancelled the auditions sent before a Play, Stop or Locate since it had `cuts`, and
+    /// reset the instruments: the ones still waiting (asked for before that command) go too, and
+    /// the note the editor shows as sounding, sent or pending, is not heard any more, unless its
+    /// note-on is among the `later` requests, asked for after that command: that one still
+    /// reaches the player and has to be released.
+    fn drop_cut_auditions(&mut self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>, later: &[TransportRequest]) {
+        if self.audition_cuts() != cuts {
+            waiting.clear();
+            crate::panels::midi_editor::audition_cancelled(self, later);
+        }
+    }
+
+    /// One audition to the player: `velocity` 0 releases `note`, no `note` releases them all.
+    /// False when the player's queue was full and dropped it.
+    fn send_audition(&self, track: soundcraft_model::TrackId, note: Option<u8>, velocity: u8) -> bool {
+        use soundcraft_mix::AuditionEvent;
+        let Some(p) = &self.player else { return true };
+        let event = match note {
+            Some(note) if velocity > 0 => AuditionEvent::On { note, velocity },
+            Some(note) => AuditionEvent::Off { note },
+            None => AuditionEvent::AllOff,
+        };
+        // A full queue makes the engine release every auditioned note: none is left sounding.
+        p.audition(track, event)
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
-        let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
-        for r in reqs {
+        self.sync_live_audio();
+        let mut reqs = std::mem::take(&mut self.engine.transport_requests).into_iter();
+        // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
+        // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
+        // cancels those asked for before it, as it would have had they gone out first.
+        let mut auditions = Vec::new();
+        while let Some(r) = reqs.next() {
+            let cuts = self.audition_cuts();
+            let moved_stopped = matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero) && !self.is_playing();
             match r {
                 TransportRequest::ResetSession => {
                     if let Some(p) = &self.player {
@@ -496,7 +880,10 @@ impl SoundApp {
                         p.set_recording(false);
                         p.set_speed(1.0);
                         p.locate(self.engine.transport.position);
+                        // Another document is another programme.
+                        p.reset_loudness();
                     }
+                    self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
                     self.sim = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
@@ -505,6 +892,8 @@ impl SoundApp {
                     self.gesture = None;
                     self.touched.clear();
                     self.touched_sends.clear();
+                    self.editor_instrument_params.clear();
+                    self.write_pass = crate::WritePass::default();
                     self.last_write_at = i64::MIN;
                     self.edit_layout.follow_hold = false;
                     self.meters.clear();
@@ -515,8 +904,15 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
+                TransportRequest::PlayRange(range) => {
+                    if !self.is_playing() {
+                        self.play_range(range);
+                    }
+                }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
+                        // The pass's lanes end where the playhead leaves, as at a locate.
+                        self.leave_pass(self.engine.transport.position);
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
@@ -578,8 +974,15 @@ impl SoundApp {
                 }
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
+                TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
+            }
+            self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
+            if moved_stopped {
+                crate::panels::midi_editor::audition_located(self, &mut auditions, reqs.as_slice());
             }
         }
+        auditions.append(&mut self.engine.transport_requests);
+        self.engine.transport_requests = auditions;
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
@@ -610,7 +1013,7 @@ impl SoundApp {
             }
             feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             if ended {
-                self.stop_play();
+                self.stop_play_unasked();
             }
         } else if let Some((pos, end, looped)) = &mut self.sim {
             let sr = self.engine.session().sample_rate.as_f64();
@@ -633,6 +1036,18 @@ impl SoundApp {
             feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
+}
+
+/// The merge key that makes an automation pass, and what is dragged during it, one undo step.
+const PASS: &str = "automation_pass";
+
+/// Seconds a lane let go of in Touch takes to glide back to the curve it had before the pass.
+const TOUCH_RETURN: f64 = 0.25;
+
+/// The id of the automation lane of send `slot`'s level.
+fn send_lane(slot: usize) -> String {
+    let letter = u8::try_from(slot).ok().and_then(|s| b'a'.checked_add(s)).map_or('?', char::from);
+    format!("send_{letter}_level")
 }
 
 #[cfg(test)]
@@ -870,6 +1285,21 @@ mod tests {
         assert!(status.starts_with("Cannot record:") && status.contains("Media Folder"), "{status}");
         assert_eq!(started, (true, true, 1), "an ordinary pass starts");
         assert_eq!(new_plan, Some(0), "a MIDI pass records no audio take");
+    }
+
+    #[test]
+    fn auditions_stop_at_the_first_that_does_not_fit() {
+        let note = |n| TransportRequest::Audition { track: TrackId(1), note: Some(n), velocity: 100 };
+        let mut reqs = vec![note(60), TransportRequest::Stop, note(62), note(64)];
+        // The queue is full for the first push; the audio thread frees room right after.
+        let mut pushed = Vec::new();
+        let all = send_until_full(&mut reqs, |_, n, _| {
+            pushed.push(n);
+            pushed.len() > 1
+        });
+        assert!(!all, "a dropped note is reported");
+        assert_eq!(pushed, [Some(60)], "nothing is sent after the failed push, so nothing gets in after the release");
+        assert_eq!(reqs, [TransportRequest::Stop], "the dropped auditions are gone, the other requests stay");
     }
 
     #[test]

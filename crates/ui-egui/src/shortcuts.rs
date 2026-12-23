@@ -171,8 +171,7 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
-/// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list: a held R / T
-/// that anchors on the selection end repeats `view.zoom_by`, which is not listed.
+/// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list.
 const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
 
 /// Whether a dialog that holds back the shortcuts is open.
@@ -208,8 +207,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
-    // play, stop and record from there as from the session (#2007). Enter still presses a focused button.
-    let transport_only = wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx);
+    // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
+    // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
+    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
+    let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
+    let transport_only = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     if wants_keys && !transport_only {
         return;
     }
@@ -251,7 +253,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && key != Key::Space {
+        let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
+        if transport_only && key != Key::Space && !history {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -262,7 +265,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let ran = if repeat {
-            repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
@@ -418,13 +421,12 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
     })
 }
 
-/// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives (which may be
-/// `view.zoom_by`, anchored on the selection end), else a registry command that is one of [`REPEATING`]. A repeat
-/// resolves its chord the way a press falls through to these zooms ([`zoom_key`], then the
-/// registry) without the earlier [`fixed`] / [`fixed_more`] arms, so an arm added there for one of
-/// these chords must keep the two paths in agreement.
-fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
-    zoom_key(app, key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
+/// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry
+/// command that is one of [`REPEATING`]. A repeat resolves its chord the way a press falls through to
+/// these zooms ([`zoom_key`], then the registry) without the earlier [`fixed`] / [`fixed_more`] arms,
+/// so an arm added there for one of these chords must keep the two paths in agreement.
+fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+    zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -580,7 +582,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         {
             true
         }
-        _ => match zoom_key(app, key, m, mac) {
+        _ => match zoom_key(key, m, mac) {
             Some((id, params)) => {
                 let _ = app.run(id, params);
                 true
@@ -592,17 +594,10 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
 
 /// The zoom keys [`fixed`] handles, shared with [`repeating_command`]: T / R zoom the timeline in / out
 /// (Commands Focus style) and the registry's "Cmd+Alt+[ / ]", which `parse` can't read, steps the waveform zoom.
-fn zoom_key(app: &SoundApp, key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::R | Key::T if plain => {
-            let zoom_in = key == Key::T;
-            if let Some(x) = selection_end_zoom_anchor(app, zoom_in) {
-                let factor = if zoom_in { 2.0 } else { 0.5 };
-                return Some(("view.zoom_by", json!({"factor": factor, "x": x})));
-            }
-            Some((if zoom_in { "view.zoom_in" } else { "view.zoom_out" }, json!({})))
-        }
+        Key::R | Key::T if plain => Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({}))),
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
@@ -795,48 +790,30 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
     f64::from((x1 - x0).max(0.0)) / 2.0
 }
 
-/// The zoom anchor, in points from the timeline's left edge, that holds the selection end in place.
-/// Applies when the end sits at the centre of the view (within a sample) and the start is left of the view.
-fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
-    let edit = &app.engine.session().edit;
-    let (selection, zoom) = (edit.selection, edit.zoom);
-    let half = timeline_half_width(app);
-    if app.ui.window != MainWindow::Edit || half <= 0.0 || selection.is_empty() || selection.start >= zoom.scroll {
-        return None;
-    }
-    let offset = selection.end - zoom.scroll;
-    let middle = soundcraft_time::to_samples(half * zoom.samples_per_px);
-    // Scroll is stored in whole samples, so allow a sample of rounding after zoom.
-    (offset > 0 && offset.abs_diff(middle) <= 1).then(|| {
-        let x = offset as f64 / zoom.samples_per_px;
-        if zoom_in {
-            x
-        } else {
-            // R doubles the samples per point. Reflect x across the midpoint so the
-            // rounded offset does not double its error on each press.
-            2.0 * half - x
-        }
-    })
-}
-
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
 /// records its rect only when it draws the body (shortcuts run before the panels draw), and a
 /// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
-    app.ui.show_midi_editor
+    piano_roll_shown(app)
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
 }
 
 /// Whether the pointer is over the MIDI editor, whose piano roll moves the selected notes with the arrow keys.
 fn piano_roll_has_pointer(app: &SoundApp) -> bool {
-    app.ui.show_midi_editor
+    piano_roll_shown(app)
         && app.docking_context.as_ref().is_some_and(|c| {
             let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
             c.pointer_hover_pos().zip(body).is_some_and(|(p, r)| r.contains(p))
         })
+}
+
+/// The MIDI editor is open on the piano roll: the Step Sequencer view has no notes to select or move.
+fn piano_roll_shown(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
+        && soundcraft_engine::cmd::MidiEditorView::current(app.engine.session()) == soundcraft_engine::cmd::MidiEditorView::PianoRoll
 }
 
 fn digit(key: Key) -> u8 {

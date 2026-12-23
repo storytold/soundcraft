@@ -184,6 +184,15 @@ const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
 
 /// Render only one track's clips (no mixer processing) — Consolidate.
 pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
+    render_selected_clips(s, track, range, None)
+}
+
+/// [`render_clips`] for one clip alone, without the clips that overlap it on its track — Export Clips.
+pub fn render_one_clip(s: &Session, track: TrackId, clip: soundcraft_model::ClipId, range: Range) -> Vec<Vec<f32>> {
+    render_selected_clips(s, track, range, Some(clip))
+}
+
+fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option<soundcraft_model::ClipId>) -> Vec<Vec<f32>> {
     let Some(t) = s.track(track) else { return Vec::new() };
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / t.channels().max(1));
     let mut out = vec![vec![0.0f32; len]; t.channels().max(1)];
@@ -191,7 +200,7 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
     // One reusable block for every clip with effects.
     let mut block: Vec<Vec<f32>> = Vec::new();
     let max_tail = s.sample_rate.samples(MAX_CLIP_FX_TAIL_SECONDS).max(0);
-    for c in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
+    for c in t.clips().iter().filter(|c| only.is_none_or(|id| c.id == id) && !c.muted && c.range().overlaps(&range)) {
         match clip_fx_params(s, c.id.0) {
             None => render_clip(s, c, range.start, len, &mut out, &mut scratch),
             Some(params) => {
