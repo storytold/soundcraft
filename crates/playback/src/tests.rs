@@ -563,17 +563,157 @@ fn resampling_at_a_short_block_edge_does_not_mix_in_stale_frames() {
     // reads land between frames; a short block leaves the long block's DC past `pending_len`.
     let mut st = audio_output_state(ChannelFormat::Stereo, vec![vec![0.8; BLOCK]; 2]);
     st.device_rate = 44_100.0;
-    let mut long = vec![0.0; 2 * 470];
+    // What is to be heard: the clip and the silence after it, converted as a whole.
+    let clip = [0.8; BLOCK].into_iter().chain([0.0; BLOCK]).collect();
+    let converted = soundcraft_dsp::offline::resample(&[clip], 48_000, 44_100).remove(0);
+    // With the frames the filter reads ahead, one whole block.
+    let mut long = vec![0.0; 2 * 436];
     st.fill(&mut long, 2);
     assert_eq!(st.pending_len, BLOCK);
     let mut short = [0.0; 2 * 8];
     for call in 0..20 {
         st.fill(&mut short, 2);
         assert!(st.pending_len < BLOCK);
-        // The first frame of the first short call still reads the DC block's last frame.
-        let from = if call == 0 { 2 } else { 0 };
-        assert!(short[from..].iter().all(|x| x.abs() < 1e-6), "call {call}: {short:?}");
+        for (frame, expected) in short.chunks(2).zip(&converted[436 + call * 8..]) {
+            let tolerance = if *expected == 0.0 { 1e-6 } else { 1e-4 };
+            assert!(frame.iter().all(|x| (x - expected).abs() < tolerance), "call {call}: {frame:?}, not {expected}");
+        }
     }
+}
+
+/// How far `out` is from the steady tone of `hz` that fits it best, as a share of that tone, and the
+/// amplitude of that tone.
+fn off_a_pure_tone(out: &[f32], hz: f64, rate: f64) -> (f64, f64) {
+    let wave = |n: usize| (std::f64::consts::TAU * hz / rate * n as f64).sin_cos();
+    let (mut ss, mut cc, mut sc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (n, y) in out.iter().enumerate() {
+        let (y, (s, c)) = (f64::from(*y), wave(n));
+        ss += s * s;
+        cc += c * c;
+        sc += s * c;
+        ys += y * s;
+        yc += y * c;
+    }
+    let det = ss * cc - sc * sc;
+    let (a, b) = ((ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det);
+    let off: f64 = out.iter().enumerate().map(|(n, y)| (f64::from(*y) - a * wave(n).0 - b * wave(n).1).powi(2)).sum();
+    ((off / (out.len() as f64 * (a * a + b * b) / 2.0)).sqrt(), (a * a + b * b).sqrt())
+}
+
+/// A session at one rate on a device at another, with `audio` at its start and a track that
+/// monitors an input nothing comes in on.
+fn clip_on_a_device(session_rate: u32, device_rate: u32, audio: Vec<f32>) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
+    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let (st, tx, _ring, mut s, monitored) = monitor_session(session_rate, device_rate);
+    s.edit.click = false;
+    s.track_mut(monitored).unwrap().mixer.input_monitor = true;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let frames = audio.len() as i64;
+    let source = SourceAudio::new(craft_audio::AudioBuffer { sample_rate: session_rate, channels: vec![audio] });
+    s.pool.insert(SourceId(5), Arc::new(source));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "clip", SourceId(5), 0, 0, frames));
+    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    (st, tx)
+}
+
+/// Half a second of a tone in a session at `rate`.
+fn tone(hz: f64, rate: u32) -> Vec<f32> {
+    (0..rate / 2).map(|n| 0.5 * (std::f64::consts::TAU * hz * f64::from(n) / f64::from(rate)).sin() as f32).collect()
+}
+
+/// A session that runs at another rate than the device is converted without adding to it (#1790).
+#[test]
+fn a_tone_stays_pure_on_a_device_at_another_rate() {
+    for (session_rate, device_rate) in [(44_100, 48_000), (48_000, 44_100), (48_000, 96_000), (96_000, 48_000)] {
+        for hz in [997.0, 5_000.0] {
+            let (mut st, tx) = clip_on_a_device(session_rate, device_rate, tone(hz, session_rate));
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            let mut out = vec![0.0; 30 * 512];
+            for callback in out.chunks_mut(512) {
+                st.fill(callback, 1);
+            }
+            let (off, amplitude) = off_a_pure_tone(&out[1024..], hz, f64::from(device_rate));
+            assert!(off < 1e-4, "{hz} Hz from {session_rate} to {device_rate} Hz: {:.1} dB off", 20.0 * off.log10());
+            // The level is that of the clip (0.5, centred under the -3 dB pan law), not what the output has.
+            let expected = 0.5 * f64::from(soundcraft_dsp::db_to_gain(-3.0));
+            assert!(
+                (amplitude - expected).abs() < 1e-3 * expected,
+                "{hz} Hz from {session_rate} to {device_rate} Hz: amplitude {amplitude}, not {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tone_too_high_for_the_device_is_not_heard_as_a_lower_one() {
+    // A device at 32 kHz plays up to 16 kHz.
+    let (mut st, tx) = clip_on_a_device(48_000, 32_000, tone(20_000.0, 48_000));
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0; 20 * 512];
+    for callback in out.chunks_mut(512) {
+        st.fill(callback, 1);
+    }
+    let loudest = out[1024..].iter().fold(0.0f32, |a, x| a.max(x.abs()));
+    assert!(loudest < 1e-4, "{loudest}");
+}
+
+/// The filter reads past the frame that is played. The transport stops once the last frame before
+/// the end is played, not once it is read.
+#[test]
+fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
+    let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
+    tx.send(Cmd::Play { from: 0, end: Some(4800), looped: None }).unwrap();
+    let mut out = vec![0.0; 6000];
+    for callback in out.chunks_mut(256) {
+        st.fill(callback, 1);
+    }
+    // 4800 frames of the session last 4410 of the device. What comes after them is the end of the
+    // filter, as when a whole file that ends there is converted, and then silence.
+    // The clip of 0.5, centred under the -3 dB pan law.
+    let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
+    let played = [level; 4800].into_iter().chain([0.0; BLOCK]).collect();
+    let converted = soundcraft_dsp::offline::resample(&[played], 48_000, 44_100).remove(0);
+    for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
+        assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
+    }
+    assert!(out[converted.len()..].iter().all(|x| x.abs() < 1e-6), "the last frame heard is {:?}", out.iter().rposition(|x| x.abs() >= 1e-6));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 4800);
+}
+
+/// With nothing monitored, what the filter still holds at the end is not played: a converted file has no
+/// frames after its end either.
+#[test]
+fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
+    let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
+    st.fill(&mut [0.0], 1);
+    let mut s = Session::clone(&st.session);
+    s.tracks.iter_mut().for_each(|t| t.mixer.input_monitor = false);
+    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Play { from: 0, end: Some(4800), looped: None }).unwrap();
+    let mut out = vec![0.0; 6000];
+    for callback in out.chunks_mut(256) {
+        st.fill(callback, 1);
+    }
+    // The clip of 0.5, centred under the -3 dB pan law.
+    let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
+    let converted = soundcraft_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
+    for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
+        assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
+    }
+    assert!(out[converted.len()..].iter().all(|x| *x == 0.0), "the last frame heard is {:?}", out.iter().rposition(|x| *x != 0.0));
+}
+
+#[test]
+fn what_was_rendered_ahead_of_the_playhead_is_not_heard_after_a_stop() {
+    let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0; 256];
+    st.fill(&mut out, 1);
+    assert!(out[200].abs() > 0.1, "the clip plays");
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 1);
+    assert!(out.iter().all(|x| x.abs() < 1e-6), "{:?}", &out[..40]);
 }
 
 #[test]
@@ -1540,6 +1680,24 @@ fn monitoring_turned_on_in_a_mixed_rate_session_keeps_a_whole_callback_of_input(
     assert!(left[256..508].iter().all(|x| *x > 0.05), "the input lasts the whole callback: {:?}", left.iter().position(|x| *x <= 0.05));
 }
 
+/// The filter that converts to the device's rate reads ahead of what is played. Monitoring that starts keeps input for
+/// that too, or it would be missing at the start of the next callback.
+#[test]
+fn monitoring_turned_on_in_a_mixed_rate_session_goes_on_into_the_next_callback() {
+    let (mut st, tx, ring, mut s, t) = monitor_session(96_000, 48_000);
+    let mut out = vec![0.0f32; 512 * 2];
+    st.fill(&mut out, 2);
+    ring.push(&[0.1; 4096]);
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    ring.push(&[0.1; 512]);
+    st.fill(&mut out, 2);
+    // The ring holds a frame back to interpolate with, so one is missing at the end of the first callback.
+    let missing = out.iter().step_by(2).filter(|x| **x < 0.04).count();
+    assert!(missing <= 2, "{missing} frames of the second callback are without input");
+}
+
 /// When stale input cannot be trimmed because the device holds the ring's lock, the monitor reads
 /// silence, not the stale frames; once trimming succeeds only the newest input is heard.
 #[test]
@@ -2199,6 +2357,43 @@ fn a_loop_pass_stopped_at_the_end_of_the_loop_does_not_start_another_round() {
     assert!(rec.iter().all(|e| e.at < 4096), "both keys are inside the loop: {rec:?}");
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 4096, "the pass stopped at the loop end");
     assert_eq!(feed.stopped_at(pass), Some(4096), "and the answer says so");
+}
+
+/// The filter reads into the next round of the loop before the player is there. The round begins
+/// where it is played.
+#[test]
+fn a_loop_pass_on_a_device_at_another_rate_goes_round_when_the_player_does() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    // A callback of 1024 device frames is 512 session frames.
+    st.device_rate = 96_000.0;
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1024)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    let mut positions = Vec::new();
+    for note in [60, 62, 64] {
+        st.fill(&mut out, 2);
+        positions.push(st.shared.position.load(Ordering::Relaxed));
+        feed.receive(0, &[0x90, note, 100]);
+    }
+    assert_eq!(positions, [512, 1024, 512], "the playhead stands at the loop end until the next round plays");
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    // Each key arrived as a callback started, when the player had heard the frame before it.
+    let took: Vec<_> = rec.iter().map(|e| (e.status, e.data1, e.at)).collect();
+    assert_eq!(took, [(0x90, 60, 511), (0x90, 62, 1023), (midi::RecordedMidi::WRAP, 0, 1024), (0x90, 64, 511)]);
+}
+
+/// Halfway between two frames the playhead is at the later one: the one before was played.
+#[test]
+fn the_playhead_is_in_the_next_round_of_the_loop_once_a_frame_of_it_was_played() {
+    let (mut st, tx, ..) = keyboard_session();
+    st.device_rate = 96_000.0;
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1024)) }).unwrap();
+    // The session frames 0 to 1023.5, and frame 0 again.
+    st.fill(&mut vec![0.0f32; 2 * 2049], 2);
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 1);
 }
 
 #[test]
