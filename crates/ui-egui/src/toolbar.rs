@@ -850,7 +850,9 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
 /// clicks (`event.tap_tempo`).
 fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let t = Tokens::current();
-    let resp = ui.interact(rect.expand2(vec2(NEAR, 3.0)), ui.scope_id().with("tap_tempo"), Sense::click());
+    // Not further down: the tempo field starts right below, and a press there is no tap.
+    let hit = Rect::from_min_max(rect.min - vec2(NEAR, 3.0), rect.max + vec2(NEAR, 0.0));
+    let resp = ui.interact(hit, ui.scope_id().with("tap_tempo"), Sense::click());
     key(ui.painter(), rect, &resp, t.counter_off);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.mode_off_text);
     // Keyboard users see which control Enter will activate, as on the other toolbar keys.
