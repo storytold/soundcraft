@@ -195,6 +195,27 @@ fn a_track_just_made_is_shown() {
     assert_eq!(strips(&h).len(), ALL.len() + 2, "it isn't, so every strip is shown");
 }
 
+#[test]
+fn the_first_track_of_an_empty_session_is_shown_though_a_search_is_on() {
+    let mut h = mix();
+    run(&mut h, "session.new", json!({}));
+    run(&mut h, "view.mix_find", json!({"text": "kick"}));
+    run(&mut h, "track.new", json!({"name": "Guitar"}));
+    assert_eq!(strips(&h), ["Guitar"]);
+}
+
+/// The TRACKS heading is what says strips are left out.
+#[test]
+fn putting_another_tab_over_the_tracks_panel_shows_every_strip() {
+    let mut h = mix();
+    run(&mut h, "ui.dock", json!({"operation": "open", "panel": "history"}));
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "history", "target": "tracks", "zone": "tab"}));
+    run(&mut h, "view.mix_spill", json!({"track": "Drums"}));
+    assert_eq!(strips(&h), ["Drums", "Kick", "Main", "Snare"], "the search brought the panel up");
+    run(&mut h, "ui.dock", json!({"operation": "activate", "panel": "history"}));
+    assert_eq!(strips(&h), ALL);
+}
+
 /// Undo hands a removed track's id to the next one made.
 #[test]
 fn a_spill_ends_with_its_track_even_while_the_edit_window_shows() {
@@ -227,7 +248,7 @@ fn a_long_name_keeps_both_ways_out_in_reach() {
     assert!(spill.min.x >= 0.0 && spill.max.x < find.min.x, "{spill:?} {find:?}");
     // Finding inside the spill, both can still be ended.
     run(&mut h, "view.mix_find", json!({"text": "keys"}));
-    let label = "Feeding A very long name for a reverb return, stop spilling";
+    let label = "A very long name for a reverb return, stop spilling";
     let (spill, field) = (h.get_by_role_and_label(Role::Button, label).rect(), h.get_by_role_and_label(Role::TextInput, "Find strips").rect());
     let end = h.get_by_role_and_label(Role::Button, "Stop finding strips").rect();
     assert!(spill.width() > 20.0 && spill.max.x < field.min.x && field.width() > 50.0 && field.max.x < end.min.x, "{spill:?} {field:?} {end:?}");

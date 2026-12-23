@@ -527,6 +527,9 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
     // `sync` has opened a panel asked for by now, so one that isn't there was closed since.
     app.mix_find.reveal &= app.ui.show_tracks_list;
+    if !edit {
+        app.mix_find.out_of_sight = layout.panel_state(&Panel::Tracks) != PanelState::Front;
+    }
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
     // A plugin window put back by docking reads the marks again, as opening it from the menu does.
