@@ -1,7 +1,8 @@
 //! Track menu commands.
+use super::more_util::activate_playlist;
 use super::{
-    CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
-    validate_automation_target,
+    CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
+    tracks_required, validate_automation_target,
 };
 
 use crate::no_input::NewTrackInputs;
@@ -127,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("track.delete", "Delete", ["Track"], None, "{tracks?}", has_selection, delete),
         cmd!("track.rename", "Rename Track", [], None, "{track, name}", has_tracks, rename),
-        cmd!("track.comments", "Track Comments", [], None, "{track, comments}", has_tracks, comments),
+        cmd!("track.comments", "Track Comments", [], None, "{track, comments: at most 4096 characters}", has_tracks, comments),
         cmd!(
             "track.color",
             "Track Color",
@@ -1166,9 +1167,10 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let parent = s.track(anchor).and_then(|t| t.folder);
     let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
     s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
-    // Below the anchor's block, or above the master faders beside a selected master.
+    // Below the anchor's block, or above a selected master and the masters beside it that sit directly above it.
     let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
-        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+        let other = |t: &Track| t.kind != TrackKind::Master || t.folder != parent;
+        s.track_index(anchor).map(|index| s.tracks.iter().take(index).rposition(other).map_or(0, |above| above + 1))
     } else {
         crate::folders::track_block(s, anchor).map(|block| block.end)
     };
@@ -1407,7 +1409,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn comments(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, "track.comments", p, "track")?.ok_or_else(|| bad("track.comments", "`track` required"))?;
-    let c = str_param(p, "comments").unwrap_or_default().to_string();
+    let c = comments_param("track.comments", p)?.unwrap_or_default().to_string();
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.comments = c;
     }
@@ -1690,7 +1692,8 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
             tr.playlists.push(Playlist { name: n, clips });
-            tr.active_playlist = tr.playlists.len() - 1;
+            let last = tr.playlists.len() - 1;
+            activate_playlist(s, *t, last);
         }
     }
     Ok(json!({"tracks": tracks}))
@@ -1702,12 +1705,10 @@ fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").map(str::to_string);
     let s = e.session_mut();
     for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
+        if let Some(tr) = s.track(*t) {
             let i = idx.or_else(|| name.as_ref().and_then(|n| tr.playlists.iter().position(|p| &p.name == n)));
-            match i {
-                Some(i) if i < tr.playlists.len() => tr.active_playlist = i,
-                _ => return Err(bad("track.playlist_select", "no such playlist")),
-            }
+            let i = i.filter(|i| *i < tr.playlists.len()).ok_or_else(|| bad("track.playlist_select", "no such playlist"))?;
+            activate_playlist(s, *t, i);
         }
     }
     Ok(json!({}))

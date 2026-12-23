@@ -199,6 +199,25 @@ fn every_track_comments_field_is_named_for_its_track() {
 }
 
 #[test]
+fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let name = format!("Comments for {}", app.engine.session().tracks[0].name);
+    let mut h = Harness::new_ui_state(
+        |ui, app: &mut SoundApp| {
+            let track = app.engine.session().tracks[0].clone();
+            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)), Color32::BLACK);
+        },
+        app,
+    );
+    h.run();
+    h.get_by_label(&name).focus();
+    h.run();
+    h.event(egui::Event::Paste("é\n".repeat(3_000)));
+    h.run();
+    assert_eq!(h.state().engine.session().tracks[0].comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+}
+
+#[test]
 fn automation_id_round_trips_for_high_slots() {
     for slot in [0u8, 25, 26, 155, 156, 255] {
         for p in [AutoParam::SendLevel(slot), AutoParam::SendPan(slot), AutoParam::SendMute(slot), AutoParam::Plugin { slot, param: "trim".into() }] {
@@ -2178,6 +2197,54 @@ fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
     assert!(value > -40.0, "dragged up, its value rises: {value}");
 }
 
+/// Dragging the last breakpoint past the end of the timeline stops it at the end, and the rest of
+/// the drag still moves it: up and down, and back to the left.
+#[test]
+fn a_breakpoint_dragged_past_the_end_keeps_following_the_drag() {
+    use soundcraft_time::MAX_POSITION;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let spp = engine.session().edit.zoom.samples_per_px;
+    engine.execute("view.scroll", &json!({"to": MAX_POSITION - (400.0 * spp) as i64})).unwrap();
+    let (earlier, last) = (MAX_POSITION - (300.0 * spp) as i64, MAX_POSITION - (100.0 * spp) as i64);
+    for at in [earlier, last] {
+        engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let grab = pos2(x_of(&s, tl, last), lane.max.y - 4.0 - (-40.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    let past_end = pos2(x_of(&s, tl, MAX_POSITION) + 60.0, grab.y);
+    assert!(tl.contains(grab) && tl.contains(past_end), "the last point and the space past the end are on screen");
+    h.hover_at(grab);
+    h.drag_at(grab);
+    h.hover_at(grab + vec2(10.0, 0.0));
+    h.step();
+    h.hover_at(past_end);
+    h.step();
+    let (at, crossed) = volume_points(&h, kick)[1];
+    assert!(at <= MAX_POSITION && at > last, "it stops at the end: {at}");
+    h.hover_at(past_end + vec2(0.0, -10.0));
+    h.step();
+    let (_, raised) = volume_points(&h, kick)[1];
+    assert!(raised > crossed, "past the end, its value still follows: {crossed} -> {raised}");
+    let back = pos2(x_of(&s, tl, last), past_end.y - 10.0);
+    h.hover_at(back);
+    h.step();
+    h.drop_at(back);
+    h.step();
+    let points = volume_points(&h, kick);
+    assert_eq!(points.len(), 2, "no point lost or added: {points:?}");
+    assert!(points[1].0 < MAX_POSITION - (50.0 * spp) as i64, "it comes back to the left: {points:?}");
+}
+
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
 /// the clip there: the screen position of each, and the clips as they were.
 fn breakpoints_over_a_clip(tool: &str) -> (Harness<'static, SoundApp>, TrackId, [Pos2; 2], Vec<Clip>) {
@@ -3240,6 +3307,21 @@ fn playhead_is_red_only_while_recording() {
         assert_eq!(playhead_colour(&t, true), t.playhead);
         assert_eq!(playhead_colour(&t, false), t.playback);
         assert_ne!(t.playback, t.playhead, "plain playback must not read as the record line");
+    }
+}
+
+#[test]
+fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
+    for pass in [None, Some(1_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.record_start = 2_000;
+        app.take_plan = Some(soundcraft_engine::io::Recording { start: 2_000, pass, punch: None, rate: 48_000, takes: Vec::new() });
+        let before = super::clips::live_take_span(&app, 1_500);
+        assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
+        let edit = &mut app.engine.session_mut().edit;
+        edit.loop_record = true;
+        edit.selection = Range::new(9_000, 9_700);
+        assert_eq!(super::clips::live_take_span(&app, 1_500), before, "pass: {pass:?}");
     }
 }
 

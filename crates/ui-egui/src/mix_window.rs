@@ -823,7 +823,12 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
             continue;
         }
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 5.0 * 17.0));
+        y = sec.max.y + 4.0;
         inset(ui.painter(), sec, t.strip_section);
+        // An empty panel keeps the sections of all strips level.
+        if is_send && !soundcraft_mix::has_pan_and_sends(track.kind) {
+            continue;
+        }
         section_label(ui, sec, title, narrow);
         for k in 0..5 {
             let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + k as f32 * 17.0), vec2(inner_w - 4.0, 15.0));
@@ -833,7 +838,6 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
                 insert_slot(app, ui, track, off + k, sr);
             }
         }
-        y = sec.max.y + 4.0;
     }
     y
 }
@@ -953,6 +957,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
                 let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
                 let mut out = egui::TextEdit::multiline(&mut c)
                     .id(edit_id)
+                    .char_limit(soundcraft_model::MAX_COMMENT_CHARS)
                     .desired_width(inner_w)
                     .desired_rows(COMMENTS_ROWS)
                     // With Track Color shown the box runs down to meet the colour band.
@@ -990,7 +995,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
             })
             .inner;
         if field.changed() {
-            let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
+            app.store_track_comments(id, &c);
         }
         return Some((field.id, sec));
     }
@@ -1159,7 +1164,8 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         }
         y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
-        let n = track.mixer.pan.len().min(2);
+        // A master fader has nothing to pan. The room for the knobs stays, so its fader is level with the others.
+        let n = if soundcraft_mix::has_pan_and_sends(track.kind) { track.mixer.pan.len().min(2) } else { 0 };
         let ks = if n == 2 { (inner_w / 2.0 - 6.0).min(32.0) } else { 34.0 };
         for i in 0..n {
             let cx = if n == 2 { x0 + inner_w * (0.25 + 0.5 * i as f32) } else { x0 + inner_w * 0.5 };
@@ -1509,6 +1515,7 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
 mod tests {
     use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+    use egui_kittest::kittest::Queryable;
     use soundcraft_model::TrackKind;
 
     fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
@@ -1686,5 +1693,44 @@ mod tests {
         }
         frame(vec![], true);
         assert_eq!(frame(vec![], true), (true, None), "hidden, the field lost focus, so the readout is back");
+    }
+
+    /// The field opens with a value rounded for display, so leaving it must not set that one.
+    #[test]
+    fn a_readout_sets_only_what_is_typed() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 14.0));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 100.0)).build_ui_state(
+            |ui, set: &mut Vec<f32>| {
+                let readout = Readout { name: "Volume", display: "-5.4", edit_initial: "-5.4", parse: parse_db, reset: 0.0 };
+                set.extend(editable_readout(ui, r, egui::Id::unique("readout"), readout).1);
+            },
+            vec![],
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Vec<f32>>, pos| {
+            h.event(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            h.run_steps(4);
+        };
+        for typed in [Some("-3"), None, Some("-5.4")] {
+            for enter in [true, false] {
+                h.state_mut().clear();
+                click(&mut h, r.center());
+                assert!(h.query_by_label("Volume").is_some(), "the click opens the field");
+                if let Some(text) = typed {
+                    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+                    h.event(Event::Text(text.into()));
+                }
+                if enter {
+                    h.key_press(egui::Key::Enter);
+                    h.run_steps(4);
+                } else {
+                    click(&mut h, pos2(150.0, 80.0));
+                }
+                assert!(h.query_by_label("Volume").is_none(), "the field is closed");
+                assert_eq!(*h.state(), typed.iter().map(|text| text.parse().unwrap()).collect::<Vec<f32>>(), "typed {typed:?}, Enter {enter}");
+            }
+        }
     }
 }

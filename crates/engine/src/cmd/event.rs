@@ -1,6 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
 use super::{
-    CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    CommandSpec, always, bad, clip_ids_param, comments_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param,
+    str_param, track_param,
 };
 
 use crate::{Engine, Result, cmd};
@@ -101,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Memory Location",
             [],
             Some("Enter"),
-            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?, color?: [r,g,b], track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
+            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?: at most 4096 characters, color?: [r,g,b], track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
             always,
             add_marker
         ),
@@ -111,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Memory Location",
             [],
             None,
-            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
+            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?: at most 4096 characters, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
             always,
             edit_marker
         ),
@@ -396,6 +397,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let kind = kind_param(p, "markers.add")?.unwrap_or(MarkerKind::Marker);
     let number = number_param(e, p, "number", "markers.add", None)?;
     let color = color_param(p, "markers.add")?;
+    let comments = comments_param("markers.add", p)?;
     let (a, b) = match (at, st, en) {
         (Some(a), _, _) => (a, a),
         (None, Some(a), Some(b)) => (a, b),
@@ -418,7 +420,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
         m.track = track;
         m.number = number;
-        if let Some(c) = str_param(p, "comments") {
+        if let Some(c) = comments {
             m.comments = c.to_string();
         }
         if let Some(c) = color {
@@ -481,7 +483,7 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(n) = str_param(p, "rename").or_else(|| str_param(p, "name")) {
         m.name = n.to_string();
     }
-    if let Some(c) = str_param(p, "comments") {
+    if let Some(c) = comments_param(cmd, p)? {
         m.comments = c.to_string();
     }
     if let Some(n) = number {

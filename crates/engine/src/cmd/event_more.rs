@@ -361,7 +361,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
 fn input_quantize_state(s: &Session) -> Value {
     json!({
         "enabled": s.edit.flag("midi.input_quantize"),
-        "grid_ticks": s.edit.value("midi.input_quantize.grid_ticks", (TICKS_PER_QUARTER / 4) as f64),
+        "grid_ticks": quantize_opts(s).grid_ticks as f64,
         "strength": s.edit.value("midi.input_quantize.strength", 100.0),
         "swing": s.edit.value("midi.input_quantize.swing", 0.0),
     })
@@ -782,7 +782,6 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
     let first = raw.iter().map(|x| x.0).min().unwrap_or(0);
     // Start the clip on the bar line so the quantize grid lines up with the music.
     let clip_tick = s.tempo.bar_start_tick(s.tempo.bar_beat_at_tick(first).bar).min(first).max(0);
-    let end_tick = raw.iter().map(|(tk, n)| tk.saturating_add(n.length)).max().unwrap_or_else(|| first.saturating_add(1));
     let mut seq = soundcraft_midi::Sequence::default();
     for (tk, mut n) in raw {
         n.start = tk - clip_tick;
@@ -795,6 +794,8 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
         soundcraft_midi::ops::quantize(&mut seq.notes, &quantize_opts(s));
         seq.sort();
     }
+    // Long enough for the notes where they are now, and where Restore Performance puts them back to.
+    let end_tick = clip_tick.saturating_add(seq.end_tick().max(performance.end_tick()));
     let start = s.tempo.tick_to_samples(clip_tick, sr);
     let end = s.tempo.tick_to_samples(end_tick, sr).min(MAX_POSITION);
     let n = seq.notes.len();
@@ -859,6 +860,21 @@ mod tests {
         assert_eq!(e.execute("event.retrospective_record", &json!({})).unwrap()["recorded"], 0);
     }
 
+    /// The reply names the grid that recorded notes go to, also when one longer than a grid can be was asked for.
+    #[test]
+    fn input_quantize_names_the_grid_that_recorded_notes_go_to() {
+        let (mut e, t) = midi_engine();
+        let r = e.execute("event.input_quantize", &json!({"enabled": true, "grid": TICKS_PER_QUARTER * 40})).unwrap();
+        let grid = r["grid_ticks"].as_f64().unwrap() as i64;
+        let played = TICKS_PER_QUARTER * 30;
+        let notes = json!([{"pitch": 60, "start_ticks": 0}, {"pitch": 64, "start_ticks": played}]);
+        let r = e.execute("event.retrospective_record", &json!({"track": t.0, "notes": notes})).unwrap();
+        let ClipContent::Midi { sequence } = &e.session().find_clip(ClipId(r["clip"].as_u64().unwrap())).unwrap().1.content else { panic!() };
+        let start = sequence.notes[1].start;
+        assert_ne!(start, played, "the note was moved");
+        assert_eq!((grid, start), (TICKS_PER_QUARTER * 16, TICKS_PER_QUARTER * 32), "to the nearest line of the longest grid");
+    }
+
     #[test]
     fn flatten_then_restore() {
         let (mut e, t) = midi_engine();
@@ -872,6 +888,25 @@ mod tests {
         match &e.session().find_clip(ClipId(cid)).unwrap().1.content {
             ClipContent::Midi { sequence } => assert_eq!(sequence.notes[0].pitch, 65),
             _ => panic!(),
+        }
+    }
+
+    /// Input Quantize can move the last note behind the end of what was played. A note behind the end of its clip is
+    /// neither heard nor exported.
+    #[test]
+    fn a_retrospective_clip_holds_its_notes_as_quantized_and_as_played() {
+        for (played, quantized) in [(1900, 1920), (1010, 960)] {
+            let (mut e, t) = midi_engine();
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let note = json!({"start_ticks": played, "length_ticks": 10});
+            let r = e.execute("event.retrospective_record", &json!({"track": t.0, "notes": [note]})).unwrap();
+            let exported = |e: &Engine| {
+                let file = soundcraft_midi::read_smf(&crate::io::export_midi(e, None).unwrap()).unwrap();
+                file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| (n.start, n.length)).collect::<Vec<_>>()
+            };
+            assert_eq!(exported(&e), [(quantized, 10)]);
+            e.execute("event.restore_performance", &json!({"clips": [r["clip"]]})).unwrap();
+            assert_eq!(exported(&e), [(played, 10)]);
         }
     }
 

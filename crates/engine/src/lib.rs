@@ -143,6 +143,8 @@ pub enum TransportRequest {
     /// transport is stopped once it reaches this request also brings the timeline start into view.
     ReturnToZero,
     PlaySelection,
+    /// Play this range the way `Play` plays the edit selection.
+    PlayRange(soundcraft_time::Range),
     Pause,
     HalfSpeed,
     Scrub(Samples),
@@ -454,12 +456,14 @@ impl Default for Engine {
 }
 
 /// View settings a new session starts with on top of the session format's defaults: Clip Gain
-/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with (except Monitor Input on Record-Enabled Tracks, which starts
-/// off on open: see `open_with_armed_input_monitoring_off`), so this is only for sessions made
-/// here, never ones opened.
+/// Info is on, so every audio clip shows its clip gain fader from the start, and so is the
+/// Transport window's counter. A saved session keeps the flags it was saved with (except Monitor
+/// Input on Record-Enabled Tracks, which starts off on open: see
+/// `open_with_armed_input_monitoring_off`), so this is only for sessions made here, never ones
+/// opened.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
+    s.edit.set_flag("view.transport.counters", true);
 }
 
 impl Engine {
@@ -685,12 +689,16 @@ impl Engine {
     /// Replace the whole document (open / new); clears history. A session saved before "no
     /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]), and one whose folder
     /// members don't directly follow their folder is put back in order
-    /// ([`folders::normalize_folder_order`]).
+    /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
+    /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
+        if s.edit.link_timeline_edit {
+            s.edit.timeline_selection = s.edit.selection;
+        }
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.stopped_step_revision = None;
         self.transport_requests.clear();
@@ -1060,6 +1068,13 @@ impl Engine {
                         && !matches!(id, "transport.rewind" | "transport.fast_forward" | "midi.audition"))
                 {
                     self.stopped_step_revision = None;
+                }
+                // Linked, the timeline selection is the edit selection after every command that moves either of them or links them.
+                let (was, edit) = (&before.edit, &self.doc.edit);
+                let moved = edit.selection != was.selection || edit.timeline_selection != was.timeline_selection || !was.link_timeline_edit;
+                if edit.link_timeline_edit && moved && edit.timeline_selection != edit.selection {
+                    let edit = &mut Arc::make_mut(&mut self.doc).edit;
+                    edit.timeline_selection = edit.selection;
                 }
                 cmd::remember_selection(self, &before);
                 if !Arc::ptr_eq(&before, &self.doc) {
