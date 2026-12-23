@@ -56,6 +56,16 @@ fn with_reason(e: &libloading::Error) -> String {
 }
 
 impl Bundle {
+    /// Lets the plugin handle what it posted to itself, before one of its instances goes (see
+    /// [`super::hostwin::deliver_waiting`]). A bounce can make, run and drop an instance without the
+    /// app's message loop running in between.
+    #[cfg(windows)]
+    pub fn deliver_waiting_messages(&self) {
+        if super::gui::on_main_thread() {
+            super::hostwin::deliver_waiting(self.entry.cast::<c_void>());
+        }
+    }
+
     /// Whether `path` is loaded (and so kept loaded for the rest of the process).
     pub fn is_loaded(path: &Path) -> bool {
         loaded().lock().unwrap_or_else(PoisonError::into_inner).contains_key(path)
