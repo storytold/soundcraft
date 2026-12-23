@@ -2,8 +2,8 @@ use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::route_name;
 use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
 use super::{
-    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
-    regular, text_toggle, vec2,
+    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
+    text_toggle, vec2,
 };
 use craft_ui::contract::{Politeness, announce};
 
@@ -184,7 +184,10 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         && Some(old) != popup_id
     {
         egui::Popup::close_id(ctx, old);
-        ctx.data_mut(|d| d.remove::<String>(old.with("text")));
+        ctx.data_mut(|d| {
+            d.remove::<String>(old.with("text"));
+            d.remove::<String>(old.with("initial"));
+        });
     }
     ctx.data_mut(|d| {
         if let Some(id) = popup_id {
@@ -214,8 +217,9 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     && let Some(name) = app.engine.session().bus(bus).map(|b| b.name.clone())
                     && let Some(popup_id) = popup_id
                 {
-                    let button = ui.button(crate::localization::text("Rename bus..."));
+                    let button = ui.button(crate::localization::text("Rename bus…"));
                     let edit_id = popup_id.with("text");
+                    let initial_id = popup_id.with("initial");
                     let popup = egui::Popup::new(popup_id, ui.ctx().clone(), egui::PopupAnchor::Position(button.rect.left_bottom()), ui.layer_id())
                         .kind(egui::PopupKind::Menu)
                         .open_memory(button.clicked().then_some(egui::SetOpenCommand::Toggle))
@@ -225,6 +229,11 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         let saved: Option<String> = ui.data(|d| d.get_temp(edit_id));
                         let fresh = saved.is_none();
                         let mut edit = saved.unwrap_or_else(|| name.clone());
+                        // The name the editor opened with: text still equal to it is untouched, even if the bus was renamed since.
+                        let initial: String = if fresh { name.clone() } else { ui.data(|d| d.get_temp(initial_id)).unwrap_or_else(|| name.clone()) };
+                        if fresh {
+                            ui.data_mut(|d| d.insert_temp(initial_id, initial.clone()));
+                        }
                         let field = crate::widgets::named_text_field(
                             ui.add(egui::TextEdit::singleline(&mut edit).id(edit_id)),
                             crate::localization::text("Bus name"),
@@ -256,6 +265,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                             if still_targeted
                                 && let Some(current) = session.bus(bus).map(|b| b.name.clone())
                                 && !edit.trim().is_empty()
+                                && edit != initial
                                 && edit != current
                                 && edit.trim() != current
                                 && app.run("setup.io", json!({"action": "rename_bus", "name": current, "new_name": edit})).is_err()
@@ -268,7 +278,10 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.data_mut(|d| d.insert_temp(edit_id, edit));
                     });
                     if shown.is_none() {
-                        ui.data_mut(|d| d.remove::<String>(edit_id));
+                        ui.data_mut(|d| {
+                            d.remove::<String>(edit_id);
+                            d.remove::<String>(initial_id);
+                        });
                     }
                 }
                 ui.horizontal(|ui| {
@@ -376,11 +389,10 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
         }
     });
     if let Route::Bus(bus) = send.target
-        && let Some(aux) =
-            app.engine.session().tracks.iter().find(|t| t.kind == TrackKind::Aux && t.mixer.input == Route::Bus(bus)).map(|t| (t.id, t.name.clone()))
+        && let Some(bus_name) = app.engine.session().bus(bus).map(|b| b.name.clone())
         && ui.button(crate::localization::text("Rename bus…")).clicked()
     {
-        app.dialogs.open_rename_track(aux.0, &aux.1);
+        app.dialogs.open_rename_path(true, &bus_name, egui::Id::unique(("send-rename-bus", id.0, slot)));
         ui.close();
     }
     ui.separator();
