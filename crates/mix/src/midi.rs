@@ -117,7 +117,9 @@ pub(crate) fn schedule_notes(
                 }
                 let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
                 let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
-                if on >= clip.end() {
+                // A note whose ends round to one sample (a high tempo at a low sample rate) is
+                // never heard: its note-off comes before its note-on, so it would stay held.
+                if on >= clip.end() || off <= on {
                     continue;
                 }
                 let off_here = off >= pos && off < end;
