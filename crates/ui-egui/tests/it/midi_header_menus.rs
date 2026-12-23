@@ -141,6 +141,8 @@ fn notes_show_their_names_until_the_menu_hides_them() {
     assert!(!painted(&h, "D#3"), "a note narrower than its name is not");
 
     let box_state = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::CheckBox, "Show Note Names").accesskit_node().toggled();
+    // Edited while the names show, so Undo below goes back to a session that shows them.
+    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "velocity": 50})).unwrap();
     let steps = h.state().engine.undo_history().len();
     open(&mut h, "Actions");
     assert_eq!(box_state(&h), Some(egui::accesskit::Toggled::True));
@@ -150,7 +152,6 @@ fn notes_show_their_names_until_the_menu_hides_them() {
     assert_eq!(h.state_mut().run("midi.editor_note_names", json!({"value": false})).unwrap()["value"], false);
     assert!(!painted(&h, "C#3"), "hidden");
     assert_eq!(h.state().engine.undo_history().len(), steps, "how the editor looks is no undo step");
-    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "velocity": 50})).unwrap();
     for command in ["edit.undo", "edit.redo"] {
         h.state_mut().run(command, json!({})).unwrap();
         h.run_steps(2);
