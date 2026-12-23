@@ -157,12 +157,13 @@ where
 /// Open the output device `cfg` chooses (else the default) at the chosen rate (else the session
 /// rate) if possible, in the best sample format it offers (f32, else 32- or 16-bit integers),
 /// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
-/// chosen buffer size when the device allows it.
+/// chosen buffer size when the device allows it. The audio system's name (cpal's) comes with it,
+/// from the host the device was found on, which does not depend on the device's own id.
 pub(crate) fn open_device(
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
-) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
+) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>, &'static str), String> {
     use cpal::traits::DeviceTrait;
     let host = devices::host(cfg);
     let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
@@ -197,7 +198,7 @@ pub(crate) fn open_device(
             (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };
-    Ok((device, config, format, name, range))
+    Ok((device, config, format, name, range, host.id().name()))
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured
