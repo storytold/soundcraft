@@ -1334,9 +1334,12 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
 /// keep the manual level on screen until the next playback lets Read take over again.
+/// The group follows the move from the level on screen, except when the stored level already is
+/// the target: a repeated reset on a playing Read track, whose fader goes back to the ride, then
+/// leaves the rest of the group where it is.
 pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
     let Some(track) = app.engine.session().track(id) else { return };
-    let from = mixer_display_volume_db(app, track, id);
+    let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
     let params = json!({"track": id.0, "db": db, "group_from_db": from});
     if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
         app.stopped_volume_overrides.insert(id);
@@ -1813,6 +1816,28 @@ mod tests {
             app.engine.undo();
             assert_eq!(levels(&app), [-3.0, -3.0]);
         }
+    }
+
+    #[test]
+    fn repeated_reset_of_a_playing_read_track_moves_the_group_once() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+        session.track_mut(other).unwrap().mixer.volume_db = -3.0;
+        let track = session.track_mut(lead).unwrap();
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        app.engine.transport.playing = true;
+        let levels = |app: &crate::SoundApp| [lead, other].map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 9.0], "the first reset moves the group by the visible move");
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 9.0], "the stored level already is 0 dB, so the group stays");
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 9.0]);
     }
 
     #[test]
