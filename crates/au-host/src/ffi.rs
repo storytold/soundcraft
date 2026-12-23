@@ -665,6 +665,9 @@ pub struct Instance {
     abl: AudioBufferList,
     has_input: bool,
     initialized: bool,
+    /// What the unit was last told about rendering offline; `None` until it is told, so playback
+    /// never writes the property.
+    offline: Option<bool>,
     channels: usize,
     max_frames: usize,
     sample_rate: f64,
@@ -718,6 +721,7 @@ impl Instance {
             has_input,
             link: std::sync::Arc::new(StateLink::new(unit)),
             initialized: false,
+            offline: None,
             channels: 0,
             max_frames: 0,
             sample_rate: 48_000.0,
@@ -774,9 +778,16 @@ impl Instance {
         self.set_property(PROP_STREAM_FORMAT, scope, 0, &asbd)
     }
 
-    /// Tells the unit whether it renders offline (a bounce) or in realtime. False when the unit
-    /// has no such setting; it then renders the same way either way.
-    pub fn set_offline(&self, offline: bool) -> bool {
+    /// Tells the unit whether it renders offline (a bounce) or in realtime, now and again each
+    /// time `configure` has uninitialized it (a unit may refuse the write while initialized).
+    /// False when the unit refuses it now, or has no such setting; it then renders the same way
+    /// either way.
+    pub fn set_offline(&mut self, offline: bool) -> bool {
+        self.offline = Some(offline);
+        self.write_offline(offline)
+    }
+
+    fn write_offline(&self, offline: bool) -> bool {
         self.set_property(PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, &u32::from(offline)) == 0
     }
 
@@ -788,6 +799,9 @@ impl Instance {
             // SAFETY: the unit is live and initialized.
             unsafe { AudioUnitUninitialize(self.unit) };
             self.initialized = false;
+        }
+        if let Some(offline) = self.offline {
+            let _ = self.write_offline(offline);
         }
         self.max_frames = 0;
         let mf = max_frames.clamp(1, MAX_SLICE);
@@ -1738,6 +1752,8 @@ mod tests {
         assert!(sampler.set_offline(true));
         sampler.configure(48_000.0, 512, 2).unwrap();
         assert_eq!(offline(&sampler), Some(1));
+        sampler.configure(44_100.0, 256, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1), "told again when the unit is re-initialized");
         assert!(sampler.set_offline(false));
         assert_eq!(offline(&sampler), Some(0));
     }
