@@ -79,9 +79,14 @@ pub(crate) fn explain_missing_plugins(app: &mut SoundApp, id: &str, reply: &Valu
     let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
     let off: Vec<&str> = reply["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let off = match (id, off.as_slice()) {
-        ("automation.write_to_all" | "edit.automation_trim_to_all" | "edit.automation_glide_to_all", [_, ..]) => {
-            Some(crate::localized_format!("The automation of {plugins} stays as it is: switched off after a crash.", plugins = off.join(", ")))
-        }
+        (
+            "automation.write_to_all"
+            | "edit.automation_trim_to_all"
+            | "edit.automation_glide_to_all"
+            | "edit.automation_trim_to_current"
+            | "edit.automation_glide_to_current",
+            [_, ..],
+        ) => Some(crate::localized_format!("The automation of {plugins} stays as it is: switched off after a crash.", plugins = off.join(", "))),
         (_, off) => switched_off(off),
     };
     let status = [failed_plugins(&failed), off].into_iter().flatten().collect::<Vec<_>>().join(" ");

@@ -253,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim to Current",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter)",
+            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter) → {lanes, left_out?}",
             has_range,
             |e, p| trim_glide_shown(e, p, false, "edit.automation_trim_to_current")
         ),
@@ -262,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glide to Current",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter)",
+            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter) → {lanes, left_out?}",
             has_range,
             |e, p| trim_glide_shown(e, p, true, "edit.automation_glide_to_current")
         ),
@@ -968,11 +968,7 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
             lanes += 1;
         }
     }
-    let mut reply = json!({"lanes": lanes});
-    if !left_out.is_empty() {
-        reply["left_out"] = json!(left_out);
-    }
-    Ok(reply)
+    Ok(trimmed(lanes, &left_out))
 }
 
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
@@ -981,15 +977,29 @@ fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<
     let r = nonempty_range(e, p, id)?;
     let s = e.session_mut();
     let mut lanes = 0;
+    let mut left_out = std::collections::BTreeSet::new();
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
         let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
         if trim_params(tr, false).contains(&shown) {
+            if let Some(name) = super::clap::held_lane(tr, &shown) {
+                left_out.insert(name);
+                continue;
+            }
             trim_lane(tr, &shown, r, glide);
             lanes += 1;
         }
     }
-    Ok(json!({"lanes": lanes}))
+    Ok(trimmed(lanes, &left_out))
+}
+
+/// What Trim or Glide answers: the lanes it changed, and the switched-off plugins it left alone.
+fn trimmed(lanes: usize, left_out: &std::collections::BTreeSet<String>) -> Value {
+    let mut reply = json!({"lanes": lanes});
+    if !left_out.is_empty() {
+        reply["left_out"] = json!(left_out);
+    }
+    reply
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {

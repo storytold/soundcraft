@@ -428,3 +428,31 @@ fn a_switched_off_plugin_that_plays_no_part_is_not_missed() {
     release("CLAP", "Fixture Gain");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Trim to Current and Glide to Current leave a switched-off plugin's automation alone, like the All Enabled ones.
+#[test]
+fn trim_and_glide_to_current_leave_a_switched_off_plugins_automation() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let id = app.run("track.new", json!({"name": "Vocal"})).unwrap()["tracks"][0].as_u64().unwrap();
+    // Held before anything asks about the plugin, as at a launch after a crash.
+    hold(&[Note { plugin: "Fixture Gain".into(), format: "CLAP".into(), action: Action::Load }]);
+    let gain = soundcraft_model::AutoParam::Plugin { slot: 0, param: "1".into() };
+    let track = &mut app.engine.session_mut().tracks[0];
+    track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.gain"));
+    for (at, value) in [(0, 1.5), (24_000, 1.7)] {
+        track.lane_mut(&gain).set_point(at, value);
+    }
+    app.run("track.view", json!({"track": id, "view": "plugin:a:1"})).unwrap();
+    let mut after = Vec::new();
+    for current in ["edit.automation_trim_to_current", "edit.automation_glide_to_current"] {
+        let before = app.engine.session_arc();
+        let _ = app.run(current, json!({"tracks": [id], "start": 1000, "end": 40_000}));
+        after.push(app.engine.session().tracks[0].lane(&gain).unwrap().value_at(30_000, -1.0));
+        *app.engine.session_mut() = (*before).clone();
+    }
+    release("CLAP", "Fixture Gain");
+    assert_eq!(after, [1.7, 1.7], "after Trim and after Glide");
+}
