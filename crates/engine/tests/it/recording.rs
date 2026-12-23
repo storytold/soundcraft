@@ -21,8 +21,8 @@ fn nothing_replaces_or_quits_a_session_while_it_records() {
     assert!(e.execute("session.close", &json!({})).is_ok());
 }
 
-/// During a record pass the Track menu's commands that add, duplicate, delete or split tracks
-/// wait for Stop, and so does an undo or redo that would take a track away, whether or not that
+/// During a record pass the Track menu's commands that add, duplicate, delete, split, merge,
+/// commit or bounce tracks wait for Stop, and so does an undo or redo that would take a track away, whether or not that
 /// track is in record. An undo that
 /// leaves the tracks goes on.
 #[test]
@@ -31,7 +31,7 @@ fn a_record_pass_keeps_its_tracks() {
     let mut e = Engine::default();
     let keys = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
     e.execute("mix.record_arm", &json!({"tracks": [keys], "value": true})).unwrap();
-    e.execute("track.new", &json!({"name": "Spare"})).unwrap();
+    let spare = e.execute("track.new", &json!({"name": "Spare"})).unwrap()["tracks"][0].as_u64().unwrap();
     e.execute("track.rename", &json!({"track": keys, "name": "Lead"})).unwrap();
     e.transport.recording = true;
     for (id, params) in [
@@ -42,6 +42,9 @@ fn a_record_pass_keeps_its_tracks() {
         ("track.split_into_mono", json!({"tracks": [keys]})),
         ("track.extract_midi", json!({"tracks": [keys]})),
         ("track.move_to_new_folder", json!({"tracks": [keys], "name": "Folder"})),
+        ("track.merge_to_stereo", json!({"tracks": [keys, spare]})),
+        ("track.commit", json!({"tracks": [keys]})),
+        ("track.bounce", json!({"tracks": [keys]})),
     ] {
         assert!(e.blocked_while_recording(id), "{id}: the menu item is greyed out");
         assert!(disabled(e.execute(id, &params)), "{id}");
