@@ -223,7 +223,13 @@ fn recorded_sequence(
         MidiPass::Loop { stopped: Some(at), .. } if events.len() <= MAX_MIDI_TAKE_EVENTS => Some(at.clamp(range.start, range.end)),
         _ => None,
     };
+    // A loop pass stopped in the pre-roll, before the loop first began, recorded nothing: a key
+    // held from the pre-roll is not played into the loop, so it leaves no note there.
+    let stopped_before_loop = round == 0 && matches!(pass, MidiPass::Loop { stopped: Some(at), .. } if at <= range.start) && stop_at.is_some();
     for (key, open) in down {
+        if stopped_before_loop && open.3 < range.start {
+            continue;
+        }
         close(&mut seq, key, open, stop_at.map_or(end_tick, tick), 64, round, stop_at.unwrap_or(range.end));
     }
     seq.sort();
@@ -465,6 +471,49 @@ mod tests {
     /// `(channel, pitch, start, length, velocity, release velocity)` of every note.
     fn notes_of(seq: &Sequence) -> Vec<(u8, u8, i64, i64, u8, u8)> {
         seq.notes.iter().map(|n| (n.channel, n.pitch, n.start, n.length, n.velocity, n.release_velocity)).collect()
+    }
+
+    /// A loop pass stopped in the pre-roll, with a key pressed there and still down, never reached
+    /// the loop: the key leaves no note, so no clip replaces what the loop held. Stopped in the
+    /// loop, the same key is held from the loop start to the stop.
+    #[test]
+    fn a_key_held_in_the_pre_roll_of_a_loop_stopped_before_it_leaves_nothing() {
+        // 120 bpm at 48 kHz: a quarter note is 24 000 samples and 960 ticks.
+        let s = Session::default();
+        let range = Range::new(48_000, 144_000);
+        let q = 24_000;
+        let pre_roll_key = [ev(range.start - q, 0, 0x90, 60, 100)];
+        for at in [range.start - q / 2, range.start] {
+            let seq = midi_take_sequence(&s, &MidiInput::default(), range, MidiPass::Loop { stopped: Some(at), marked: true }, &pre_roll_key, &[]);
+            assert!(seq.notes.is_empty(), "stopped at {at}: {:?}", notes_of(&seq));
+        }
+        // Stopped in the loop, the same key is held from the loop start to the stop.
+        let got = notes_of(&midi_take_sequence(
+            &s,
+            &MidiInput::default(),
+            range,
+            MidiPass::Loop { stopped: Some(range.start + q), marked: true },
+            &pre_roll_key,
+            &[],
+        ));
+        assert_eq!(got.iter().map(|n| (n.2, n.3)).collect::<Vec<_>>(), [(0, 960)]);
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let clips = e.session().track(keys).map(|t| t.clips().len());
+        let undo = e.undo_history().len();
+        let inputs = midi_record_inputs(&e);
+        let take = add_midi_recording_from(
+            &mut e,
+            range,
+            MidiPass::Loop { stopped: Some(range.start - q / 2), marked: true },
+            &pre_roll_key,
+            &[],
+            &inputs,
+            false,
+        );
+        assert!(take.clips.is_empty(), "no clip");
+        assert_eq!(e.session().track(keys).map(|t| t.clips().len()), clips);
+        assert_eq!(e.undo_history().len(), undo, "no undo step");
     }
 
     #[test]
