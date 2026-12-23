@@ -58,6 +58,7 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
 mod audition;
 mod callback;
+mod line;
 mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};

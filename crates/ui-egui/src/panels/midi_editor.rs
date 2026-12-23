@@ -1858,7 +1858,7 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
 impl MidiEditorState {
     /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
     /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
-    fn follow_moves(&mut self, reply: &serde_json::Value) {
+    pub(super) fn follow_moves(&mut self, reply: &serde_json::Value) {
         let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
         if moved.is_empty() {
             return;
