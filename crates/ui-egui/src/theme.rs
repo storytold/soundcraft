@@ -539,17 +539,18 @@ const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::LineControlEdge, |t| &mut t.button_border),
     (ColorToken::TextNormal, |t| &mut t.text),
     (ColorToken::TextMuted, |t| &mut t.text_dim),
-    (ColorToken::AccentSolid, |t| &mut t.accent),
+    (ColorToken::AccentIndicator, |t| &mut t.accent),
     (ColorToken::OverlayGrid, |t| &mut t.grid_line),
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
 /// craft-theme tokens no `Tokens` field names, pinned to the values SoundCraft's entry in craft-theme's suite theme
-/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
-/// accent fill (key tips), which would otherwise be derived, and change.
+/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the marks on the
+/// accent (check boxes), which would otherwise be derived, and change. Fills with text on them (key tips, menu rows)
+/// stay derived: craft-theme darkens them until white text on them has its contrast.
 fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
     let accent_text = if mode == Mode::Light { [0x3b, 0x6e, 0xab, 0xff] } else { [0xc4, 0xd9, 0xed, 0xff] };
-    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
+    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccentIndicator, Rgba([0xff; 4]))]
 }
 
 /// SoundCraft's theme, built once: [`RESOLVED`] reads it, and the craft-ui runtime is handed this one allocation
@@ -591,6 +592,9 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         id: ThemeId::parse("soundcraft").unwrap_or_else(|_| ThemeId::suite_default()),
         name: "SoundCraft".to_owned(),
         version: 1,
+        based_on: None,
+        author: None,
+        description: None,
         seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
         mode_seeds: ModeSeeds {
             light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
@@ -602,6 +606,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         high_contrast: ModePins::default(),
         contrast_intent: ContrastIntent::Standard,
         icon_pack: None,
+        app_icons: None,
         apps: Default::default(),
     }
 }
@@ -869,7 +874,7 @@ mod tests {
             (ColorToken::LineControlEdge, |t| t.button_border),
             (ColorToken::TextNormal, |t| t.text),
             (ColorToken::TextMuted, |t| t.text_dim),
-            (ColorToken::AccentSolid, |t| t.accent),
+            (ColorToken::AccentIndicator, |t| t.accent),
             (ColorToken::OverlayGrid, |t| t.grid_line),
             (ColorToken::OverlayCaret, |t| t.insertion),
         ];
@@ -957,7 +962,7 @@ mod tests {
     #[test]
     fn craft_ui_accent_ink_reads_as_it_did_in_the_suite_theme() {
         // Before SoundCraft gave craft-ui its own theme, the runtime resolved the suite theme with SoundCraft's entry in
-        // it. Accent-coloured text and the text on an accent fill must read the same with SoundCraft's own theme.
+        // it. Accent-coloured text and the marks on the accent must read the same with SoundCraft's own theme.
         let suite = craft_theme::builtins().iter().find(|t| t.id.as_str() == "craft.artcraft").expect("the suite theme is built in");
         let app = craft_theme::AppId::parse("soundcraft").unwrap();
         let ours = builtin_theme();
@@ -966,7 +971,7 @@ mod tests {
                 Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
             let before = craft_theme::resolve(suite, appearance, Some(&app)).tokens.color;
             let now = craft_theme::resolve(&ours, appearance, Some(&app)).tokens.color;
-            for token in [ColorToken::AccentText, ColorToken::TextOnAccent] {
+            for token in [ColorToken::AccentText, ColorToken::TextOnAccentIndicator] {
                 assert_eq!(now.get(token), before.get(token), "{token:?} in {mode:?}");
             }
         }

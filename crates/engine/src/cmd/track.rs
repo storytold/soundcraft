@@ -479,6 +479,7 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         active: true,
         color,
         attributes: attributes.clone(),
+        use_defaults: false,
     });
     Ok(json!({"group": id, "attributes": attributes}))
 }

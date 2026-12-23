@@ -35,6 +35,7 @@ fn document_values<'a>(s: &'a Session, navigation: &'a EditState) -> impl Partia
         outputs,
         markers,
         groups,
+        group_attribute_defaults,
         auto_names,
         edit,
         next_id,
@@ -49,6 +50,7 @@ fn document_values<'a>(s: &'a Session, navigation: &'a EditState) -> impl Partia
         (format_version, name, sample_rate, bit_depth, frame_rate, timecode_start, tempo, key_signatures, sources, videos, busses),
         (outputs, markers, groups, auto_names, edit_values(edit, navigation), next_id, comments, midi_originals, pool, folder),
         room_tone,
+        group_attribute_defaults,
     )
 }
 
