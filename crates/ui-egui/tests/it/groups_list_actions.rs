@@ -526,3 +526,23 @@ fn show_all_tracks_can_be_chosen_while_there_is_a_view_to_restore() {
     group_menu(&mut h);
     assert!(!h.get_by_label("Show All Tracks").accesskit_node().is_disabled());
 }
+
+/// Delete Active Groups also deletes the active groups the Display choice leaves out of the list: the status line says
+/// how many went, and how many of them the list was not showing.
+#[test]
+fn delete_active_groups_says_how_many_went_and_how_many_the_list_was_not_showing() {
+    for display in ["all", "edit"] {
+        let mut app = session(5);
+        app.run("track.group", json!({"tracks": ["T01"], "name": "Faders", "edit": false})).unwrap();
+        app.run("view.groups_display", json!({"show": display})).unwrap();
+        let mut h = harness(app);
+        groups_menu(&mut h);
+        h.get_by_label("Delete Active Groups").focus();
+        h.run_steps(1);
+        press(&mut h, Key::Enter);
+        assert!(h.state().engine.session().groups.is_empty(), "{display}: both groups went");
+        let status = h.state().ui.status.clone();
+        assert!(!status.is_empty(), "{display}: the status line says something");
+        assert_eq!(status.contains("not shown"), display == "edit", "{display}: {status}");
+    }
+}

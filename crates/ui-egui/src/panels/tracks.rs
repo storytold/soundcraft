@@ -210,14 +210,8 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         app.dialogs.open_group(&app.engine, &selected);
         app.dialogs.return_focus_to(new_group.id);
     }
-    let groups: Vec<(u64, char, String, bool, [u8; 3])> = app
-        .engine
-        .session()
-        .groups
-        .iter()
-        .filter(|g| display == "all" || if display == "edit" { g.edit } else { g.mix })
-        .map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color))
-        .collect();
+    let groups: Vec<(u64, char, String, bool, [u8; 3])> =
+        app.engine.session().groups.iter().filter(|g| shown_in(display, g)).map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color)).collect();
     let groups_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("groups_scroll"), ui, "groups_scroll");
     let out = groups_area.auto_shrink([false, false]).scroll_bar_visibility(hidden).show(ui, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
@@ -303,6 +297,11 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     gutter_scroll(ui, gutter, &out);
 }
 
+/// Whether the Groups list shows `g` under the Display choice `display` (all, edit or mix).
+fn shown_in(display: &str, g: &soundcraft_model::Group) -> bool {
+    display == "all" || if display == "edit" { g.edit } else { g.mix }
+}
+
 /// The Groups list's own menu, for actions on no one group. An action that would change nothing is disabled.
 fn groups_menu(app: &mut SoundApp, ui: &mut Ui, display: &str, button: egui::Id) {
     use crate::localization::text;
@@ -334,7 +333,28 @@ fn groups_menu(app: &mut SoundApp, ui: &mut Ui, display: &str, button: egui::Id)
             }
         });
     });
-    run_item(app, ui, "Delete Active Groups", "track.groups_delete_active");
+    let id = "track.groups_delete_active";
+    let on = soundcraft_engine::cmd::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_ok());
+    if ui.add_enabled(on, egui::Button::new(text("Delete Active Groups"))).clicked() {
+        // The command deletes every active group, so say how many went and how many of them the list was not showing.
+        let unseen = app.engine.session().groups.iter().filter(|g| g.active && !shown_in(display, g)).count();
+        if let Ok(done) = app.run(id, json!({})) {
+            let n = done["deleted"].as_u64().unwrap_or(0);
+            let message = match (n, unseen) {
+                (0, _) => None,
+                (1, 0) => Some(crate::localized_format!("Deleted 1 active group")),
+                (_, 0) => Some(crate::localized_format!("Deleted {n} active groups", n = n)),
+                (1, _) => Some(crate::localized_format!("Deleted 1 active group, which this list was not showing")),
+                (_, _) => {
+                    Some(crate::localized_format!("Deleted {n} active groups, {unseen} of them not shown in this list", n = n, unseen = unseen))
+                }
+            };
+            if let Some(message) = message {
+                app.ui.say(message);
+            }
+        }
+        ui.close();
+    }
     ui.separator();
     ui.menu_button(text("Display"), |ui| {
         for (show, label) in [("all", "All Groups"), ("edit", "Edit Groups"), ("mix", "Mix Groups")] {
