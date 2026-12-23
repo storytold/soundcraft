@@ -260,6 +260,16 @@ pub trait Plugin: Send {
     /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
     fn param(&self, id: &str) -> Option<f32>;
+    /// Whether the plugin takes values inside a block ([`Plugin::set_param_at`]). The mixer runs a
+    /// built-in plugin in short calls instead, and gives any other one value a block.
+    fn takes_points(&self) -> bool {
+        false
+    }
+    /// Sets a parameter from sample `offset` of the next block on. Offsets don't go back between
+    /// two `process` calls. False when it can't take the value.
+    fn set_param_at(&mut self, _offset: usize, id: &str, value: f32) -> bool {
+        self.set_param(id, value)
+    }
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
     /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:
     /// the CLAP host answers `None` on any other thread.

@@ -107,6 +107,23 @@ fn push_event(queue: &mut Vec<Event>, e: Event, release: bool) -> bool {
     true
 }
 
+/// Queues a parameter value at `time`, before the notes there, as the values at a block's start
+/// are. When the queue is full the value takes the place of the parameter's last one, so the
+/// parameter still ends the block where it should; without one it is dropped (false).
+fn push_point(queue: &mut Vec<Event>, time: u32, id: u32, value: f64) -> bool {
+    if queue.len() >= queue.capacity().saturating_sub(RELEASE_RESERVE) {
+        let Some(Event::Param { value: last, .. }) = queue.iter_mut().rev().find(|e| matches!(e, Event::Param { id: i, .. } if *i == id)) else {
+            return false;
+        };
+        *last = value;
+        return true;
+    }
+    let before = |q: &Event| q.time() < time || (q.time() == time && matches!(q, Event::Param { .. }));
+    let pos = queue.iter().rposition(before).map_or(0, |i| i + 1);
+    queue.insert(pos, Event::Param { time, id, value });
+    true
+}
+
 /// Queues the release of `key` at `time`. The key stays held when the queue has no room, so a
 /// later reset still releases it (#1464).
 fn queue_release(queue: &mut Vec<Event>, held: &mut [bool; 128], notes: NoteMode, time: u32, key: u8) {
@@ -298,13 +315,24 @@ impl Plugin for ClapPlugin {
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
-        // Coalesce with a pending change of the same parameter.
-        if let Some(Event::Param { value, .. }) = self.queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
-            *value = f64::from(v);
-        } else {
-            self.push(Event::Param { time: 0, id: cid, value: f64::from(v) });
-        }
+        // It replaces what is pending for the parameter: an earlier change, and points a block that
+        // was never processed left behind, which would play after it.
+        self.queue.retain(|e| !matches!(e, Event::Param { id, .. } if *id == cid));
+        push_point(&mut self.queue, 0, cid, f64::from(v))
+    }
+
+    fn takes_points(&self) -> bool {
         true
+    }
+
+    fn set_param_at(&mut self, offset: usize, id: &str, value: f32) -> bool {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
+        let (Some(pi), Some(&cid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
+        let v = pi.clamp(value);
+        if let Some(slot) = self.values.get_mut(i) {
+            *slot = v;
+        }
+        push_point(&mut self.queue, u32::try_from(offset).unwrap_or(u32::MAX), cid, f64::from(v))
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -591,6 +619,23 @@ mod tests {
             }
             assert_eq!(q.len(), EVENT_CAP);
         }
+    }
+
+    #[test]
+    fn values_inside_a_block_come_before_the_notes_there_and_end_right_when_the_queue_is_full() {
+        let mut q = Vec::with_capacity(EVENT_CAP);
+        let mut held = [true; 128];
+        queue_release(&mut q, &mut held, NoteMode::Clap, 64, 60);
+        assert!(push_point(&mut q, 64, 7, 0.5));
+        assert!(push_point(&mut q, 128, 7, 0.75));
+        assert!(matches!(q[..], [Event::Param { value: 0.5, .. }, Event::NoteOff { .. }, Event::Param { value: 0.75, .. }]), "{q:?}");
+
+        for time in 0..EVENT_CAP as u32 {
+            assert!(push_point(&mut q, 128 + time, 7, f64::from(time)));
+        }
+        assert_eq!(q.len(), EVENT_CAP - RELEASE_RESERVE, "room for releases is left");
+        assert!(matches!(q.last(), Some(Event::Param { value, .. }) if *value == EVENT_CAP as f64 - 1.0), "the last value is the one that stays");
+        assert!(!push_point(&mut q, 9, 8, 1.0), "nor is there room for another parameter: it is told");
     }
 
     /// A release that finds the queue full (parameter changes plus duplicate releases) leaves its

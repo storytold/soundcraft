@@ -847,11 +847,13 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
     strip.latency = latency.min(MAX_LATENCY);
 }
 
+/// Sets the parameters for a block that starts at `pos`.
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     apply_params_at(slot, ins, t, i, pos, pos);
 }
 
-/// Sets the parameters for `pos`, inside a block that starts at `block`.
+/// Sets the parameters for `pos`, inside a block that starts at `block`. A plugin that takes points
+/// gets them at that place of its next `process` call.
 pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, block: Samples, pos: Samples) {
     // Automation lanes address insert slots by index and the instrument (`INSTRUMENT_SLOT`) by
     // `INSTRUMENT_AUTO_SLOT`, so the instrument never picks up slot A's lanes.
@@ -861,7 +863,7 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         Err(_) => {
             // This call is not driving the slot, so a lane that was driving it has let go.
             release_inactive_holds(slot, |_| false);
-            return apply_values(slot, ins, |_, v| v);
+            return apply_values(slot, ins, 0, |_, v| v);
         }
     };
     let lanes = &t.automation;
@@ -884,8 +886,9 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
         order.dedup_by(|later, kept| name(*later) == name(*kept));
     }
-    // A hosted plugin gets the whole block at once, so it keeps the value at the block's start.
-    let pos = if super::is_third_party(&ins.plugin) { pos } else { step_at(driving(&order, lanes), pos).0 };
+    let offset = usize::try_from(pos.saturating_sub(block)).unwrap_or(0);
+    // A plugin that takes one value a block gets the one at the block's start.
+    let pos = if super::is_third_party(&ins.plugin) && !slot.plugin.takes_points() { pos } else { step_at(driving(&order, lanes), pos).0 };
     // The strip was lined up with the latency at the block's start.
     let latency_params = slot.plugin.latency_params();
     let pos = |param: &str| if latency_params.contains(&param) { block } else { pos };
@@ -902,7 +905,7 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
     }
     // Parameters the insert stores go through `apply_values`.
     let mut next = order.iter().copied().peekable();
-    apply_values(slot, ins, |k, val| {
+    apply_values(slot, ins, offset, |k, val| {
         while next.next_if(|&j| name(j) < k).is_some() {}
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| active(j)) {
             return l.value_at(pos(k), val);
@@ -917,7 +920,7 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         let n = name(j);
         while keys.next_if(|k| *k < n).is_some() {}
         if keys.peek() != Some(&n) {
-            drive_unstored_lane(slot, n, lane, pos(n));
+            drive_unstored_lane(slot, n, lane, pos(n), offset);
         }
     }
     slot.lanes = order;
@@ -981,7 +984,7 @@ fn restore_hold(slot: &mut PluginSlot, index: usize) {
     }
 }
 
-fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples) {
+fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples, offset: usize) {
     let info = slot.plugin.info();
     let index = if let Some(i) = slot.holds.iter().position(|h| info.params.get(h.param).is_some_and(|p| p.id == name)) {
         i
@@ -1001,10 +1004,10 @@ fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane,
     } else {
         return;
     };
-    drive_hold(slot, index, lane, pos);
+    drive_hold(slot, index, lane, pos, offset);
 }
 
-fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples) {
+fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples, offset: usize) {
     let Some((param, original, last, settled)) = slot.holds.get(index).map(|h| (h.param, h.original, h.last, h.settled)) else { return };
     let value = lane.value_at(pos, original);
     let Some(id) = plugin_param_id(slot, param) else { return };
@@ -1013,25 +1016,33 @@ fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: S
     // raw lane target would stay true forever when the plugin clamps or rounds the write.
     let diverged = slot.plugin.param(id).is_some_and(|live| live_differs_from_lane(live, settled));
     if changed || diverged {
-        slot.plugin.set_param(id, value);
+        let sent = set_at(slot.plugin.as_mut(), offset, id, value);
         let settled_now = slot.plugin.param(id).unwrap_or(value);
         if let Some(hold) = slot.holds.get_mut(index) {
-            hold.last = value;
+            hold.last = if sent { value } else { f32::NAN };
             hold.settled = settled_now;
         }
     }
 }
 
+/// False when the plugin had no room for a value inside the block: it is due again at the next one.
+fn set_at(plugin: &mut dyn Plugin, offset: usize, id: &str, value: f32) -> bool {
+    if offset > 0 {
+        return plugin.set_param_at(offset, id, value);
+    }
+    plugin.set_param(id, value);
+    true
+}
+
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
-fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
+fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, offset: usize, mut value: impl FnMut(&str, f32) -> f32) {
     if slot.applied.len() != ins.params.len() {
         slot.applied = vec![f32::NAN; ins.params.len()];
     }
     for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
         let val = value(k, *v);
         if val.to_bits() != last.to_bits() {
-            slot.plugin.set_param(k, val);
-            *last = val;
+            *last = if set_at(slot.plugin.as_mut(), offset, k, val) { val } else { f32::NAN };
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Plugin parameters under automation, read inside the block. Built-in plugins take a parameter
-//! for a whole `process` call, so where a lane moves the mixer runs them in short calls. The steps
+//! for a whole `process` call, so where a lane moves the mixer runs them in short calls. A hosted
+//! plugin always gets the whole block, and the values in it if its format has a way. The steps
 //! lie on the timeline, not in the block: every block size, playback and a bounce read the same
 //! values at the same samples.
 
@@ -59,7 +60,15 @@ pub(crate) fn run_plugin(
 ) -> Ran {
     let end = pos.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
     // While stopped the position stands still, and so do the lanes.
-    let stepped = playing && !super::is_third_party(&ins.plugin) && moves(slot.driving(t), pos, end);
+    let moving = playing && moves(slot.driving(t), pos, end);
+    let stepped = moving && !super::is_third_party(&ins.plugin);
+    if moving && !stepped && slot.plugin.takes_points() {
+        let mut at = step_at(slot.driving(t), pos).1;
+        while at < end {
+            apply_params_at(slot, ins, t, i, pos, at);
+            at = step_at(slot.driving(t), at).1;
+        }
+    }
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
         slot.plugin.process(buf, frames);
         return Ran { latency: slot.plugin.latency(), gain_reduction_db: slot.plugin.gain_reduction_db() };
