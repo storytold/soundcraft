@@ -15,7 +15,7 @@ use craft_behavior::flow::Axis;
 use craft_ui::contract::{Bind, BodyCx, PlainData, SizeLimits, Tracked};
 use craft_ui::docking::{DockConfig, DockPanels, GroupAt, PanelSpec, PanelSpecs};
 use craft_ui::patterns::dock::DockArea;
-use egui::{Rect, pos2, vec2};
+use egui::{Rect, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -678,23 +678,52 @@ pub(crate) fn arrange(app: &mut crate::SoundApp) -> Result<(), String> {
 /// The workspaces the Edit and Mix docks show, the panels' specs and the session views' keyboard focus.
 #[derive(Default)]
 pub(crate) struct LiveDocks {
-    edit: Option<Arc<Workspace>>,
-    mix: Option<Arc<Workspace>>,
+    edit: Option<ShownDock>,
+    mix: Option<ShownDock>,
     specs: Tracked<DockSpecs>,
     edit_focus: ViewFocus,
     mix_focus: ViewFocus,
 }
 
+/// `rect`, in window coordinates, as the dock counts it from its top-left `corner`. A place at the far end of what a
+/// layout may hold stays in it: the dock shows no panel at all for a layout with a rect past the limit.
+fn from_corner(rect: Rect, corner: Vec2) -> Rect {
+    const LIMIT: f32 = 1_000_000.0;
+    Rect::from_min_size((rect.min - corner).max(pos2(-LIMIT, -LIMIT)), rect.size())
+}
+
+/// A saved workspace as its dock shows it.
+struct ShownDock {
+    saved: Workspace,
+    /// The dock area's top-left corner in the window.
+    corner: Vec2,
+    /// `saved` with its floating windows placed from `corner`.
+    shown: Arc<Workspace>,
+}
+
 impl LiveDocks {
-    /// The `Arc` the dock shows for `workspace`: the last one while its arrangement is the same, so an idle pass
-    /// keeps the workspace's revision and the dock reads no spec.
-    fn shown(&mut self, edit: bool, workspace: &Workspace) -> Arc<Workspace> {
+    /// The `Arc` the dock shows for `workspace`: the last one while its arrangement and `corner` are the same, so an
+    /// idle pass keeps the workspace's revision and the dock reads no spec. The dock places floating windows from
+    /// its own top-left `corner`; saved workspaces and `ui.dock` place them from the window's.
+    fn shown(&mut self, edit: bool, workspace: &Workspace, corner: Vec2) -> Arc<Workspace> {
         let slot = if edit { &mut self.edit } else { &mut self.mix };
-        if let Some(shown) = slot.as_ref().filter(|shown| ***shown == *workspace) {
-            return Arc::clone(shown);
+        if let Some(dock) = slot.as_ref().filter(|dock| dock.corner == corner && dock.saved == *workspace) {
+            return Arc::clone(&dock.shown);
         }
-        let shown = Arc::new(workspace.clone());
-        *slot = Some(Arc::clone(&shown));
+        let mut layout = workspace.layout().clone();
+        for window in &mut layout.floating {
+            window.rect = from_corner(window.rect, corner);
+        }
+        // Closed panels keep the place they floated at.
+        let places = |places: &[(Panel, Location<Panel>)]| {
+            let mut places = places.to_vec();
+            for (_, place) in &mut places {
+                place.floating = place.floating.map(|rect| from_corner(rect, corner));
+            }
+            places
+        };
+        let shown = Arc::new(Workspace::from_parts(layout, places(workspace.hidden()), places(workspace.floated())));
+        *slot = Some(ShownDock { saved: workspace.clone(), corner, shown: Arc::clone(&shown) });
         shown
     }
 }
@@ -871,7 +900,8 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
     }
     refresh_specs(app);
-    let shown = app.docks.shown(edit, &workspace);
+    let corner = ui.available_rect_before_wrap().min.to_vec2();
+    let shown = app.docks.shown(edit, &workspace, corner);
     // The specs leave the app while its panels borrow it, and come back with their revision.
     let specs = std::mem::take(&mut app.docks.specs);
     // Floating windows stay inside the app window; a drop at an empty window edge makes a dock there, and the top and
@@ -888,7 +918,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     publish_visibility(app, &workspace, edit, here);
     store(app, workspace, edit);
     for action in output.actions.into_iter().chain(output.requested) {
-        if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {
+        if let Err(error) = command_for(app, &DockCommand::Layout(action.translated(corner)), edit) {
             app.ui.status = crate::localized_format!("Panel move was not applied: {error}", error = error);
         }
     }
