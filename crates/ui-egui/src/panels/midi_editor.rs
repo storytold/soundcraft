@@ -271,7 +271,6 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
     if old == new && !reordered {
         return;
     }
-    // An Erase drag notices a changed clip itself and says that nothing was erased.
     app.midi.end_layout_gestures();
     match map {
         Some(new_of) => app.midi.renumber(&new_of),
@@ -280,10 +279,13 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
 }
 
 impl MidiEditorState {
-    /// End the gestures that started on the old note layout, all but an Erase drag.
+    /// End the gestures that started on the old note layout. An Erase drag goes too: it marked
+    /// notes by index, and a command can leave a different note, or an identical replacement, at
+    /// a marked index, which the drag's check at draw time cannot tell from the note it marked.
     fn end_layout_gestures(&mut self) {
         self.drag = None;
         self.band = None;
+        self.erasing = None;
         // The velocity drag ends but stays until the button comes up, so the held press cannot
         // start a new one on notes the selection no longer holds.
         if let Some(drag) = self.vel_drag.as_mut() {
@@ -299,7 +301,6 @@ impl MidiEditorState {
             return;
         }
         self.end_layout_gestures();
-        self.erasing = None;
         if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
             self.selected.clear();
             return;
