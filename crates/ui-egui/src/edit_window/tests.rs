@@ -199,6 +199,25 @@ fn every_track_comments_field_is_named_for_its_track() {
 }
 
 #[test]
+fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let name = format!("Comments for {}", app.engine.session().tracks[0].name);
+    let mut h = Harness::new_ui_state(
+        |ui, app: &mut SoundApp| {
+            let track = app.engine.session().tracks[0].clone();
+            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)), Color32::BLACK);
+        },
+        app,
+    );
+    h.run();
+    h.get_by_label(&name).focus();
+    h.run();
+    h.event(egui::Event::Paste("é\n".repeat(3_000)));
+    h.run();
+    assert_eq!(h.state().engine.session().tracks[0].comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+}
+
+#[test]
 fn automation_id_round_trips_for_high_slots() {
     for slot in [0u8, 25, 26, 155, 156, 255] {
         for p in [AutoParam::SendLevel(slot), AutoParam::SendPan(slot), AutoParam::SendMute(slot), AutoParam::Plugin { slot, param: "trim".into() }] {
