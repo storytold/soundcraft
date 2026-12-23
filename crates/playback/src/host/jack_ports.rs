@@ -8,6 +8,13 @@
 //! stream opens with as many channels as the interface has ports and its ports are rewired to it
 //! afterwards. A rewiring that fails part-way is undone and reported: the caller does not go on
 //! with a stream that is not on the chosen interface.
+//!
+//! **Channel mapping.** Channel 1 of the stream goes to (or comes from) the interface's first
+//! port, channel 2 its second, and so on. The stream's side is certain: cpal numbers its ports, and
+//! they are sorted by that number ([`channel_index`]). "First" on the interface's side is the order
+//! the server lists its ports in, which is the one cpal and patchbays go by (`playback_1`,
+//! `playback_2`, … or `playback_FL`, `playback_FR`). JACK promises no order and gives ports no
+//! channel number, and their names follow no rule, so there is nothing firmer to sort them by.
 
 use super::{Direction, JACK_PORTS, Listed};
 use jack::{Client, ClientOptions, PortFlags};
@@ -149,8 +156,13 @@ fn wire(direction: Direction, port: &str, other: &str) -> Wire {
 trait Patchbay {
     /// Connect `from` to `to`: `Ok(false)` when they already were connected.
     fn connect(&mut self, from: &str, to: &str) -> Result<bool, String>;
-    /// Disconnect `from` from `to`: false when they were not connected (or it failed).
+    /// Disconnect `from` from `to`: false when they were not connected, or when it failed
+    /// ([`Self::connected`] tells which).
     fn disconnect(&mut self, from: &str, to: &str) -> bool;
+    /// Whether the server says `from` is connected to `to` now. JACK documents this call for the
+    /// caller's own ports. jackd 1.9.22 and PipeWire 1.6 answer it for any port (checked); a
+    /// server that does not says no to everything (see [`rewire`]).
+    fn connected(&self, from: &str, to: &str) -> bool;
 }
 
 impl Patchbay for Client {
@@ -164,6 +176,11 @@ impl Patchbay for Client {
 
     fn disconnect(&mut self, from: &str, to: &str) -> bool {
         self.disconnect_ports_by_name(from, to).is_ok()
+    }
+
+    fn connected(&self, from: &str, to: &str) -> bool {
+        // A port that is gone has no connections.
+        self.port_by_name(from).is_some_and(|port| port.is_connected_to(to).unwrap_or(false))
     }
 }
 
@@ -197,16 +214,30 @@ impl std::fmt::Display for Failed {
 }
 
 /// Replace the stream's connections with `wanted`. `possible` is every connection the stream's
-/// ports could be in now: asking a port for its connections only works for the client that owns
-/// it, so each one is tried, and those that were there are remembered. If a wanted connection
-/// cannot be made (a port went away since it was listed), the ones made so far are taken down and
-/// the remembered ones put back. The error says whether that undo was whole: what it could not
-/// take down or put back is named, and the stream may then be partly wired.
+/// ports could be in now; the ones that are there are taken down and remembered. An old connection
+/// that will not come down fails the rewiring: left alone, the stream would play to (or record
+/// from) the old interface and the new one at once. So does a wanted one that cannot be made (a
+/// port went away since it was listed). Either way the ones made so far are taken down and the
+/// remembered ones put back. The error says whether that undo was whole: what it could not take
+/// down or put back is named, and the stream may then be partly wired.
 fn rewire(bay: &mut impl Patchbay, possible: &[Wire], wanted: &[Wire]) -> Result<(), Failed> {
+    // Ask first, rather than after each refused disconnect: a question that follows a disconnect,
+    // even a refused one, waits for jackd's next cycles (about 8 ms measured at 256 frames), which
+    // over every pair of a large interface adds up to seconds. When the server reports no
+    // connection at all (cpal connects each new stream, so there should be some) it may not answer
+    // for another client's ports: then each one is tried, and a refusal can only be read as "was
+    // not connected".
+    let answers = possible.iter().any(|w| bay.connected(&w.0, &w.1));
     let mut removed: Vec<&Wire> = Vec::new();
     for w in possible.iter().filter(|w| !wanted.contains(w)) {
+        if answers && !bay.connected(&w.0, &w.1) {
+            continue;
+        }
         if bay.disconnect(&w.0, &w.1) {
             removed.push(w);
+        } else if answers && bay.connected(&w.0, &w.1) {
+            let lost = put_back(bay, removed);
+            return Err(Failed { cause: format!("could not disconnect {} from {}", w.1, w.0), stuck: Vec::new(), lost });
         }
     }
     let mut made: Vec<&Wire> = Vec::new();
@@ -218,12 +249,17 @@ fn rewire(bay: &mut impl Patchbay, possible: &[Wire], wanted: &[Wire]) -> Result
             Err(e) => {
                 // These were made a moment ago: one that will not come down is still there.
                 let stuck = made.into_iter().filter(|m| !bay.disconnect(&m.0, &m.1)).cloned().collect();
-                let lost = removed.into_iter().filter(|r| bay.connect(&r.0, &r.1).is_err()).cloned().collect();
+                let lost = put_back(bay, removed);
                 return Err(Failed { cause: format!("connecting {} to {}: {e}", w.0, w.1), stuck, lost });
             }
         }
     }
     Ok(())
+}
+
+/// Connect `removed` again; returns the ones that could not be.
+fn put_back(bay: &mut impl Patchbay, removed: Vec<&Wire>) -> Vec<Wire> {
+    removed.into_iter().filter(|r| bay.connect(&r.0, &r.1).is_err()).cloned().collect()
 }
 
 /// Wire this process's stream of `direction` to the port group `id` names, replacing whatever it
@@ -316,31 +352,43 @@ mod tests {
             plan(Direction::Output, &out, &playback, "system").unwrap(),
             wires(&[("cpal_client_1_out:out_0", "system:playback_1"), ("cpal_client_1_out:out_1", "system:playback_2")])
         );
-        // The server lists the stream's ports in another order: channels still pair by number.
-        let shuffled = names(&["cpal_client_1_out:out_10", "cpal_client_1_out:out_1", "cpal_client_1_out:out_0"]);
-        assert_eq!(
-            plan(Direction::Output, &shuffled, &playback, "system").unwrap(),
-            wires(&[
-                ("cpal_client_1_out:out_0", "system:playback_1"),
-                ("cpal_client_1_out:out_1", "system:playback_2"),
-                ("cpal_client_1_out:out_10", "system:playback_3")
-            ])
-        );
         // The interface was unplugged since it was chosen, or the stream is gone.
         assert_eq!(plan(Direction::Input, &mine, &hardware, "Gone").unwrap_err(), "'Gone' has no ports now");
         assert!(plan(Direction::Input, &mine, &[], "Scarlett 2i2 USB").is_err());
         assert_eq!(plan(Direction::Input, &[], &hardware, "Scarlett 2i2 USB").unwrap_err(), "the stream's JACK ports were not found");
     }
 
+    /// JACK promises no order for the ports it lists. Whatever order the stream's own come in,
+    /// channel 1 plays on (and records from) the interface's first port. By name, `out_10` would
+    /// come before `out_2`.
+    #[test]
+    fn channels_pair_by_number_however_the_server_lists_the_streams_ports() {
+        let out = names(&["me:out_10", "me:out_2", "me:out_0"]);
+        assert_eq!(
+            plan(Direction::Output, &out, &names(&["usb:playback_1", "usb:playback_2", "usb:playback_3"]), "usb").unwrap(),
+            wires(&[("me:out_0", "usb:playback_1"), ("me:out_2", "usb:playback_2"), ("me:out_10", "usb:playback_3")])
+        );
+        // Two interfaces' ports mixed in the list: each interface's keep the server's order.
+        let hardware = names(&["usb:capture_FL", "mic:capture_MONO", "usb:capture_FR"]);
+        assert_eq!(
+            plan(Direction::Input, &names(&["me:in_1", "me:in_0"]), &hardware, "usb").unwrap(),
+            wires(&[("usb:capture_FL", "me:in_0"), ("usb:capture_FR", "me:in_1")])
+        );
+    }
+
     /// A JACK graph: what is connected, and ports that refuse connections (they went away).
     struct Graph {
         connected: Vec<Wire>,
         broken: Vec<&'static str>,
+        /// Disconnects of connections that were not there.
+        wasted: usize,
+        /// Whether the server says what other clients' ports are connected to.
+        answers: bool,
     }
 
     impl Graph {
         fn new(connected: &[(&str, &str)], broken: &[&'static str]) -> Graph {
-            Graph { connected: wires(connected), broken: broken.to_vec() }
+            Graph { connected: wires(connected), broken: broken.to_vec(), wasted: 0, answers: true }
         }
 
         fn sorted(mut self) -> Vec<Wire> {
@@ -365,7 +413,33 @@ mod tests {
         fn disconnect(&mut self, from: &str, to: &str) -> bool {
             let before = self.connected.len();
             self.connected.retain(|w| !(w.0 == from && w.1 == to));
-            self.connected.len() != before
+            let was = self.connected.len() != before;
+            self.wasted += usize::from(!was);
+            was
+        }
+
+        fn connected(&self, from: &str, to: &str) -> bool {
+            self.answers && self.connected.iter().any(|w| w.0 == from && w.1 == to)
+        }
+    }
+
+    /// A graph where nothing can be disconnected from `sink`.
+    struct Stuck {
+        graph: Graph,
+        sink: &'static str,
+    }
+
+    impl Patchbay for Stuck {
+        fn connect(&mut self, from: &str, to: &str) -> Result<bool, String> {
+            self.graph.connect(from, to)
+        }
+
+        fn disconnect(&mut self, from: &str, to: &str) -> bool {
+            to != self.sink && self.graph.disconnect(from, to)
+        }
+
+        fn connected(&self, from: &str, to: &str) -> bool {
+            self.graph.connected(from, to)
         }
     }
 
@@ -391,6 +465,20 @@ mod tests {
         assert_eq!(graph.sorted(), wires(&TO_USB));
         // Half there already (one channel was wired by hand).
         let mut graph = Graph::new(&[TO_USB[0], ON_SYSTEM[1]], &[]);
+        rewire(&mut graph, &possible(), &wires(&TO_USB)).unwrap();
+        assert_eq!(graph.sorted(), wires(&TO_USB));
+    }
+
+    /// Asking after each refused disconnect took jackd about 8 ms a pair: seconds on a large
+    /// interface. A server that does not say what is connected still gets every pair tried, or the
+    /// stream would stay on the old interface too.
+    #[test]
+    fn only_connections_that_are_there_are_taken_down_when_the_server_says_which() {
+        let mut graph = Graph::new(&ON_SYSTEM, &[]);
+        rewire(&mut graph, &possible(), &wires(&TO_USB)).unwrap();
+        assert_eq!(graph.wasted, 0);
+        assert_eq!(graph.sorted(), wires(&TO_USB));
+        let mut graph = Graph { answers: false, ..Graph::new(&ON_SYSTEM, &[]) };
         rewire(&mut graph, &possible(), &wires(&TO_USB)).unwrap();
         assert_eq!(graph.sorted(), wires(&TO_USB));
     }
@@ -430,6 +518,9 @@ mod tests {
                 }
                 was
             }
+            fn connected(&self, from: &str, to: &str) -> bool {
+                self.0.connected(from, to)
+            }
         }
         let mut graph = Unplugged(Graph::new(&ON_SYSTEM, &["usb:playback_1"]));
         let e = rewire(&mut graph, &possible(), &wires(&TO_USB)).unwrap_err();
@@ -444,16 +535,7 @@ mod tests {
     #[test]
     fn a_new_connection_that_cannot_be_taken_down_is_named() {
         // The second channel cannot be connected, and the first one, just made, will not come down.
-        struct Stuck(Graph);
-        impl Patchbay for Stuck {
-            fn connect(&mut self, from: &str, to: &str) -> Result<bool, String> {
-                self.0.connect(from, to)
-            }
-            fn disconnect(&mut self, from: &str, to: &str) -> bool {
-                to != "usb:playback_1" && self.0.disconnect(from, to)
-            }
-        }
-        let mut graph = Stuck(Graph::new(&ON_SYSTEM, &["usb:playback_2"]));
+        let mut graph = Stuck { graph: Graph::new(&ON_SYSTEM, &["usb:playback_2"]), sink: "usb:playback_1" };
         let e = rewire(&mut graph, &possible(), &wires(&TO_USB)).unwrap_err();
         assert_eq!((e.stuck.as_slice(), e.lost.len()), (&wires(&[TO_USB[0]])[..], 0));
         assert_eq!(
@@ -461,6 +543,23 @@ mod tests {
             "connecting me:out_1 to usb:playback_2: no such port; the stream may be partly wired: could not disconnect usb:playback_1 from me:out_0"
         );
         // The old connections are back, next to the one that stayed.
-        assert_eq!(graph.0.sorted(), wires(&[ON_SYSTEM[0], TO_USB[0], ON_SYSTEM[1]]));
+        assert_eq!(graph.graph.sorted(), wires(&[ON_SYSTEM[0], TO_USB[0], ON_SYSTEM[1]]));
+    }
+
+    /// An old connection that is there and will not come down left the stream on both interfaces
+    /// while the rewiring reported success: a failed disconnect read as "was not connected".
+    #[test]
+    fn an_old_connection_that_will_not_come_down_fails_the_rewiring_and_keeps_the_old_ones() {
+        for sink in ["system:playback_1", "system:playback_2"] {
+            let mut graph = Stuck { graph: Graph::new(&ON_SYSTEM, &[]), sink };
+            let e = rewire(&mut graph, &possible(), &wires(&TO_USB)).unwrap_err();
+            assert!(e.cause.contains(sink), "it is named: {e}");
+            assert!(e.stuck.is_empty() && e.lost.is_empty(), "the undo was whole: {e}");
+            assert_eq!(graph.graph.sorted(), wires(&ON_SYSTEM), "{sink}: on the old interface, as before, and not on the new one");
+        }
+        // The same sink, not connected to the stream: nothing to take down, nothing wrong.
+        let mut graph = Stuck { graph: Graph::new(&[ON_SYSTEM[0]], &[]), sink: "system:playback_2" };
+        rewire(&mut graph, &possible(), &wires(&TO_USB)).unwrap();
+        assert_eq!(graph.graph.sorted(), wires(&TO_USB));
     }
 }

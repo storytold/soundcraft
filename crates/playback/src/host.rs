@@ -1,7 +1,8 @@
 //! Audio host (driver API) selection.
 //!
-//! Every platform has a built-in host (CoreAudio, WASAPI, ALSA, WebAudio); cargo features add the
-//! others: `jack` and `pipewire` on Linux, `asio` and `jack` on Windows, `jack` on macOS.
+//! Every platform has a built-in host (CoreAudio, WASAPI, ALSA, PulseAudio on FreeBSD, WebAudio);
+//! cargo features add the others: `jack` and `pipewire` on Linux, `asio` and `jack` on Windows,
+//! `jack` on macOS.
 //! Without a preference the first host that has a default device wins. On Linux the order is
 //! PipeWire, JACK, ALSA: the sound server the desktop runs is preferred over the raw device it
 //! holds, and a running JACK server usually owns the interface exclusively. On macOS and Windows

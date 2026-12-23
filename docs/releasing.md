@@ -114,8 +114,10 @@ builds a second tarball without them for the bundle, or the bundle manifest prov
   so ASIO and JACK are used only when chosen. A chosen host with no default device (its server is
   not running) falls back to the automatic order. A host that has a device whose stream cannot
   start does not: playback then runs on the silent clock, and no other host is tried. The same
-  dialog picks the output and input device of that host; on JACK, an interface that cannot be
-  wired to (it was unplugged) gives the silent clock and no input, not another interface.
+  dialog picks the output and input device of that host. On JACK, a chosen output interface that
+  is not there when the stream opens (it was unplugged) leaves playback on the server's default
+  output, and one that goes away while the stream is being wired gives the silent clock. A chosen
+  input interface that cannot be wired to gives no input, not another interface.
 - **FreeBSD** playback and recording need a running PulseAudio-compatible server. If the
   output device cannot open, the transport continues using its silent clock.
 - **Flatpak**: alsa-lib and its PulseAudio plugin come with the freedesktop runtime; the
