@@ -1217,6 +1217,8 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
 #[test]
 fn side_creates_each_missing_instance_once() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    // Looking up the unknown `clap:` id scans for it: never in the machine's installed plugins.
+    soundcraft_clap_host::set_system_folders(false);
     let mut side = Side::new(48_000.0, channel().1);
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
@@ -1285,6 +1287,8 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
 #[test]
 fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    // Looking up the unknown `clap:` id scans for it: never in the machine's installed plugins.
+    soundcraft_clap_host::set_system_folders(false);
     let id = "clap:org.soundcraft.test.not-installed";
     let mut side = Side::new(48_000.0, channel().1);
     let mut s = soundcraft_model::Session::default();
