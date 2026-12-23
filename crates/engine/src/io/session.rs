@@ -617,6 +617,11 @@ mod save_tests {
         std::fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(long_ago).unwrap();
         assert_eq!(loaded(&reopen(&path)), [false], "the damaged overview is written again");
         assert_eq!((live.exists(), old.exists()), (true, false));
+
+        // An hour later it is no longer recent, and goes though the overview is whole and isn't written again.
+        std::fs::OpenOptions::new().write(true).open(&live).unwrap().set_modified(long_ago).unwrap();
+        assert_eq!(loaded(&reopen(&path)), [true]);
+        assert!(!live.exists());
     }
 
     #[test]

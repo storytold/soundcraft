@@ -13,6 +13,7 @@ use super::{Path, PathBuf};
 use crate::file_access::{self, AutomationRoots};
 use crate::{Engine, EngineError, Result};
 use soundcraft_mix::BuiltOverview;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
@@ -45,6 +46,8 @@ impl MediaFolders {
 pub(crate) struct Overviews {
     dir: PathBuf,
     media: MediaFolders,
+    /// Whether the folder was asked to be cleaned up since the session opened.
+    cleaned: Arc<AtomicBool>,
 }
 
 impl Overviews {
@@ -53,7 +56,7 @@ impl Overviews {
         let full = std::path::absolute(session).ok()?;
         let dir = full.parent()?.to_path_buf();
         e.media_folders.set(&e.media_catalog);
-        Some(Overviews { dir, media: e.media_folders.clone() })
+        Some(Overviews { dir, media: e.media_folders.clone(), cleaned: Arc::default() })
     }
 
     /// The peak file of the audio file at `audio`. It is named after the audio file's place in
@@ -68,7 +71,7 @@ impl Overviews {
         }
         let name = name.finalize().to_hex();
         let path = self.dir.join(FOLDER).join(format!("{}.peaks", name.get(..32).unwrap_or(&name)));
-        OverviewFile { path, media: self.media.clone() }
+        OverviewFile { path, media: self.media.clone(), cleaned: Arc::clone(&self.cleaned) }
     }
 }
 
@@ -77,6 +80,7 @@ impl Overviews {
 pub(crate) struct OverviewFile {
     path: PathBuf,
     media: MediaFolders,
+    cleaned: Arc<AtomicBool>,
 }
 
 impl OverviewFile {
@@ -87,7 +91,12 @@ impl OverviewFile {
 }
 
 impl soundcraft_mix::OverviewStore for OverviewFile {
+    /// The first one asked for since the session opened has the folder cleaned up too, off this thread: a part left
+    /// beside an overview that is whole would stay, as that one isn't written again.
     fn open(&self) -> Option<super::OpenFile> {
+        if !self.cleaned.swap(true, Ordering::Relaxed) {
+            queue(Job::CleanUp { file: self.clone(), roots: file_access::current() });
+        }
         super::open_read(&self.path).ok()
     }
 
@@ -108,6 +117,8 @@ fn not_saved(why: &dyn std::fmt::Display) {
 enum Job {
     /// `roots`: the automation roots in force where the take was opened.
     Write { file: OverviewFile, built: BuiltOverview, roots: Option<Arc<AutomationRoots>> },
+    /// Removes the parts left in the folder of `file`.
+    CleanUp { file: OverviewFile, roots: Option<Arc<AutomationRoots>> },
     /// Answers once the jobs before it are done.
     Settle(Sender<()>),
 }
@@ -126,6 +137,7 @@ fn queue(job: Job) {
                             not_saved(&why);
                         }
                     }
+                    Job::CleanUp { file, roots } => file_access::confine(roots.as_ref(), || clean_up(&file)),
                     Job::Settle(done) => drop(done.send(())),
                 }
             }
@@ -137,6 +149,17 @@ fn queue(job: Job) {
     }
 }
 
+/// Removes the parts left by runs that stopped while they wrote an overview into the folder of `file`. A recent one may
+/// be another run's, still being written.
+fn clean_up(file: &OverviewFile) {
+    let Some(dir) = file.path.parent().filter(|_| !file.in_media_folder()) else { return };
+    let abandoned = |n: &str| {
+        let changed = super::file_stamp(dir.join(n)).ok().flatten();
+        changed.and_then(|(_, at)| at.elapsed().ok()).is_some_and(|age| age > ABANDONED)
+    };
+    super::remove_files_named(dir, |n| n.contains(".peaks.") && n.ends_with(".part") && abandoned(n));
+}
+
 /// Writes the peak file beside its place and moves it there, so a crash part-way leaves the
 /// file as it was.
 fn write(file: &OverviewFile, built: &BuiltOverview) -> Result<()> {
@@ -146,15 +169,6 @@ fn write(file: &OverviewFile, built: &BuiltOverview) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new(""));
     // The session's own folder is not made: a session deleted meanwhile does not come back.
     super::make_folder_in_place(dir)?;
-    // Parts left by a run that stopped while it wrote this file. A recent one may be another
-    // run's, still being written.
-    let abandoned = |n: &str| {
-        let changed = super::file_stamp(dir.join(n)).ok().flatten();
-        changed.and_then(|(_, at)| at.elapsed().ok()).is_some_and(|age| age > ABANDONED)
-    };
-    if let Some(stem) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-        super::remove_files_named(dir, |n| n.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".part")) && abandoned(n));
-    }
     for tmp in super::temp_names(path) {
         let Some(part) = super::create_new_file(&tmp)? else { continue };
         let mut out = std::io::BufWriter::new(part);
