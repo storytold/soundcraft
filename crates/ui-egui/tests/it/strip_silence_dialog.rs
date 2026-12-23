@@ -77,6 +77,12 @@ fn strip_silence_separate_cuts_the_clips_and_removes_nothing() {
 fn a_clipboard_chord_right_after_a_key_the_window_control_got_stays_off_the_clips() {
     for chord in [Key::X, Key::C, Key::V] {
         let (mut h, track, before) = strip_silence_dialog();
+        // A clipboard holding the whole track, and a narrower selection: Copy from the session would replace the
+        // clipboard, Paste would add clips, and Cut would remove them.
+        h.state_mut().run("edit.copy", json!({})).unwrap();
+        h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": before[0].0, "end": before[0].1})).unwrap();
+        let clipboard = h.state().engine.clipboard.clone();
+        assert!(clipboard.tracks.iter().map(Vec::len).sum::<usize>() > 1);
         let history = h.state().engine.undo_history();
         h.get_by_role_and_label(Role::Button, "Strip Silence").focus();
         h.run_steps(2);
@@ -86,6 +92,7 @@ fn a_clipboard_chord_right_after_a_key_the_window_control_got_stays_off_the_clip
         h.run_steps(2);
         assert_eq!(clips(&h, track), before, "{chord:?}");
         assert_eq!(h.state().engine.undo_history(), history, "{chord:?}");
+        assert_eq!(h.state().engine.clipboard, clipboard, "{chord:?}");
     }
 }
 
