@@ -1161,7 +1161,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
-        let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
+        let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), render::name_part(&name)));
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
         out.push(path.to_string_lossy().into_owned());
     }
@@ -3356,6 +3356,21 @@ mod exclusive_tests {
 
 #[cfg(test)]
 mod stem_tests {
+    /// Stems have the session's name in front, so tracks AUX and _AUX keep names that differ.
+    #[test]
+    fn stems_of_tracks_aux_and_underscore_aux_are_two_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-aux-stems-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = crate::Engine::default();
+        for name in ["AUX", "_AUX"] {
+            e.execute("track.new", &serde_json::json!({"kind": "audio", "name": name})).unwrap();
+        }
+        let r = e.execute("file.bounce_stems", &serde_json::json!({"dir": dir.to_string_lossy(), "start": 0, "end": 480})).unwrap();
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, 2, "{r}");
+    }
+
     #[test]
     fn stems_one_file_per_track() {
         let mut e = crate::demo::demo_engine();

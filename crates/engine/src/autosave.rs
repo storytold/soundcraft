@@ -1618,6 +1618,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Windows can't make a folder whose name up to its first dot is a device's, whatever follows.
+    #[test]
+    fn a_session_named_like_a_device_gets_a_folder_windows_can_make() {
+        let dir = folder("autosave-device-names");
+        for name in ["Aux.L", "AUX", "Aux.", "NUL.v2", "com1.mix"] {
+            let made = Autosave::create(&dir, name).unwrap();
+            let folder = made.dir.file_name().unwrap().to_str().unwrap();
+            assert_eq!(craft_docpath::classify(folder), craft_docpath::PathKind::Local, "{folder}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn unsaved_work_is_offered_once_its_session_closes() {
         let dir = folder("autosave-leftovers");

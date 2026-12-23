@@ -152,15 +152,43 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     Ok(Some(nt))
 }
 
+/// `n` as a file name's stem. A name Windows keeps for a device (`AUX`, `CON`, `Aux.L`) gets a `_` in
+/// front: a file called `AUX.wav` is refused when the session that names it is opened.
 pub fn sanitize_name(n: &str) -> String {
+    let s = name_part(n);
+    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("_{s}") } else { s }
+}
+
+/// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
+pub(super) fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
-    let s = s.trim().trim_start_matches('.').to_string();
-    if s.is_empty() { "untitled".into() } else { s.chars().take(100).collect() }
+    let s: String = s.trim().trim_start_matches('.').chars().take(100).collect();
+    if s.is_empty() { "untitled".into() } else { s }
 }
 
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    /// A track named for what it is, an aux, keeps its bounced audio when the session is opened again.
+    #[test]
+    fn audio_of_a_track_named_like_a_device_opens_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-device-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut s = Session::default();
+        let names = ["AUX", "con", "Aux.L", "COM1", "Auxiliary"];
+        for name in names {
+            let audio = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.5; 480]] };
+            add_source(&mut s, name, audio, None, FileFormat::Wav);
+        }
+        let mut e = Engine::new(s);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let missing = crate::io::open_session(&mut Engine::default(), &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+        assert_eq!(sanitize_name("Auxiliary"), "Auxiliary", "only the reserved names change");
+    }
 
     #[test]
     fn a_midi_track_name_is_cut_to_a_length_that_can_be_drawn() {
