@@ -4,7 +4,6 @@
 //! (`menus::menu_bar`); both act through the same commands.
 use crate::SoundApp;
 use crate::localization::text;
-use serde_json::json;
 use soundcraft_model::TrackId;
 
 /// The submenus, each shown right after the menu leaf at `after`, in the order [`submenus`]
@@ -112,11 +111,7 @@ pub fn run(app: &mut SoundApp, action: &Action) {
     match action {
         Action::OpenRecent(path) => crate::recent::open_session(app, path),
         Action::ClearRecent => crate::recent::clear(app),
-        Action::SetInstrument { track, plugin, .. } => {
-            if let Err(e) = app.run("mix.instrument", json!({"track": track.0, "plugin": plugin})) {
-                app.ui.status = crate::localization::error_text(&e);
-            }
-        }
+        Action::SetInstrument { track, plugin, .. } => crate::mix_window::pick_instrument(app, *track, plugin),
         Action::EditInstrument { track, .. } => {
             let w = (*track, soundcraft_mix::INSTRUMENT_SLOT);
             if !app.ui.plugin_windows.contains(&w) {
@@ -274,6 +269,7 @@ fn hosted(label: &str, list: Option<Vec<Hosted>>, before_scan: Vec<Entry>, none:
 mod tests {
     use super::*;
     use crate::Services;
+    use serde_json::json;
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
@@ -333,6 +329,9 @@ mod tests {
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let now: Vec<_> = picks(&entries).into_iter().filter(|p| p.1).map(|p| p.0).collect();
         assert_eq!(now, ["Sampler"], "the check follows the pick");
+        let revision = app.engine.revision;
+        run(&mut app, &sampler);
+        assert_eq!(app.engine.revision, revision, "the checked one, picked again, stays as it is");
     }
 
     #[test]

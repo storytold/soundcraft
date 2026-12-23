@@ -23,7 +23,7 @@ mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
-pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, scanning_text};
+pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
@@ -463,9 +463,9 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// The text colour for a folder's or a MIDI note's colour fill: black or white, whichever reads better. One of the two always
 /// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
-fn ink_on(fill: Color32) -> Color32 {
+pub(crate) fn ink_on(fill: Color32) -> Color32 {
     if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
