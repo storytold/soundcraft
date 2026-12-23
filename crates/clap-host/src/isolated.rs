@@ -67,6 +67,67 @@ pub(crate) fn enabled() -> bool {
     CONFIG.get().is_some()
 }
 
+/// Which helpers are running, and whether the app is quitting. A helper outlives the app that
+/// started it, and its [`TIMEOUT`] and kill run only in that app, so a quit stops them first.
+struct Gate {
+    stopping: AtomicBool,
+    live: AtomicUsize,
+}
+
+/// Held while a helper runs, so a quit can tell when the last one has gone.
+struct Live<'a>(&'a Gate);
+
+impl Gate {
+    const fn new() -> Self {
+        Self { stopping: AtomicBool::new(false), live: AtomicUsize::new(0) }
+    }
+
+    /// Counts a helper about to start, or `None` once a quit has begun. Counted before the flag is
+    /// read, so a helper is either refused or seen by [`Gate::stop`].
+    fn enter(&self) -> Option<Live<'_>> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let live = Live(self);
+        (!self.stopping.load(Ordering::SeqCst)).then_some(live)
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Refuses new helpers, then waits (at most `wait`) for the running ones to stop. True when none is left.
+    fn stop(&self, wait: Duration) -> bool {
+        self.stopping.store(true, Ordering::SeqCst);
+        let until = Instant::now() + wait;
+        while self.live.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+static GATE: Gate = Gate::new();
+
+/// How long a quit waits for the running helpers to be stopped (each gets 2 s).
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+
+/// For the app's exit: stops every running helper and starts no more, so a plugin stuck while
+/// loading cannot outlive the app. The scans that were using them end with their files unread (not
+/// cached, so the next launch reads them again). Only the first quit counts; there is no way back.
+pub(crate) fn stop_helpers() {
+    if !GATE.stop(QUIT_WAIT) {
+        log::warn!("a CLAP scan helper was still running when the app quit");
+    }
+}
+
 /// Files handled so far in the current scan, and how many it has (for a progress display).
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
@@ -82,6 +143,14 @@ pub(crate) fn start_progress(total: usize) {
 
 pub(crate) fn step_progress() {
     DONE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Tests share these counters with every scan in this process. Hold this across a value the test
+/// stored and the read that checks it. A scan holds it for the whole pass that resets the counters.
+#[cfg(test)]
+pub(crate) fn hold_progress() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What scanning one file came to.
@@ -523,6 +592,7 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
         // CREATE_NO_WINDOW: no console window flashing up per file.
         cmd.creation_flags(0x0800_0000);
     }
+    let Some(_live) = GATE.enter() else { return Outcome::NotStarted(format!("{NOT_STARTED} {QUITTING}")) };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Outcome::NotStarted(format!("{NOT_STARTED} {e}")),
@@ -547,6 +617,10 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     let mut answer: Option<(String, Instant)> = None;
     let mut exited: Option<ExitStatus> = None;
     loop {
+        if GATE.is_stopping() {
+            stop(&mut child);
+            return Outcome::NotStarted(format!("{NOT_STARTED} {QUITTING}"));
+        }
         if answer.is_none()
             && let Ok(a) = rx.try_recv()
         {
@@ -616,6 +690,8 @@ pub(crate) enum CacheUse {
 
 /// What a scan's message begins with when the scanner couldn't start a helper for a file.
 const NOT_STARTED: &str = "cannot start the plugin scanner:";
+/// Why a helper was not started, or was stopped, once the app is quitting.
+const QUITTING: &str = "the app is quitting";
 
 /// Is `why`, a failure kept for a file, one of a helper that could not be started? That is not the plugin's doing,
 /// so a later scan reads the file again.
@@ -633,6 +709,10 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     if bundles.is_empty() {
         return Vec::new();
     }
+    // A test may have just stored a progress value in these same counters. Held across the worker
+    // threads below: they advance the counters, they do not take this lock.
+    #[cfg(test)]
+    let _hold = hold_progress();
     let started = Instant::now();
     start_progress(bundles.len());
     let cache = match (&config.cache, cache_use) {
@@ -652,6 +732,10 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     std::thread::scope(|s| {
         let work = || {
             while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // Quitting: leave the rest unread rather than log each file as not started.
+                if GATE.is_stopping() {
+                    break;
+                }
                 let Some(bundle) = bundles.get(i) else { break };
                 let t = Instant::now();
                 let o = scan_in_helper(&config.exe, bundle);
@@ -789,6 +873,20 @@ mod tests {
             is_instrument: false,
             path: path.to_path_buf(),
         }
+    }
+
+    /// A quit refuses new helpers, waits for a running one to be gone, and gives up at its limit.
+    /// Uses its own gate: the process-wide one has no way back.
+    #[test]
+    fn a_quit_refuses_new_helpers_and_waits_for_the_running_ones() {
+        let gate = Gate::new();
+        let running = gate.enter().expect("a helper starts before the quit");
+        assert!(!gate.stop(Duration::ZERO), "a helper still running at the limit is reported");
+        assert!(gate.is_stopping());
+        assert!(gate.enter().is_none(), "no helper starts once the quit began");
+        assert_eq!(gate.live.load(Ordering::SeqCst), 1, "the refused one is not counted");
+        drop(running);
+        assert!(gate.stop(Duration::ZERO), "nothing is left to wait for");
     }
 
     #[test]

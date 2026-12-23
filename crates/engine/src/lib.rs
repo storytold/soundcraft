@@ -74,8 +74,11 @@ const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 
 /// Shuts the third-party plugin hosts down, running the module exit of every plugin binary they
 /// loaded. Call it at the end of `main`, once every plugin instance (mixer, player) is gone: a
-/// plugin that has been used can crash when its module exit only runs from an exit handler.
+/// plugin that has been used can crash when its module exit only runs from an exit handler. It also
+/// stops the CLAP and VST3 scan helper processes that are still running and starts no more, so a
+/// scan the user began just before quitting leaves no helper behind.
 pub fn shutdown_plugin_hosts() {
+    soundcraft_clap_host::shutdown();
     soundcraft_vst3_host::shutdown();
 }
 
@@ -140,10 +143,20 @@ pub enum TransportRequest {
     /// transport is stopped once it reaches this request also brings the timeline start into view.
     ReturnToZero,
     PlaySelection,
+    /// Play this range the way `Play` plays the edit selection.
+    PlayRange(soundcraft_time::Range),
     Pause,
     HalfSpeed,
     Scrub(Samples),
     AllNotesOff,
+    /// Sound (`velocity` 1..=127) or release (`velocity` 0) `note` on `track`'s instrument, whether
+    /// or not the track is armed or monitored; `note: None` releases every auditioned note on the
+    /// track. See `midi.audition`.
+    Audition {
+        track: TrackId,
+        note: Option<u8>,
+        velocity: u8,
+    },
 }
 
 /// Snapshot of the transport reported back by the host (playback position etc.).
@@ -291,6 +304,10 @@ pub struct Engine {
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
+    /// The host plays live notes on an audio output: a window with an open device, not the silent
+    /// clock. The window sets it; the CLI, headless MCP and tests leave it false, and
+    /// `midi.audition` then says that nothing was sent.
+    pub live_audio: bool,
     /// Document revision at the last stopped Main Counter step that kept its Edit range.
     stopped_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
@@ -472,6 +489,7 @@ impl Engine {
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
+            live_audio: false,
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
@@ -669,12 +687,16 @@ impl Engine {
     /// Replace the whole document (open / new); clears history. A session saved before "no
     /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]), and one whose folder
     /// members don't directly follow their folder is put back in order
-    /// ([`folders::normalize_folder_order`]).
+    /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
+    /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
+        if s.edit.link_timeline_edit {
+            s.edit.timeline_selection = s.edit.selection;
+        }
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.stopped_step_revision = None;
         self.transport_requests.clear();
@@ -1040,9 +1062,17 @@ impl Engine {
                 // A new transport request or an explicit range selection starts navigation again,
                 // even when the document and its selection did not change.
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
-                    || (self.transport_requests.len() != side_effects.2.len() && !matches!(id, "transport.rewind" | "transport.fast_forward"))
+                    || (self.transport_requests.len() != side_effects.2.len()
+                        && !matches!(id, "transport.rewind" | "transport.fast_forward" | "midi.audition"))
                 {
                     self.stopped_step_revision = None;
+                }
+                // Linked, the timeline selection is the edit selection after every command that moves either of them or links them.
+                let (was, edit) = (&before.edit, &self.doc.edit);
+                let moved = edit.selection != was.selection || edit.timeline_selection != was.timeline_selection || !was.link_timeline_edit;
+                if edit.link_timeline_edit && moved && edit.timeline_selection != edit.selection {
+                    let edit = &mut Arc::make_mut(&mut self.doc).edit;
+                    edit.timeline_selection = edit.selection;
                 }
                 cmd::remember_selection(self, &before);
                 if !Arc::ptr_eq(&before, &self.doc) {
