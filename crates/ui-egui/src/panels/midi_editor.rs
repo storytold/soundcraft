@@ -1274,6 +1274,10 @@ fn note_pointer(
             app.midi.band = Some(p);
         }
     }
+    // A drag that ended while the editor was hidden was never released here.
+    if app.midi.drag.is_some() && !resp.dragged() && !resp.drag_stopped() {
+        app.midi.drag = None;
+    }
     // Rubber-band selection on empty space.
     if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
         let band = Rect::from_two_pos(a, b);
@@ -1613,7 +1617,8 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         } else {
             0
         };
-        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() {
+        // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
+        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
             let moved = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
@@ -1621,6 +1626,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         }
     }
     if !app.midi.selected.is_empty()
+        && app.midi.drag.is_none()
         && !crate::framework::widget_has_keyboard(ui.ctx())
         && ui.input(|i| {
             // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
@@ -1858,7 +1864,7 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
 impl MidiEditorState {
     /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
     /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
-    fn follow_moves(&mut self, reply: &serde_json::Value) {
+    pub(super) fn follow_moves(&mut self, reply: &serde_json::Value) {
         let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
         if moved.is_empty() {
             return;
