@@ -37,6 +37,9 @@ const TRIM_PASSES: u32 = 64;
 const STALE_ROUNDS: u64 = 1024;
 const AHEAD: u64 = 6;
 const CUED: u64 = 2;
+/// Blocks the worker reads from one file before it goes to the next, when that many are missing.
+/// On a hard disk going to another file takes longer than reading a block.
+const RUN: u64 = 4;
 /// Playback positions read ahead of in one render round: one per clip of the source that plays
 /// (or starts) in the block being rendered. A source played by more clips at once than this
 /// reads ahead for the first ones only.
@@ -657,6 +660,12 @@ impl StreamedAudio {
         missing
     }
 
+    /// The rank of block `idx`, when it is wanted and not cached.
+    fn missing_rank(&self, idx: u64) -> Option<u64> {
+        let (rank, _) = self.wanted_ranked().into_iter().find(|w| w.1 == idx)?;
+        lock(&self.cache).find(idx).is_none().then_some(rank)
+    }
+
     /// Keeps the blocks from `frame` cached while the stream plays elsewhere: where playback
     /// starts, or a loop starts again. Takes the next free of [`CUES`] slots unless the block is
     /// cued already; false when it is, or every slot is taken. [`cue_streams`] clears the slots
@@ -1059,9 +1068,10 @@ fn worker_step() {
         .filter(|(w, s)| w.strong_count() > 0 && Arc::ptr_eq(&s.budget, &budget))
         .map(|(_, s)| Arc::clone(s))
         .collect();
-    // Tier by tier: every stream's most urgent missing block is read before any stream's next
-    // one, so many streams starting at once each get their next block in time. Each tier asks
-    // again what is wanted, so a stream that starts or moves meanwhile is served in the next.
+    // Tier by tier: every stream's most urgent missing block is read, with up to [`RUN`] in a
+    // row, before any stream is served again, so many streams starting at once each get their
+    // next block in time. Each tier asks again what is wanted, so a stream that starts or moves
+    // meanwhile is served in the next.
     // A pass reads at most a cache's worth of tiers, then looks at the registry again, so a disk
     // slower than playback never keeps new streams waiting or dropped ones alive.
     let mut tried: Vec<Vec<u64>> = live.iter().map(|st| st.waiting_blocks()).collect();
@@ -1072,18 +1082,27 @@ fn worker_step() {
         for (st, tried) in live.iter().zip(tried.iter_mut()) {
             #[cfg(test)]
             let Ok(_gate) = st.gate.try_lock() else { continue };
-            let Some((rank, idx)) = st.next_missing(tried, below) else { continue };
-            tried.push(idx);
+            let Some((mut rank, first)) = st.next_missing(tried, below) else { continue };
             read_any = true;
-            let Some(room) = st.budget.take(st.size_of_block(idx), rank) else {
-                below = rank;
-                continue;
-            };
-            if let Some(b) = st.read_block(idx) {
-                st.store(idx, b, room);
-            } else {
-                st.playback_error.store(true, Ordering::Relaxed);
-                st.note_failed(idx);
+            for idx in first..first.saturating_add(RUN) {
+                if idx > first {
+                    match st.missing_rank(idx) {
+                        Some(next) if next < below && !tried.contains(&idx) => rank = next,
+                        _ => break,
+                    }
+                }
+                tried.push(idx);
+                let Some(room) = st.budget.take(st.size_of_block(idx), rank) else {
+                    below = rank;
+                    break;
+                };
+                if let Some(b) = st.read_block(idx) {
+                    st.store(idx, b, room);
+                } else {
+                    st.playback_error.store(true, Ordering::Relaxed);
+                    st.note_failed(idx);
+                    break;
+                }
             }
         }
         if !read_any {
