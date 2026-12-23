@@ -86,6 +86,22 @@ impl SoundApp {
         failed
     }
 
+    /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
+    /// that the next poll would have stored.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) {
+        if slots.is_empty() {
+            return;
+        }
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        if let Some(p) = &self.player {
+            let states = p.capture_states_of(slots);
+            let _ = self.store_plugin_states(states);
+        }
+        let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();
+        self.persist_queued_instrument_params(&queued);
+    }
+
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
         let mut failed = Vec::new();

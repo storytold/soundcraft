@@ -104,6 +104,10 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
             ins.params.insert(k, v);
         }
     }
+    if !keep {
+        // What the plugin it replaced still has to say about its state isn't the Sampler's.
+        e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
+    }
     super::track_more::remember_file_audio(e, src, own);
     Ok(json!({"track": t, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
 }

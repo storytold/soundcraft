@@ -1159,6 +1159,31 @@ fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
     assert!(side.take_failed().is_empty());
 }
 
+/// A track made wider or narrower gets its plugins again at the new width. They go on from the
+/// state they had, also what a plugin never said it changed; a state given to the slot on
+/// purpose still wins.
+#[test]
+fn a_plugin_made_again_at_another_width_keeps_the_settings_it_plays_with() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (stored, live_state) = (gain_state(0.5), gain_state(1.5));
+    for (generation, want) in [(1, &live_state), (2, &stored)] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&stored);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let mut live = side.prepare(&s, &StateGenerations::from([((t, 0), 1)])).pop().expect("the test plugin loads").plugin;
+        assert!(live.set_param("7", 1.5));
+        gain_of(live.as_mut());
+        s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+        let made = side.prepare(&s, &StateGenerations::from([((t, 0), generation)]));
+        assert_eq!(made.len(), 1, "it is made again for the new width");
+        assert_eq!(&side.capture_states(), &vec![(t, 0, want.clone())], "generation {generation}");
+    }
+}
+
 #[test]
 fn side_makes_a_reverb_again_for_each_response_it_is_given() {
     use soundcraft_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};

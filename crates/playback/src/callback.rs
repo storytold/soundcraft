@@ -1463,6 +1463,23 @@ impl Side {
         }
     }
 
+    /// `specs`, where a plugin to be made again only because its track has another width goes on from
+    /// its settings of now, which the stored state can be behind.
+    fn with_live_settings(&mut self, mut specs: Vec<soundcraft_mix::InstanceSpec>, gens: &StateGenerations) -> Vec<soundcraft_mix::InstanceSpec> {
+        for spec in &mut specs {
+            let key = (spec.track, spec.slot);
+            let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
+                && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
+            if rewidened
+                && !self.refused.contains(&key)
+                && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state())
+            {
+                spec.state = Some(state);
+            }
+        }
+        specs
+    }
+
     /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
     /// built-ins with an impulse response to work out) and that the audio thread does not have yet:
     /// for a slot whose plugin, channel count, state generation (`gens`) or impulse response
@@ -1480,6 +1497,7 @@ impl Side {
             self.rate = sr;
         }
         let specs = soundcraft_mix::instance_specs(s);
+        let specs = self.with_live_settings(specs, gens);
         self.forget_stale(&specs, true);
         let mut out = Vec::new();
         for spec in specs {

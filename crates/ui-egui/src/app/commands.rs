@@ -162,6 +162,11 @@ impl SoundApp {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved however the command was reached.
             self.capture_plugin_states();
+        } else {
+            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
+            // back with it.
+            let slots = self.engine.plugin_slots_taken(id, &params);
+            self.capture_plugin_states_of(&slots);
         }
         let mut params = params;
         if id == "view.zoom_toggle" {

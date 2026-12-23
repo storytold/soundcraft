@@ -133,6 +133,10 @@ impl SoundApp {
     /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
     /// player left to close the editors of.
     fn reopen_player(&mut self) -> Player {
+        // The new player makes its plugins from the stored states and parameters.
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        self.capture_plugin_states();
         self.retire_player();
         let player = reopen(&mut self.player, &self.ui.audio, || {
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
