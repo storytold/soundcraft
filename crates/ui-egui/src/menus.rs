@@ -1212,6 +1212,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
+                        // As `ui.shortcut` refuses them. Without `shortcuts` in the patch they are the ones there already.
+                        if p.get("shortcuts").is_some()
+                            && let Err(error) = ns.shortcuts.check()
+                        {
+                            return Some(Err(error));
+                        }
                         #[cfg(any(unix, windows))]
                         if ns.media_catalog != app.engine.media_catalog {
                             if let Err(error) = ns.media_catalog.validate() {

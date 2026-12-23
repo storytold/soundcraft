@@ -310,6 +310,20 @@ fn cancel_still_undoes_the_edits_after_the_ui_state_is_set() {
     }
 }
 
+/// `ui.set` refuses the shortcuts `ui.shortcut` refuses, and then changes nothing else either. One of a command this
+/// build does not know is kept, as in saved preferences.
+#[test]
+fn the_ui_state_takes_no_shortcut_that_the_command_refuses() {
+    let mut app = demo();
+    for bad in [json!({"edit.tool": ["K"]}), json!({"view.zoom_by": ["K"]}), json!({"session.save": ["Cmd+"]})] {
+        app.run("ui.set", json!({"shortcuts": bad, "narrow_mix": true})).unwrap_err();
+        assert!(app.ui.shortcuts.0.is_empty() && !app.ui.narrow_mix, "{bad}");
+    }
+    let good = json!({"session.save": ["F9"], "session.close": [], "a.later_command": ["K"]});
+    app.run("ui.set", json!({"shortcuts": good})).unwrap();
+    assert_eq!(serde_json::to_value(&app.ui.shortcuts).unwrap(), good);
+}
+
 /// Shortcuts set by `ui.set` while the dialog is open are what it goes on with: its OK does not take them back.
 #[test]
 fn ok_keeps_the_shortcuts_the_ui_state_was_set_to_while_the_dialog_was_open() {

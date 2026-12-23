@@ -140,6 +140,10 @@ pub fn fixed_keys(id: &str) -> String {
     crate::localized_format!("The keys of {command} are fixed: one shortcut cannot say which of its choices to run.", command = label_of(id))
 }
 
+fn not_a_chord(text: &str) -> String {
+    format!("`{text}` is not a shortcut: write it like Cmd+Shift+X")
+}
+
 /// The id as the registry holds it, for a command that exists.
 fn known(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map(|c| c.id).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.0))
@@ -223,7 +227,7 @@ impl Rebinds {
             }
             return Ok(());
         };
-        let (mods, key) = parse(chord).ok_or_else(|| format!("`{chord}` is not a shortcut: write it like Cmd+Shift+X"))?;
+        let (mods, key) = parse(chord).ok_or_else(|| not_a_chord(chord))?;
         let chord = chord_text(mods, key);
         self.take(&chord, id);
         if default_of(id).is_some_and(|d| same_chord(d, &chord)) {
@@ -231,6 +235,20 @@ impl Rebinds {
         } else {
             self.clear_defaults(&chord, id);
             self.0.insert(id.to_owned(), vec![chord]);
+        }
+        Ok(())
+    }
+
+    /// Whether every change here is one [`Rebinds::set`] would make: no key for a command that keeps its own, and only
+    /// strings that are chords. A change of a command this build does not know is kept, as in a saved state.
+    pub fn check(&self) -> Result<(), String> {
+        for (id, chords) in self.0.iter().filter(|(id, _)| known(id).is_some()) {
+            if !takes_keys(id) {
+                return Err(fixed_keys(id));
+            }
+            if let Some(chord) = chords.iter().find(|c| parse(c).is_none()) {
+                return Err(not_a_chord(chord));
+            }
         }
         Ok(())
     }
