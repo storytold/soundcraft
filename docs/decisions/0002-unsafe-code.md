@@ -58,9 +58,10 @@ None of these can be called from safe Rust.
   counting every block on a line that holds more than one, each hit checked for a `SAFETY` comment
   on the lines above it; the fixture plugins are not counted.)
 - CLAP and VST3 types come from binding crates (`clap-sys`, `vst3`). The Audio Unit host
-  declares thirteen `#[repr(C)]` structs of its own in `crates/au-host/src/ffi.rs`. For twelve of them,
+  declares its own `#[repr(C)]` structs in `crates/au-host/src/ffi.rs`: thirteen at 7d02a856
+  (2026-12-23), eleven at aec3bee1. For all but one of them,
   compile-time assertions ([#2580](https://github.com/storytold/soundcraft/pull/2580)) check the
-  size, the alignment and the offset of every field. The thirteenth, `AudioUnitParameter`, has only
+  size, the alignment and the offset of every field. `AudioUnitParameter` has only
   its size checked, by the unit test `struct_layouts_match_the_c_headers`. The module compiles on
   macOS only, so both kinds of check run only in macOS builds and tests.
 
@@ -199,8 +200,8 @@ Enforced today:
   calls, compared call by call. It also rejects `include!` in the three host crates and
   `#[path]` modules that lead outside the scanned sources or the `ffi` trees.
 - In macOS builds, compile-time assertions check the size, alignment and every field offset of
-  twelve of the thirteen Audio Unit structs. `struct_layouts_match_the_c_headers` checks the size of the
-  thirteenth, in macOS tests.
+  the Audio Unit structs, all but `AudioUnitParameter`. `struct_layouts_match_the_c_headers` checks
+  the size of that one, in macOS tests.
 
 Required by this record (tooling may follow in later PRs, each citing this record). Parts of this
 exist now, as listed above; Compliance lists what is missing:

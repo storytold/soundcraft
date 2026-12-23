@@ -15,7 +15,7 @@ requires Rust 1.95 or later, as does the workspace: the craft-libs crates the mo
 ```
 L0  time        midi        video               (standalone: no workspace deps)
 L1  dsp         clap-host   vst3-host   au-host     (plugins; the three hosts are the only crates
-                                                     allowed `unsafe`, confined to their FFI modules)
+                                                     allowed `unsafe`; where: docs/decisions/0002)
 L2  model                                       (the session document)
 L3  mix                                         (the mix engine)
 L4  engine      playback                        (commands, undo, I/O · audio devices)
