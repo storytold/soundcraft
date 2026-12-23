@@ -287,18 +287,44 @@ fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
     if !factor.is_finite() || !(0.05..=20.0).contains(&factor) {
         return Err(bad(id, "give `factor` (0.05..20) or a new `length`"));
     }
-    let s = e.session_mut();
+    let events = change_tempos(e.session_mut(), id, t0, t1, |bpm| bpm / factor)?;
+    Ok(json!({"factor": factor, "events": events}))
+}
+
+/// Multiplies the tempos inside the range by `factor`, or all of the session's when none is given and nothing is
+/// selected. An empty range that was given is refused, as by the other curves.
+pub(super) fn tempo_scale(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.tempo_scale";
+    let factor = f64_or(p, "factor", 1.0);
+    // As in `range_param`, only a null `start` is left out.
+    let given = p.get("start").is_some_and(|v| !v.is_null()) || p.get("end").is_some() || p.get("length").is_some();
+    if !given && e.session().edit.selection.is_empty() {
+        e.session_mut().tempo.scale_tempos(factor).map_err(|err| bad(id, err.to_string()))?;
+    } else {
+        let (_, t0, t1) = selection_ticks(e, p, id)?;
+        change_tempos(e.session_mut(), id, t0, t1, |bpm| bpm * factor)?;
+    }
+    Ok(json!({}))
+}
+
+/// Sets each tempo from `t0` up to `t1` to what `new` makes of it, and returns how many there are. From `t1` on,
+/// the tempo stays as it was.
+fn change_tempos(s: &mut Session, id: &str, t0: i64, t1: i64, new: impl Fn(f64) -> f64) -> Result<usize> {
+    // The first tempo is at tick 0, and `set_tempo` puts an earlier one there: behind the range.
+    if t1 <= 0 {
+        return Err(bad(id, "the selection is before the start of the session"));
+    }
     let after = s.tempo.tempo_at_tick(t1);
     let had_end = s.tempo.tempos().iter().any(|x| x.tick == t1);
     let mut events: Vec<(i64, f64)> = s.tempo.tempos().iter().filter(|x| x.tick > t0 && x.tick < t1).map(|x| (x.tick, x.bpm)).collect();
     events.push((t0, s.tempo.tempo_at_tick(t0)));
     for (tick, bpm) in &events {
-        s.tempo.set_tempo(*tick, bpm / factor).map_err(|err| bad(id, err.to_string()))?;
+        s.tempo.set_tempo(*tick, new(*bpm)).map_err(|err| bad(id, err.to_string()))?;
     }
     if !had_end {
         s.tempo.set_tempo(t1, after).map_err(|err| bad(id, err.to_string()))?;
     }
-    Ok(json!({"factor": factor, "events": events.len()}))
+    Ok(events.len())
 }
 
 fn midi_clip_ids(e: &Engine, p: &Value) -> Vec<(TrackId, ClipId)> {
@@ -361,7 +387,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
 fn input_quantize_state(s: &Session) -> Value {
     json!({
         "enabled": s.edit.flag("midi.input_quantize"),
-        "grid_ticks": s.edit.value("midi.input_quantize.grid_ticks", (TICKS_PER_QUARTER / 4) as f64),
+        "grid_ticks": quantize_opts(s).grid_ticks as f64,
         "strength": s.edit.value("midi.input_quantize.strength", 100.0),
         "swing": s.edit.value("midi.input_quantize.swing", 0.0),
     })
@@ -429,16 +455,18 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
         // A clip starting at `at` wins over one that merely ends there.
         midi.clone().find(|c| c.range().contains(at)).or_else(|| midi.find(|c| c.end() == at)).map(|c| c.id)
     });
+    // The step's clip ends here at the latest: the one behind it stays whole.
+    let next_start = s.track(t).and_then(|tr| tr.clips().iter().filter(|c| c.start > at && Some(c.id) != host).map(|c| c.start).min());
+    let clip_end = end.min(next_start.unwrap_or(Samples::MAX));
     let host = match host {
         Some(h) => h,
         None => {
             let cid = s.new_clip_id();
             let name = s.track(t).map(|x| x.name.clone()).unwrap_or_default();
-            crate::edit::place_clip(s, t, Clip::midi(cid, name, at, (end - at).max(1), soundcraft_midi::Sequence::default()));
+            crate::edit::place_clip(s, t, Clip::midi(cid, name, at, (clip_end - at).max(1), soundcraft_midi::Sequence::default()));
             cid
         }
     };
-    let next_start = s.track(t).and_then(|tr| tr.clips().iter().filter(|c| c.start > at && c.id != host).map(|c| c.start).min());
     let tempo = s.tempo.clone();
     let mut added = 0;
     if let Some(c) = s.find_clip_mut(host) {
@@ -453,7 +481,7 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
             sequence.sort();
         }
         if end > c.end() {
-            c.trim_end_to(end.min(next_start.unwrap_or(Samples::MAX)));
+            c.trim_end_to(clip_end);
         }
     }
     if bool_or(p, "advance", true) {
@@ -782,7 +810,6 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
     let first = raw.iter().map(|x| x.0).min().unwrap_or(0);
     // Start the clip on the bar line so the quantize grid lines up with the music.
     let clip_tick = s.tempo.bar_start_tick(s.tempo.bar_beat_at_tick(first).bar).min(first).max(0);
-    let end_tick = raw.iter().map(|(tk, n)| tk.saturating_add(n.length)).max().unwrap_or_else(|| first.saturating_add(1));
     let mut seq = soundcraft_midi::Sequence::default();
     for (tk, mut n) in raw {
         n.start = tk - clip_tick;
@@ -795,6 +822,8 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
         soundcraft_midi::ops::quantize(&mut seq.notes, &quantize_opts(s));
         seq.sort();
     }
+    // Long enough for the notes where they are now, and where Restore Performance puts them back to.
+    let end_tick = clip_tick.saturating_add(seq.end_tick().max(performance.end_tick()));
     let start = s.tempo.tick_to_samples(clip_tick, sr);
     let end = s.tempo.tick_to_samples(end_tick, sr).min(MAX_POSITION);
     let n = seq.notes.len();
@@ -859,6 +888,21 @@ mod tests {
         assert_eq!(e.execute("event.retrospective_record", &json!({})).unwrap()["recorded"], 0);
     }
 
+    /// The reply names the grid that recorded notes go to, also when one longer than a grid can be was asked for.
+    #[test]
+    fn input_quantize_names_the_grid_that_recorded_notes_go_to() {
+        let (mut e, t) = midi_engine();
+        let r = e.execute("event.input_quantize", &json!({"enabled": true, "grid": TICKS_PER_QUARTER * 40})).unwrap();
+        let grid = r["grid_ticks"].as_f64().unwrap() as i64;
+        let played = TICKS_PER_QUARTER * 30;
+        let notes = json!([{"pitch": 60, "start_ticks": 0}, {"pitch": 64, "start_ticks": played}]);
+        let r = e.execute("event.retrospective_record", &json!({"track": t.0, "notes": notes})).unwrap();
+        let ClipContent::Midi { sequence } = &e.session().find_clip(ClipId(r["clip"].as_u64().unwrap())).unwrap().1.content else { panic!() };
+        let start = sequence.notes[1].start;
+        assert_ne!(start, played, "the note was moved");
+        assert_eq!((grid, start), (TICKS_PER_QUARTER * 16, TICKS_PER_QUARTER * 32), "to the nearest line of the longest grid");
+    }
+
     #[test]
     fn flatten_then_restore() {
         let (mut e, t) = midi_engine();
@@ -872,6 +916,25 @@ mod tests {
         match &e.session().find_clip(ClipId(cid)).unwrap().1.content {
             ClipContent::Midi { sequence } => assert_eq!(sequence.notes[0].pitch, 65),
             _ => panic!(),
+        }
+    }
+
+    /// Input Quantize can move the last note behind the end of what was played. A note behind the end of its clip is
+    /// neither heard nor exported.
+    #[test]
+    fn a_retrospective_clip_holds_its_notes_as_quantized_and_as_played() {
+        for (played, quantized) in [(1900, 1920), (1010, 960)] {
+            let (mut e, t) = midi_engine();
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let note = json!({"start_ticks": played, "length_ticks": 10});
+            let r = e.execute("event.retrospective_record", &json!({"track": t.0, "notes": [note]})).unwrap();
+            let exported = |e: &Engine| {
+                let file = soundcraft_midi::read_smf(&crate::io::export_midi(e, None).unwrap()).unwrap();
+                file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| (n.start, n.length)).collect::<Vec<_>>()
+            };
+            assert_eq!(exported(&e), [(quantized, 10)]);
+            e.execute("event.restore_performance", &json!({"clips": [r["clip"]]})).unwrap();
+            assert_eq!(exported(&e), [(played, 10)]);
         }
     }
 
@@ -891,6 +954,29 @@ mod tests {
             _ => panic!(),
         }
         assert_eq!(e.session().edit.selection.start, 3 * 24_000);
+    }
+
+    #[test]
+    fn step_input_in_front_of_a_clip_leaves_that_clip_whole() {
+        // A quarter note takes 24,000 samples here. One clip begins and one also ends inside the first.
+        for end in [96_000, 18_000] {
+            for rest in [false, true] {
+                let (mut e, t) = midi_engine();
+                let next = e.execute("midi.new_clip", &json!({"track": t.0, "start": 12_000, "end": end})).unwrap()["clip"].clone();
+                let next = ClipId(next.as_u64().unwrap());
+                e.execute("midi.note_add", &json!({"clip": next, "pitch": 72, "start_ticks": 0, "length_ticks": 120})).unwrap();
+                let before = e.session().find_clip(next).unwrap().1.clone();
+                e.execute("edit.select", &json!({"tracks": [t.0], "start": 0})).unwrap();
+                let step = e.execute("event.step_input", &json!({"pitch": 60, "duration": "1/4", "rest": rest})).unwrap();
+                let clips = e.session().track(t).unwrap().clips();
+                assert_eq!(clips.len(), 2);
+                assert_eq!((json!(clips[0].id), clips[0].range()), (step["clip"].clone(), Range::new(0, 12_000)));
+                let ClipContent::Midi { sequence } = &clips[0].content else { panic!("a MIDI clip") };
+                let lengths: Vec<i64> = sequence.notes.iter().map(|n| n.length).collect();
+                assert_eq!(lengths, if rest { vec![] } else { vec![TICKS_PER_QUARTER] }, "the note keeps the step's length");
+                assert_eq!(clips[1], before);
+            }
+        }
     }
 
     #[test]
