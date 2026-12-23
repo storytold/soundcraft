@@ -341,6 +341,8 @@ pub struct LargeImport {
     /// Set (from any thread) to stop a conversion: it stops within a block, removes the part
     /// written and fails as cancelled.
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The files the session names, on disk or missing: none of them is a name for the new file.
+    pub named: std::collections::HashSet<String>,
 }
 
 impl LargeImport {
@@ -352,7 +354,7 @@ impl LargeImport {
             Some(d) => (d.to_path_buf(), false),
             None => (unsaved_dir?.to_path_buf(), true),
         };
-        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default() })
+        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default(), named: super::named_files(e.session()) })
     }
 }
 
@@ -561,12 +563,15 @@ fn length_at(path: &Path, rate: u32) -> Length {
     Length::Fits
 }
 
-/// A new file in `dir` named after `stem`, never one that exists already.
+/// A new file in `dir` named after `stem`, never one that exists already or is in `named`.
 #[cfg(not(target_arch = "wasm32"))]
-fn new_wav(dir: &Path, stem: &str) -> Result<(PathBuf, super::OpenFile)> {
+fn new_wav(dir: &Path, stem: &str, named: &std::collections::HashSet<String>) -> Result<(PathBuf, super::OpenFile)> {
     let stem = sanitize_name(stem);
     for n in 1..=10_000u32 {
         let path = if n == 1 { dir.join(format!("{stem}.wav")) } else { dir.join(format!("{stem}-{n}.wav")) };
+        if path.file_name().and_then(OsStr::to_str).is_some_and(|name| named.contains(&super::fold_case(name))) {
+            continue;
+        }
         if let Some(f) = super::create_new_file(&path)? {
             return Ok((path, f));
         }
@@ -600,7 +605,7 @@ impl WavSink {
             super::make_dir(&large.dir)?
         }
         let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name);
-        let (path, f) = new_wav(&large.dir, stem)?;
+        let (path, f) = new_wav(&large.dir, stem, &large.named)?;
         // 32-bit float, as the engine writes every other imported or in-memory audio: an integer
         // file clamps decoded audio that goes over full scale, which a short import keeps.
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
@@ -946,7 +951,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_a_spill_between_chunks() {
         let dir = std::env::temp_dir().join(format!("sc-spill-cancel-{}", std::process::id()));
-        let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default() };
+        let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default(), named: Default::default() };
         let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1).unwrap();
         let held = vec![vec![0.0f32; 10_000]];
         assert!(sink.push_chunked(&held, &large.cancel).is_ok());

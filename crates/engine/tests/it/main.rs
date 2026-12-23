@@ -18,6 +18,7 @@ mod long_renders;
 mod media_catalog;
 mod midi_offset;
 mod min_secs_with_timecode_counter;
+mod missing_audio_names;
 mod mix_required_params;
 mod new_track_rows;
 mod processing_keeps_crossfades;

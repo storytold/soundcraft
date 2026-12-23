@@ -1,0 +1,73 @@
+//! New audio never takes the name of a file the session is missing: the clips of the missing file
+//! would play the new audio in its place.
+
+use craft_audio::AudioBuffer;
+use serde_json::json;
+use soundcraft_engine::{Engine, io};
+use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
+use std::path::{Path, PathBuf};
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn add(e: &mut Engine, name: &str, level: f32) {
+    let audio = AudioBuffer { sample_rate: e.session().sample_rate.hz(), channels: vec![vec![level; 480]] };
+    io::add_source(e.session_mut(), name, audio, None, FileFormat::Wav);
+}
+
+fn save(e: &mut Engine, path: &Path) {
+    io::save_session(e, &path.to_string_lossy()).unwrap();
+}
+
+/// The session at `path` with one source, whose file is gone.
+fn with_a_missing_file(path: &Path, name: &str) -> Engine {
+    let mut e = Engine::default();
+    add(&mut e, name, 0.5);
+    save(&mut e, path);
+    std::fs::remove_file(path.with_file_name("Audio Files").join(format!("{name}.wav"))).unwrap();
+    let mut e = Engine::default();
+    assert_eq!(io::open_session(&mut e, path).unwrap().len(), 1);
+    e
+}
+
+#[test]
+fn a_save_gives_new_audio_another_name_than_a_missing_file() {
+    let dir = Folder::new("missing-name-save");
+    let path = dir.0.join("Song.scraft");
+    let mut e = with_a_missing_file(&path, "Vox");
+    add(&mut e, "Vox", -0.25);
+    save(&mut e, &path);
+    let mut again = Engine::default();
+    assert_eq!(io::open_session(&mut again, &path).unwrap().len(), 1, "the first file is still reported missing");
+    let s = again.session();
+    let first: Vec<_> = s.sources.iter().map(|src| s.pool.get(src.id).map(|a| a.buffer.channels[0][0])).collect();
+    assert_eq!(first, [None, Some(-0.25)]);
+}
+
+#[test]
+fn a_take_gets_another_name_than_a_missing_file() {
+    // The first take planned in a session with one source is number 2; a long one goes on in `-2`.
+    for missing in ["Vox_02", "Vox_02-2"] {
+        let dir = Folder::new("missing-name-take");
+        let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), missing);
+        let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        e.execute("track.rename", &json!({"track": track.0, "name": "Vox"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+        let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
+        assert_ne!(take.file_name().unwrap(), "Vox_02.wav", "{missing}.wav is missing");
+    }
+}

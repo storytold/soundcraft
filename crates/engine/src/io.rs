@@ -1344,6 +1344,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         session_size(p.display(), size, true)?;
         None
     };
+    let named = named_files(&s);
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         make_dir(&audio_dir)?;
@@ -1351,12 +1352,12 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             // A take played from disk (a long import, a long recording) can be larger than memory:
             // it is copied a block at a time instead of decoded whole.
             #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?,
+            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named)?,
             _ => {
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
                 let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-                store_wav(&audio_dir, stem, &bytes)?
+                store_wav(&audio_dir, stem, &bytes, &named)?
             }
         };
         for &i in sources {
@@ -1644,11 +1645,14 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
 /// written. Where the automation roots allow writing in `dir` but not reading (only a write root),
 /// an existing file is never compared, so each save writes a new numbered WAV.
-fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
+fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &std::collections::HashSet<String>) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
         let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
         let path = dir.join(&name);
+        if named.contains(&fold_case(&name)) && std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
@@ -1685,7 +1689,13 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 /// free name, through the write roots' check and never over an existing one; a failure removes the
 /// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+fn store_streamed(
+    dir: &Path,
+    stem: &str,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    named: &std::collections::HashSet<String>,
+) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
@@ -1734,7 +1744,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
     }
     for k in 0..10_000u32 {
         let path = dir.join(name(k));
-        if std::fs::symlink_metadata(&path).is_ok() {
+        if std::fs::symlink_metadata(&path).is_ok() || named.contains(&fold_case(&name(k))) {
             continue;
         }
         let Some(f) = create_new_file(&path)? else { continue };
@@ -2616,15 +2626,18 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
-/// A name whose first file or any later part is already there is skipped; an error names the track
+/// A name whose first file or any later part is already there, or is played by a source whose file
+/// is missing, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
-    let existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
+    let mut existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
         .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         .unwrap_or_default();
+    let named = named_files(s);
+    existing.extend(named.iter().cloned());
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
@@ -2642,7 +2655,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         // A name is free only when neither its first file nor any later part of a take by that
         // name is there: an unused first file is deleted while a part kept as a clip's source
         // stays, and the recorder can't go on into a part that exists.
-        let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)));
+        let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)) || named.contains(&fold_case(n)));
         let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p) && !taken(p)).ok_or_else(|| {
             EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
         })?;
@@ -2650,6 +2663,13 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         plan.push((t.id, inputs, path));
     }
     Ok(plan)
+}
+
+/// The names of the files the sources of `s` play from its own folders, as [`fold_case`] gives them.
+/// One that isn't on disk is missing, not free: a new file of that name would play in its place.
+fn named_files(s: &Session) -> std::collections::HashSet<String> {
+    let own = s.sources.iter().filter(|src| !linked(src));
+    own.filter_map(|src| src.path.rsplit(['/', '\\']).next()).map(fold_case).collect()
 }
 
 /// A file name as take names are compared: lowercased on every system, as the folder may be on a
