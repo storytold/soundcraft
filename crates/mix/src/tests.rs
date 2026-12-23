@@ -1028,7 +1028,10 @@ fn a_note_whose_ends_round_to_one_sample_is_not_struck_and_left_held() {
     eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
     render_block(&mut eng, &s, 0);
     let heard = seen.lock().unwrap();
-    assert!(heard.iter().all(|(_, what)| !what.starts_with("on ") && !what.starts_with("off ")), "{heard:?}");
+    // The hit sounds, and its release follows it on the same sample, so nothing stays held.
+    let notes: Vec<&(usize, String)> = heard.iter().filter(|(_, what)| what.starts_with("on ") || what.starts_with("off ")).collect();
+    assert_eq!(notes.iter().map(|(_, what)| what.as_str()).collect::<Vec<_>>(), ["on 60", "off 60"], "{heard:?}");
+    assert_eq!(notes[0].0, notes[1].0, "{heard:?}");
 }
 
 #[test]

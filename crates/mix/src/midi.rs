@@ -117,20 +117,29 @@ pub(crate) fn schedule_notes(
                 }
                 let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
                 let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
-                // A note whose ends round to one sample (a high tempo at a low sample rate) is
-                // never heard: its note-off comes before its note-on, so it would stay held.
-                if on >= clip.end() || off <= on {
+                if on >= clip.end() {
                     continue;
                 }
+                // A note whose ends round to one sample (a high tempo at a low sample rate) is
+                // struck and released together in the note-on pass: its note-off cannot come
+                // first, or the note would stay held.
+                let instant = off <= on;
                 let off_here = off >= pos && off < end;
                 if pass == 2 && ((on >= pos && on < end) || (chase && on < pos && off > pos)) {
-                    inst.plugin.note_on(usize::try_from(on - pos).unwrap_or(0), n.pitch, n.velocity);
-                    // A note that also ends in this block is not held past it.
-                    if !off_here && !held.contains(&n.pitch) && held.len() < 128 {
+                    let at = usize::try_from(on - pos).unwrap_or(0);
+                    inst.plugin.note_on(at, n.pitch, n.velocity);
+                    if instant {
+                        if live.holds(n.pitch) {
+                            live.clip_off_held_back(n.pitch, at);
+                        } else {
+                            inst.plugin.note_off(at, n.pitch);
+                        }
+                    } else if !off_here && !held.contains(&n.pitch) && held.len() < 128 {
+                        // A note that also ends in this block is not held past it.
                         held.push(n.pitch);
                     }
                 }
-                if pass == 0 && off_here {
+                if pass == 0 && off_here && !instant {
                     let at = usize::try_from(off - pos).unwrap_or(0);
                     if live.holds(n.pitch) {
                         live.clip_off_held_back(n.pitch, at);
