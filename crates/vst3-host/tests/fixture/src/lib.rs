@@ -19,7 +19,8 @@
 //!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
 //!   Every left sample is channel 1's CC 5. Channel 1's CC 11 is a real, automatable parameter
 //!   that starts at 0.75 in the controller and at 0 in the processor, as if activating reset it;
-//!   every right sample is its value.
+//!   every right sample is its value. Its state is one `f64` that only the controller takes: the
+//!   value it then reports for CC 5.
 //! - "Fixture Wide 16x64", "Fixture Wide 32 buses", "Fixture Wide 65 buses", "Fixture Wide 65
 //!   channels" (`Fx`): effects advertising wide layouts (16 buses of 64 channels, 32 and 65 buses
 //!   of 2 channels, one bus of 65 channels per direction), through `getBusInfo` only. `process` writes 1.0 into every channel
@@ -772,6 +773,8 @@ const CC_REAL_VALUE: f64 = 0.75;
 /// channel 1's CC 5 (left) and [`CC_REAL`] (right) after the block's changes.
 struct CcSynth {
     controllers: std::sync::Mutex<[[f64; CC_PER_CHANNEL as usize]; 16]>,
+    /// What the controller reports for channel 1's CC 5, from the state; the processor is not told.
+    reported: std::sync::Mutex<f64>,
     _live: Live,
 }
 
@@ -908,7 +911,15 @@ impl IAudioProcessorTrait for CcSynth {
 }
 
 impl IEditControllerTrait for CcSynth {
-    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+    unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        let mut value = [0u8; 8];
+        let mut n = 0i32;
+        if let Some(s) = unsafe { ComRef::from_raw(state) }
+            && unsafe { s.read(value.as_mut_ptr().cast(), 8, &mut n) } == kResultOk
+            && n == 8
+        {
+            *self.reported.lock().unwrap() = f64::from_le_bytes(value);
+        }
         kResultOk
     }
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
@@ -948,7 +959,11 @@ impl IEditControllerTrait for CcSynth {
         v
     }
     unsafe fn getParamNormalized(&self, id: u32) -> f64 {
-        if id == CC_BASE + CC_REAL { CC_REAL_VALUE } else { 0.0 }
+        match id.wrapping_sub(CC_BASE) {
+            CC_REAL => CC_REAL_VALUE,
+            5 => *self.reported.lock().unwrap(),
+            _ => 0.0,
+        }
     }
     unsafe fn setParamNormalized(&self, _id: u32, _v: f64) -> tresult {
         kResultOk
@@ -1234,7 +1249,7 @@ impl IPluginFactoryTrait for Factory {
         } else if cid == ECHO_CID {
             ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if cid == CC_SYNTH_CID {
-            ComWrapper::new(CcSynth { controllers: std::sync::Mutex::new([[0.0; CC_PER_CHANNEL as usize]; 16]), _live: Live::new(&OBJECTS) })
+            ComWrapper::new(CcSynth { controllers: std::sync::Mutex::new([[0.0; CC_PER_CHANNEL as usize]; 16]), reported: std::sync::Mutex::new(0.0), _live: Live::new(&OBJECTS) })
                 .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()

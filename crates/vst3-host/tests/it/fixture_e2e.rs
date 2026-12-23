@@ -278,6 +278,55 @@ fn a_controller_reset_set_after_another_stand_in_is_played() {
     assert!(io[0][63].abs() < 1e-6, "CC 121 set after CC 5 was not sent");
 }
 
+/// A stand-in the plugin reports away from its default after a state load is not untouched: its
+/// processor may not have the value yet, so it is sent, also when the session stores that value.
+#[test]
+fn a_stand_in_restored_away_from_its_default_is_sent() {
+    let value = 0.5f32;
+    for stored in [false, true] {
+        let mut p = soundcraft_vst3_host::create(&id_of("Fixture CC Synth")).unwrap();
+        p.prepare(48_000.0, 64, 2);
+        assert!(p.load_state(&f64::from(value).to_le_bytes()));
+        assert_eq!(p.param(&cc_param(5)), Some(value));
+        if stored {
+            assert!(p.set_param(&cc_param(5), value));
+        } else {
+            p.prepare(48_000.0, 64, 2);
+        }
+        let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
+        p.process(&mut io, 64);
+        assert!((io[0][63] - value).abs() < 1e-6, "CC 5 plays {}, restored at {value} (stored: {stored})", io[0][63]);
+    }
+}
+
+/// What counts as a controller message having played is what a block took: also a value for a real
+/// parameter a controller drives, and not a message a reset dropped before any block.
+#[test]
+fn only_what_a_block_took_makes_a_stored_default_a_change() {
+    let id = id_of("Fixture CC Synth");
+    let info = soundcraft_vst3_host::plugin_info(&id).unwrap();
+    let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.set_param(&cc_param(11), 1.0));
+    p.process(&mut io, 64);
+    assert!((io[1][63] - 1.0).abs() < 1e-6);
+    assert!(p.set_param(&cc_param(121), 0.0));
+    p.process(&mut io, 64);
+    assert!(io[1][63].abs() < 1e-6, "CC 121 set after CC 11 was not sent");
+
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.midi(0, [0xB0, 5, 64]);
+    p.reset();
+    for param in info.params {
+        assert!(p.set_param(param.id, param.default));
+    }
+    p.midi(0, [0xB0, 5, 127]);
+    p.process(&mut io, 64);
+    assert!((io[0][63] - 1.0).abs() < 1e-6, "a stored default reset CC 5 after a dropped message");
+}
+
 /// A real, automatable parameter with a controller mapped to it is not a stand-in: activating may
 /// have reset it, so it is sent again although the host never set it.
 #[test]
