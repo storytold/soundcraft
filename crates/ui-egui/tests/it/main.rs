@@ -28,6 +28,7 @@ mod docking_workflows;
 mod edit_menu;
 mod edit_modes;
 mod edit_window_headers;
+mod event_list;
 mod floating_escape;
 mod focused_control_keys;
 mod focused_dialog_buttons;
