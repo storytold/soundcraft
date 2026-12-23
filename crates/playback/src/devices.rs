@@ -81,9 +81,14 @@ struct Ident {
     id: String,
 }
 
+/// The audio system's id for `d` (empty when the system gives none).
+pub(crate) fn device_id(d: &cpal::Device) -> String {
+    d.id().map(|id| id.id().to_owned()).unwrap_or_default()
+}
+
 /// The name and id of `d`, or `None` when it has no readable name.
 fn ident(d: &cpal::Device) -> Option<Ident> {
-    Some(Ident { name: device_name(d)?, id: d.id().map(|id| id.id().to_owned()).unwrap_or_default() })
+    Some(Ident { name: device_name(d)?, id: device_id(d) })
 }
 
 /// What is added to the name of a device when another one has that name too.
