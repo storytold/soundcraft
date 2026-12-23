@@ -2054,6 +2054,13 @@ fn an_unusable_mxf_in_the_chosen_folder_is_still_checked_against_the_media_folde
     assert!(offline.contains("conflict"), "{offline}");
     assert!(e.session().pool.is_empty());
     e.execute("edit.undo", &json!({})).unwrap();
+    // A copy cut off partway through its audio still names the recording, so it counts as a conflict too.
+    let whole = recordings(&f)(0, 1);
+    std::fs::write(&direct, &whole[..whole.len() * 3 / 4]).unwrap();
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
     // Another recording, a damaged file or none at all in the chosen folder doesn't rule out the copy.
     for bytes in [Some(recordings(&f)(1, 1)), Some(b"not an MXF".to_vec()), None] {
         match bytes {
