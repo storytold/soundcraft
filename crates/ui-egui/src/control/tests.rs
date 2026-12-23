@@ -1139,6 +1139,7 @@ fn menu_invoke_reports_a_command_that_waits_for_the_take() {
         assert_eq!(v["ok"], false, "{id}: {v}");
         assert!(v["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{id}: {v}");
         assert!(app.dialogs.open.is_none(), "{id}: no dialog opened");
+        assert!(app.engine.transport.recording, "{id}: the take goes on");
     }
     assert_eq!(app.engine.session().tracks.len(), tracks);
     app.engine.transport.recording = false;
