@@ -15,11 +15,12 @@ use crate::{Engine, EngineError, Result};
 use soundcraft_mix::BuiltOverview;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// The folder of the peak files, in the session's folder.
 pub(super) const FOLDER: &str = "Waveform Cache";
 /// A part file untouched for this long is not being written any more.
-const ABANDONED: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
 /// The peak files of the session in one folder.
 #[derive(Clone, Debug)]
@@ -34,9 +35,8 @@ impl Overviews {
     pub(crate) fn of_session(session: &Path, e: &Engine) -> Option<Overviews> {
         let full = std::path::absolute(session).ok()?;
         let dir = full.parent()?.to_path_buf();
-        // The folder itself once there is one: it may be a link, or a Media Folder of its own.
-        let folder = dir.join(FOLDER);
-        let save = !e.media_catalog.holds(if super::canonical_path(&folder).is_ok() { &folder } else { &dir });
+        // The folder itself: it may be a link, or a Media Folder of its own, made or not.
+        let save = !e.media_catalog.would_hold(&dir.join(FOLDER));
         Some(Overviews { dir, save })
     }
 
@@ -88,12 +88,14 @@ fn not_saved(why: &dyn std::fmt::Display) {
 enum Job {
     /// `roots`: the automation roots in force where the take was opened.
     Write { path: PathBuf, built: BuiltOverview, roots: Option<Arc<AutomationRoots>> },
-    #[cfg(test)]
+    /// Answers once the jobs before it are done.
     Settle(Sender<()>),
 }
 
+/// The thread that writes, started by the first overview; `None` when it could not start.
+static WRITER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+
 fn queue(job: Job) {
-    static WRITER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (tx, rx) = channel();
         let run = move || {
@@ -104,7 +106,6 @@ fn queue(job: Job) {
                             not_saved(&why);
                         }
                     }
-                    #[cfg(test)]
                     Job::Settle(done) => drop(done.send(())),
                 }
             }
@@ -140,10 +141,11 @@ fn write(path: &Path, built: &BuiltOverview) -> Result<()> {
     Err(EngineError::Io(format!("{}: no name left to write it under", path.display())))
 }
 
-/// Waits until every overview handed over so far is written.
-#[cfg(test)]
-pub(crate) fn settle() {
+/// Waits until every overview handed over so far is written, for a program about to exit: its
+/// writer would stop part-way, and the next open would scan the take again. No longer than
+/// `within`, so a drive that hangs can't keep the program running. Whether all were done.
+pub fn finish_overviews(within: Duration) -> bool {
+    let Some(Some(writer)) = WRITER.get() else { return true };
     let (tx, rx) = channel();
-    queue(Job::Settle(tx));
-    rx.recv().unwrap();
+    writer.send(Job::Settle(tx)).is_ok() && rx.recv_timeout(within).is_ok()
 }

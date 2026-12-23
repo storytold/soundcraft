@@ -22,6 +22,7 @@ mod overviews;
 #[cfg(target_arch = "wasm32")]
 #[path = "io/overviews_wasm.rs"]
 mod overviews;
+pub use overviews::finish_overviews;
 mod record;
 mod render;
 mod session;

@@ -465,7 +465,7 @@ mod save_tests {
 
     /// The streamed takes of `e`, once every overview waiting to be saved is written.
     fn takes(e: &Engine) -> Vec<Arc<soundcraft_mix::StreamedAudio>> {
-        super::super::overviews::settle();
+        assert!(super::super::finish_overviews(std::time::Duration::from_secs(60)));
         let s = e.session();
         s.sources.iter().map(|src| soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).expect("the take plays from disk")).collect()
     }
@@ -560,9 +560,12 @@ mod save_tests {
         let cache = dir.0.join("Long").join(super::super::overviews::FOLDER);
         assert!(!cache.exists());
 
-        // Nor when only the folder they would go into is a Media Folder.
-        std::fs::create_dir(&cache).unwrap();
+        // Nor when only the folder they would go into is a Media Folder, made or not.
         e.execute("media.configure", &json!({"enabled": true, "folders": [cache]})).unwrap();
+        open_session(&mut e, &path).unwrap();
+        assert_eq!(loaded(&e), [false]);
+        assert!(!cache.exists());
+        std::fs::create_dir(&cache).unwrap();
         open_session(&mut e, &path).unwrap();
         assert_eq!(loaded(&e), [false]);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);

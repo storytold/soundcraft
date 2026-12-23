@@ -14,6 +14,10 @@ fn main() {
     // The subcommand's engine and its plugin instances are gone by now. This is process teardown,
     // so it lives here and not in `run`, which tests call many times in one process.
     soundcraft_engine::shutdown_plugin_hosts();
+    // A short command can be done before the waveform overviews of the takes it opened are saved.
+    if !soundcraft_engine::io::finish_overviews(std::time::Duration::from_secs(10)) {
+        log::warn!("some waveform overviews were not saved in time; the next open builds them again");
+    }
     std::process::exit(code);
 }
 
