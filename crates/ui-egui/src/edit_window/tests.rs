@@ -4045,6 +4045,21 @@ fn a_drag_along_a_timebase_ruler_ends_where_the_button_came_up() {
     assert!(edit.selected_clips.is_empty(), "the range selection lets the clips go: {:?}", edit.selected_clips);
 }
 
+/// A click locates where the button came up, not where the pointer moved to in the same input after it.
+#[test]
+fn a_click_on_a_timebase_ruler_locates_where_the_button_came_up() {
+    let mut h = harness_with_ruler("min_secs", &[]);
+    let [at, beyond] = [110.0, 520.0].map(|dx| ruler_point(&h, dx));
+    let expected = sample_at(h.state().engine.session(), timeline(&h), at.x);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.step();
+    let release = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([release, egui::Event::PointerMoved(beyond)]);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().edit.playhead, expected);
+}
+
 /// A session that replaces the one a drag began in ends the drag: its anchor is not a place in the new session.
 #[test]
 fn a_session_replaced_during_a_drag_along_a_timebase_ruler_ends_the_drag() {

@@ -168,8 +168,9 @@ fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &e
     if resp.drag_stopped() {
         ui.ctx().memory_mut(|mem| mem.data.remove::<RulerDrag>(key));
     }
-    // A release is where the button came up, not where the pointer moved to after it in the same input.
-    let Some(p) = (if released { super::drag::released_at(ui.ctx()) } else { None }).or_else(|| resp.interact_pointer_pos()) else { return };
+    // A release, of a drag or of a click, is where the button came up, not where the pointer moved to after it in the same input.
+    let up = released || resp.clicked();
+    let Some(p) = (if up { super::drag::released_at(ui.ctx()) } else { None }).or_else(|| resp.interact_pointer_pos()) else { return };
     let at = sample_at(s, tl, p.x).max(0);
     let mut click = resp.clicked();
     if let Some(mut drag) = drag
