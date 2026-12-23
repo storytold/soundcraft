@@ -1364,6 +1364,8 @@ mod tests {
     /// A host scan started outside the engine (the quick menu scans a host itself) has the open list read again.
     #[test]
     fn a_host_scan_started_outside_the_engine_reads_the_list_again() {
+        // Adding a folder with no cached scan scans every root: of the test folders only, never the installed plugins.
+        soundcraft_vst3_host::set_system_folders(false);
         let dir = std::env::temp_dir().join(format!("sc-browser-host-scan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());

@@ -1088,6 +1088,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Hardware...",
         "Harmonic" => "Armónicos",
         "Heal Separation" => "Reparar separación",
+        "Groups resumed" => "Grupos reanudados",
+        "Groups suspended" => "Grupos suspendidos",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortiguación HF",
         "HF Freq" => "Frec HF",
@@ -1801,6 +1803,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espaciar clips…",
         "Spanish" => "Español",
         "Simplified Chinese" => "Chino simplificado",
+        "Finnish" => "Finlandés",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Dividir en mono",
@@ -1835,6 +1838,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround: arrastra el disco · doble clic: centro frontal · Alt-arrastrar: divergencia"
         }
+        "Suspend All Groups" => "Suspender todos los grupos",
         "Sustain" => "Sustain",
         "Swing %" => "Swing %",
         "Sync Point" => "Punto de sincronización",
@@ -2184,7 +2188,8 @@ error_templates! {
     "`{name}` has no parameter(s): {list}" => "`{name}` no tiene el/los parámetro(s): {list}",
     "`{name}` is not a Video track" => "`{name}` no es una pista de vídeo",
     "`{name}` is not a built-in instrument" => "`{name}` no es un instrumento integrado",
-    "`{name}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too" => "`{name}` lo usan {n} clip{plural} de la línea de tiempo; pasa `with_clips: true` para eliminarlos también",
+    "`{name}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too" => "`{name}` lo usa 1 clip de la línea de tiempo; pasa `with_clips: true` para eliminarlo también",
+    "`{name}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too" => "`{name}` lo usan {n} clips de la línea de tiempo; pasa `with_clips: true` para eliminarlos también",
     "a bus named `{name}` exists" => "ya existe un bus llamado `{name}`",
     "a group named `{name}` already exists" => "ya existe un grupo llamado `{name}`",
     "a group needs at least one track" => "un grupo necesita al menos una pista",
