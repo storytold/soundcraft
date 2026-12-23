@@ -1733,7 +1733,7 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     let second = new_track(&mut e);
     let s = e.session_mut();
     let lock = s.new_clip_id();
-    let mut clip = Clip::audio(lock, "locked", SourceId(7), 500, 0, 1000);
+    let mut clip = Clip::audio(lock, "locked", SourceId(7), 0, 500, 1000);
     clip.edit_locked = true;
     s.track_mut(second).and_then(|t| t.playlist_mut()).unwrap().clips = vec![clip];
     s.edit.automation_follows_edit = true;
