@@ -113,6 +113,8 @@ impl SoundApp {
         let before_history =
             (matches!(id, "edit.undo" | "edit.redo" | "midi.step_set") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
+        #[cfg(any(unix, windows))]
+        let sources_before = self.engine.session().sources.len();
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 self.dialogs.session_changed(self.engine.session());
@@ -132,8 +134,7 @@ impl SoundApp {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
                     self.media.forget();
                 } else if id == "file.import_session_data" {
-                    let imported = v["sources"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_default();
-                    self.media.search_after_import(self.engine.session(), imported);
+                    self.media.search_after_import(self.engine.session(), sources_before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "file.import_aaf" && v["offline"].as_array().is_some_and(|o| !o.is_empty()) {
