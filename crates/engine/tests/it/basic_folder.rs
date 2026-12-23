@@ -266,3 +266,79 @@ fn sends_and_presets_refuse_a_basic_folder() {
     assert_eq!((sends(snare), sends(drums)), (1, 0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Routing folder "Drums" holding a kick on its bus and a basic folder "Close".
+fn nested() -> (Engine, TrackId, TrackId, TrackId) {
+    let mut e = Engine::default();
+    let kick = dc_track(e.session_mut(), "Kick", 0.25);
+    e.execute("track.move_to_new_folder", &json!({"tracks": [kick.0], "name": "Drums"})).unwrap();
+    let s = e.session_mut();
+    let drums = s.track(kick).unwrap().folder.unwrap();
+    let close = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Close"));
+    s.track_mut(close).unwrap().folder = Some(drums);
+    (e, kick, drums, close)
+}
+
+/// However a track gets into a basic folder inside a routing folder, it plays through the routing one.
+#[test]
+fn a_track_moved_into_a_nested_basic_folder_still_plays_through_the_routing_folder() {
+    for from_outside in [false, true] {
+        for (cmd, to) in [("track.move", Some(9)), ("track.move_to_folder", None)] {
+            let (mut e, mut kick, drums, close) = nested();
+            if from_outside {
+                e.execute("track.delete", &json!({"tracks": [kick.0]})).unwrap();
+                kick = dc_track(e.session_mut(), "Kick", 0.25);
+            }
+            e.execute(cmd, &json!({"tracks": [kick.0], "folder": close.0, "to": to})).unwrap();
+            assert!(peak(e.session()) > 0.0, "{cmd}");
+            e.execute("mix.mute", &json!({"tracks": [drums.0], "value": true})).unwrap();
+            assert_eq!(peak(e.session()), 0.0, "{cmd}, from outside {from_outside}: Drums is muted");
+        }
+    }
+}
+
+/// A basic folder's members leave a routing folder with it, and enter one with it.
+#[test]
+fn moving_a_basic_folder_takes_its_members_routing_along() {
+    for (out, back) in [
+        (("track.move", json!({"folder": null, "to": 0})), ("track.move", json!({"to": 9}))),
+        (("track.remove_from_folder", json!({})), ("track.move_to_folder", json!({}))),
+    ] {
+        let (mut e, kick, drums, close) = nested();
+        e.execute("track.move_to_folder", &json!({"tracks": [kick.0], "folder": close.0})).unwrap();
+        let run = |e: &mut Engine, (cmd, mut params): (&str, Value), folder: Option<TrackId>| {
+            params["tracks"] = json!([close.0]);
+            if let Some(folder) = folder {
+                params["folder"] = json!(folder.0);
+            }
+            e.execute(cmd, &params).unwrap();
+        };
+        run(&mut e, out.clone(), None);
+        e.execute("mix.mute", &json!({"tracks": [drums.0], "value": true})).unwrap();
+        assert!(peak(e.session()) > 0.0, "{}: Kick has left Drums", out.0);
+        run(&mut e, back.clone(), Some(drums));
+        assert_eq!(peak(e.session()), 0.0, "{}: Kick is back in Drums, which is muted", back.0);
+        run(&mut e, out.clone(), None);
+        e.execute("track.delete", &json!({"tracks": [drums.0]})).unwrap();
+        assert!(peak(e.session()) > 0.0, "{}: Kick is silent once Drums is gone", out.0);
+    }
+}
+
+/// A new routing folder made around a basic folder sums its members.
+#[test]
+fn a_new_folder_around_a_basic_folder_sums_its_members() {
+    let (mut e, kick, _) = grouped_folder();
+    let close = e.session().track(kick).unwrap().folder.unwrap();
+    let new = e.execute("track.move_to_new_folder", &json!({"tracks": [close.0], "name": "All"})).unwrap();
+    e.execute("mix.mute", &json!({"tracks": [new["folder"]], "value": true})).unwrap();
+    assert_eq!(peak(e.session()), 0.0);
+}
+
+/// Moving a track between folders that sum through the same bus keeps an output the user put on Main.
+#[test]
+fn a_move_within_one_folder_bus_keeps_an_output_on_main() {
+    let (mut e, kick, _, close) = nested();
+    e.session_mut().track_mut(kick).unwrap().mixer.output = Route::Main;
+    e.execute("track.move", &json!({"tracks": [kick.0], "folder": close.0, "to": 9})).unwrap();
+    assert_eq!(e.session().track(kick).unwrap().mixer.output, Route::Main);
+}

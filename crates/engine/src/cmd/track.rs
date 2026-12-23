@@ -1207,8 +1207,10 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             tr.folder = Some(fid);
-            if tr.mixer.output == Route::Main {
-                tr.mixer.output = Route::Bus(bus);
+        }
+        for id in summed_with(s, *t) {
+            if let Some(tr) = s.track_mut(id) {
+                follow_folder_bus(tr, None, Some(&Route::Bus(bus)));
             }
         }
     }
@@ -1275,13 +1277,55 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     }
 }
 
-/// The bus a routing folder sums its members through. A basic folder has none, whatever its
-/// input says: its members keep their own outputs.
+/// The bus the members of `folder` sum through: a routing folder's own. A basic folder has none,
+/// whatever its input says, so its members play into the nearest routing folder around it (walks at
+/// most 64 levels), and through their own outputs when there is none.
 fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
-    s.track(folder)
-        .filter(|folder| folder.kind == TrackKind::Folder)
-        .map(|folder| folder.mixer.input.clone())
-        .filter(|route| matches!(route, Route::Bus(_)))
+    let mut folder = s.track(folder)?;
+    for _ in 0..64 {
+        if folder.kind != TrackKind::BasicFolder {
+            break;
+        }
+        folder = s.track(folder.folder?)?;
+    }
+    Some(&folder.mixer.input).filter(|route| folder.kind == TrackKind::Folder && matches!(route, Route::Bus(_))).cloned()
+}
+
+/// `head` and the tracks that play into the same folder bus as it: a basic folder has no bus of
+/// its own, so its members, also through further basic folders, go where it goes.
+fn summed_with(s: &Session, head: TrackId) -> Vec<TrackId> {
+    let basic = |id: TrackId| s.track(id).is_some_and(|track| track.kind == TrackKind::BasicFolder);
+    let mut out = vec![head];
+    if !basic(head) {
+        return out;
+    }
+    let mut members: std::collections::HashMap<TrackId, Vec<TrackId>> = std::collections::HashMap::new();
+    for track in &s.tracks {
+        if let Some(folder) = track.folder {
+            members.entry(folder).or_default().push(track.id);
+        }
+    }
+    let mut open = vec![head];
+    while let Some(folder) = open.pop() {
+        // Taken out, so a folder cycle ends.
+        for id in members.remove(&folder).unwrap_or_default() {
+            if id != head {
+                out.push(id);
+            }
+            if basic(id) {
+                open.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Route a track whose folder bus changed from `old` to `new`: an output on the old bus follows,
+/// to Main without a new one, and one on Main joins the new bus. Any other output is the user's own.
+fn follow_folder_bus(track: &mut Track, old: Option<&Route>, new: Option<&Route>) {
+    if old != new && (old == Some(&track.mixer.output) || track.mixer.output == Route::Main) {
+        track.mixer.output = new.cloned().unwrap_or(Route::Main);
+    }
 }
 
 /// The summing bus owned by a routing folder.
@@ -1330,10 +1374,10 @@ fn move_into_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let old_bus = session.track(*track).and_then(|track| track.folder).and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = Some(folder);
-            if let Some(bus) = &bus
-                && (moved.mixer.output == Route::Main || Some(&moved.mixer.output) == old_bus.as_ref())
-            {
-                moved.mixer.output = bus.clone();
+        }
+        for id in summed_with(session, *track) {
+            if let Some(moved) = session.track_mut(id) {
+                follow_folder_bus(moved, old_bus.as_ref(), bus.as_ref());
             }
         }
     }
@@ -1353,10 +1397,13 @@ fn remove_from_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let parent_bus = parent.and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = parent;
-            if bus.as_ref() == Some(&moved.mixer.output) {
-                moved.mixer.output = parent_bus.unwrap_or(Route::Main);
-            }
             removed += 1;
+        }
+        for id in summed_with(session, *track) {
+            // Only what played into the folder moves up: an output on Main stays there.
+            if let Some(moved) = session.track_mut(id).filter(|moved| bus.as_ref() == Some(&moved.mixer.output)) {
+                follow_folder_bus(moved, bus.as_ref(), parent_bus.as_ref());
+            }
         }
         let moved: Vec<_> =
             session.tracks.iter().filter(|candidate| candidate.id == *track || in_folder(session, candidate.id, *track)).cloned().collect();
@@ -1725,17 +1772,16 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut buses: std::collections::HashMap<TrackId, Option<Route>> = std::collections::HashMap::new();
     let changes: std::collections::HashMap<TrackId, Option<Route>> =
         changes.into_iter().map(|(h, old)| (h, old.and_then(|f| buses.entry(f).or_insert_with(|| folder_bus(s, f)).clone()))).collect();
+    let rerouted: std::collections::HashMap<TrackId, Option<Route>> =
+        changes.iter().flat_map(|(head, old)| summed_with(s, *head).into_iter().map(move |id| (id, old.clone()))).collect();
     let s = e.session_mut();
     crate::folders::apply_order(s, &new_order);
     for moved in &mut s.tracks {
-        let Some(old_bus) = changes.get(&moved.id) else { continue };
-        moved.folder = folder;
-        if old_bus.is_some() && Some(&moved.mixer.output) == old_bus.as_ref() {
-            moved.mixer.output = new_bus.clone().unwrap_or(Route::Main);
-        } else if let Some(bus) = &new_bus
-            && moved.mixer.output == Route::Main
-        {
-            moved.mixer.output = bus.clone();
+        if changes.contains_key(&moved.id) {
+            moved.folder = folder;
+        }
+        if let Some(old_bus) = rerouted.get(&moved.id) {
+            follow_folder_bus(moved, old_bus.as_ref(), new_bus.as_ref());
         }
     }
     // A move that breaks a folder cycle can leave a folder before its new parent: put the order right here, so the
