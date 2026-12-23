@@ -3,13 +3,13 @@ use super::tracks::{
     FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
 };
 use super::{
-    Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
-    bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
+    Align2, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold,
+    groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
 /// a folder's open/close button, name and the remaining track controls.
-pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32) {
+pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32, omitted_rows: usize) {
     let id = track.id;
     // Click on header background selects the track.
     let bg = ui.interact(head, ui.scope_id().with(("hdr", id.0)), Sense::click());
@@ -22,7 +22,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, head);
     strip_buttons(app, ui, track, strip);
-    name_plate(app, ui, track, head, selected, head_bg);
+    name_plate(app, ui, track, head, selected, head_bg, omitted_rows);
     // A folder holds no clips, so it has no playlists to pick; leaving the menu off also keeps the
     // cut corner right of its tab in view.
     if !track.is_folder() {
@@ -133,7 +133,7 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
-        let showing = AutoParam::parse(&track.view).is_some();
+        let showing = soundcraft_model::parse_auto_param(&track.view).is_some();
         ui.painter().rect_filled(ar, 1.5, shade(strip, if aresp.hovered() || showing { 0.6 } else { 0.45 }));
         let (a, b) = (ar.min + vec2(2.5, 2.5), ar.max - vec2(2.5, 2.5));
         ui.painter().line_segment([a, b], Stroke::new(1.0, ink));
@@ -152,8 +152,52 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     }
 }
 
+/// Reserve passive overflow paint inside the name plate, without taking time-mapped space.
+/// `reserved` is the text width the plate spends beside the name: its padding and the track number.
+fn paint_folder_overflow(ui: &Ui, name: Rect, head: Rect, omitted_rows: usize, reserved: f32) -> Rect {
+    if omitted_rows == 0 {
+        return name;
+    }
+    let t = Tokens::current();
+    let painter = ui.painter().with_clip_rect(head);
+    let count = painter.layout_no_wrap(format!("+{omitted_rows}"), regular(9.0), t.counter_text);
+    let Some(badge) = folder_overflow_badge(name, painter.clip_rect(), count.size() + vec2(4.0, 0.0), reserved) else {
+        return name;
+    };
+    painter.rect_filled(badge, 2.0, t.counter_bg);
+    painter.galley(badge.center() - count.size() * 0.5, count, t.counter_text);
+    Rect::from_min_max(name.min, pos2(badge.left() - 2.0, name.bottom()))
+}
+
+fn folder_overflow_badge(name: Rect, visible: Rect, size: egui::Vec2, reserved: f32) -> Option<Rect> {
+    let center = name.right_center() - vec2(size.x * 0.5 + 2.0, 0.0);
+    let badge = Rect::from_center_size(center, size);
+    // Keep the name's space if the badge cannot fit. The passive preview
+    // still describes the omitted rows.
+    (badge.left() - 2.0 - name.left() - reserved >= 12.0 && name.intersect(visible).contains_rect(badge)).then_some(badge)
+}
+
+#[cfg(test)]
+#[test]
+fn folder_overflow_badge_needs_visible_room_beside_the_name() {
+    let visible = Rect::from_min_size(Pos2::ZERO, vec2(113.0, 16.0));
+    let name = Rect::from_min_size(pos2(16.0, 1.5), vec2(97.0, 15.0));
+    let size = vec2(20.0, 12.0);
+    let badge = folder_overflow_badge(name, visible, size, 3.0).unwrap();
+    assert!(name.intersect(visible).contains_rect(badge));
+
+    let narrow = Rect::from_min_size(name.min, vec2(30.0, name.height()));
+    assert!(folder_overflow_badge(narrow, visible, size, 3.0).is_none());
+    // The padding and track number come out of the text left of the badge before the name does.
+    let spare = badge.left() - 2.0 - name.left() - 12.0;
+    assert!(folder_overflow_badge(name, visible, size, spare).is_some());
+    assert!(folder_overflow_badge(name, visible, size, spare + 1.0).is_none());
+    let clipped = Rect::from_min_max(visible.min, pos2(badge.center().x, visible.bottom()));
+    assert!(folder_overflow_badge(name, clipped, size, 3.0).is_none());
+}
+
 /// The track name, highlighted when selected, with click, rename and drag-to-reorder.
-fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32) {
+fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32, omitted_rows: usize) {
     let t = Tokens::current();
     let id = track.id;
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
@@ -183,9 +227,11 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     };
     let font = bold(12.5);
     let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
-    let fitted = crate::name_fit::fit_to(ui.painter(), &track.name, &font, name_r.width() - 3.0 - number_w);
+    let reserved = 3.0 + number_w;
+    let text_r = paint_folder_overflow(ui, name_r, head, omitted_rows, reserved);
+    let fitted = crate::name_fit::fit_to(ui.painter(), &track.name, &font, text_r.width() - reserved);
     let shown_name = format!("{number}{fitted}");
-    ui.painter().with_clip_rect(name_r).text(name_r.center(), Align2::CENTER_CENTER, &shown_name, font, name_color);
+    ui.painter().with_clip_rect(text_r).text(text_r.center(), Align2::CENTER_CENTER, &shown_name, font, name_color);
     let mut nresp = ui.interact(name_r, ui.scope_id().with(("name", id.0)), Sense::click_and_drag());
     nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} track name", track.name)));
     if fitted != track.name {
@@ -221,8 +267,8 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         if ui.button(crate::localization::text("Duplicate...")).clicked() {
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
-        if ui.button(crate::localization::text("Delete Unused...")).clicked() {
-            let _ = app.run("track.playlist_delete_unused", json!({"track": id.0}));
+        if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
+            crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
         for (i, p) in track.playlists.iter().enumerate() {
@@ -262,9 +308,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
-                    _ => {
-                        let _ = app.run(cmd, json!({"track": id.0}));
-                    }
+                    HeaderKey::Rec | HeaderKey::Input => crate::solo_mute::record_input_click(app, id, mods, cmd, lit),
                 }
             }
         }
@@ -439,13 +483,13 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             };
             crate::plugin_browser::drop_target(app, ui, &resp, target);
             if track.kind == TrackKind::Instrument {
-                let name = track
-                    .instrument
-                    .as_ref()
-                    .and_then(|i| crate::mix_window::plugin_info(&i.plugin))
-                    .map_or_else(|| crate::localization::text("no instrument"), |p| p.short_name);
-                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
-                egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Instrument")))
+                let instrument = track.instrument.as_ref();
+                let shown = instrument.map(crate::mix_window::shown_name);
+                let (name, color) = shown.unwrap_or_else(|| (crate::localization::text("no instrument"), t.text));
+                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), color);
+                let tip = crate::localization::text("Instrument");
+                let tip = instrument.map_or_else(|| tip.into(), |plugin| format!("{tip}: {}", crate::mix_window::full_name(plugin)));
+                egui::Popup::menu(&resp.on_hover_text(tip))
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| crate::mix_window::instrument_menu(app, ui, id));
             } else {
@@ -651,7 +695,8 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
     }
-    resp.on_hover_text(label)
+    let resp = resp.on_hover_text(label);
+    if matches!(key, HeaderKey::Rec | HeaderKey::Input) { resp.on_hover_text(crate::solo_mute::record_input_hint()) } else { resp }
 }
 
 /// The header's level meter: one black-rimmed bar per channel (a mono meter fills the width with
@@ -698,13 +743,13 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
             ui.painter().vline(r.min.x, r.y_range(), Stroke::new(1.0, Tokens::current().border));
             let mut c = track.comments.clone();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(3.0)));
+            let edit = egui::TextEdit::multiline(&mut c).char_limit(soundcraft_model::MAX_COMMENT_CHARS);
             let field = crate::widgets::named_text_field(
-                child.add(egui::TextEdit::multiline(&mut c).desired_width(r.width() - 6.0).font(regular(10.0))),
+                child.add(edit.desired_width(r.width() - 6.0).font(regular(10.0))),
                 &crate::localized_format!("Comments for {}", track.name),
             );
             if field.changed() {
-                let _ =
-                    app.engine.execute_merged("track.comments", &json!({"track": track.id.0, "comments": c}), &format!("comments:{}", track.id.0));
+                app.store_track_comments(track.id, &c);
             }
         }
         _ => plugin_column(app, ui, track, col, r),
@@ -792,13 +837,14 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
-        let pan = m.pan.first().map_or("-".into(), |p| crate::widgets::pan_text(*p));
+        let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
+        let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
         // The readout is black in both themes, so it takes the dark palette's green.
         let ink = Tokens::DARK.counter_text;
         // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
-        // The Mix window's strip has no stereo pan for a VCA or for a track on a multichannel output (it shows a surround panner), so the pan stays text.
+        // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
-        let pannable = !m.pan.is_empty() && track.kind != TrackKind::Vca && !crate::mix_window::surround_panned(app, track);
+        let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
         let vol_text = crate::widgets::db_text(m.volume_db);
@@ -970,6 +1016,17 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
         if rows > 0 && track.kind == TrackKind::Instrument {
             crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
         }
+        // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
+        if rows > 1 && track.kind == TrackKind::Instrument {
+            let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
+            let name = crate::localized_format!("MIDI input for {}", track.name);
+            let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
+            compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, t.text);
+            crate::mix_window::route_popup(app, &resp.on_hover_text(input), track.id, true);
+        }
+        return;
+    }
+    if col.starts_with("sends") && !soundcraft_mix::has_pan_and_sends(track.kind) {
         return;
     }
     let off = if col.ends_with("ae") { 0 } else { 5 };

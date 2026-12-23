@@ -1,6 +1,8 @@
 //! Track menu commands.
+use super::more_util::activate_playlist;
 use super::{
-    CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
+    tracks_required, validate_automation_target,
 };
 
 use crate::no_input::NewTrackInputs;
@@ -97,6 +99,15 @@ pub fn specs() -> Vec<CommandSpec> {
             duplicate
         ),
         cmd!("track.split_into_mono", "Split into Mono", ["Track"], None, "{tracks?}", has_selection, split_mono),
+        cmd!(
+            "track.merge_to_stereo",
+            "Merge into Stereo",
+            ["Track"],
+            None,
+            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard; no inserts, faders or pan). The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
+            has_mono_pair,
+            merge_to_stereo
+        ),
         cmd!("track.make_inactive", "Make Inactive", ["Track"], None, "{tracks?, inactive?: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -126,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("track.delete", "Delete", ["Track"], None, "{tracks?}", has_selection, delete),
         cmd!("track.rename", "Rename Track", [], None, "{track, name}", has_tracks, rename),
-        cmd!("track.comments", "Track Comments", [], None, "{track, comments}", has_tracks, comments),
+        cmd!("track.comments", "Track Comments", [], None, "{track, comments: at most 4096 characters}", has_tracks, comments),
         cmd!(
             "track.color",
             "Track Color",
@@ -188,17 +199,25 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| super::track_more::mute_sends_where(e, p, 0, 10)
         ),
-        cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], Some("Alt+K"), "{}", always, |e, _| {
-            let s = e.runtime_session_mut();
-            let mut n = 0;
-            for t in &mut s.tracks {
-                if t.mixer.record_arm {
-                    t.mixer.input_monitor = true;
-                    n += 1;
-                }
-            }
-            Ok(json!({"tracks": n}))
+        cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], None, "{}", always, |e, _| {
+            Ok(json!({"tracks": set_record_input(e, true)}))
         }),
+        cmd!(noundo "track.set_record_to_auto_input", "Set Record Tracks to Auto Input", ["Track"], None, "{}", always, |e, _| {
+            Ok(json!({"tracks": set_record_input(e, false)}))
+        }),
+        cmd!(
+            noundo "track.toggle_record_input_mode",
+            "Toggle Record Tracks Between Auto Input and Input Only",
+            [],
+            Some("Alt+K"),
+            "{} — Input Only when any record-enabled track is on Auto Input, else Auto Input",
+            always,
+            |e, _| {
+                let auto = e.session().tracks.iter().any(|t| t.mixer.record_arm && !t.mixer.input_monitor);
+                let n = set_record_input(e, auto);
+                Ok(json!({"tracks": n, "input_only": auto}))
+            }
+        ),
         cmd!(noundo "track.scroll_to", "Scroll to Track...", ["Track"], Some("Cmd+Alt+F"), "{track}", has_tracks, |e, p| {
             let t = track_param(e, "track.scroll_to", p, "track")?.ok_or_else(|| bad("track.scroll_to", "`track` required"))?;
             let s = e.session_mut();
@@ -211,21 +230,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.playlist_new", "New Playlist", [], None, "{track?, name?}", has_selection, |e, p| new_playlist(e, p, false)),
         cmd!("track.playlist_duplicate", "Duplicate Playlist", [], None, "{track?, name?}", has_selection, |e, p| new_playlist(e, p, true)),
         cmd!("track.playlist_select", "Select Playlist", [], None, "{track?, index | name}", has_selection, select_playlist),
-        cmd!("track.playlist_delete_unused", "Delete Unused Playlists", [], None, "{track?}", has_selection, |e, p| {
-            let tracks = tracks_required(e, "track.playlist_delete_unused", p)?;
-            let s = e.session_mut();
-            let mut n = 0;
-            for t in tracks {
-                if let Some(tr) = s.track_mut(t)
-                    && let Some(active) = tr.playlists.get(tr.active_playlist).cloned()
-                {
-                    n += tr.playlists.len() - 1;
-                    tr.playlists = vec![active];
-                    tr.active_playlist = 0;
-                }
-            }
-            Ok(json!({"deleted": n}))
-        }),
+        cmd!(
+            "track.playlist_delete_unused",
+            "Delete Unused Playlists",
+            [],
+            None,
+            "{tracks? | playlists?: [{track, index, name?}]} — every unused playlist of the tracks, or the ones listed, on any tracks; refused, with nothing deleted, when one listed is in use, missing, or not called `name` → {deleted}",
+            has_tracks,
+            delete_unused_playlists
+        ),
         cmd!(noundo "track.folder_toggle", "Open/Close Folder", [], None, "{track, open?: bool}", has_tracks, |e, p| {
             let t = track_param(e, "track.folder_toggle", p, "track")?.ok_or_else(|| bad("track.folder_toggle", "`track` required"))?;
             let v = p.get("open").and_then(Value::as_bool);
@@ -258,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Promote to Main Playlist",
             [],
             None,
-            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one)",
+            "{track, playlist: index, start?, end?} (copy that range from an alternate playlist into the active one; gaps between its clips clear the active one)",
             has_tracks,
             |e, p| {
                 let t = track_param(e, "track.playlist_promote", p, "track")?.ok_or_else(|| bad("track.playlist_promote", "`track` required"))?;
@@ -268,14 +281,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 if r.is_empty() {
                     return Err(bad("track.playlist_promote", "give `start` and `end`"));
                 }
-                let s = e.session_mut();
-                let (src, active) = {
-                    let tr = s.track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
-                    (tr.playlists.get(idx).cloned().ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?, tr.active_playlist)
+                let (has_clips, active) = {
+                    let tr = e.session().track(t).ok_or_else(|| bad("track.playlist_promote", "no track"))?;
+                    let src = tr.playlists.get(idx).ok_or_else(|| bad("track.playlist_promote", "no such playlist"))?;
+                    (src.clips.iter().any(|c| c.range().overlaps(&r)), tr.active_playlist)
                 };
                 if idx == active {
                     return Err(bad("track.playlist_promote", "that playlist is already active"));
                 }
+                // Empty space on its own copies nothing and changes nothing.
+                if !has_clips {
+                    return Ok(json!({"clips": []}));
+                }
+                let s = e.session_mut();
                 // Copy the clips of the source playlist inside the range (via a temporary active switch).
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = idx;
@@ -284,7 +302,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
-                let _ = src;
+                // From the first clip copied to the last, the main playlist takes what the source holds,
+                // its gaps included. The empty edges of the range, before the first clip and after the
+                // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 Ok(json!({"clips": ids}))
             }
@@ -294,7 +317,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks)}",
+            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -354,6 +377,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         new_track_row(e, p, &mut inputs)?
     };
+    place_after_selection(e.session_mut(), &ids);
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
@@ -925,6 +949,17 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out}))
 }
 
+fn set_record_input(e: &mut Engine, input_only: bool) -> usize {
+    let mut n = 0;
+    for t in &mut e.runtime_session_mut().tracks {
+        if t.mixer.record_arm {
+            t.mixer.input_monitor = input_only;
+            n += 1;
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_SPLIT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -981,6 +1016,60 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
     }
     Ok(())
 }
+/// The two mono audio tracks to merge out of `tracks`, upper one first; at least one has a clip that sounds.
+fn mono_pair(s: &Session, tracks: &[TrackId]) -> std::result::Result<(TrackId, TrackId), String> {
+    let mut found = s.tracks.iter().filter(|t| tracks.contains(&t.id));
+    match (found.next(), found.next(), found.next()) {
+        (Some(a), Some(b), None) if [a, b].iter().all(|t| t.kind == TrackKind::Audio && t.channels() == 1) => {
+            let sounds = [a, b].iter().any(|t| t.clips().iter().any(|c| !c.muted && c.length > 0 && c.end() > 0));
+            if sounds { Ok((a.id, b.id)) } else { Err("the tracks have no clips to merge".into()) }
+        }
+        _ => Err("select two mono audio tracks".into()),
+    }
+}
+
+/// Whether Merge into Stereo takes `tracks` (ids): two mono audio tracks.
+pub fn can_merge_to_stereo(s: &Session, tracks: &[u64]) -> bool {
+    mono_pair(s, &tracks.iter().copied().map(TrackId).collect::<Vec<_>>()).is_ok()
+}
+
+fn has_mono_pair(e: &Engine) -> std::result::Result<(), String> {
+    mono_pair(e.session(), &e.session().edit.selected_tracks).map(|_| ())
+}
+
+/// `name` without a closing L or R that a separator sets off ("Piano.L", "Piano R"), and whether it was an L.
+fn stereo_side(name: &str) -> Option<(&str, bool)> {
+    let base = name.strip_suffix(['L', 'R', 'l', 'r'])?;
+    let trimmed = base.trim_end_matches(['.', '-', '_', ' ']);
+    (!trimmed.is_empty() && trimmed.len() < base.len()).then_some((trimmed, name.ends_with(['L', 'l'])))
+}
+
+fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "track.merge_to_stereo";
+    let tracks = tracks_required(e, id, p)?;
+    let (upper, lower) = mono_pair(e.session(), &tracks).map_err(|why| bad(id, why))?;
+    let name = |t: TrackId| e.session().track(t).map_or("", |t| t.name.as_str());
+    let (left, right, name) = match (stereo_side(name(upper)), stereo_side(name(lower))) {
+        (Some((a, false)), Some((b, true))) if a == b => (lower, upper, a.to_owned()),
+        (Some((a, true)), Some((b, false))) if a == b => (upper, lower, a.to_owned()),
+        _ => (upper, lower, name(upper).to_owned()),
+    };
+    let new = crate::io::merge_to_stereo(e, id, left, right, &name)?;
+    let s = e.session_mut();
+    // In the lower track's folder, and through its output, which is the bus of a folder that sums its tracks.
+    let (folder, output) = s.track(lower).map_or((None, Route::Main), |t| (t.folder, t.mixer.output.clone()));
+    if let Some(from) = s.track_index(new) {
+        let mut track = s.tracks.remove(from);
+        track.folder = folder;
+        track.mixer.output = output;
+        let at = s.track_index(lower).map_or(from, |i| i + 1);
+        s.tracks.insert(at.min(s.tracks.len()), track);
+    }
+    s.edit.selected_tracks = vec![new];
+    s.edit.selected_clips.clear();
+    Ok(json!({"track": new, "left": left, "right": right}))
+}
+
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
@@ -1141,6 +1230,36 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
     for (offset, track) in moved.into_iter().enumerate() {
         s.tracks.insert((insert_at + offset).min(s.tracks.len()), track);
+    }
+}
+
+/// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last. The
+/// engine then keeps each folder's block whole (see [`crate::folders`]).
+fn place_after_selection(s: &mut Session, created: &[TrackId]) {
+    let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
+        return;
+    };
+    let parent = s.track(anchor).and_then(|t| t.folder);
+    let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
+    s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
+    // Below the anchor's block, or above a selected master and the masters beside it that sit directly above it.
+    let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
+        let other = |t: &Track| t.kind != TrackKind::Master || t.folder != parent;
+        s.track_index(anchor).map(|index| s.tracks.iter().take(index).rposition(other).map_or(0, |above| above + 1))
+    } else {
+        crate::folders::track_block(s, anchor).map(|block| block.end)
+    };
+    let at = at.unwrap_or(s.tracks.len());
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    for (offset, mut track) in moved.into_iter().enumerate() {
+        track.folder = parent;
+        if let Some(bus) = &bus
+            && track.mixer.output == Route::Main
+        {
+            track.mixer.output = bus.clone();
+        }
+        s.tracks.insert(at + offset, track);
     }
 }
 
@@ -1366,7 +1485,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn comments(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, "track.comments", p, "track")?.ok_or_else(|| bad("track.comments", "`track` required"))?;
-    let c = str_param(p, "comments").unwrap_or_default().to_string();
+    let c = comments_param("track.comments", p)?.unwrap_or_default().to_string();
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.comments = c;
     }
@@ -1478,14 +1597,25 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
     let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
-        || soundcraft_model::AutoParam::parse(&v).is_some();
+        || soundcraft_model::parse_auto_param(&v).is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
     }
+    let views = tracks
+        .iter()
+        .map(|t| {
+            let tr = e.session().track(*t).ok_or_else(|| bad("track.view", "no track"))?;
+            let stored = super::mix::stored_view(tr, &v, "track.view")?;
+            if let Some(param) = soundcraft_model::parse_auto_param(&stored) {
+                validate_automation_target(e, "track.view", &[*t], &param)?;
+            }
+            Ok((*t, stored))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            tr.view = v.clone();
+    for (t, view) in views {
+        if let Some(tr) = s.track_mut(t) {
+            tr.view = view;
         }
     }
     Ok(json!({"view": v}))
@@ -1638,10 +1768,65 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
             tr.playlists.push(Playlist { name: n, clips });
-            tr.active_playlist = tr.playlists.len() - 1;
+            let last = tr.playlists.len() - 1;
+            activate_playlist(s, *t, last);
         }
     }
     Ok(json!({"tracks": tracks}))
+}
+
+fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.playlist_delete_unused";
+    let mut doomed: Vec<(TrackId, usize)> = Vec::new();
+    match p.get("playlists") {
+        None => {
+            for t in tracks_required(e, CMD, p)? {
+                if let Some(tr) = e.session().track(t) {
+                    doomed.extend((0..tr.playlists.len()).filter(|i| *i != tr.active_playlist).map(|i| (t, i)));
+                }
+            }
+        }
+        Some(list) => {
+            for item in list.as_array().ok_or_else(|| bad(CMD, "`playlists` must be a list of {track, index}"))? {
+                let t = track_param(e, CMD, item, "track")?.ok_or_else(|| bad(CMD, "each of `playlists` needs a `track`"))?;
+                let index = item.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+                let index = index.ok_or_else(|| bad(CMD, "each of `playlists` needs an `index`"))?;
+                let tr = e.session().track(t).ok_or_else(|| bad(CMD, "no track"))?;
+                let name =
+                    tr.playlists.get(index).map(|p| p.name.as_str()).ok_or_else(|| bad(CMD, format!("{} has no playlist {index}", tr.name)))?;
+                if item.get("name").is_some_and(|n| n.as_str() != Some(name)) {
+                    return Err(bad(CMD, format!("playlist {index} of {} is now \"{name}\"; nothing was deleted", tr.name)));
+                }
+                if index == tr.active_playlist {
+                    return Err(bad(CMD, format!("\"{name}\" is the playlist {} plays; nothing was deleted", tr.name)));
+                }
+                doomed.push((t, index));
+            }
+        }
+    }
+    // From the last playlist of a track down, so an index stays right until its turn.
+    doomed.sort_unstable_by_key(|(t, i)| (t.0, std::cmp::Reverse(*i)));
+    doomed.dedup();
+    if !doomed.is_empty() {
+        let s = e.session_mut();
+        for (t, i) in &doomed {
+            if let Some(tr) = s.track_mut(*t).filter(|tr| *i < tr.playlists.len()) {
+                tr.playlists.remove(*i);
+                if *i < tr.active_playlist {
+                    tr.active_playlist -= 1;
+                }
+                // The target and the recent playlist are kept as indices too.
+                for key in ["target", "recent"].map(|k| format!("playlist.{k}.{}", t.0)) {
+                    match s.edit.values.get_mut(&key) {
+                        Some(v) if *v == *i as f64 => _ = s.edit.values.remove(&key),
+                        Some(v) if *v > *i as f64 => *v -= 1.0,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({"deleted": doomed.len()}))
 }
 
 fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1650,12 +1835,10 @@ fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").map(str::to_string);
     let s = e.session_mut();
     for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
+        if let Some(tr) = s.track(*t) {
             let i = idx.or_else(|| name.as_ref().and_then(|n| tr.playlists.iter().position(|p| &p.name == n)));
-            match i {
-                Some(i) if i < tr.playlists.len() => tr.active_playlist = i,
-                _ => return Err(bad("track.playlist_select", "no such playlist")),
-            }
+            let i = i.filter(|i| *i < tr.playlists.len()).ok_or_else(|| bad("track.playlist_select", "no such playlist"))?;
+            activate_playlist(s, *t, i);
         }
     }
     Ok(json!({}))
@@ -1691,13 +1874,33 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
 }
 
+/// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
+/// instrument track. The input route of such a track is its choice of MIDI device and channel
+/// ([`soundcraft_model::MidiInput`]) and any other route there means every device and channel, so
+/// the choice would be lost and no audio would come in.
+fn midi_tracks_take_midi_inputs(s: &soundcraft_model::Session, tracks: &[TrackId], r: &Route) -> Result<()> {
+    if *r == Route::None || matches!(r, Route::Hardware(name) if name.starts_with("MIDI:")) {
+        return Ok(());
+    }
+    match tracks.iter().filter_map(|t| s.track(*t)).find(|t| t.kind.is_midi()) {
+        Some(t) => Err(bad(
+            "track.input",
+            format!("{}: the input of a MIDI or instrument track is a MIDI device and channel (MIDI:<channel>:<device>)", t.name),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
+    let mut r = parse_route(e.session(), &v);
+    if input {
+        midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
+    }
     let s = e.session_mut();
-    let mut r = parse_route(s, &v);
     if let Route::Hardware(name) = &r
         && create_bus
         && !name.to_ascii_lowercase().starts_with("in ")
@@ -1768,6 +1971,32 @@ mod tests {
         assert_eq!(MidiInput::of(&set("none")), MidiInput::default());
     }
 
+    #[test]
+    fn an_audio_input_or_bus_is_refused_on_a_midi_track_and_changes_nothing() {
+        let mut e = Engine::default();
+        for bus in ["Return", "MIDI:2:Pad"] {
+            e.execute("setup.io", &json!({"action": "create_bus", "name": bus})).unwrap();
+        }
+        let mut new = |kind: &str| e.execute("track.new", &json!({"name": kind, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
+        let (audio, midi, instrument) = (new("audio"), new("midi"), new("instrument"));
+        for t in [midi, instrument] {
+            e.execute("track.input", &json!({"tracks": [t], "input": "MIDI:1:Keys"})).unwrap();
+        }
+        let before = e.session_arc();
+        // A hardware input, a name `create_bus` would make a bus of, busses that exist, the main output.
+        for input in ["In 7", "Synth Return", "Return", "MIDI:2:Pad", "main"] {
+            for tracks in [vec![midi], vec![instrument], vec![audio, instrument]] {
+                let refused = e.execute("track.input", &json!({"tracks": tracks, "input": input}));
+                assert!(refused.is_err(), "{input} on {tracks:?}");
+                assert_eq!(e.session().tracks, before.tracks, "{input} on {tracks:?}: every track keeps its input");
+                assert_eq!(e.session().busses, before.busses, "{input} on {tracks:?}: no bus is made");
+            }
+        }
+        // The audio track alone still takes it.
+        e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
+        assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
+    }
+
     /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.
     /// Other kinds, the Folder included, do not.
     #[test]
@@ -1800,6 +2029,61 @@ mod tests {
         e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 0, "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
         assert!(!gap(&e));
         assert!(e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 1, "start": 0, "end": 10})).is_err());
+    }
+
+    /// Copying a range of an alternate playlist to the main one: between the first and the last clip
+    /// copied, the main playlist takes exactly what the alternate holds, its gaps included; the empty
+    /// space at the range's edges, before the first clip and after the last, leaves the main playlist
+    /// as it was. A range with no clip changes nothing and makes no undo step.
+    #[test]
+    fn promote_clears_the_gaps_between_copied_clips_but_not_the_empty_edges() {
+        use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+        let at = |secs: f64| (secs * 48_000.0) as i64;
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A1"));
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "main", SourceId(1), 0, 0, at(10.0)));
+        let mut e = Engine::new(s);
+        e.execute("track.playlist_new", &json!({"track": t.0})).unwrap();
+        for start in [2.0, 5.0] {
+            let s = e.session_mut();
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "alt", SourceId(2), 0, at(start), at(1.0)));
+        }
+        e.execute("track.playlist_select", &json!({"track": t.0, "index": 0})).unwrap();
+        let main = |e: &Engine| {
+            e.session()
+                .track(t)
+                .unwrap()
+                .clips()
+                .iter()
+                .map(|c| {
+                    (
+                        c.start,
+                        c.end(),
+                        match c.content {
+                            soundcraft_model::ClipContent::Audio { source, .. } => Some(source.0),
+                            _ => None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = main(&e);
+        let history = e.undo_history();
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(3.2), "end": at(4.8)})).unwrap();
+        assert_eq!(main(&e), before, "a range of empty space changes nothing");
+        assert_eq!(e.undo_history(), history, "and makes no undo step");
+
+        e.execute("track.playlist_promote", &json!({"track": t.0, "playlist": 1, "start": at(1.5), "end": at(6.5)})).unwrap();
+        assert_eq!(
+            main(&e),
+            [(0, at(2.0), Some(1)), (at(2.0), at(3.0), Some(2)), (at(5.0), at(6.0), Some(2)), (at(6.0), at(10.0), Some(1))],
+            "1.5-2 and 6-6.5 keep the main audio; 3-5 is cleared"
+        );
+        assert!(e.undo());
+        assert_eq!(main(&e), before, "one undo restores the main playlist");
     }
 
     #[test]
@@ -2278,5 +2562,48 @@ mod tests {
         let r = e.execute("track.new", &json!({"kind": "instrument", "instrument": "drum_synth"})).unwrap();
         let id = TrackId(r["tracks"][0].as_u64().unwrap());
         assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "drum_synth");
+    }
+
+    /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
+    /// matches the session deletes nothing (#1974).
+    #[test]
+    fn delete_unused_playlists_takes_only_the_ones_listed() {
+        let mut e = Engine::default();
+        for name in ["A", "B"] {
+            e.execute("track.new", &json!({"kind": "audio", "name": name})).unwrap();
+            for _ in 0..3 {
+                e.execute("track.playlist_new", &json!({"track": name})).unwrap();
+            }
+        }
+        let names = |e: &Engine, t: &str| e.session().track_by_name(t).unwrap().playlists.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let active = |e: &Engine, t: &str| e.session().track_by_name(t).and_then(|t| t.playlists.get(t.active_playlist).map(|p| p.name.clone()));
+        e.execute("track.playlist_select", &json!({"track": "A", "index": 2})).unwrap();
+        let (a, b, playing) = (names(&e, "A"), names(&e, "B"), active(&e, "A"));
+        let row = |t: &str, i: usize, name: &str| json!({"track": t, "index": i, "name": name});
+
+        for bad in [row("A", 2, &a[2]), row("A", 0, "renamed"), row("A", 9, "x")] {
+            let steps = e.undo_history().len();
+            assert!(e.execute("track.playlist_delete_unused", &json!({"playlists": [row("B", 0, &b[0]), bad]})).is_err());
+            assert_eq!((names(&e, "A"), names(&e, "B"), e.undo_history().len()), (a.clone(), b.clone(), steps), "nothing was deleted");
+        }
+
+        assert!(e.execute("track.playlist_delete_unused", &json!({"track": "A", "playlists": null})).is_err(), "a list, or none given");
+
+        // Playlist 1 of A is its target for moved clips.
+        e.execute("track.designate_target_playlist", &json!({"tracks": ["A"], "index": 1})).unwrap();
+        // The order given, and a playlist given twice, make no difference.
+        let list = json!({"playlists": [row("A", 0, &a[0]), row("A", 3, &a[3]), row("B", 1, &b[1]), row("A", 0, &a[0])]});
+        assert_eq!(e.execute("track.playlist_delete_unused", &list).unwrap()["deleted"], 3);
+        assert_eq!(names(&e, "A"), [a[1].clone(), a[2].clone()]);
+        assert_eq!(names(&e, "B"), [b[0].clone(), b[2].clone(), b[3].clone()]);
+        assert_eq!(active(&e, "A"), playing, "the track still plays the same playlist");
+        let target = |e: &Engine| crate::cmd::more_util::target_playlist(e.session(), e.session().track_by_name("A").unwrap().id);
+        assert_eq!(target(&e), Some(0), "the target is still the same playlist");
+        assert!(e.undo());
+        assert_eq!((names(&e, "A"), names(&e, "B")), (a, b), "one undo brings them all back");
+
+        assert_eq!(e.execute("track.playlist_delete_unused", &json!({"track": "A"})).unwrap()["deleted"], 3);
+        assert_eq!(target(&e), None, "a deleted playlist is no target");
+        assert_eq!((names(&e, "A").len(), names(&e, "B").len()), (1, 4), "without a list, the track's own");
     }
 }
