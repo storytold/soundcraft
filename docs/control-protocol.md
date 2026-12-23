@@ -212,7 +212,9 @@ Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one no
 instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the
 track needs no record-enable or input monitor. `note` is 0-127 and `velocity` 1-127 (default
 100). `{"track","note","on":false}` releases that note, and `{"track","on":false}` releases every
-note auditioned on the track. A note sounds until its release, or until playback starts, stops or seeks; nothing is
+note auditioned on the track. A note sounds until its release, or until playback starts or stops, or a locate moves the playhead while playing (a
+locate while stopped only moves the insertion point and leaves a note you sounded sounding, though the
+MIDI Editor ends a note a pointer holds there); nothing is
 written to the session and nothing is undoable. The reply is `{track, note, on, sent}`: `sent:
 true` when the note went to the audio engine. When nothing can play it, `sent` is false and
 `reason` says why (`no_audio_output`: no audio device, as in `soundcraft-cli run` and a headless
