@@ -267,10 +267,10 @@ impl Player {
         self.load.snapshot()
     }
 
-    /// Clears the published load and the dropout counts. The in-progress window is dropped on the
-    /// next callback.
-    pub fn reset_audio_load(&self) {
-        self.load.reset();
+    /// [`Player::audio_load`] so far, then count afresh. No dropout is lost between the reading and
+    /// the restart. The in-progress window is dropped on the next callback.
+    pub fn take_audio_load(&self) -> AudioLoad {
+        self.load.take()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -324,7 +324,7 @@ impl Player {
             Arc::new(Mutex::new(side))
         };
         match open_device(want, want_ch, cfg) {
-            Ok((device, config, format, name, buffer_range)) => {
+            Ok((device, config, format, name, buffer_range, host_name)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -340,7 +340,7 @@ impl Player {
                         let (back, returned) = channel();
                         let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx), back);
                         let fault = Arc::new(Fault::default());
-                        let load = Arc::new(load::LoadMeter::default());
+                        let load = Arc::new(load::LoadMeter::new(Some(host_name)));
                         let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                         let stream = match format {
                             cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, &out),
@@ -551,6 +551,11 @@ impl Player {
         self.side().generation((track, slot))
     }
 
+    /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
+    pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
+        self.side().refused.contains(&(track, slot))
+    }
+
     /// Whether the player keeps its instance in this slot when it takes a session that needs
     /// `spec` there: `(plugin id, channel count, state generation)` (see
     /// [`soundcraft_mix::instance_specs`]), or `None` for a slot with no instance of that kind.
@@ -613,6 +618,11 @@ impl Player {
     #[doc(hidden)]
     pub fn set_state_reader(&self, track: TrackId, slot: usize, reader: Box<dyn PluginStateReader>) {
         self.side().states.insert((track, slot), reader);
+    }
+
+    #[doc(hidden)]
+    pub fn set_state_refused(&self, track: TrackId, slot: usize) {
+        self.side().refused.insert((track, slot));
     }
 
     /// Opens the plugin's own editor window. Main thread only.
