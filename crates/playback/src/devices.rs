@@ -121,12 +121,20 @@ fn list_names(own_default: Option<&Ident>, devices: &[Ident]) -> Vec<String> {
 }
 
 /// The device of `list` that `saved` means: the first of that name, else the one saved with its
-/// id added ([`list_names`]). Stops at the first match, as going on is not free: ASIO loads each
-/// driver.
-fn find_saved<D, L: Iterator<Item = D>>(saved: &str, list: impl Fn() -> Option<L>, ident: impl Fn(&D) -> Option<Ident>) -> Option<D> {
-    list()?
-        .find(|d| ident(d).is_some_and(|d| d.name == saved))
-        .or_else(|| list()?.find(|d| ident(d).is_some_and(|d| saved_with_id(saved, &d.name, &d.id))))
+/// id added ([`list_names`]). Goes through the list once and stops at the name, as going on is
+/// not free: ASIO loads each driver.
+fn find_saved<D>(saved: &str, list: impl Iterator<Item = D>, ident: impl Fn(&D) -> Option<Ident>) -> Option<D> {
+    let mut with_id = None;
+    for device in list {
+        let Some(Ident { name, id }) = ident(&device) else { continue };
+        if name == saved {
+            return Some(device);
+        }
+        if with_id.is_none() && saved_with_id(saved, &name, &id) {
+            with_id = Some(device);
+        }
+    }
+    with_id
 }
 
 /// The one of the listed `devices` that opens for the saved choice `saved` ([`find_saved`]).
@@ -273,7 +281,8 @@ pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Opt
     if own.as_ref().and_then(device_name).as_deref() == Some(want) {
         return own;
     }
-    let found = if output { find_saved(want, || host.output_devices().ok(), ident) } else { find_saved(want, || host.input_devices().ok(), ident) };
+    let devices = if output { host.output_devices().ok() } else { host.input_devices().ok() };
+    let found = devices.and_then(|list| find_saved(want, list, ident));
     if found.is_some() {
         return found;
     }
@@ -547,7 +556,7 @@ mod tests {
                 assert!(own_name != "USB Audio (b)" || saved == own_name, "a name of its own stays: {saved}");
                 for gone in 0..8 {
                     let left: Vec<_> = devices.into_iter().enumerate().filter(|(i, _)| gone & (1 << i) == 0).map(|(_, d)| d).collect();
-                    let opened = find_saved(saved, || Some(left.iter()), |d| Some(ident_of(**d))).map(|d| d.1);
+                    let opened = find_saved(saved, left.iter(), |d| Some(ident_of(**d))).map(|d| d.1);
                     if left.iter().any(|d| d.1 == id) {
                         assert_eq!(opened, Some(id), "{saved} of {left:?}");
                     }
