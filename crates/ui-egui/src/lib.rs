@@ -645,8 +645,8 @@ pub struct SoundApp {
     pub extra: extra_windows::ExtraState,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
-    /// Bring the separate Mix window to the front on the next frame.
-    pub(crate) focus_mix: bool,
+    /// The window to bring to the front next, while Mix has a window of its own.
+    pub(crate) forward: Option<mix_window::Forward>,
     pub(crate) video_window: video_window::SeparateState,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,

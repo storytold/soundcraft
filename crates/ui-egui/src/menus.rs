@@ -1011,26 +1011,27 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.mix" => {
             app.ui.window = MainWindow::Mix;
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             json!({"window": "mix"})
         }
         "window.mix_separate" => {
             let v = toggle(&mut app.ui.mix_separate);
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             v
         }
         "window.edit" => {
             app.ui.window = MainWindow::Edit;
+            crate::mix_window::bring_forward(app, MainWindow::Edit);
             json!({"window": "edit"})
         }
         "window.toggle_mix_edit" => {
-            if app.ui.mix_separate {
-                // Both are on screen: bring the Mix window forward instead.
-                app.focus_mix = true;
-            } else {
-                app.ui.window = if app.ui.window == MainWindow::Edit { MainWindow::Mix } else { MainWindow::Edit };
+            let other = if crate::mix_window::in_front(app) { MainWindow::Edit } else { MainWindow::Mix };
+            // With both on screen the main window keeps Edit, and the other one comes forward instead.
+            if !app.ui.mix_separate {
+                app.ui.window = other;
             }
-            json!({"window": app.ui.window})
+            crate::mix_window::bring_forward(app, other);
+            json!({"window": other})
         }
         "window.transport" => toggle(&mut app.ui.show_transport),
         "window.big_counter" => toggle(&mut app.ui.show_big_counter),

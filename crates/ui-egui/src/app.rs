@@ -86,7 +86,7 @@ impl SoundApp {
             extra: extra_windows::ExtraState::default(),
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
-            focus_mix: false,
+            forward: None,
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
             edit_scroll_into_view: None,

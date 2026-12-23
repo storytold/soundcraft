@@ -827,11 +827,11 @@ impl DockPanels<Panel> for Panels<'_> {
         let id = crate::framework::session_view_id(self.edit);
         let view = ui.interact(rect, id, egui::Sense::focusable_noninteractive());
         view.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, crate::localization::text(Panel::Canvas.label())));
-        // The shortcuts read the root window's keys only, so a Mix window of its own leaves Tab to the focus. A press of
+        // Tab moves the edit cursor, which a Mix window of its own doesn't show: it leaves Tab to the focus. A press of
         // Tab is the view's to its release: the repeats of the one that reached the last stop stay here.
-        let shortcuts_run = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
+        let main_window = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
         let held = self.app.docks.view_focus(self.edit).kept_tab && ui.input(|input| input.key_down(egui::Key::Tab));
-        let keeps_tab = |app: &crate::SoundApp| shortcuts_run && (held || crate::shortcuts::tab_has_work(app));
+        let keeps_tab = |app: &crate::SoundApp| main_window && (held || crate::shortcuts::tab_has_work(app));
         // Declared before the widgets drawn over it, for its place in Tab order, and again after this pass's input has
         // changed what Tab has to do.
         crate::framework::host_canvas(ui.ctx(), id, keeps_tab(self.app));

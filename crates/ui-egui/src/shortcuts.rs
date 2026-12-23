@@ -216,8 +216,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // window open: a click or arrow key would reach both the widget and its shortcut, a text field
     // takes letters as text, and Delete must not clear the selection behind a focused readout.
     let in_window = floating && focus_in_floating_window(app, ctx);
-    app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
-    app.dialogs.focus_before = ctx.memory(|m| m.focused());
+    // The dialogs are in the main window, so only its focus tells whose Enter one is.
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
+        app.dialogs.focus_before = ctx.memory(|m| m.focused());
+    }
     if shortcuts_held(app) {
         return;
     }
@@ -549,7 +552,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
         // Edit window only (the one actually drawn), and not while the MIDI editor has a valid target
         // with notes selected: it deletes those.
-        Key::Delete | Key::Backspace if plain && (app.ui.mix_separate || app.ui.window == MainWindow::Edit) => {
+        Key::Delete | Key::Backspace if plain && edit_has_keys(app) => {
             if crate::panels::midi_editor::target_clip(app).is_none() {
                 // No MIDI target can consume the notes any more: drop the stale selection.
                 app.midi.selected.clear();
@@ -561,7 +564,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             true
         }
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
-        Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && app.ui.window == MainWindow::Edit => {
+        Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && edit_has_keys(app) => {
             let step = if key == Key::Minus { -1 } else { 1 };
             let _ = app.run(if m.alt { "view.nudge" } else { "view.grid" }, json!({"step": step}));
             true
@@ -611,7 +614,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // `=` is what a bare press of the unlabeled +/- key reports (it has no shift held, so it
         // can never be `Key::Plus`); `Key::Plus` is kept for a keyboard that does send it (e.g. a
         // numpad +). `!m.alt` leaves Alt+= to `window.event_list`'s registered shortcut.
-        Key::Plus | Key::Equals | Key::Minus if !m.command && !m.alt && app.ui.window == MainWindow::Edit => {
+        Key::Plus | Key::Equals | Key::Minus if !m.command && !m.alt && edit_has_keys(app) => {
             let dir = if key == Key::Minus { -1 } else { 1 };
             let _ = app.run("edit.nudge", json!({"direction": dir}));
             true
@@ -652,14 +655,14 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         // With an edit selection (a selected clip makes one), Left/Right centre the Edit window on its start/end.
         // Over the piano roll the arrows move its notes instead.
-        Key::ArrowLeft | Key::ArrowRight if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {
+        Key::ArrowLeft | Key::ArrowRight if plain && edit_has_keys(app) && !piano_roll_has_pointer(app) => {
             centre_on_selection(app, key == Key::ArrowRight)
         }
         // Commands Keyboard Focus: single-key editing (Edit window only).
         k if !m.command
             && !m.alt
             && !m.ctrl
-            && app.ui.window == MainWindow::Edit
+            && edit_has_keys(app)
             && app.engine.session().edit.keyboard_focus == "commands"
             && commands_focus(app, k, m.shift) =>
         {
@@ -871,6 +874,12 @@ fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
 fn timeline_half_width(app: &SoundApp) -> f64 {
     let [x0, _, x1, _] = app.edit_layout.timeline;
     f64::from((x1 - x0).max(0.0)) / 2.0
+}
+
+/// Whether a key pressed now is the Edit window's: it comes from the main window, showing Edit, as it always does beside
+/// a Mix window of its own. The keys that change what only Edit shows (Delete, nudge, the single keys) go by this.
+fn edit_has_keys(app: &SoundApp) -> bool {
+    !crate::mix_window::pass_is_separate(app) && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
 }
 
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking

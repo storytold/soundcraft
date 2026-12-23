@@ -189,12 +189,17 @@ pub(crate) fn widget_has_keyboard(ctx: &egui::Context) -> bool {
 /// Whether a modal dialog, SoundCraft's, egui's or the framework's, or an egui menu or popup is up. A framework menu
 /// holds the focus in its own layer.
 pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
-    app.dialogs.open.is_some()
-        || app.ui.show_preferences
-        || app.ui.show_search
-        || egui::Popup::is_any_open(ctx)
-        || ctx.memory(|memory| memory.top_modal_layer()).is_some()
-        || overlay::any_open(ctx, OpenFilter::Modal)
+    dialog_open(app) || egui::Popup::is_any_open(ctx) || modal_shown(ctx)
+}
+
+/// Whether one of SoundCraft's own dialogs, Preferences or Search is open.
+pub(crate) fn dialog_open(app: &SoundApp) -> bool {
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search
+}
+
+/// Whether the window of `ctx` showed a modal dialog, egui's or the framework's, in its last pass.
+pub(crate) fn modal_shown(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.top_modal_layer()).is_some() || overlay::any_open(ctx, OpenFilter::Modal)
 }
 
 /// Whether Escape was pressed in this pass: from egui while one of SoundCraft's own widgets or popups has the
