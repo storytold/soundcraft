@@ -1,10 +1,17 @@
-use super::{MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+
+pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
+    engine.set_live_plugins(Some(player.live_plugins()));
+}
 
 impl SoundApp {
-    /// Whether the meters are live: while playing, and while armed or input-monitored tracks are heard.
+    /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
+    /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
+        let s = self.engine.session();
+        let armed_heard = soundcraft_mix::monitors_armed_input(s);
         self.engine.transport.playing
-            || (self.recorder.is_some() && self.engine.session().tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
+            || (self.recorder.is_some() && s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)))
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
@@ -18,19 +25,13 @@ impl SoundApp {
         }
         self.ui.audio = cfg;
         let at = self.position();
-        if let Some(p) = &self.player {
-            p.stop();
-            // The old player's plugin instances go away with it; their editor windows must be
-            // closed here, on the main thread, or they would stay on screen orphaned.
-            p.close_editors();
-        }
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
-        self.attach_midi(&player);
+        let player = self.reopen_player();
         player.locate(at);
-        self.player = Some(player);
+        self.set_player(Some(player));
+        self.sync_live_audio();
         Ok(())
     }
 
@@ -74,7 +75,7 @@ impl SoundApp {
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         self.ui.status = if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
@@ -99,7 +100,7 @@ impl SoundApp {
             return;
         };
         if recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         let (what, then) = match trouble {
             Trouble::Device(what) => {
@@ -119,17 +120,25 @@ impl SoundApp {
     /// Reopen the audio devices, keeping a take in progress.
     pub fn reconnect_audio(&mut self) {
         if self.is_playing() || self.engine.transport.recording {
-            self.stop_play();
-        }
-        if let Some(p) = &self.player {
-            // Its plugin editors go with it; closed here, on the main thread (see `apply_audio_config`).
-            p.close_editors();
+            self.stop_play_unasked();
         }
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        let player = self.reopen_player();
+        self.set_player(Some(player));
+        self.sync_live_audio();
+    }
+
+    /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
+    /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
+    /// player left to close the editors of.
+    fn reopen_player(&mut self) -> Player {
+        self.retire_player();
+        let player = reopen(&mut self.player, &self.ui.audio, || {
+            Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+        });
         self.attach_midi(&player);
-        self.player = Some(player);
+        player
     }
 }
 

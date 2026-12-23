@@ -106,7 +106,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     // (label, the route the command is given)
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
     if input {
-        fixed.extend((1..=8).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
+        fixed.extend((1..=soundcraft_engine::no_input::NUMBERED_INPUT_COUNT).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
     } else {
         fixed.push((main_name, "main".to_string()));
     }
@@ -120,20 +120,44 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         }
         return;
     }
+    let mut picked = None;
     for (label, value) in &fixed {
-        if ui.button(label).clicked() {
-            let _ = app.run(cmd, json!({"track": id.0, key: value}));
-            ui.close();
+        if !input && value == "main" {
+            let output = ui.menu_button(crate::localization::text("Output"), |ui| {
+                if ui.button(label).clicked() {
+                    picked = Some(value);
+                }
+            });
+            ui.ctx().accesskit_node_builder(output.response.id, |node| {
+                node.set_expanded(output.inner.is_some());
+            });
+        } else if ui.button(label).clicked() {
+            picked = Some(value);
         }
     }
     ui.separator();
-    ui.strong(crate::localization::text("Bus"));
-    if let Some(bus) = search
-        .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
-        .and_then(|i| busses.get(i))
-    {
-        let _ = app.run(cmd, json!({"track": id.0, key: bus}));
+    let bus_label = crate::localization::text("Bus");
+    let mut bus_rows = |ui: &mut Ui| {
+        if let Some(bus) = search
+            .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
+            .and_then(|i| busses.get(i))
+        {
+            picked = Some(bus);
+        }
+    };
+    if input {
+        ui.strong(bus_label);
+        bus_rows(ui);
+    } else if !busses.is_empty() {
+        let bus = ui.menu_button(bus_label, bus_rows);
+        ui.ctx().accesskit_node_builder(bus.response.id, |node| {
+            node.set_expanded(bus.inner.is_some());
+        });
+    }
+    if let Some(value) = picked {
+        let _ = app.run(cmd, json!({"track": id.0, key: value}));
         ui.close();
+        return;
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;

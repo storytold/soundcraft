@@ -1,6 +1,6 @@
 [package]
 name = "soundcraft-video"
-description = "SoundCraft video: MP4/MOV demux, H.264 / ProRes / Motion JPEG decoding to RGBA, timeline thumbnails"
+description = "SoundCraft video: MP4/MOV and Matroska demux, H.264 / ProRes / Motion JPEG decoding to RGBA, timeline thumbnails"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ default = []
 threads = ["craft-video/threads"]
 
 [dependencies]
-craft-media.workspace = true
+craft-media = { workspace = true, features = ["matroska"] }
 craft-video.workspace = true
 thiserror.workspace = true
 serde.workspace = true
