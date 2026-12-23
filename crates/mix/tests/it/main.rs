@@ -13,4 +13,6 @@ mod parallel_folder_pdc;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod prefader_sends;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod send_level_automation;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod strip_mute_automation;
