@@ -1260,7 +1260,7 @@ mod tests {
         drop(w);
         // Stop places the punch; the session it gives is never autosaved.
         let placed = crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
-        assert_eq!(placed.len(), 1);
+        assert_eq!(placed.clips.len(), 1);
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
@@ -1437,7 +1437,7 @@ mod tests {
         let takes = vec![(vox, vox_take.clone()), (vox, part.clone()), (gtr, gtr_take.clone())];
         let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
         std::fs::rename(&aside, &part).unwrap();
-        assert_eq!(placed.len(), 2);
+        assert_eq!(placed.clips.len(), 2);
         assert_eq!((clips(&e, vox), clips(&e, gtr)), (vec![(120, 1_200)], vec![(120, 500)]));
         let kept_plan = kept.as_ref().unwrap();
         assert_eq!((&kept_plan.takes[..], kept_plan.start), (&plan.takes[..1], 120), "only the take Stop couldn't finish");
@@ -1499,7 +1499,7 @@ mod tests {
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take), (track, part.clone())]);
             REFUSE_PUBLICATION.set(false);
             std::fs::rename(&aside, &part).unwrap();
-            assert!(!placed.is_empty());
+            assert!(!placed.clips.is_empty());
             // What each clip on any playlist plays, and where.
             let heard = |e: &Engine| {
                 let s = e.session();
@@ -1616,7 +1616,7 @@ mod tests {
                 placed: Vec::new(),
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
-            assert_eq!((placed.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
+            assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
             assert!(!take.exists(), "{punch:?}: removed or published");
         }
     }

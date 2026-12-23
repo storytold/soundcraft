@@ -936,10 +936,13 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.automation.clear();
         }
         if !ins {
-            nt.mixer.inserts.iter_mut().for_each(|i| *i = None);
+            (0..nt.mixer.inserts.len()).for_each(|slot| super::mix::empty_insert_slot(&mut nt, slot));
         }
         if !snd {
-            nt.mixer.sends.iter_mut().for_each(|i| *i = None);
+            // A new track: no pass follows a send of it, so there is no slot to mark.
+            (0..nt.mixer.sends.len()).for_each(|slot| {
+                super::mix::empty_send_slot(&mut nt, slot);
+            });
         }
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
@@ -1366,11 +1369,16 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
-            tr.format = f;
-            tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
+            set_width(tr, f);
         }
     }
     Ok(json!({"format": f}))
+}
+
+/// Gives the track width `f`, with that width's default pan.
+pub(super) fn set_width(tr: &mut soundcraft_model::Track, f: ChannelFormat) {
+    tr.format = f;
+    tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
 }
 
 /// The nearest ancestor folder of `folder` that is not itself being deleted (walks at most 64 levels).
