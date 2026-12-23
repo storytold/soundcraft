@@ -6600,6 +6600,32 @@ fn a_clip_dragged_to_another_track_is_painted_on_that_track() {
     }
 }
 
+/// #1623: Shift keeps a clip drag vertical, off the grid or not, and letting go of it frees the drag.
+#[test]
+fn shift_keeps_a_clip_drag_at_its_time() {
+    for mode in ["slip", "grid"] {
+        let (mut h, a, _) = move_harness(mode);
+        // Off the grid, so a snap would show as a move.
+        h.state_mut().engine.session_mut().find_clip_mut(a).unwrap().start = 48_321;
+        h.run_steps(2);
+        let second = h.state().engine.session().tracks[1].id;
+        let from = pos2(clip_x(&h, 48_321) + 40.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 57.0, row(&h, 1).center().y);
+        hold_drag(&mut h, from, to);
+        assert_ne!(move_landing(&h, a).1, 48_321, "{mode}: free without Shift");
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        h.step();
+        assert_eq!(move_landing(&h, a), (second, 48_321), "{mode}: the ghost shows the clip straight below");
+        h.drop_at(to);
+        h.step();
+        let (t, c) = h.state().engine.session().find_clip(a).unwrap();
+        assert_eq!((t, c.start), (second, 48_321), "{mode}: the drop keeps the time");
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_ne!(h.state().engine.session().find_clip(a).unwrap().0, second, "{mode}: one undo step");
+    }
+}
+
 #[test]
 fn a_clip_dragged_past_the_session_start_is_painted_where_the_drop_stops_it() {
     let (mut h, a, b) = move_harness("slip");
@@ -7604,6 +7630,17 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     h.run_steps(2);
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
+}
+
+/// The frame-time option shows the readout at any frame time, slow frames included, and nothing while it is off.
+#[test]
+fn the_frame_time_readout_shows_slow_frames_when_asked() {
+    let undo = || "Undo Move".to_string();
+    for ms in [4.2, 49.9, 50.0, 120.0, 250.0] {
+        let shown = status_right(undo(), true, ms);
+        assert!(shown.starts_with("Undo Move") && shown.contains("ms/frame"), "{ms} ms is shown: {shown}");
+        assert_eq!(status_right(undo(), false, ms), "Undo Move", "off shows only the undo label");
+    }
 }
 
 /// Middle dragging over a clip pans both axes without taking its edit gesture.
