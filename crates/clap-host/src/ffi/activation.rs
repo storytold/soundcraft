@@ -47,6 +47,9 @@ pub(crate) struct Activation {
     pub(super) processing: AtomicBool,
     /// A `reset` that came during a restart: the next block does it.
     pub(super) reset_wanted: AtomicBool,
+    /// The plugin was off after a failed restart and a later one worked: the next block drops the
+    /// notes played meanwhile.
+    pub(super) back_on: AtomicBool,
     /// The latency the plugin reported when it was last activated or last said it changed.
     pub(super) latency: AtomicU32,
     /// Only for the threads that activate; the audio thread never locks it. Never wait for the turn
@@ -192,6 +195,7 @@ pub(super) unsafe fn service_restart(
         return;
     }
     let before = a.latency.load(Ordering::Relaxed);
+    let was_off = !a.active.load(Ordering::Relaxed);
     // SAFETY: live plugin (contract), and this thread has the turn.
     unsafe { turn.deactivate(plugin) };
     let done = if same_ports() {
@@ -209,8 +213,12 @@ pub(super) unsafe fn service_restart(
         Err(ClapError::Process("the plugin changed its audio ports".into()))
     };
     let samples = match done {
-        // SAFETY: live plugin and its extension (contract).
-        Ok(()) => unsafe { plugin_latency(plugin, latency) },
+        Ok(()) => {
+            // The next block sees it: this turn ends before that one's begins.
+            a.back_on.fetch_or(was_off, Ordering::Relaxed);
+            // SAFETY: live plugin and its extension (contract).
+            unsafe { plugin_latency(plugin, latency) }
+        }
         Err(e) => {
             log::warn!("clap: restart: {e}; the plugin is off until a later restart works or it is loaded again");
             0

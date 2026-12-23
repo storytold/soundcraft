@@ -359,9 +359,13 @@ impl Plugin for ClapPlugin {
         };
         self.latency = self.inst.latency() as usize;
         // Only with the turn: a plugin that is being restarted is inactive too.
-        if !self.inst.is_active() {
-            // Off, after a restart that failed: a note played now is not to sound once it is back.
+        let active = self.inst.is_active();
+        if !active || self.inst.came_back_on() {
+            // Off, after a restart that failed: a note played now is not to sound once it is back,
+            // nor one that came while the restart that brought it back ran.
             self.queue.retain(|e| !starts_note(e));
+        }
+        if !active {
             return;
         }
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);

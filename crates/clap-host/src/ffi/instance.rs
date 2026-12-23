@@ -343,6 +343,11 @@ impl Instance {
         self.state.activation.active.load(Ordering::Relaxed)
     }
 
+    /// Whether the plugin came back on since the last call, after a restart that had failed.
+    pub fn came_back_on(&self) -> bool {
+        self.state.activation.back_on.swap(false, Ordering::Relaxed)
+    }
+
     /// The turn a block of processing needs; `None` while the main thread restarts the plugin.
     /// Never blocks.
     pub fn turn(&self) -> Option<Turn> {
