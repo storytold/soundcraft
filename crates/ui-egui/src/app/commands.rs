@@ -237,6 +237,7 @@ impl SoundApp {
                 }
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
+                    "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}

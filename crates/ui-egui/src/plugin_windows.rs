@@ -165,6 +165,20 @@ impl SoundApp {
         self.open_editor_now(at);
     }
 
+    /// A loaded preset gives its slots new instances, whose editors start closed: those open now open again.
+    pub(crate) fn reopen_loaded_editors(&mut self, id: &str, params: &Value) {
+        for at in self.engine.plugin_slots_moved(id, params) {
+            if !self.player.as_ref().is_some_and(|p| p.editor_open(at.0, at.1)) {
+                continue;
+            }
+            if self.plugin_window_role(at).is_some() {
+                self.open_slot_editor(at);
+            } else {
+                self.defer_open(at, false, false);
+            }
+        }
+    }
+
     /// Opens the editors that waited for the player to take the session, each only if its slot
     /// still has a window.
     pub(crate) fn open_pending_editors(&mut self) {
