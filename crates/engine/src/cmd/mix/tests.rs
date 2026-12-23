@@ -2857,6 +2857,44 @@ fn an_insert_on_a_track_without_inserts_is_refused() {
     assert_eq!(e.session(), &before, "nothing changed");
 }
 
+#[test]
+fn a_send_only_goes_to_a_track_that_has_sends() {
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "master", "name": "Main"})).unwrap();
+    e.session_mut().add_bus("Verb", ChannelFormat::Stereo);
+    e.execute("mix.send", &json!({"track": "A", "slot": 0, "bus": "Verb"})).unwrap();
+    let before = e.session().clone();
+    for track in ["Main", "V"] {
+        for (command, p) in [
+            ("mix.send", json!({"track": track, "slot": 0, "bus": "Verb"})),
+            ("mix.send_transfer", json!({"track": "A", "slot": 0, "to_track": track, "to_slot": 0, "copy": true})),
+        ] {
+            let err = e.execute(command, &p).unwrap_err().to_string();
+            assert!(err.contains("no sends on this kind of track"), "{command} to {track}: {err}");
+        }
+    }
+    assert_eq!(e.session(), &before, "nothing changed");
+}
+
+/// Among other tracks a master or a VCA is passed over, so a stereo master asks for no `index`.
+#[test]
+fn a_pan_only_goes_to_a_track_that_has_one() {
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "master", "name": "Main", "format": "stereo"})).unwrap();
+    let before = e.session().clone();
+    for track in ["Main", "V"] {
+        let err = e.execute("mix.pan", &json!({"track": track, "pan": 0.5, "index": 0})).unwrap_err().to_string();
+        assert!(err.contains("no pan on this kind of track"), "{track}: {err}");
+    }
+    assert_eq!(e.session(), &before, "nothing changed");
+    e.execute("mix.pan", &json!({"tracks": ["A", "Main", "V"], "pan": 0.5})).unwrap();
+    let pan = |s: &Session, name: &str| s.track_by_name(name).unwrap().mixer.pan.clone();
+    assert_eq!(pan(e.session(), "A"), [0.5]);
+    for track in ["Main", "V"] {
+        assert_eq!(pan(e.session(), track), pan(&before, track), "{track}");
+    }
+}
+
 /// The reply gives the width the strip processes: a mono instrument track renders in stereo, a
 /// mono audio track in mono.
 #[test]
@@ -2940,4 +2978,110 @@ fn undo_and_redo_retake_only_the_inserts_they_change() {
     assert!(e.redo());
     assert!(e.inserts_retaken(t, 1) != undone[1]);
     assert_eq!(e.inserts_retaken(t, 0), undone[0]);
+}
+
+/// A mono aux with a reverb plays the reverb in stereo, in the undo step of the insert (#1977).
+#[test]
+fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
+    let mut e = Engine::new(Session::default());
+    let s = e.session_mut();
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let lcr = s.add_track(TrackKind::Aux, ChannelFormat::Lcr, Some("Wide"));
+    let format = |e: &Engine, t: TrackId| e.session().track(t).unwrap().format;
+
+    let r = e.execute("mix.insert", &json!({"track": aux, "plugin": "compressor"})).unwrap();
+    assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Mono, &json!(false)), "a compressor keeps the width");
+    let pan = e.session().track(aux).unwrap().mixer.pan.clone();
+    let r = e.execute("mix.insert", &json!({"track": aux, "plugin": "room_reverb"})).unwrap();
+    assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Stereo, &json!(true)));
+    assert_eq!(e.session().track(aux).unwrap().mixer.pan, soundcraft_model::Mixer::new(ChannelFormat::Stereo).pan);
+    assert!(e.undo());
+    let tr = e.session().track(aux).unwrap();
+    assert_eq!((tr.format, &tr.mixer.pan), (ChannelFormat::Mono, &pan), "one undo takes back the width and the pan");
+    assert!(tr.mixer.inserts[1].is_none(), "and the insert");
+
+    let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 4, "plugin": "plate_reverb"})).unwrap();
+    assert_eq!(format(&e, aux), ChannelFormat::Stereo);
+    assert_eq!(r["inserted"][0]["format"], ChannelFormat::Stereo.label(), "the reply gives the new width");
+    assert_eq!((format(&e, audio), format(&e, lcr)), (ChannelFormat::Mono, ChannelFormat::Lcr), "only a mono aux changes");
+
+    let other = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb 2"));
+    let r = e.execute("mix.insert_transfer", &json!({"track": aux, "slot": 4, "to_track": other, "to_slot": 0})).unwrap();
+    assert_eq!((format(&e, other), &r["widened"]), (ChannelFormat::Stereo, &json!(true)), "one dragged onto a mono aux too");
+}
+
+/// Making a mono aux stereo makes its other plugins again from their stored state, so a host must hear of them first.
+#[test]
+fn widening_a_mono_aux_names_the_plugins_made_again() {
+    let mut e = Engine::default();
+    let aux = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let other = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Other"));
+    e.execute("mix.insert", &json!({"track": aux, "slot": 2, "plugin": "gain"})).unwrap();
+    let insert = |plugin: &str| json!({"track": aux, "slot": 5, "plugin": plugin});
+    assert_eq!(e.plugin_slots_moved("mix.insert", &insert("plate_reverb")), [(aux, 2)]);
+    assert!(e.plugin_slots_moved("mix.insert", &insert("gain")).is_empty(), "this one keeps the width");
+
+    // An insert on many tracks skips one whose slot is in use, so its plugins stay as they are.
+    let many = |slot: usize| json!({"tracks": [aux, other], "slot": slot, "plugin": "plate_reverb"});
+    assert!(e.plugin_slots_moved("mix.insert", &many(2)).is_empty(), "only the empty track takes it");
+    assert_eq!(e.plugin_slots_moved("mix.insert", &many(5)), [(aux, 2)]);
+    let known = super::super::clap::plugin_info("plate_reverb").unwrap().params[0].id;
+    for params in [json!(42), json!({"no such parameter": 1}), json!({ known: true }), json!({ known: null })] {
+        let mut refused = many(5);
+        refused["params"] = params;
+        assert!(e.plugin_slots_moved("mix.insert", &refused).is_empty(), "a call the insert refuses: {refused}");
+        assert!(e.execute("mix.insert", &refused).is_err());
+    }
+
+    e.execute("mix.insert", &json!({"track": other, "slot": 0, "plugin": "plate_reverb"})).unwrap();
+    let drag = json!({"track": other, "slot": 0, "to_track": aux, "to_slot": 5});
+    assert_eq!(e.plugin_slots_moved("mix.insert_transfer", &drag), [(other, 0), (aux, 2)]);
+    e.execute("mix.insert", &insert("plate_reverb")).unwrap();
+    assert!(e.plugin_slots_moved("mix.insert", &insert("plate_reverb")).is_empty(), "it is stereo already");
+}
+
+#[test]
+fn record_tracks_switch_between_auto_input_and_input_only() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 2})).unwrap();
+    let (armed, other) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    e.execute("mix.record_arm", &json!({"tracks": [armed.0], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [other.0], "value": true})).unwrap();
+    e.mark_clean();
+    let history = e.undo_history();
+    let input_only = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.input_monitor;
+
+    e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert!(input_only(&e, armed), "from Auto Input the toggle goes to Input Only");
+    e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert!(!input_only(&e, armed), "and back to Auto Input");
+
+    e.execute("track.set_record_to_input_only", &json!({})).unwrap();
+    e.execute("track.set_record_to_auto_input", &json!({})).unwrap();
+    assert!(!input_only(&e, armed));
+    assert!(input_only(&e, other), "a track that is not record-enabled keeps its TrackInput");
+    assert!(!e.is_dirty());
+    assert_eq!(e.undo_history(), history);
+}
+
+#[test]
+fn live_toggles_can_leave_mix_groups_out() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 3})).unwrap();
+    let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+    let all: Vec<u64> = ids.iter().map(|t| t.0).collect();
+    e.execute("track.group", &json!({"tracks": all, "attributes": ["record", "input_monitor"]})).unwrap();
+    let on = |e: &Engine, f: fn(&soundcraft_model::Mixer) -> bool| ids.iter().map(|t| f(&e.session().track(*t).unwrap().mixer)).collect::<Vec<_>>();
+    for cmd in ["mix.record_arm", "mix.input_monitor"] {
+        let f: fn(&soundcraft_model::Mixer) -> bool = if cmd == "mix.record_arm" { |m| m.record_arm } else { |m| m.input_monitor };
+        e.execute(cmd, &json!({"tracks": [ids[0].0, ids[1].0], "value": true, "follow_groups": false})).unwrap();
+        assert_eq!(on(&e, f), [true, true, false], "{cmd}: only the listed tracks");
+        e.execute(cmd, &json!({"tracks": [ids[0].0], "value": false})).unwrap();
+        assert_eq!(on(&e, f), [false, false, false], "{cmd}: by default the group follows");
+        for malformed in [json!("false"), json!(0), json!(null)] {
+            assert!(e.execute(cmd, &json!({"tracks": [ids[0].0], "value": true, "follow_groups": malformed})).is_err(), "{cmd}: {malformed}");
+            assert_eq!(on(&e, f), [false, false, false], "{cmd}: refused before any track changed");
+        }
+    }
 }
