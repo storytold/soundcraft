@@ -1332,7 +1332,7 @@ pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Re
 }
 
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`. Also names the
-/// plugins missing from part of a stem.
+/// plugins missing from part of a stem, and those stems.
 pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<(Vec<String>, Vec<FailedPlugin>)> {
     let s = e.session();
     if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
@@ -1340,7 +1340,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     }
     make_dir(dir)?;
     let ext = opts.format.extension();
-    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    let (mut out, mut failed) = (Vec::new(), Vec::<FailedPlugin>::new());
     let stems: Vec<(TrackId, String)> = s
         .tracks
         .iter()
@@ -1378,12 +1378,19 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         let replace = writable_entry_found(&path);
         preflight_bounce_destination(e, &path, replace)?;
         let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
-        failed.extend(done.failed_plugins);
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        for mut f in done.failed_plugins {
+            // An aux is in every stem that feeds it.
+            match failed.iter_mut().find(|known| known.place == f.place) {
+                Some(known) => known.files.push(file.to_string()),
+                None => {
+                    f.files.push(file.to_string());
+                    failed.push(f);
+                }
+            }
+        }
         out.push(path.to_string_lossy().into_owned());
     }
-    // (an aux is in every stem that feeds it)
-    let mut seen = std::collections::HashSet::new();
-    failed.retain(|f: &FailedPlugin| seen.insert(f.place));
     Ok((out, failed))
 }
 

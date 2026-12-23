@@ -66,7 +66,7 @@ impl RangeRender {
 
     /// The plugins that dropped out of the render so far ([`MixEngine::failed_plugins`]).
     pub fn failed_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
-        self.eng.failed_plugins(s, self.bus)
+        self.eng.failed_plugins(s, self.bus, self.rendered())
     }
 
     /// Renders the main mix over `range`, or `bus` when one is named.

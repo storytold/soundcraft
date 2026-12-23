@@ -25,6 +25,9 @@ pub(crate) fn render_track_checked(
 pub struct FailedPlugin {
     pub plugin: String,
     pub track: String,
+    /// The stems it is missing from, by file name (none for a bounce to one file).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Tells two of the same name apart.
     #[serde(skip)]
     pub place: (TrackId, usize),
@@ -38,7 +41,7 @@ pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, s
             if *slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
         let Some(insert) = insert else { continue };
         let plugin = crate::cmd::clap::plugin_info(&insert.plugin).map_or(insert.plugin.as_str(), |p| p.name);
-        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone(), place: (*track, *slot) };
+        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone(), files: Vec::new(), place: (*track, *slot) };
         if !failed.contains(&one) {
             failed.push(one);
         }
@@ -47,11 +50,15 @@ pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, s
 
 /// Puts `failed` in a command's answer, by name and as a sentence in `warning` (after one already there).
 pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[FailedPlugin]) {
+    let name = |f: &FailedPlugin| match f.files.as_slice() {
+        [] => format!("{} on {}", f.plugin, f.track),
+        files => format!("{} on {} (in {})", f.plugin, f.track, files.join(", ")),
+    };
     let text = match failed {
         [] => return,
-        [one] => format!("{} on {} put out invalid audio, so the rest was rendered without it", one.plugin, one.track),
+        [one] => format!("{} put out invalid audio, so the rest was rendered without it", name(one)),
         many => {
-            let names: Vec<String> = many.iter().map(|f| format!("{} on {}", f.plugin, f.track)).collect();
+            let names: Vec<String> = many.iter().map(name).collect();
             format!("{} plugins put out invalid audio, so the rest was rendered without them: {}", many.len(), names.join(", "))
         }
     };

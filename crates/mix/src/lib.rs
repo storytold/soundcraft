@@ -595,14 +595,14 @@ impl MixEngine {
 
     /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
     /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Only those
-    /// that are heard in the main mix, or in `bus` when one is named.
-    pub fn failed_plugins(&self, s: &Session, bus: Option<BusId>) -> Vec<(TrackId, usize)> {
+    /// that are heard over `range` in the main mix, or in `bus` when one is named.
+    pub fn failed_plugins(&self, s: &Session, bus: Option<BusId>, range: Range) -> Vec<(TrackId, usize)> {
         let failed = |p: &Option<strip::PluginSlot>| p.as_ref().is_some_and(|p| p.failed);
         if !self.strips.values().any(|strip| failed(&strip.instrument) || strip.plugins.iter().any(failed)) {
             return Vec::new();
         }
         let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
-        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), muted);
+        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted);
         let mut out = Vec::new();
         for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
             let Some(strip) = self.strips.get(&t.id) else { continue };
