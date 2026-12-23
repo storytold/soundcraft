@@ -136,6 +136,8 @@ computer's own disks:
 
 Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection.
 
+The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4, 8, 16, 32 or 64, including whole-number JSON values such as `4.0`. The command rejects unsupported denominators and non-boolean `dotted` values before changing any setting. For example, `{"note_value":4,"dotted":true}` selects a dotted-quarter click, giving two clicks per 6/8 bar. Omit `note_value` to keep the stored denominator or pass `null` to restore the meter-denominator click. The separate `dotted` flag remains stored and is used when an explicit note value is selected again. When a session contains an unsupported stored denominator, readback reports `null` to match the meter-based playback fallback.
+
 ## Positions and references
 
 - Tracks: id (number) or name (`"Kick"`).
@@ -202,8 +204,28 @@ slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windo
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
 the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
-insert opens both, and the editor closes when the slot leaves the window (Hide All Floating
+insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
+editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it.
+
+Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
+instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the
+track needs no record-enable or input monitor. `note` is 0-127 and `velocity` 1-127 (default
+100). `{"track","note","on":false}` releases that note, and `{"track","on":false}` releases every
+note auditioned on the track. A note sounds until its release, or until playback starts or stops, or a locate moves the playhead while playing (a
+locate while stopped only moves the insertion point and leaves a note you sounded sounding, though the
+MIDI Editor ends a note a pointer holds there); nothing is
+written to the session and nothing is undoable. The reply is `{track, note, on, sent}`: `sent:
+true` when the note went to the audio engine. When nothing can play it, `sent` is false and
+`reason` says why (`no_audio_output`: no audio device, as in `soundcraft-cli run` and a headless
+MCP session; `no_instrument`: the track has none; `inactive`: the track is inactive;
+`queue_full`: too many notes were waiting to reach the audio engine, so this one was dropped and
+every auditioned note released; `pending`, with `pending: true`: a command asked for before it
+(a Stop, a session change) has to reach the audio engine first, so the note goes out after it,
+at the end of the frame), with a
+`message` to show. A release with `on: false` is still sent whenever there is an audio output, so
+a note is never left sounding. An audio track, an unknown track or a note out of range is refused
+with an error.
 
 ## Panel docking
 
