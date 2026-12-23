@@ -268,7 +268,7 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
         if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
-            app.ui.status = crate::localization::text("No track has an unused playlist.").to_owned();
+            crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
         for (i, p) in track.playlists.iter().enumerate() {

@@ -114,3 +114,29 @@ fn a_list_that_changed_while_open_deletes_nothing() {
     assert_eq!((playlists(&h, "Kick"), playlists(&h, "Snare")), before);
     assert!(h.state().ui.status.contains("nothing was deleted"), "{}", h.state().ui.status);
 }
+
+/// The same when the playlist in its place has the same name and only other clips.
+#[test]
+fn a_playlist_replaced_by_a_namesake_while_open_is_not_deleted() {
+    let mut h = dialog();
+    let s = h.state_mut().engine.session_mut();
+    let id = s.track_by_name("Snare").unwrap().id;
+    let mut clip = s.track(id).unwrap().clips()[0].clone();
+    clip.id = s.new_clip_id();
+    let t = s.track_mut(id).unwrap();
+    t.playlists.iter_mut().find(|p| p.name == "Take 1").unwrap().clips = vec![clip];
+    let before = (playlists(&h, "Kick"), playlists(&h, "Snare"));
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run_steps(2);
+    assert_eq!((playlists(&h, "Kick"), playlists(&h, "Snare")), before);
+    assert!(h.state().ui.status.contains("nothing was deleted"), "{}", h.state().ui.status);
+}
+
+/// With no unused playlist, the menu and Search say so rather than do nothing.
+#[test]
+fn the_menu_says_when_there_is_no_unused_playlist() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    soundcraft_ui_egui::menus::invoke_menu(&mut app, "track.playlist_delete_unused", "");
+    assert_eq!(app.dialogs.open_name(), None);
+    assert_eq!(app.ui.status, "No track has an unused playlist.");
+}

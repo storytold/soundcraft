@@ -2,7 +2,7 @@
 use super::{Dialog, Dialogs, buttons_enabled};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_model::{Playlist, Session, Track, TrackId};
+use soundcraft_model::{ClipId, Playlist, Session, Track, TrackId};
 
 /// The list's tallest height, in points; it scrolls past that.
 const LIST_HEIGHT: f32 = 260.0;
@@ -14,6 +14,8 @@ pub struct Row {
     index: usize,
     /// The playlist's name, sent back so a list that changed meanwhile deletes nothing else.
     name: String,
+    /// The clips it held: another playlist can have taken its name and place since.
+    clips: Vec<ClipId>,
     /// "track: playlist", the row's label.
     label: String,
     pub delete: bool,
@@ -25,7 +27,7 @@ impl Dialogs {
     pub fn open_delete_playlists(&mut self, e: &Engine, chosen: &[TrackId]) -> bool {
         let row = |(t, index, p): (&Track, usize, &Playlist)| {
             let label = crate::localized_format!("{track}: {playlist}", track = t.name, playlist = p.name);
-            Row { track: t.id, index, name: p.name.clone(), label, delete: chosen.contains(&t.id) }
+            Row { track: t.id, index, name: p.name.clone(), clips: p.clips.iter().map(|c| c.id).collect(), label, delete: chosen.contains(&t.id) }
         };
         let rows: Vec<Row> = unused(e.session()).map(row).collect();
         if rows.is_empty() {
@@ -42,9 +44,20 @@ fn unused(s: &Session) -> impl Iterator<Item = (&Track, usize, &Playlist)> {
 }
 
 /// Whether the unused playlists are still the ones listed. Two of a track can share a name, so one deleted meanwhile
-/// could leave another in its place.
+/// could leave another in its place, so their clips count too.
 pub(super) fn unchanged(s: &Session, rows: &[Row]) -> bool {
-    unused(s).map(|(t, i, p)| (t.id, i, p.name.as_str())).eq(rows.iter().map(|r| (r.track, r.index, r.name.as_str())))
+    let mut now = unused(s);
+    let same = rows.iter().all(|r| {
+        now.next().is_some_and(|(t, i, p)| {
+            (t.id, i, p.name.as_str()) == (r.track, r.index, r.name.as_str()) && p.clips.iter().map(|c| c.id).eq(r.clips.iter().copied())
+        })
+    });
+    same && now.next().is_none()
+}
+
+/// What the menus say in place of a dialog with no playlist to choose.
+pub(crate) fn say_none(app: &mut crate::SoundApp) {
+    app.ui.say(crate::localization::text("No track has an unused playlist.").to_owned());
 }
 
 /// The form. Returns the parameters of `track.playlist_delete_unused` once Delete is pressed.
