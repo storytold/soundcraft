@@ -32,17 +32,20 @@ enum Mapping {
 /// a snapshot taken when the instance is created and inverted in `normalized_from_plain`.
 const CURVE_SAMPLES: usize = 129;
 
-/// `normalizedParamToPlain` sampled at [`CURVE_SAMPLES`] points over the range `min..=max`.
-fn plain_curve(inst: &Instance, id: u32, min: f64, max: f64) -> Curve {
+/// `normalizedParamToPlain` sampled at [`CURVE_SAMPLES`] points over the range `min..=max`,
+/// for a parameter with `steps` steps (0 when it is continuous).
+fn plain_curve(inst: &Instance, id: u32, min: f64, max: f64, steps: i32) -> Curve {
     let c: Vec<f64> = (0..CURVE_SAMPLES).map(|i| inst.to_plain(id, i as f64 / (CURVE_SAMPLES - 1) as f64).unwrap_or(f64::NAN)).collect();
-    curve_from_samples(&c, min, max)
+    curve_from_samples(&c, min, max, steps)
 }
 
 /// The curve to store for samples of a parameter whose range is `min..=max`. Empty when the
 /// samples are unusable (non-finite or not monotonic) or already lie on the line from `min` to
 /// `max`, which is what `normalized_from_plain` falls back to: a linear parameter then costs no
-/// memory (most plugins map every parameter linearly).
-fn curve_from_samples(c: &[f64], min: f64, max: f64) -> Curve {
+/// memory (most plugins map every parameter linearly). So may the samples of a parameter with
+/// `steps` steps, up to one step off: `step / steps` on that line is a value VST3 reads as exactly
+/// that step, while a curve through the sampled staircase can land on the one beside it.
+fn curve_from_samples(c: &[f64], min: f64, max: f64, steps: i32) -> Curve {
     let monotonic = c.windows(2).all(|w| w[0] <= w[1]) || c.windows(2).all(|w| w[0] >= w[1]);
     if !monotonic || !c.iter().all(|v| v.is_finite()) {
         return Curve::default();
@@ -51,7 +54,8 @@ fn curve_from_samples(c: &[f64], min: f64, max: f64) -> Curve {
     let last = c.len().saturating_sub(1).max(1) as f64;
     // Within a millionth of the span, so the fallback answers within a millionth of the curve:
     // below what an f32 plain value resolves.
-    let linear = span > 0.0 && c.iter().enumerate().all(|(i, &v)| (v - (min + span * i as f64 / last)).abs() <= 1e-6 * span);
+    let step = if steps > 0 { 1.0 / f64::from(steps) } else { 0.0 };
+    let linear = span > 0.0 && c.iter().enumerate().all(|(i, &v)| (v - (min + span * i as f64 / last)).abs() <= (step + 1e-6) * span);
     if linear { Curve::default() } else { Curve::new(c) }
 }
 
@@ -216,16 +220,17 @@ impl Vst3Plugin {
             .collect();
         // Sampled on the creating thread: `set_param`/`prepare` may run on the audio thread,
         // which must not call the edit controller (see `plain_curve`).
+        let reported = inst.params();
+        let steps = |id: u32| reported.iter().find(|p| p.id == id).map_or(0, |p| p.step_count);
         let curves: Vec<Curve> = ids
             .iter()
             .zip(&maps)
             .zip(info.params.iter())
             .map(|((&id, m), p)| match m {
-                Mapping::Plain => plain_curve(&inst, id, f64::from(p.min), f64::from(p.max)),
+                Mapping::Plain => plain_curve(&inst, id, f64::from(p.min), f64::from(p.max), steps(id)),
                 _ => Curve::default(),
             })
             .collect();
-        let reported = inst.params();
         let units: Vec<String> = ids.iter().map(|id| reported.iter().find(|p| p.id == *id).map(|p| p.units.clone()).unwrap_or_default()).collect();
         let mut p = Vst3Plugin {
             info,
@@ -935,7 +940,7 @@ mod tests {
     fn linear_params_store_no_curve() {
         let (min, max) = (-48.0, 12.0);
         let line: Vec<f64> = (0..CURVE_SAMPLES).map(|i| min + (max - min) * i as f64 / (CURVE_SAMPLES - 1) as f64).collect();
-        assert!(curve_from_samples(&line, min, max).xs.is_empty());
+        assert!(curve_from_samples(&line, min, max, 0).xs.is_empty());
         let sampled = Curve::new(&line);
         for i in 0..=100 {
             let v = min + (max - min) * f64::from(i) / 100.0;
@@ -945,17 +950,37 @@ mod tests {
         }
         // f32 rounding of the samples still counts as linear.
         let rounded: Vec<f64> = line.iter().map(|&v| f64::from(v as f32)).collect();
-        assert!(curve_from_samples(&rounded, min, max).xs.is_empty());
+        assert!(curve_from_samples(&rounded, min, max, 0).xs.is_empty());
         // A log mapping, and a line over another range, keep their curves.
         let log: Vec<f64> = (0..CURVE_SAMPLES).map(|i| 20.0 * 1000f64.powf(i as f64 / (CURVE_SAMPLES - 1) as f64)).collect();
-        let kept = curve_from_samples(&log, 20.0, 20_000.0);
+        let kept = curve_from_samples(&log, 20.0, 20_000.0, 0);
         assert!(!kept.xs.is_empty());
         let fresh = Curve::new(&log);
         for i in 0..=64 {
             let v = 20.0 * 1000f64.powf(f64::from(i) / 64.0);
             assert_eq!(kept.normalized(v), fresh.normalized(v));
         }
-        assert!(!curve_from_samples(&line, min, max + 1.0).xs.is_empty());
+        assert!(!curve_from_samples(&line, min, max + 1.0, 0).xs.is_empty());
+    }
+
+    /// Every step of a parameter with more steps than the curve has samples reaches the plugin as
+    /// itself, by VST3's rule for steps; steps that aren't evenly spaced keep their curve.
+    #[test]
+    fn a_parameter_with_many_steps_gets_the_step_it_was_set_to() {
+        let last = (CURVE_SAMPLES - 1) as f64;
+        for steps in [129, 1_000, 5_000] {
+            let max = f64::from(steps);
+            let step_at = |n: f64| (n * (max + 1.0)).floor().min(max);
+            let samples: Vec<f64> = (0..CURVE_SAMPLES).map(|i| step_at(i as f64 / last)).collect();
+            let curve = curve_from_samples(&samples, 0.0, max, steps);
+            for set in 0..=steps {
+                let v = f64::from(set);
+                let n = curve.normalized(v).unwrap_or(v / max);
+                assert_eq!(step_at(n), v, "{steps} steps");
+            }
+        }
+        let squares: Vec<f64> = (0..CURVE_SAMPLES).map(|i| (i as f64 / last).powi(2) * 1_000.0).collect();
+        assert!(!curve_from_samples(&squares, 0.0, 1_000.0, 1_000).xs.is_empty());
     }
 
     /// A curve so steep that a Fritsch–Carlson slope overflows still inverts every knot: the
