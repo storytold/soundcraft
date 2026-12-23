@@ -1,6 +1,6 @@
 //! The Edit window toolbar.
 
-use crate::keymap::{given_away, tip, tip_of_keys};
+use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
 use crate::theme::{Tokens, bold, mono, regular};
 use crate::widgets::{icon_button, key, key_fill};
 use crate::{SoundApp, icons};
@@ -745,7 +745,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(&*tip("Record (F12 or Cmd+Space)", "transport.record", mac));
+                let resp = resp.on_hover_text(&*tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac));
                 if let Some(why) = app.record_hint() {
                     // Below the whole group, so the hint covers none of its buttons.
                     let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));

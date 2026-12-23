@@ -382,8 +382,14 @@ pub fn shortcut_of(id: &str) -> Option<String> {
 /// The tooltip of a button that runs `id`, in the interface language. `text` ends with the command's default keys in
 /// brackets; once it has others those are named, and with none left the brackets go.
 pub fn tip(text: &'static str, id: &str, mac: bool) -> std::borrow::Cow<'static, str> {
+    tip_with(text, id, None, mac)
+}
+
+/// As [`tip`], for a command that `second`, named in the brackets too, runs as well: it is no longer named once it was given
+/// to another command.
+pub fn tip_with(text: &'static str, id: &str, second: Option<&str>, mac: bool) -> std::borrow::Cow<'static, str> {
     let text = crate::localization::text(text);
-    if shortcut_of(id).as_deref() == default_of(id) {
+    if shortcut_of(id).as_deref() == default_of(id) && second.is_none_or(|key| current().taker_of(key, id).is_none()) {
         return text.into();
     }
     let name = without_keys(text);

@@ -856,6 +856,25 @@ fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
     }
 }
 
+/// F12 records as well as Cmd+Space, and is named with it until it is given to another command.
+#[test]
+fn the_tooltip_of_record_names_f12_only_while_it_records() {
+    for (given, shown) in [(false, "Record (F12 or Cmd+Space)"), (true, "Record (Cmd+Space)")] {
+        let mut app = demo();
+        if given {
+            app.run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "F12"})).unwrap();
+        }
+        let mut h = harness(app);
+        h.ctx.set_os(OperatingSystem::Mac);
+        h.run_steps(3);
+        // Record is the button after Play, of the same size.
+        let play = h.get_by_role_and_label(Role::Button, "Play").rect();
+        h.hover_at(play.center() + vec2(play.width() + 3.0, 0.0));
+        h.run_steps(60);
+        assert!(h.query_all_by_label(shown).next().is_some(), "{shown}");
+    }
+}
+
 /// Cmd+C copies selected text of the window as well as clips. Given to another command, the keys that copy run that
 /// command only.
 #[test]
