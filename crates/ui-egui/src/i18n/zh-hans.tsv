@@ -1485,3 +1485,6 @@ automation	trim	微调
 	Reduce optional animation and decoration during playback or all the time.	仅在播放时或始终减少可选的动画和装饰效果。
 	Set how many recent edits can be undone.	设置可撤销的最近编辑次数。
 	Choose the starting level for new sends in the Mix window.	选择混音窗口中新建发送的初始电平。
+	Groups resumed	已恢复编组
+	Groups suspended	已暂停编组
+	Suspend All Groups	暂停所有编组
