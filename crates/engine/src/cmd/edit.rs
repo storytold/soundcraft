@@ -284,13 +284,14 @@ pub(crate) fn remember_selection(e: &mut Engine, before: &Session) {
     e.last_selection = Some((old.selection, old.selected_tracks.clone()));
 }
 
-/// Moves the selection to another range or other tracks with `f`. Clips selected before no longer are then:
-/// the clip commands would act on those alone, while the window shows the new selection.
+/// Moves the selection to another range or other tracks with `f`. Clips and Clip List files selected before
+/// no longer are then: the clip commands would act on those alone, while the window shows the new selection.
 fn select_material(ed: &mut soundcraft_model::EditState, f: impl FnOnce(&mut soundcraft_model::EditState)) {
     let before = (ed.selection, ed.selected_tracks.clone());
     f(ed);
     if before != (ed.selection, ed.selected_tracks.clone()) {
         ed.selected_clips.clear();
+        ed.selected_sources.clear();
     }
 }
 
@@ -1895,6 +1896,11 @@ mod tests {
             assert!(e.session().edit.selected_clips.is_empty(), "{id}");
             e.execute("edit.mute_clips", &json!({})).ok();
             assert_eq!(muted(&e), clips, "{id}");
+            // The same for a file selected in the Clip List: Clear would remove it.
+            let file = demo.session().sources[0].id;
+            e.execute("edit.select", &json!({"clips": [first.0], "sources": [file.0]})).unwrap();
+            e.execute(id, &json!({})).unwrap();
+            assert!(e.session().edit.selected_sources.is_empty(), "{id}");
         }
         // Nowhere to grow to: the clip stays selected.
         let mut e = Engine::new(demo.session().clone());
