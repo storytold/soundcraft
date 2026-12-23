@@ -285,6 +285,75 @@ fn quit_during_publication_reissues_close_without_approving_unsaved_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_quit_during_publication_reissues_close_and_preserves_save_decision() {
+    for (name, native_menu) in [("native", true), ("egui", false)] {
+        let dir = scratch(name);
+        let path = dir.join("Mix.wav");
+        let mut h = harness();
+        let app = h.state_mut();
+        app.run("track.new", json!({})).unwrap();
+        assert!(app.engine.is_dirty());
+        soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+        enter_publication(app);
+        if native_menu {
+            soundcraft_ui_egui::menus::invoke_menu(app, "app.quit", "");
+        } else {
+            let _ = soundcraft_ui_egui::dialogs::run_or_ask(app, "app.quit", json!({}));
+        }
+        assert!(!app.quit_requested);
+        let ctx = h.ctx.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut closed = false;
+        while std::time::Instant::now() < deadline {
+            let output = ctx.run_logic(&egui::RawInput::default(), |ctx| soundcraft_ui_egui::bounce::step(h.state_mut(), ctx));
+            closed |= output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
+            if h.state().bounce.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(closed, "{name} did not reissue close");
+        assert!(!h.state().quit_requested && h.state().engine.is_dirty());
+        assert!(path.exists());
+        let mut raw = egui::RawInput::default();
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let _ = ctx.run_logic(&raw, |ctx| h.state_mut().close_path(ctx));
+        assert!(matches!(h.state().dialogs.open, Some(Dialog::SaveChanges { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn accepted_control_quit_during_rendering_does_not_start_publication() {
+    let dir = scratch("bounce-rendering-quit");
+    let path = dir.join("Mix.wav");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = harness_with_app(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()).with_control(rx));
+    let app = h.state_mut();
+    app.run("track.new", json!({})).unwrap();
+    // Existing mix must remain untouched when the accepted quit stops rendering.
+    app.run("file.bounce_mix", json!({"path": path, "start": 0, "end": 1024})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "replace": true, "start": 0, "end": 2048}));
+    assert!(app.bounce.as_ref().is_some_and(|job| !job.is_publishing()));
+    let (req, reply) = soundcraft_ui_egui::ControlRequest::new("app.quit", json!({}));
+    tx.send(req).unwrap();
+    soundcraft_ui_egui::control::drain(app, &egui::Context::default());
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(app.quit_requested);
+    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    assert!(app.bounce.is_none(), "accepted quit must not start publishing");
+    assert!(app.quit_requested);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_bounce_keeps_going_while_the_window_is_hidden() {
     let dir = scratch("bounce-hidden");

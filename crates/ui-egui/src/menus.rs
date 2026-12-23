@@ -754,6 +754,11 @@ pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    // The native application menu is still accessible during publication. Treat its
+    // Quit like a window close, deferring the ordinary save decision until success.
+    if id == "app.quit" && crate::bounce::defer_close(app) {
+        return;
+    }
     if crate::bounce::publication_command(app, id).is_some() {
         return;
     }

@@ -34,6 +34,14 @@ pub fn start(app: &mut SoundApp, params: &Value) {
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &mut app.bounce else { return };
     let publishing = job.is_publishing();
+    // A quit already accepted before this slice must not acquire a new publication
+    // reservation. Dropping the cancellable render preserves the previous destination
+    // and lets the host honor the accepted quit without changing its save disposition.
+    if app.quit_requested && !publishing {
+        app.bounce = None;
+        app.ui.say(crate::localization::text("Bounce cancelled").to_owned());
+        return;
+    }
     // Control commands run before this slice, but their transport requests are applied later
     // in the frame. Do not start a publication while a new take is about to be recorded.
     if !publishing && app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Record)) {
