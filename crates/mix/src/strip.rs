@@ -1,4 +1,4 @@
-use super::automation::{Level, apply_gain, transport_at, volume_level};
+use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -121,10 +121,9 @@ pub(crate) struct Strip {
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
     pub(crate) gr: f32,
-    /// The static fader level (dB) the previous block ended on, so a fader move between blocks
-    /// ramps across the next block instead of stepping. `None` before the first block and while
-    /// volume automation drives the fader.
-    pub(crate) fader_db: Option<f32>,
+    /// The level the faders ended the previous block on, so a fader move between blocks ramps
+    /// across the next block instead of stepping. `None` before the first block.
+    pub(crate) fader_db: Option<FaderEnd>,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     clipbuf: Vec<Vec<f32>>,
@@ -582,6 +581,29 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
     }
 }
 
+/// Runs a hosted instrument on `frames` of silence, at most `max_block` at a time, with the
+/// parameters in effect at `pos` and the transport stopped. The caller resets it. Some instruments play
+/// at full level only after they processed a little audio; waiting does not help them. Built-in
+/// instruments need none of this. True when there was one to run. Allocates.
+pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, max_block: usize) -> bool {
+    let Some(inst) = strip.instrument.as_mut().filter(|i| !i.failed && is_third_party(&i.id)) else { return false };
+    if let Some(ins) = &t.instrument {
+        apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
+    }
+    inst.plugin.set_transport(&transport_at(s, pos, false, false));
+    let mut silence = vec![vec![0.0f32; max_block]; inst.ch.max(1)];
+    let mut left = frames;
+    while left > 0 && max_block > 0 {
+        let n = left.min(max_block);
+        for c in &mut silence {
+            c.fill(0.0);
+        }
+        inst.plugin.process(&mut silence, n);
+        left -= n;
+    }
+    true
+}
+
 /// The loudest sample of the first `frames` of `buf`.
 pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
     buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()))
@@ -619,10 +641,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.send_post_age = send_age;
 }
 
-/// Fader gain (volume, trim and VCA automation), read at every sample of the block. A static
-/// fader that moved since the previous block (a fader drag during playback) ramps linearly in dB
-/// across this block from its previous level, so the change does not step at the block boundary.
-/// A fresh strip (every offline bounce) has no previous level and renders as before.
+/// Fader gain (volume, trim and VCA automation), read at every sample of the block.
 fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     // Trim automation (an offset on top of the volume curve).
@@ -642,24 +661,10 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             strip.muted = true;
         }
     }
-    let mut volume = volume_level(t);
-    // An empty block renders nothing, so it must not consume a pending ramp.
-    if frames > 0 {
-        if let Level::Fixed(db) = volume {
-            if let Some(previous) = strip.fader_db.filter(|p| *p != db && p.is_finite() && db.is_finite()) {
-                // A one-frame block has no room for a ramp, so the new level applies at once;
-                // a ramp with from == to would keep the old level for that frame.
-                if frames > 1 {
-                    let to = pos.saturating_add(i64::try_from(frames - 1).unwrap_or(i64::MAX));
-                    volume = Level::Ramp { from: pos, to, start: previous, end: db };
-                }
-            }
-            strip.fader_db = Some(db);
-        } else {
-            strip.fader_db = None;
-        }
-    }
-    let levels = if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level] };
+    let volume = volume_level(t);
+    let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], pos, frames);
+    let levels =
+        if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
 
