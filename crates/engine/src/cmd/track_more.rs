@@ -7,7 +7,9 @@ use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
 use soundcraft_midi::CtrlKind;
-use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
+use soundcraft_model::{
+    AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, SourceId, Track, TrackId, TrackKind,
+};
 use soundcraft_time::Samples;
 
 /// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
@@ -61,13 +63,13 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample or an IR Reverb's impulse response with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded their sample, which never binds by source id)",
+            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id)",
             has_selection,
             load_preset
         ),
@@ -283,35 +285,16 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
-    // A sampler's sample is a source of this session: the preset keeps its name and a fingerprint of
-    // its audio, which another session (or this one, after a save renames the file) can look up.
-    // The audio the session plays was resampled to its rate, so the preset also keeps a fingerprint
-    // of the sample's file as decoded at the file's own rate, which a session at another rate finds
-    // in the same file.
-    // A sample whose audio this session couldn't read (its file missing when the session opened)
-    // has no fingerprint: the preset keeps its name, and the result says the save is incomplete.
-    let s = e.session();
     let mut incomplete = Vec::new();
-    let sample = match tr.instrument.as_ref().and_then(|i| i.sample) {
-        None => Value::Null,
-        Some(id) => {
-            let name = s.sources.iter().find(|x| x.id == id).map(|x| x.name.clone());
-            match s.pool.get(id) {
-                Some(audio) => {
-                    let b = &audio.buffer;
-                    let mut v = json!({"name": name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)});
-                    if let Some((file, frames, rate)) = file_fingerprint(e, id) {
-                        v["file"] = json!({"audio": file, "frames": frames, "sample_rate": rate});
-                    }
-                    v
-                }
-                None => {
-                    incomplete.push(name.clone().unwrap_or_else(|| "sample".to_string()));
-                    name.map_or(Value::Null, |n| json!({"name": n}))
-                }
-            }
-        }
-    };
+    let sample = tr.instrument.as_ref().and_then(|i| i.sample).map_or(Value::Null, |id| describe_source(e, id, SAMPLE, &mut incomplete));
+    // One per insert slot, null where the slot plays no source.
+    let mut responses = Vec::new();
+    let insert_samples: Vec<Value> = tr
+        .mixer
+        .inserts
+        .iter()
+        .map(|i| i.as_ref().and_then(|i| i.sample).map_or(Value::Null, |id| describe_source(e, id, RESPONSE, &mut responses)))
+        .collect();
     let preset = json!({
         "format": PRESET_FORMAT,
         "version": 1,
@@ -322,16 +305,59 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         "mixer": tr.mixer,
         "instrument": tr.instrument,
         "sample": sample,
+        "insert_samples": insert_samples,
         "elastic": tr.elastic,
         "comments": tr.comments,
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
-    if incomplete.is_empty() {
+    let mut notes = Vec::new();
+    if !incomplete.is_empty() {
+        notes.push(format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", ")));
+    }
+    if !responses.is_empty() {
+        notes
+            .push(format!("saved without the IR Reverb's impulse response, which has no audio in this session: load {} again", responses.join(", ")));
+    }
+    if notes.is_empty() {
         return Ok(json!({"path": path, "track": first}));
     }
-    let note = format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", "));
-    Ok(json!({"path": path, "track": first, "incomplete_samples": incomplete, "warning": note}))
+    incomplete.append(&mut responses);
+    Ok(json!({"path": path, "track": first, "incomplete_samples": incomplete, "warning": notes.join("; ")}))
+}
+
+/// What a sample and an impulse response are called where a preset or the session has no name for them.
+const SAMPLE: &str = "sample";
+const RESPONSE: &str = "impulse response";
+
+/// How a preset describes source `id`, which a plugin of its track plays: the sampler's sample, or the
+/// impulse response of an IR Reverb. It is a source of this session, so the preset keeps its name and a
+/// fingerprint of its audio, which another session (or this one, after a save renames the file) can
+/// look up. The audio the session plays was resampled to its rate, so the preset also keeps a
+/// fingerprint of the file as decoded at the file's own rate, which a session at another rate finds
+/// in the same file.
+/// A source whose audio this session couldn't read (its file missing when the session opened) has no
+/// fingerprint: the preset keeps its name, and `incomplete` gets it too (`unnamed` where it has none).
+fn describe_source(e: &Engine, id: SourceId, unnamed: &str, incomplete: &mut Vec<String>) -> Value {
+    let s = e.session();
+    let name = s.source(id).map(|x| x.name.clone());
+    let Some(audio) = s.pool.get(id) else {
+        push_new(incomplete, name.as_deref().unwrap_or(unnamed));
+        return name.map_or(Value::Null, |n| json!({"name": n}));
+    };
+    let b = &audio.buffer;
+    let mut v = json!({"name": name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)});
+    if let Some((file, frames, rate)) = file_fingerprint(e, id) {
+        v["file"] = json!({"audio": file, "frames": frames, "sample_rate": rate});
+    }
+    v
+}
+
+/// Adds `name` to `names` unless it is there: two reverbs that lack the same response name it once.
+fn push_new(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
+    }
 }
 
 /// Load persistent mixer settings while retaining destination routing and live input flags.
@@ -376,26 +402,14 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // rather than guessed from the id.
     let unverified = taken && v.get("sample").is_none() && instrument.as_ref().is_some_and(|i| i.sample.is_some());
     if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
-        let saved = v.get("sample");
-        let want = saved.and_then(|x| x.get("audio")).and_then(Value::as_str);
-        let size = |k: &str| saved.and_then(|x| x.get(k)).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-        ins.sample = match (want, size("frames"), size("channels")) {
-            (Some(want), Some(frames), Some(channels)) => find_audio(e.session(), want, frames, channels),
-            _ => None,
-        };
-        // Not the same samples at this session's rate: the same file, decoded at its own rate.
-        if ins.sample.is_none() && !unverified {
-            let file = saved.and_then(|x| x.get("file"));
-            let want = file.and_then(|x| x.get("audio")).and_then(Value::as_str);
-            let frames = file.and_then(|x| x.get("frames")).and_then(Value::as_u64);
-            let rate = file.and_then(|x| x.get("sample_rate")).and_then(Value::as_u64).and_then(|r| u32::try_from(r).ok());
-            if let (Some(want), Some(frames), Some(rate), Some(channels)) = (want, frames, rate, size("channels")) {
-                ins.sample = find_file_audio(e, want, frames, rate, channels);
-            }
-        }
-        if ins.sample.is_none() {
-            let name = v.get("sample").and_then(|x| x.get("name")).and_then(Value::as_str);
-            missing.push(name.unwrap_or("sample").to_string());
+        rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
+    }
+    // The same for the impulse response of each reverb in the insert slots, which every destination takes.
+    let described = v.get("insert_samples");
+    let mut responses = Vec::new();
+    for (slot, ins) in mixer.inserts.iter_mut().enumerate() {
+        if let Some(ins) = ins.as_mut().filter(|i| i.sample.is_some()) {
+            rebind(e, ins, described.and_then(|x| x.get(slot)), RESPONSE, &mut responses);
         }
     }
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
@@ -448,15 +462,54 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     for (t, slot) in emptied_sends {
         e.replace_send(t, slot);
     }
-    if missing.is_empty() {
+    let mut notes = Vec::new();
+    if unverified {
+        notes.push("this preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again".to_string());
+    } else if !missing.is_empty() {
+        notes.push(format!("the sampler's sample isn't in this session: load {} again", missing.join(", ")));
+    }
+    let unverified_response = described.is_none() && !responses.is_empty();
+    if unverified_response {
+        notes.push(
+            "this preset was saved before presets recorded impulse responses, so the IR Reverb loads without one: load the response again"
+                .to_string(),
+        );
+    } else if !responses.is_empty() {
+        notes.push(format!("the IR Reverb's impulse response isn't in this session: load {} again", responses.join(", ")));
+    }
+    if notes.is_empty() {
         return Ok(json!({"tracks": tracks}));
     }
-    if unverified {
-        let note = "this preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again";
-        return Ok(json!({"tracks": tracks, "missing_samples": missing, "unverified_sample": true, "warning": note}));
+    missing.append(&mut responses);
+    let mut out = json!({"tracks": tracks, "missing_samples": missing, "warning": notes.join("; ")});
+    if unverified || unverified_response {
+        out["unverified_sample"] = json!(true);
     }
-    let note = format!("the sampler's sample isn't in this session: load {} again", missing.join(", "));
-    Ok(json!({"tracks": tracks, "missing_samples": missing, "warning": note}))
+    Ok(out)
+}
+
+/// Points `ins`, a preset's plugin that plays a source of the session it was saved in, at the source
+/// here with the audio `saved` describes ([`describe_source`]). Without one it plays nothing, and
+/// `missing` gets the name (`unnamed` where the preset has none).
+fn rebind(e: &Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) {
+    ins.sample = saved.and_then(|x| find_source(e, x));
+    if ins.sample.is_none() {
+        push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed));
+    }
+}
+
+/// The source in `e`'s session with the audio `saved` describes ([`describe_source`]).
+fn find_source(e: &Engine, saved: &Value) -> Option<SourceId> {
+    let size = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let channels = usize::try_from(size(saved, "channels")?).ok()?;
+    let frames = usize::try_from(size(saved, "frames")?).ok()?;
+    let want = saved.get("audio").and_then(Value::as_str)?;
+    // Not the same samples at this session's rate: the same file, decoded at its own rate.
+    find_audio(e.session(), want, frames, channels).or_else(|| {
+        let file = saved.get("file")?;
+        let rate = u32::try_from(size(file, "sample_rate")?).ok()?;
+        find_file_audio(e, file.get("audio").and_then(Value::as_str)?, size(file, "frames")?, rate, channels)
+    })
 }
 
 /// A fingerprint of decoded audio, the same in any session that holds the same samples: its rate,
