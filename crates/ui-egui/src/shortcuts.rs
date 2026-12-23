@@ -50,6 +50,26 @@ pub fn menu_key_equivalent(shortcut: &str) -> Option<(Modifiers, Key)> {
     parse(shortcut).filter(|(m, _)| m.command || m.ctrl)
 }
 
+/// Whether a text field moves or deletes with `key` (arrows, Home, End, Page Up and Down,
+/// Backspace, Delete), which it also does with ⌘ or ⌃ held (⌘⇧→ selects to the end of the row). The
+/// menu bar keeps an item with such a key equivalent enabled while a text field has the keyboard,
+/// so that AppKit doesn't take the key from the field.
+pub fn text_navigation_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ArrowUp
+            | Key::ArrowDown
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Backspace
+            | Key::Delete
+    )
+}
+
 /// The input the window would have given egui for the key-down that a menu key equivalent took
 /// (AppKit runs key equivalents before the window sees the key): its press and its release. The
 /// release matters, as a key egui still holds makes the next press a repeat, which [`handle`]
@@ -1205,6 +1225,17 @@ mod tests {
         // Key families the dispatcher reads in `fixed`, not through `parse`.
         for family in ["Cmd+Alt+[ / ]", "Cmd+Ctrl+1-5", "Cmd+Alt+0-5", ""] {
             assert_eq!(menu_key_equivalent(family), None, "{family}");
+        }
+    }
+
+    #[test]
+    fn text_navigation_keys_are_the_ones_a_field_moves_and_deletes_with() {
+        use super::text_navigation_key;
+        for k in [Key::ArrowRight, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::Backspace, Key::Delete] {
+            assert!(text_navigation_key(k), "{k:?}");
+        }
+        for k in [Key::C, Key::Z, Key::Enter, Key::Tab, Key::Space, Key::OpenBracket] {
+            assert!(!text_navigation_key(k), "{k:?}");
         }
     }
 

@@ -11,7 +11,9 @@
 //! ([`NativeMenu::after_ui`]): ⌘V straight after ⌘C finds Paste enabled. And while a text field
 //! has the keyboard the Edit items a text field handles ([`TEXT_EDIT`]) stay enabled, and choosing
 //! one, by key or by click, gives the field its input rather than running the session's command.
-//! Copy also copies selected label text when the session has nothing to copy.
+//! The items whose key is one a field moves or deletes with (⌘⇧→ selects to the end of the row)
+//! stay enabled too, so the field gets that key; a click on one still leaves the command to the
+//! session. Copy also copies selected label text when the session has nothing to copy.
 //!
 //! Its unit tests are in `native_menu_tests.rs`: `tests/native_menu_appkit.rs` builds this file
 //! without libtest's harness, where test helpers here would be dead code.
@@ -277,13 +279,17 @@ impl NativeMenu {
                 .filter(|c| in_field || (self.label_copy && *c == "edit.copy"))
                 .and_then(menus::shortcut_for)
                 .and_then(shortcuts::menu_key_equivalent);
+            // A key a text field moves or deletes with, chosen while a field has the keyboard: the
+            // item is enabled only so that the key reaches the field. Only the key goes to it; a
+            // click leaves the session's command to `process`, which finds it disabled.
+            let field_navigation = self.text_focused && key.is_some_and(shortcuts::text_navigation_key);
             match (chosen.key_down, key, text_key) {
                 // Every key equivalent has ⌘ or ⌃; a key-down without them is Return or Space in
                 // the open menu, which is a click. An auto-repeat goes on only to a
                 // text field, as without the menu bar: of the session's commands only the zooms
                 // repeat, and they have no item.
                 (Some((modifiers, repeat)), Some(key), _) if modifiers.command || modifiers.ctrl => {
-                    if !repeat || in_field {
+                    if !repeat || in_field || field_navigation {
                         self.keys.push((key, modifiers));
                     }
                 }
@@ -366,8 +372,10 @@ impl NativeMenu {
         let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
         for entry in &mut self.entries {
             let (mut enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
-            // A focused text field undoes, cuts, copies, pastes and selects its own text.
-            enabled |= text_focused && entry.command.as_deref().is_some_and(|c| TEXT_EDIT.contains(&c));
+            // A focused text field undoes, cuts, copies, pastes and selects its own text, and moves
+            // and deletes with ⌘ or ⌃ held: those items stay enabled, or AppKit would take the key.
+            enabled |= text_focused
+                && (entry.command.as_deref().is_some_and(|c| TEXT_EDIT.contains(&c)) || entry.key.is_some_and(shortcuts::text_navigation_key));
             if label_selected && !enabled && entry.command.as_deref() == Some("edit.copy") {
                 enabled = true;
                 self.label_copy = true;
