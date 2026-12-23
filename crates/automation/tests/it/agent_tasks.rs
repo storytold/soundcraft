@@ -174,6 +174,30 @@ fn agent_builds_and_mixes_a_session() {
 }
 
 #[test]
+fn key_changes_are_visible_in_session_inspection() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let inspect = list["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "inspect_session").unwrap();
+    assert!(inspect["description"].as_str().unwrap().contains("key_signatures"));
+    assert_eq!(tool(&mut s, "inspect_session", json!({}))["key_signatures"], json!([]));
+    tool(
+        &mut s,
+        "batch",
+        json!({"calls": [
+            {"command": "event.add_key_change", "params": {"key": "D major", "at": 48000}},
+            {"command": "event.add_key_change", "params": {"key": "A minor"}},
+            {"command": "event.add_key_change", "params": {"key": "E minor", "at": 48000}},
+        ]}),
+    );
+
+    let expected = json!([{"at": 0, "key": "A minor"}, {"at": 48000, "key": "E minor"}]);
+    for detail in ["summary", "full"] {
+        let inspected = tool(&mut s, "inspect_session", json!({"detail": detail}));
+        assert_eq!(inspected["key_signatures"], expected);
+    }
+}
+
+#[test]
 fn errors_are_reported_not_panics() {
     let mut s = Server::new(Headless::new(Engine::default()));
     let r = rpc(&mut s, 1, "tools/call", json!({"name": "execute", "arguments": {"command": "mix.volume", "params": {"track": "Nope", "db": 0}}}));
