@@ -82,13 +82,20 @@ those paths must be valid Unicode (`--bounce`, `--save`, and the `--in` session 
 `--in-place`: exit 1).
 
 An output that is one of the inputs is a usage error too, however the path is spelt (`a.wav`,
-`./a.wav`, a symbolic or hard link):
+`./a.wav`, a symbolic or hard link, or `--save a`, which writes `a.scraft` unless there is a file `a`):
 
 | Subcommand | Inputs | Outputs | `--in-place` lets an output replace |
 |---|---|---|---|
 | `convert` | `IN` | `OUT` | `IN` |
 | `run` | `--in` | `--bounce`, `--save` | the `--in` session, by `--save` only |
 | `script` | `FILE`, `--in` | `--bounce`, `--save` | the `--in` session, by `--save` only; never `FILE` |
+
+`run` and `script` refuse to replace an existing bounce output unless you pass `--replace`
+with `--bounce`. This does not allow replacing an input session, script, or session media.
+On Unix filesystems that lack atomic no-replace publication (such as some FAT volumes), a completed
+render is copied to an exclusively created new file. That file can be visible during the copy;
+if the transfer fails, the command reports the error and the new file may be incomplete. Existing
+files are never overwritten by this fallback.
 
 `run` and `script` take `--in-place` only with `--in`. A `--bounce` naming the `--in` session, and
 `--bounce` and `--save` naming one file, are refused with or without `--in-place`. With

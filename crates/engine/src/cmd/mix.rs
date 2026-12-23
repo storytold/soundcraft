@@ -48,22 +48,26 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.record_arm",
-            |s, t, v| set_grouped(s, t, "record", |tr| if tr.kind.has_playlist() {
+        cmd!(
+            noundo "mix.record_arm",
+            "Record Enable",
+            [],
+            Some("Shift+R"),
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks",
+            has_selection,
+            |e, p| toggle_runtime(e, p, "mix.record_arm", "record", |tr, v| if tr.kind.has_playlist() {
                 tr.mixer.record_arm = v
-            }),
-            |tr| tr.mixer.record_arm
-        )),
-        cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.input_monitor",
-            |s, t, v| set_grouped(s, t, "input_monitor", |tr| tr.mixer.input_monitor = v),
-            |tr| tr.mixer.input_monitor
-        )),
+            }, |tr| tr.mixer.record_arm)
+        ),
+        cmd!(
+            noundo "mix.input_monitor",
+            "Input Monitoring",
+            [],
+            Some("Shift+I"),
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks",
+            has_selection,
+            |e, p| toggle_runtime(e, p, "mix.input_monitor", "input_monitor", |tr, v| tr.mixer.input_monitor = v, |tr| tr.mixer.input_monitor)
+        ),
         cmd!("mix.phase_invert", "Phase Invert", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
             e,
             p,
@@ -415,14 +419,21 @@ fn toggle_runtime(
     e: &mut Engine,
     p: &Value,
     cmd: &str,
-    set: fn(&mut Session, TrackId, bool),
+    attr: &str,
+    set: fn(&mut soundcraft_model::Track, bool),
     get: fn(&soundcraft_model::Track) -> bool,
 ) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
+    // `"false"` read as the default would change tracks the caller meant to leave out.
+    let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, cmd, "follow_groups")?;
     let s = e.runtime_session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
     for t in &tracks {
-        set(s, *t, v);
+        if follow_groups {
+            set_grouped(s, *t, attr, |tr| set(tr, v));
+        } else if let Some(tr) = s.track_mut(*t) {
+            set(tr, v);
+        }
     }
     Ok(json!({"value": v}))
 }
@@ -486,7 +497,12 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.pan", p)?;
+    let mut tracks = tracks_required(e, "mix.pan", p)?;
+    // A track without a pan is passed over among others.
+    tracks.retain(|t| e.session().track(*t).is_some_and(|tr| soundcraft_mix::has_pan_and_sends(tr.kind)));
+    if tracks.is_empty() {
+        return Err(bad("mix.pan", "no pan on this kind of track"));
+    }
     let v = (p.get("pan").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.pan", "`pan` (number) required"))? as f32)
         .clamp(-1.0, 1.0);
     // A stereo track has one panner per channel, so it must say which: moving only the left one
@@ -1706,12 +1722,17 @@ pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>
     Ok((t, optional_slot(p, "mix.send", SEND_SLOTS)?))
 }
 
+const NO_SENDS: &str = "no sends on this kind of track";
+
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").ok_or_else(|| bad("mix.send", "`bus` required"))?.to_string();
     let (t, explicit) = send_slot_target(e, p)?;
     let s = e.session_mut();
     let bid = s.bus_by_name(&bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?;
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
+    if !soundcraft_mix::has_pan_and_sends(tr.kind) {
+        return Err(bad("mix.send", NO_SENDS));
+    }
     let slot = explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?;
     // Re-targeting an existing send keeps its level, pan, mute and pre/post setting.
     let old_level = tr.mixer.sends.get(slot).and_then(Option::as_ref).map(|old| old.level_db);
