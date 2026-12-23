@@ -1874,9 +1874,9 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
 /// followed and passed the callers' checks, and `replaced` is what was found there. A file being
 /// replaced must be one this user may write and have no second name (#1359: a hard link inside an
 /// automation root can name a file outside it), and it is only replaced while it is still the
-/// file found, with the mode, owner and group it had: otherwise the new file would undo a change
-/// made to them meanwhile. That last check and the swap are two calls, so a file put there
-/// between them is replaced unseen. `write` puts the bytes in the new file.
+/// file found, with the mode, owner, group and access list it had: otherwise the new file would
+/// undo a change made to them meanwhile. That last check and the swap are two calls, so a file put
+/// there between them is replaced unseen. `write` puts the bytes in the new file.
 ///
 /// `read_checked`: where a file is written in place, its old contents are read to keep a copy of
 /// them while it is written. A preset is a file the caller also reads, so reading it must be
@@ -1941,9 +1941,9 @@ fn changed_meanwhile() -> std::io::Error {
     std::io::Error::other("the file changed while the new one was being written; nothing was replaced")
 }
 
-/// The file [`replace_resolved`] is about to replace, as it was found.
+/// The file [`replace_resolved`] is about to replace, as it was found, with its [`access_rules`].
 #[cfg(unix)]
-struct Held(std::fs::Metadata);
+struct Held(std::fs::Metadata, Vec<Option<Vec<u8>>>);
 
 #[cfg(unix)]
 impl Held {
@@ -1959,14 +1959,16 @@ impl Held {
         if opened.nlink() > 1 {
             return Err(hard_link_export_error());
         }
-        Ok(Held(opened))
+        Ok(Held(opened, access_rules(file)?))
     }
 
     fn unchanged(&self, file: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt as _;
         let (was, now) = (&self.0, std::fs::symlink_metadata(file)?);
         let same = (now.dev(), now.ino(), now.nlink()) == (was.dev(), was.ino(), 1)
-            && (now.mode(), now.uid(), now.gid()) == (was.mode(), was.uid(), was.gid());
+            && (now.mode(), now.uid(), now.gid()) == (was.mode(), was.uid(), was.gid())
+            // One person's access can be taken off the list with the mode staying as it was.
+            && access_rules(file)? == self.1;
         if same { Ok(()) } else { Err(changed_meanwhile()) }
     }
 }
@@ -2114,22 +2116,38 @@ fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&std::
 }
 
 /// Linux keeps access rules finer than the mode in extended attributes: an access control list
-/// (POSIX or NFSv4) and a security label. Each one the old file has is given to the new file
-/// unless it already has the same. If it can't be, the save fails and the old file stays.
+/// (POSIX or NFSv4) and a security label.
+#[cfg(target_os = "linux")]
+const ACCESS_RULES: [&str; 3] = ["system.posix_acl_access", "system.nfs4_acl", "security.selinux"];
+
+/// What `file` holds for each of [`ACCESS_RULES`], in their order.
+#[cfg(target_os = "linux")]
+fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
+    use rustix::io::Errno;
+    // An extended attribute holds at most 64 KiB on Linux.
+    let mut value = vec![0u8; 64 * 1024];
+    let rule = |name| match rustix::fs::getxattr(file, name, &mut value[..]) {
+        Ok(len) => Ok(Some(value[..len].to_vec())),
+        Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
+        Err(err) => Err(err.into()),
+    };
+    ACCESS_RULES.into_iter().map(rule).collect()
+}
+
+/// Other Unix systems replace a file in place, so it is never compared with an earlier look at it.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn access_rules(_file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
+    Ok(Vec::new())
+}
+
+/// Each of the [`ACCESS_RULES`] the old file has is given to the new file unless it already has
+/// the same. If it can't be, the save fails and the old file stays.
 #[cfg(target_os = "linux")]
 fn keep_access_rules(file: &std::fs::File, old: &Path, same_group: bool) -> std::io::Result<()> {
-    use rustix::io::Errno;
-    const RULES: [&str; 3] = ["system.posix_acl_access", "system.nfs4_acl", "security.selinux"];
-    // An extended attribute holds at most 64 KiB on Linux.
-    let (mut held, mut ours) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
-    for name in RULES {
-        let len = match rustix::fs::getxattr(old, name, &mut held[..]) {
-            Ok(len) => len,
-            Err(err) if err == Errno::NODATA || err == Errno::NOTSUP => continue,
-            Err(err) => return Err(err.into()),
-        };
-        let rule = &held[..len];
-        if matches!(rustix::fs::fgetxattr(file, name, &mut ours[..]), Ok(n) if &ours[..n] == rule) {
+    let mut ours = vec![0u8; 64 * 1024];
+    for (name, rule) in ACCESS_RULES.into_iter().zip(access_rules(old)?) {
+        let Some(rule) = rule else { continue };
+        if matches!(rustix::fs::fgetxattr(file, name, &mut ours[..]), Ok(n) if ours[..n] == rule[..]) {
             continue;
         }
         // The list's group entry is for the file's group: on another group it would grant
@@ -2137,9 +2155,9 @@ fn keep_access_rules(file: &std::fs::File, old: &Path, same_group: bool) -> std:
         if !same_group && name == "system.posix_acl_access" {
             return Err(std::io::Error::other("the file's group can't be kept, and its access list depends on it"));
         }
-        rustix::fs::fsetxattr(file, name, rule, rustix::fs::XattrFlags::empty())?;
+        rustix::fs::fsetxattr(file, name, &rule, rustix::fs::XattrFlags::empty())?;
     }
-    keep_other_attributes(file, old, &RULES)
+    keep_other_attributes(file, old, &ACCESS_RULES)
 }
 
 /// The rest of what a file carries in extended attributes on Linux. Every attribute of `old`
@@ -3511,6 +3529,46 @@ mod export_replacement_tests {
         assert!(result.is_err_and(|e| e.to_string().contains("changed while the new one was being written")));
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The same for one person's entry on the file's access list, which can lose its permissions
+    /// with the mode staying as it was. Skipped where the scratch folder's file system keeps no
+    /// access-control lists.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_export_does_not_undo_an_access_list_changed_while_it_was_written() {
+        const LIST: &str = "system.posix_acl_access";
+        let dir = scratch("acl-changed");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old").unwrap();
+        // Version 2, then (tag, permissions, id): the owner, user 65534, the owning group, the
+        // mask and everyone else.
+        let list = |theirs: u16| {
+            let mut acl = 2u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, theirs, 65_534), (4, 4, u32::MAX), (0x10, 6, u32::MAX), (0x20, 0, u32::MAX)] {
+                acl.extend_from_slice(&tag.to_le_bytes());
+                acl.extend_from_slice(&perm.to_le_bytes());
+                acl.extend_from_slice(&id.to_le_bytes());
+            }
+            acl
+        };
+        if rustix::fs::setxattr(&path, LIST, &list(6), rustix::fs::XattrFlags::empty()).is_err() {
+            eprintln!("no access-control lists here; skipping");
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        let found = std::fs::metadata(&path).unwrap();
+        let result = replace_resolved(&path, Some(&found), b"new", false, |file, bytes| {
+            rustix::fs::setxattr(&path, LIST, &list(0), rustix::fs::XattrFlags::empty())?;
+            std::io::Write::write_all(file, bytes)
+        });
+        assert!(result.is_err_and(|e| e.to_string().contains("changed while the new one was being written")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions(), found.permissions(), "the mode alone does not show the change");
+        let mut now = [0u8; 256];
+        let len = rustix::fs::getxattr(&path, LIST, &mut now[..]).unwrap();
+        assert_eq!(now[..len], list(0));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
         std::fs::remove_dir_all(dir).unwrap();
     }
