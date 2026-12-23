@@ -185,6 +185,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.playlist_delete_unused",
     "markers.add",
     "track.new",
     "file.bounce_mix",
@@ -292,6 +293,12 @@ pub fn tree() -> Vec<MenuNode> {
         let at = edit.children.iter().position(|n| n.path == "Edit > Mute").map_or(edit.children.len(), |i| i + 1);
         edit.children.insert(at, MenuNode { label: display_menu_label(path, "Invert Clip Mute"), path: path.into(), children: Vec::new() });
 
+        // Not in the observed catalog (#1623): right above Shift, which moves clips in time.
+        let at = edit.children.iter().position(|n| n.path == "Edit > Shift...").unwrap_or(edit.children.len());
+        for (i, label) in ["Move to Track Above", "Move to Track Below"].into_iter().enumerate() {
+            edit.children.insert(at + i, MenuNode { label: label.into(), path: format!("Edit > {label}"), children: Vec::new() });
+        }
+
         // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
         // recorded silence, so it sits right under Strip Silence.
         let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
@@ -312,6 +319,12 @@ pub fn tree() -> Vec<MenuNode> {
         let label = "Monitor Input on Record-Enabled Tracks";
         let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
         options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
+    }
+    // Not in the observed catalog (#864): the way back from Split into Mono, right under it.
+    if let Some(track) = roots.iter_mut().find(|n| n.path == "Track") {
+        let label = "Merge into Stereo";
+        let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
+        track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -411,22 +424,34 @@ fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::ScrollArea::vertical().max_height(max_h).show(ui, add).inner
 }
 
-/// Track › Instrument: the instrument picker for the selected instrument track (#374).
+/// Track › Instrument: the instrument picker for the selected instrument track (#374), or MIDI track. A MIDI track
+/// with no instrument of its own whose instrument sits in an insert gets only that instrument's name, greyed out, as
+/// in the native menu bar: it is changed in the insert, as its instrument row does, and nothing here would add a
+/// second instrument beside it.
 fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     match instrument_track(app.engine.session()) {
         Some(id) => {
-            ui.menu_button(crate::localization::text("Instrument"), |ui| crate::mix_window::instrument_menu(app, ui, id));
+            let held = app.engine.session().track(id).and_then(crate::mix_window::midi_instrument_insert_name);
+            ui.menu_button(crate::localization::text("Instrument"), |ui| match held {
+                Some(name) => {
+                    ui.add_enabled(false, egui::Button::new(name));
+                }
+                None => crate::mix_window::instrument_menu(app, ui, id),
+            });
         }
         None => {
             ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
-                .on_disabled_hover_text(crate::localization::text("Select an instrument track"));
+                .on_disabled_hover_text(crate::localization::text("Select an instrument or MIDI track"));
         }
     }
 }
 
-/// The first selected instrument track, in track order.
+/// The first selected instrument track, in track order, or else the first selected MIDI track, which can have an
+/// instrument of its own too.
 fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::TrackId> {
-    s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Instrument && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id)
+    use soundcraft_model::TrackKind;
+    let first = |kind| s.tracks.iter().find(|t| t.kind == kind && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id);
+    first(TrackKind::Instrument).or_else(|| first(TrackKind::Midi))
 }
 
 fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str, &str)]) {
@@ -447,8 +472,11 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
-    let response =
-        if says_not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+    let response = if says_not_available_yet(&n.path, id.as_deref()) {
+        response.on_disabled_hover_text(crate::localization::text("Not available yet."))
+    } else {
+        response
+    };
     if response.clicked()
         && let Some(id) = id
     {
@@ -458,18 +486,66 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
 }
 
 /// Engine commands that only store state for a feature that isn't implemented yet, with what is
-/// missing. The GUI offers none of them (no menu, control or Search row) and `ui.menu.invoke`
-/// refuses them, so nothing claims an effect it doesn't have (AGENTS.md rule 15); engine callers
-/// still reach them and are told so in the result. Remove one when its feature lands.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing isn't implemented")];
+/// missing. The GUI offers none of them (no control or Search row; a menu leaf keeps its place,
+/// disabled) and `ui.menu.invoke` refuses them, so nothing claims an effect it doesn't have
+/// (AGENTS.md rule 15); engine callers still reach them and are told so in the result. Remove one
+/// when its feature lands.
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
+    ("track.object", "object routing isn't implemented"),
+    ("view.edit_mic_preamps", UNUSED),
+    ("view.edit_object", UNUSED),
+    ("view.edit_realtime_properties", UNUSED),
+    ("view.edit_track_color", UNUSED),
+    ("view.edit_marker_controls", UNUSED),
+    ("view.edit_pinned_tracks", UNUSED),
+    ("view.ruler_key_staff", UNUSED),
+    ("view.midi_input_display", UNUSED),
+    ("view.midi_editor_clip_effects", UNUSED),
+    ("view.clip_processing_state", UNUSED),
+    ("view.clip_channel_name", UNUSED),
+    ("view.clip_scene_take", UNUSED),
+    ("view.clip_overwrite_indicator", UNUSED),
+    ("view.clip_copy_move_indicators", UNUSED),
+    ("view.clip_ara_note_overlay", UNUSED),
+    ("view.clip_all_channels", UNUSED),
+    ("view.automation_trim_playlist", UNUSED),
+    ("view.automation_composite_playlist", UNUSED),
+    ("view.expanded_sends_all", UNUSED),
+    ("view.expanded_sends_none", UNUSED),
+    ("view.expanded_send_a", UNUSED),
+    ("view.expanded_send_b", UNUSED),
+    ("view.expanded_send_c", UNUSED),
+    ("view.expanded_send_d", UNUSED),
+    ("view.expanded_send_e", UNUSED),
+    ("view.expanded_send_f", UNUSED),
+    ("view.expanded_send_g", UNUSED),
+    ("view.expanded_send_h", UNUSED),
+    ("view.expanded_send_i", UNUSED),
+    ("view.expanded_send_j", UNUSED),
+    ("view.track_transcription_lane", UNUSED),
+    ("view.dropped_video_frame_indicator", UNUSED),
+    ("view.transport_synchronization", UNUSED),
+    ("options.dynamic_transport", UNUSED),
+    ("options.marker_target_follows_selection", UNUSED),
+    ("options.auto_spot_clips", UNUSED),
+    ("options.calibration_mode", UNUSED),
+    ("options.midi_live_mode", UNUSED),
+];
 
-/// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
-/// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
+/// What is missing for a switch whose setting no code reads (an `unused` one in the engine's
+/// `view_more.rs` and `setup_more.rs`).
+const UNUSED: &str = "nothing uses this setting yet";
+
+/// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
+/// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
+/// `ui.menu.invoke` refuses them. (The Solo Mode leaves for AFL, PFL and Momentary are refused the
+/// same way, by `unavailable_solo_mode`.)
 const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
 
-/// Whether a disabled menu leaf says "Not available yet." on hover.
-fn says_not_available_yet(path: &str) -> bool {
-    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+/// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
+/// available yet." on hover.
+fn says_not_available_yet(path: &str, id: Option<&str>) -> bool {
+    catalog::is_placeholder(path) || unavailable_parts(id.unwrap_or_default(), path).is_some()
 }
 
 /// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
@@ -481,7 +557,9 @@ pub fn unavailable(id: &str, path: &str) -> Option<String> {
 /// The command or menu leaf [`unavailable`] refuses, and what is missing, in English.
 fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
     let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
-    command.or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+    command
+        .or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+        .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -491,7 +569,7 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
-    let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) {
+    let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
         false
     } else {
         match id {
@@ -534,8 +612,15 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.markers_follow_edit") => e.markers_follow_edit,
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
+        Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
         Some("options.pre_fader_metering") => e.pre_fader_metering,
         Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
+        Some("options.solo_mode") => match path.rsplit(" > ").next().unwrap_or("") {
+            l if l.starts_with("SIP") => !unavailable_solo_mode(path),
+            l if l.starts_with("X-OR") => e.solo_mode.contains("xor"),
+            "Latch" => !e.solo_mode.contains("xor"),
+            _ => false,
+        },
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
@@ -586,6 +671,15 @@ fn mix_section_id(label: &str) -> &'static str {
     }
 }
 
+/// What is missing for the Solo Mode leaves [`unavailable_solo_mode`] names.
+const SOLO_MODE_UNAVAILABLE: &str = "solos are heard in place (sip)";
+
+/// Solo Mode leaves for modes the mixer doesn't have (`options.solo_mode` refuses them): never
+/// enabled, and `ui.menu.invoke` refuses them too.
+fn unavailable_solo_mode(path: &str) -> bool {
+    path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| ["AFL", "PFL", "Momentary"].iter().any(|m| leaf.starts_with(m)))
+}
+
 /// Parameters implied by the menu item a command was reached through.
 fn params_for(path: &str, id: &str) -> Value {
     let leaf = path.rsplit(" > ").next().unwrap_or("");
@@ -595,9 +689,15 @@ fn params_for(path: &str, id: &str) -> Value {
         "options.scrolling" => {
             json!({"mode": match leaf { "No Scrolling" => "none", "After Playback" => "after_playback", "Continuous" => "continuous", "Center Playhead" => "center", _ => "page" }})
         }
-        "options.solo_mode" => {
-            json!({"mode": if leaf.starts_with("AFL") { "afl" } else if leaf.starts_with("PFL") { "pfl" } else { "sip" }, "xor": leaf.starts_with("X-OR")})
-        }
+        // Each Solo Mode leaf sets only its own choice: the mode, or Latch / X-OR.
+        "options.solo_mode" => match leaf {
+            l if l.starts_with("X-OR") => json!({"xor": true}),
+            "Latch" => json!({"xor": false}),
+            l if l.starts_with("AFL") => json!({"mode": "afl"}),
+            l if l.starts_with("PFL") => json!({"mode": "pfl"}),
+            "Momentary" => json!({"mode": "momentary"}),
+            _ => json!({"mode": "sip"}),
+        },
         "clip.rating" => json!({"rating": leaf.parse::<u8>().unwrap_or(0)}),
         "track.change_width" => json!({"format": leaf}),
         "view.mix_section" => json!({"section": mix_section_id(leaf)}),
@@ -727,6 +827,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return;
+    }
     // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
     if id == "ui.new_tracks_dialog" {
         let _ = app.dialogs.open_for_command(&app.engine, "track.new");
@@ -752,7 +856,14 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+        return true;
+    }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return true;
+    }
+    crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
@@ -1183,6 +1294,32 @@ mod tests {
     use super::*;
     use crate::{Services, SoundApp};
 
+    /// Options › Solo Mode ticks the solo mode and the latch choice in effect, and picking one of
+    /// them leaves the other alone. AFL, PFL and Momentary aren't available, so they are disabled.
+    #[test]
+    fn solo_mode_menu_ticks_the_choices_in_effect_and_keeps_them_apart() {
+        const SIP: &str = "Options > Solo Mode > SIP (Solo In Place)";
+        const XOR: &str = "Options > Solo Mode > X-OR (Cancels Previous Solo)";
+        const LATCH: &str = "Options > Solo Mode > Latch";
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let state = |app: &SoundApp, path: &str| item_state(app, path, Some("options.solo_mode"));
+        let ticked = |app: &SoundApp| [SIP, XOR, LATCH].map(|p| state(app, p).1);
+        assert_eq!(ticked(&app), [true, false, true], "a new session: SIP and Latch");
+        invoke_menu(&mut app, "options.solo_mode", XOR);
+        assert_eq!(ticked(&app), [true, true, false]);
+        invoke_menu(&mut app, "options.solo_mode", SIP);
+        assert_eq!(ticked(&app), [true, true, false], "picking SIP keeps X-OR");
+        invoke_menu(&mut app, "options.solo_mode", LATCH);
+        assert_eq!(ticked(&app), [true, false, true]);
+        for path in
+            ["Options > Solo Mode > AFL (After Fader Listen)", "Options > Solo Mode > PFL (Pre Fader Listen)", "Options > Solo Mode > Momentary"]
+        {
+            assert_eq!(state(&app, path), (false, false), "{path}: disabled, never ticked");
+            assert!(says_not_available_yet(path, None), "{path}: hovering says it isn't available yet");
+        }
+        assert!(![SIP, XOR, LATCH].iter().any(|p| says_not_available_yet(p, None)));
+    }
+
     /// Preferences menu entries follow transport safety and the modal window locks every menu.
     #[test]
     fn preferences_menu_state_tracks_transport_and_modality() {
@@ -1339,6 +1476,22 @@ mod tests {
         }
     }
 
+    /// #864: in the Track menu, greyed out until two mono audio tracks are selected.
+    #[test]
+    fn the_track_menu_merges_two_selected_mono_tracks() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let track = tree().into_iter().find(|n| n.path == "Track").unwrap();
+        let item = track.children.iter().find(|n| n.label == "Merge into Stereo").expect("the menu lists it");
+        let id = command_for_path(&item.path, &[]).expect("it runs a command");
+        for (tracks, on) in [(vec!["Kick"], false), (vec!["Kick", "Pad"], false), (vec!["Kick", "Snare"], true)] {
+            app.engine.execute("edit.select", &json!({"tracks": tracks})).unwrap();
+            assert_eq!(item_state(&app, &item.path, Some(&id)).0, on, "{tracks:?}");
+        }
+        let before = app.engine.session().tracks.len();
+        invoke_menu(&mut app, &id, &item.path);
+        assert_eq!(app.engine.session().tracks.len(), before + 1);
+    }
+
     #[test]
     fn mix_view_aliases_are_allocated_once() {
         let first = ui_aliases();
@@ -1367,6 +1520,22 @@ mod tests {
         app.dialogs.open = None;
         invoke_menu(&mut app, "ui.bounce_dialog", "File > Bounce Mix...");
         assert_eq!(app.dialogs.open_name(), Some("bounce"));
+    }
+
+    /// #1623: both are in the Edit menu and move the selected clip from there.
+    #[test]
+    fn the_edit_menu_moves_a_clip_to_the_next_track_and_back() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.engine.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        let edit = tree().into_iter().find(|n| n.path == "Edit").unwrap();
+        for (label, track) in [("Move to Track Below", "Snare"), ("Move to Track Above", "Kick")] {
+            let item = edit.children.iter().find(|n| n.label == label).expect("the menu lists it");
+            let id = command_for_path(&item.path, &[]).expect("it runs a command");
+            invoke_menu(&mut app, &id, &item.path);
+            let at = app.engine.session().find_clip(clip).unwrap().0;
+            assert_eq!(app.engine.session().track(at).unwrap().name, track, "{label}");
+        }
     }
 
     #[test]
@@ -1399,6 +1568,19 @@ mod tests {
         assert_eq!(instrument_track(e.session()), None, "an audio track has no instrument");
         e.execute("edit.select", &json!({"tracks": [audio, inst]})).unwrap();
         assert_eq!(instrument_track(e.session()).map(|t| t.0), Some(inst));
+    }
+
+    /// A MIDI track has an instrument of its own to pick, as in the Mix window. Selected together with an instrument
+    /// track it plays, the menu stays with that one, wherever the two are.
+    #[test]
+    fn track_instrument_menu_targets_a_midi_track_when_no_instrument_track_is_selected() {
+        let mut e = soundcraft_engine::Engine::default();
+        let [above, inst, below] =
+            ["midi", "instrument", "midi"].map(|kind| e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+        for (selected, target) in [(vec![above], above), (vec![below], below), (vec![above, below], above), (vec![above, inst, below], inst)] {
+            e.execute("edit.select", &json!({"tracks": selected})).unwrap();
+            assert_eq!(instrument_track(e.session()).map(|t| t.0), Some(target), "selected: {selected:?}");
+        }
     }
 
     #[test]
@@ -1587,8 +1769,52 @@ mod tests {
         let before = app.ui.mix_views.clone();
         assert!(run_ui_command(&mut app, "view.mix_section", &json!({"section": "object"})).is_some_and(|r| r.is_err()));
         assert_eq!(app.ui.mix_views, before);
-        assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
-        assert!(!says_not_available_yet(comments));
+        assert!(says_not_available_yet(path, None), "the disabled Object item says why on hover");
+        assert!(!says_not_available_yet(comments, None));
+    }
+
+    /// A View or Options switch whose setting no code reads keeps its place in the menu, disabled,
+    /// and says on hover that it isn't available yet, instead of taking a click that changes nothing.
+    #[test]
+    fn a_switch_that_nothing_uses_is_disabled_in_the_menu() {
+        fn leaves(nodes: &[MenuNode], out: &mut Vec<String>) {
+            for n in nodes {
+                if n.children.is_empty() {
+                    out.push(n.path.clone());
+                }
+                leaves(&n.children, out);
+            }
+        }
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut paths = Vec::new();
+        leaves(&tree(), &mut paths);
+        let command = |path: &str| command_for_path(path, &ui_aliases());
+        for (id, _) in NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED) {
+            let path = paths.iter().find(|p| command(p).as_deref() == Some(id)).unwrap_or_else(|| panic!("{id} has lost its menu item"));
+            assert!(!item_state(&app, path, Some(id)).0, "{path} can be chosen");
+            assert!(says_not_available_yet(path, Some(id)), "{path} doesn't say why it is disabled");
+        }
+        // Named here, not only read from the list (#1895, #1896, #1917, #1918).
+        for path in [
+            "View > Other Displays > MIDI Input Display",
+            "Options > MIDI Live Mode",
+            "Options > Dynamic Transport",
+            "View > Transport > Synchronization",
+        ] {
+            assert!(paths.iter().any(|p| p == path), "{path}");
+            assert!(!item_state(&app, path, command(path).as_deref()).0, "{path} can be chosen");
+        }
+        assert!(item_state(&app, "View > Transport > Counters", Some("view.transport_counters")).0, "a switch that works stays available");
+    }
+
+    /// The window's list and the engine's help name the same switches, so an agent that reads the
+    /// help and a person who opens the menu are told the same.
+    #[test]
+    fn the_switches_the_window_disables_are_those_whose_help_says_nothing_uses_them() {
+        use std::collections::BTreeSet;
+        let listed: BTreeSet<&str> = NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED).map(|(id, _)| *id).collect();
+        let said: BTreeSet<&str> = soundcraft_engine::command_specs().iter().filter(|c| c.params.contains(UNUSED)).map(|c| c.id).collect();
+        assert_eq!(listed, said);
     }
 
     /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and
@@ -1622,6 +1848,24 @@ mod tests {
         let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
         assert_eq!(reported["mix_views"], json!(shown), "the result lists what the menu's All shows");
         assert!(!shown.iter().any(|v| v == "object"), "All leaves the unavailable Object view off: {shown:?}");
+    }
+
+    /// If two menu items ran a command with the same parameters, one of them wouldn't do what it says.
+    #[test]
+    fn no_two_menu_items_do_the_same() {
+        let extra = ui_aliases();
+        let mut seen = std::collections::BTreeMap::new();
+        for path in catalog::catalog() {
+            let Some(id) = command_for_path(path, &extra) else { continue };
+            // Several items may lead to one window or stand for one of our processors, and Solo Mode has its own issue (#2718).
+            if id.starts_with("window.") || matches!(id.as_str(), "audiosuite.process" | "options.solo_mode") {
+                continue;
+            }
+            let params = params_for(path, &id).to_string();
+            if let Some(other) = seen.insert((id, params), path) {
+                panic!("`{other}` and `{path}` do the same");
+            }
+        }
     }
 
     #[test]
