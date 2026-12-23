@@ -88,7 +88,9 @@ struct App {
 impl App {
     fn start(binary: &Path, settings: &Path) -> Result<Self, String> {
         let mut process = Command::new(binary)
-            .args(["--demo", "--no-audio", "--control", "0"])
+            // The update check also reads what the last update came to and forgets it. That is kept outside the
+            // settings folder, for the installed app to tell its user.
+            .args(["--demo", "--no-audio", "--no-update-check", "--control", "0"])
             .env("SOUNDCRAFT_CONFIG_DIR", settings)
             // Either could keep a panic out of the log that `no_panic` reads.
             .env_remove("SOUNDCRAFT_NO_PREFS")
