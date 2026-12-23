@@ -60,10 +60,9 @@ fn chosen(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<Note>> {
         Some(_) => return Err(bad(cmd, "not a MIDI clip")),
         None => return Err(bad(cmd, "no such clip")),
     };
-    let notes: Vec<Note> = indices(p, cmd)?.iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
-    if notes.is_empty() {
-        return Err(bad(cmd, "`indices` names no note"));
-    }
+    // One number with no note refuses the call, as `midi.notes_velocity` does: the list may be out of date.
+    let notes: Option<Vec<Note>> = indices(p, cmd)?.iter().map(|&i| sequence.notes.get(i).copied()).collect();
+    let notes = notes.filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, "`indices` must name notes of the clip"))?;
     Ok(notes)
 }
 
@@ -250,6 +249,7 @@ mod tests {
         for (cmd, p) in [
             ("midi.notes_copy", json!({"clip": clip, "indices": [0, "1"]})),
             ("midi.notes_cut", json!({"clip": clip, "indices": [0, -1]})),
+            ("midi.notes_cut", json!({"clip": clip, "indices": [0, 999]})),
             ("midi.notes_duplicate", json!({"clip": clip, "indices": [0], "ticks": "480"})),
         ] {
             assert!(e.execute(cmd, &p).is_err(), "{cmd} {p}");
