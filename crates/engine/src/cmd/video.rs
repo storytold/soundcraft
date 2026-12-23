@@ -268,15 +268,47 @@ mod tests {
         std::fs::write(&movie, soundcraft_video::synth::h264_mp4(60, 10).unwrap()).unwrap();
         let videos = e.session().videos.len();
         e.offer_movie(prepared);
-        assert!(!e.offered_movie_is_ready(&path));
-        let err = e.execute("file.import_video", &json!({"path": path})).unwrap_err().to_string();
-        assert!(err.contains("changed while it was being imported"), "{err}");
-        assert_eq!(e.session().videos.len(), videos, "the file was read in the command");
-        assert!(e.movies.is_empty(), "the stale offer is used up");
+        assert!(!e.offered_movie_was_refused());
+        // Refused until the queue drops the offer: running the command again reads nothing either.
+        for _ in 0..2 {
+            let err = e.execute("file.import_video", &json!({"path": path})).unwrap_err().to_string();
+            assert!(err.contains("changed while it was being imported"), "{err}");
+            assert_eq!(e.session().videos.len(), videos, "the file was read in the command");
+            assert!(e.offered_movie_was_refused());
+        }
+        e.drop_offered_imports();
+        assert!(!e.offered_movie_was_refused());
         // With nothing offered, the command reads the file itself, as a script's call does.
         e.execute("file.import_video", &json!({"path": path})).unwrap();
         assert_eq!(e.session().videos.len(), videos + 1);
-        other.drop_offered_imports();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The path the import queue asks with may name another file by the time the command runs (a link pointed
+    /// elsewhere, a folder renamed): nothing was prepared for that file. The command does not take this for a
+    /// direct call, which would read and decode it on the UI thread.
+    #[test]
+    fn import_video_reads_no_other_file_in_place_of_the_movie_handed_over() {
+        let dir = std::env::temp_dir().join(format!("sc-video-other-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = |name: &str, frames: usize| {
+            let path = dir.join(name);
+            std::fs::write(&path, soundcraft_video::synth::h264_mp4(frames, 10).unwrap()).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
+        let mut e = Engine::default();
+        let rate = e.session().sample_rate.hz();
+        e.offer_movie(crate::io::prepare_movie(&read, rate).unwrap());
+        let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
+        assert!(err.contains("changed while it was being imported"), "{err}");
+        assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");
+        assert!(e.offered_movie_was_refused());
+        // A direct call, with nothing handed over, imports it.
+        e.drop_offered_imports();
+        let r = e.execute("file.import_video", &json!({"path": named_now})).unwrap();
+        assert_eq!(r["video"]["length"], 120_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

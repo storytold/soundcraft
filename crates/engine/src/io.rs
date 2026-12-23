@@ -506,7 +506,8 @@ pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: 
         }
         (Err(verr), Err(aerr)) => return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})"))),
     };
-    let abs = std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+    // The file that was read, also when `path` is a link that names another one by now.
+    let abs = movie.key.to_string_lossy().into_owned();
     let s = e.session_mut();
     let sr = s.sample_rate.as_f64();
     let len = (info.duration * sr).round();

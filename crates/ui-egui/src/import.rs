@@ -293,7 +293,12 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
         Ok(_) => app.imports.running = Some(Running { job, name, rate, session, rx, cancel, cancelled: false }),
-        // No thread to spare: import the old way rather than not at all.
+        // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
+        // the window up.
+        Err(why) if kind == Kind::Movie => {
+            app.ui.status = crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why);
+        }
+        // An audio file is imported the old way rather than not at all.
         Err(_) => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params));
         }
@@ -333,13 +338,8 @@ fn finish(app: &mut SoundApp) {
     }
     match done {
         Ok(Ready::Audio(decoded)) => app.engine.offer_import(*decoded),
-        Ok(Ready::Movie(movie)) => {
-            app.engine.offer_movie(*movie);
-            // Without an offer that fits, the command would read the file itself, on this thread.
-            if !app.engine.offered_movie_is_ready(job.params.get("path").and_then(Value::as_str).unwrap_or_default()) {
-                return read_again(app, job, &name);
-            }
-        }
+        // With a movie handed over, the command places that one or none: it reads no file on this thread.
+        Ok(Ready::Movie(movie)) => app.engine.offer_movie(*movie),
         Err(e) => {
             app.ui.status = e;
             return;
@@ -347,22 +347,24 @@ fn finish(app: &mut SoundApp) {
     }
     let linking = job.kind == Kind::Audio && linking(&job.params);
     // Placed under the caller's folders too: the command checks the path again.
-    if file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params)) {
+    if file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params.clone())) {
         app.ui.status =
             if linking { crate::localized_format!("Linked {name}", name = name) } else { crate::localized_format!("Imported {name}", name = name) };
+    } else if app.engine.offered_movie_was_refused() {
+        read_again(app, job, &name);
     }
     app.engine.drop_offered_imports();
 }
 
-/// A movie's file changed while the worker read it: what the worker made is of a file that is gone, and reading
-/// the new one here, on the UI thread, would hold the window up. It goes back to the head of the queue, to be read
+/// The command refused what the worker made of a movie: its file changed since, or the path names another file now.
+/// Reading that one here, on the UI thread, would hold the window up. It goes back to the head of the queue, to be read
 /// again on the worker with the document and the folders it was asked for with. A file that keeps changing is
 /// given up on, with the reason.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
-    app.engine.drop_offered_imports();
     if job.tries < MOVIE_RETRIES {
         job.tries += 1;
+        app.ui.status = crate::localized_format!("{name}: the file changed while it was read. Reading it again.", name = name);
         app.imports.queue.push_front(job);
     } else {
         app.ui.status =
@@ -675,6 +677,7 @@ mod tests {
         hand_over(&mut app, 0);
         assert!(app.engine.session().videos.is_empty() && app.engine.session().tracks.is_empty(), "placed on the UI thread");
         assert_eq!(app.imports.queue.front().map(|q| q.tries), Some(1), "it waits to be read again");
+        assert!(app.ui.status.contains("Reading it again"), "{}", app.ui.status);
         settle(&mut app, &ctx);
         assert!(app.ui.status.starts_with("Imported changed.mp4"), "{}", app.ui.status);
         let s = app.engine.session();

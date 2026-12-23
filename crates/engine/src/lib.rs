@@ -338,8 +338,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
-    /// Movies prepared off the UI thread and offered for the next `file.import_video` ([`Engine::offer_movie`]).
-    movies: Vec<io::PreparedMovie>,
+    /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
+    movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
     /// Whether a command may load a temporary plugin instance to read parameter text (see
@@ -449,13 +449,21 @@ pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
 }
 
-/// What the engine holds for a movie `file.import_video` names ([`Engine::take_movie`]).
+/// The movie handed over with [`Engine::offer_movie`].
+enum MovieOffer {
+    Waiting(Box<io::PreparedMovie>),
+    /// `file.import_video` did not place it: it is not of the file the command named, as that file is now.
+    Refused,
+}
+
+/// How `file.import_video` gets its movie ([`Engine::take_movie`]).
 pub(crate) enum OfferedMovie {
-    /// Prepared off the UI thread from the file as it still is.
+    /// Handed over, and prepared from the file as it still is: placed.
     Ready(Box<io::PreparedMovie>),
-    /// Offered, but for another rate or from a version of the file that is gone.
+    /// Handed over, but for another rate, from another file or from a version of it that is gone: refused. The
+    /// command runs on the UI thread then, and reads nothing.
     Stale,
-    /// Nothing was offered: the command reads the file itself.
+    /// Nothing was handed over (the CLI, MCP, a script): the command reads the file itself.
     None,
 }
 
@@ -504,7 +512,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
-            movies: Vec::new(),
+            movie: None,
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
@@ -590,42 +598,39 @@ impl Engine {
     /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
-        self.movies.clear();
+        self.movie = None;
     }
 
-    /// Hands over a movie [`io::prepare_movie`] read off the UI thread: the next `file.import_video` of the same
-    /// file at the session's rate places it instead of reading the file again, unless the file was written in
-    /// between. The command still checks the path may be read. Only the few newest are kept.
+    /// Hands over a movie [`io::prepare_movie`] read off the UI thread. Until it is placed or dropped
+    /// ([`Engine::drop_offered_imports`]), `file.import_video` only places: this movie, if it was prepared at the
+    /// session's rate from the file the command names and that file was not written since, or none. Whatever the
+    /// path names by then, no file is read. The command still checks the path may be read.
     pub fn offer_movie(&mut self, m: io::PreparedMovie) {
-        self.movies.retain(|x| x.key != m.key);
-        self.movies.push(m);
-        let extra = self.movies.len().saturating_sub(MAX_OFFERED_IMPORTS);
-        self.movies.drain(..extra);
+        self.movie = Some(MovieOffer::Waiting(Box::new(m)));
     }
 
-    /// The movie offered for the file at `path`, taken out of the offers: ready to place if it was prepared for
-    /// the session's current rate and the file has not been written since.
+    /// The movie handed over, if it is of the file at `path` as that is now. One that is not stays refused until it
+    /// is dropped, so that a command which finds nothing to place never takes the call for a direct one.
     pub(crate) fn take_movie(&mut self, path: &std::path::Path) -> OfferedMovie {
-        let key = io::file_key(path);
-        let Some(i) = self.movies.iter().position(|m| m.key == key) else { return OfferedMovie::None };
-        let movie = self.movies.remove(i);
-        // The clip plays the picture from the file: an offer read from an earlier version of it is not placed.
-        if self.fits(&movie, path) { OfferedMovie::Ready(Box::new(movie)) } else { OfferedMovie::Stale }
+        match self.movie.take() {
+            None => OfferedMovie::None,
+            // The clip plays the picture from the file: a movie read from another version of it is not placed.
+            Some(MovieOffer::Waiting(movie))
+                if movie.rate == self.session().sample_rate.hz() && movie.key == io::file_key(path) && movie.read_from_the_file_as_it_is(path) =>
+            {
+                OfferedMovie::Ready(movie)
+            }
+            Some(_) => {
+                self.movie = Some(MovieOffer::Refused);
+                OfferedMovie::Stale
+            }
+        }
     }
 
-    fn fits(&self, movie: &io::PreparedMovie, path: &std::path::Path) -> bool {
-        movie.rate == self.session().sample_rate.hz() && movie.read_from_the_file_as_it_is(path)
-    }
-
-    /// Whether `file.import_video` would place a movie offered for the file at `path`, reading nothing. It would
-    /// not when the offer was prepared for another rate, when the file was written or closed to reading since, or
-    /// when `path` now names another file than the one that was read (a link pointed elsewhere), so that nothing
-    /// is offered for it. The app asks before it places a movie from its import queue, and reads the file again
-    /// on its worker when the answer is no.
-    pub fn offered_movie_is_ready(&self, path: &str) -> bool {
-        let path = std::path::Path::new(path);
-        let key = io::file_key(path);
-        self.movies.iter().any(|m| m.key == key && self.fits(m, path))
+    /// Whether `file.import_video` refused the movie handed over, because the file is another one than was read or
+    /// was written since. The app then reads the file again on its worker.
+    pub fn offered_movie_was_refused(&self) -> bool {
+        matches!(self.movie, Some(MovieOffer::Refused))
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate
