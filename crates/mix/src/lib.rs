@@ -92,8 +92,8 @@ pub use instances::{
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
-    LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, instrument_live_while_stopped, midi_port_bit, midi_thru,
-    monitors_armed_input,
+    AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
+    MONITOR_ARMED_INPUT, MidiPorts, instrument_live_while_stopped, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
@@ -189,6 +189,13 @@ pub struct MixEngine {
     /// Ports ([`midi_port_bit`]) whose events were dropped before this block, set by the audio
     /// host for one block: what they hold is released at its start, before `midi` is played.
     pub midi_lost: u64,
+    /// Notes the editor auditions for the next block, set by the audio host: each reaches its
+    /// track's instrument whether or not the track is record-enabled or monitored (see
+    /// [`Audition`]). Keep its capacity; `render` only reads.
+    pub audition: Vec<Audition>,
+    /// Auditions were dropped before this block, set by the audio host for one block: after
+    /// `audition` is played, every auditioned note is released, as a release may be among them.
+    pub audition_lost: bool,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
     /// While [`Self::monitor_only`]: the engine runs only to keep hosted instruments
@@ -274,6 +281,8 @@ impl MixEngine {
             midi: Vec::new(),
             midi_ports: None,
             midi_lost: 0,
+            audition: Vec::new(),
+            audition_lost: false,
             monitor_only: false,
             instruments_only: false,
             recording: false,
@@ -647,6 +656,7 @@ impl MixEngine {
         stream::next_render_round();
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let armed_input = self.armed_input(pos, frames);
+        self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         let instruments_only = self.monitor_only && self.instruments_only;
         if instruments_only {
@@ -701,6 +711,38 @@ impl MixEngine {
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+        // A reverb on an aux or a master rings on after the auditioned track itself is silent.
+        if self.auditioning() {
+            let peak = strip::loudest(&self.main, frames);
+            self.strips.values_mut().filter(|st| st.live.auditioning()).for_each(|st| st.live.hear(peak));
+        }
+    }
+
+    /// Whether an instrument holds an auditioned note, or still rings after one: a stopped host
+    /// keeps rendering meanwhile, though nothing is monitored.
+    pub fn auditioning(&self) -> bool {
+        self.strips.values().any(|s| s.live.auditioning())
+    }
+
+    /// A track that renders nothing in this block (inactive, removed, or without a working
+    /// instrument) would never see its auditions' releases: forget what they hold, or the engine
+    /// would go on rendering for them and the instrument would keep the note for when it plays
+    /// again.
+    fn drop_silent_auditions(&mut self, s: &Session) {
+        for (id, st) in &mut self.strips {
+            if !st.live.auditioning() {
+                continue;
+            }
+            let instrument = st.instrument.as_mut().filter(|i| !i.failed);
+            if instrument.is_some() && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
+                continue;
+            }
+            let reset = match instrument {
+                Some(i) => st.live.drop_auditions(Some(i.plugin.as_mut())),
+                None => st.live.drop_auditions(None),
+            };
+            st.restore_controllers |= reset;
+        }
     }
 
     /// While the engine runs only for hosted instruments, starts this block's route marking: the
@@ -725,6 +767,8 @@ impl MixEngine {
             midi: &self.midi,
             ports: self.midi_ports.as_deref(),
             midi_lost: self.midi_lost,
+            audition: &self.audition,
+            audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
             instruments_only: self.monitor_only && self.instruments_only,
             recording: self.recording,

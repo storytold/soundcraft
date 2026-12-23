@@ -95,6 +95,8 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         midi: &[],
         ports: None,
         midi_lost: 0,
+        audition: &[],
+        audition_lost: false,
         monitor_only: false,
         instruments_only: false,
         recording: false,
