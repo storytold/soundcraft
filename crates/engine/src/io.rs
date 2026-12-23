@@ -2463,14 +2463,21 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// `file`'s name with `ending` added, for a file kept beside it. A name too long to take the
 /// ending is cut short and told apart by a number made from the whole name, so a file whose name
 /// is near the longest a file system allows can still be written. The number is the same in every
-/// run: a later run finds what an earlier one kept under such a name.
+/// run: a later run finds what an earlier one kept under such a name. A name that already ends the
+/// way a shortened one does gets a number of its own, so two files never share a name here: the
+/// copy kept for one would be taken for the other's, and removed.
 fn name_beside(file: &Path, ending: &str) -> PathBuf {
     // The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
     // units, which a name never has more of than bytes.
     const LONGEST_NAME: usize = 255;
     let room = LONGEST_NAME.saturating_sub(ending.len());
+    // Capital digits count too: some disks take both spellings for one name.
+    let ends_as_shortened = |name: &OsStr| {
+        let end = name.as_encoded_bytes().last_chunk::<17>();
+        end.is_some_and(|[mark, number @ ..]| *mark == b'~' && number.iter().all(u8::is_ascii_hexdigit))
+    };
     let mut name = match file.file_name() {
-        Some(name) if name.len() > room => {
+        Some(name) if name.len() > room || ends_as_shortened(name) => {
             // FNV-1a over the name's bytes.
             let number = name.as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
             let mark = format!("~{number:016x}");
@@ -3457,6 +3464,33 @@ mod export_replacement_tests {
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
             std::fs::remove_file(&path).unwrap();
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A file whose name is what another's is cut short to is told apart from it: saving it leaves
+    /// the copy an interrupted save of the other one kept, so that one can still be put back.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_like_a_shortened_one_does_not_take_the_other_files_copy() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("shortened-name");
+        let long = dir.join(format!("{}.mid", "a".repeat(246)));
+        if std::fs::write(&long, b"cut sh").is_err() {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        let kept = saving_backup(&long);
+        let name = kept.file_name().unwrap().to_str().unwrap().strip_suffix(".old-while-saving").unwrap().to_string();
+        let m = std::fs::metadata(&long).unwrap();
+        std::fs::write(&kept, encode_saving_copy(m.dev(), m.ino(), b"the old contents", b"cut short")).unwrap();
+        // The second is the same name to a disk that ignores case.
+        for name in [name.clone(), name.to_uppercase()] {
+            let other = dir.join(name);
+            std::fs::write(&other, b"other").unwrap();
+            write_in_place(&other, b"other, saved", std::io::Write::write_all).unwrap();
+            assert_eq!(std::fs::read(&other).unwrap(), b"other, saved");
+        }
+        recover_interrupted_save(&long).unwrap();
+        assert_eq!(std::fs::read(&long).unwrap(), b"the old contents");
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// Access taken away from the file while its export is being written is not given back by
