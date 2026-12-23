@@ -210,12 +210,14 @@ pub struct DecodedImport {
     /// to publish, and dropping the last copy of an import never placed leaves nothing there.
     #[cfg(any(unix, windows))]
     copy: Option<(PathBuf, Arc<std::sync::Mutex<Option<MediaCopy>>>)>,
-    /// The file the audio was converted into when it was too long to hold in memory
+    /// The file the audio was converted into when it was long but couldn't play from disk as it was
     /// ([`LargeImport`]); the source plays that file from disk. Declared after `audio`, which
     /// holds the file open, so that it is closed before an unplaced file is removed.
     converted: Option<Arc<Converted>>,
     /// The session plays the original until a save copies it ([`decode_in_place`]).
     in_place: Option<InPlace>,
+    /// Why audio long enough to play from disk is held in memory after all.
+    held: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -338,8 +340,8 @@ impl DecodedImport {
     }
 }
 
-/// Where an import too long to hold in memory is converted to (issue #675): a WAV file in a
-/// session's `Audio Files` folder, written a block at a time and then played from disk, as a long
+/// Where a long import that can't play from disk as it is gets converted to (issue #675): a WAV file
+/// in a session's `Audio Files` folder, written a block at a time and then played from disk, as a long
 /// take is.
 #[derive(Clone, Debug)]
 pub struct LargeImport {
@@ -374,10 +376,12 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
     decode_import_into(path, rate, None)
 }
 
-/// [`decode_import`], except that a file whose audio would not fit in memory at `rate` is decoded
-/// a block at a time into a WAV file in `large`'s folder, and played from there. Short files are
-/// decoded into memory exactly as [`decode_import`] does; a file that does not say how long it is
-/// is decoded a block at a time into memory until it outgrows the limit, and then into the file.
+/// [`decode_import`], except that a file whose audio at `rate` is long enough to play from disk, but
+/// can't as it is (compressed, or at another rate), is decoded a block at a time into a WAV file in
+/// `large`'s folder, and played from there. Short files are decoded into memory exactly as
+/// [`decode_import`] does; a file that does not say how long it is is decoded a block at a time
+/// into memory until it is that long, and then into the file. Where the file can't be written,
+/// audio that fits in memory is held there.
 ///
 /// A long file that can be played from disk is never held in memory, whatever the limit. A saved
 /// session gets its copy in `large`'s folder now, so it no longer needs the original (which may be
@@ -387,7 +391,7 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
 pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<DecodedImport> {
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let key = file_key(Path::new(path));
-    let streamed = |hold: bool, large: &LargeImport| -> Result<DecodedImport> {
+    let streamed = |hold: usize, large: &LargeImport| -> Result<DecodedImport> {
         let (info, audio, file) = decode_streaming(Path::new(path), name, rate, large, hold)?;
         Ok(DecodedImport {
             key: key.clone(),
@@ -399,12 +403,13 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
             copy: None,
             converted: file.map(Converted::new),
             in_place: None,
+            held: None,
         })
     };
     if plays_from_disk(Path::new(path), rate) {
         let mut warning = None;
         if let Some(large) = large.filter(|l| !l.owner_only) {
-            match streamed(false, large) {
+            match streamed(0, large) {
                 Err(e) if !large.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
                     warning = Some(format!(
                         "{name} couldn't be copied into the session, so it plays from the original file until the session is saved: {e}"
@@ -421,11 +426,28 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
             Err(_) => {}
         }
     }
+    let mut held = None;
     if let Some(large) = large {
-        match length_at(Path::new(path), rate) {
-            Length::TooLong => return streamed(false, large),
-            Length::Unknown => return streamed(true, large),
-            Length::Fits => {}
+        let length = length_at(Path::new(path), rate);
+        // Long enough to play from disk, but not as it is (compressed, or at another rate): it plays
+        // from the WAV it is converted into. Where that fails, what fits is held in memory instead.
+        let hold = match length {
+            Length::Long => Some(0),
+            Length::Unknown => Some(usize::try_from(super::session::stream_min_samples()).unwrap_or(usize::MAX).min(import_limit())),
+            Length::Fits | Length::TooLong => None,
+        };
+        if let Some(hold) = hold {
+            match streamed(hold, large) {
+                Err(e) if !large.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                    held = Some(format!("{name} couldn't be converted to a file to play from disk, so it is held in memory: {e}"));
+                }
+                done => return done,
+            }
+        }
+        match length {
+            Length::TooLong => return streamed(0, large),
+            Length::Unknown => return Ok(DecodedImport { held, ..streamed(import_limit(), large)? }),
+            Length::Fits | Length::Long => {}
         }
     }
     #[cfg(test)]
@@ -442,11 +464,12 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
             copy: None,
             converted: None,
             in_place: None,
+            held,
         }),
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
             drop(bytes);
-            streamed(false, large)
+            streamed(0, large)
         }
         (Err(e), _) => Err(e.into()),
     }
@@ -484,6 +507,7 @@ fn decode_in_place(path: &str, rate: u32, warning: Option<String>, stop: &dyn Fn
         copy: None,
         converted: None,
         in_place: Some(InPlace { digest: loaded.digest, warning }),
+        held: None,
     })
 }
 
@@ -541,6 +565,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
         copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
         converted: None,
         in_place: None,
+        held: None,
     })
 }
 
@@ -566,6 +591,7 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         copy: None,
         converted: None,
         in_place: None,
+        held: None,
     })
 }
 
@@ -599,6 +625,8 @@ fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<
 enum Length {
     /// It fits within [`import_limit`], or the file can't be read a block at a time.
     Fits,
+    /// It fits, and is as long as audio a session plays from disk.
+    Long,
     TooLong,
     /// The file does not say.
     Unknown,
@@ -611,7 +639,7 @@ fn length_at(_: &Path, _: u32) -> Length {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn decode_streaming(_: &Path, name: &str, _: u32, _: &LargeImport, _: bool) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
+fn decode_streaming(_: &Path, name: &str, _: u32, _: &LargeImport, _: usize) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
     Err(EngineError::Io(format!("{name}: file is too large to import in the browser")))
 }
 
@@ -638,6 +666,10 @@ fn length_at(path: &Path, rate: u32) -> Length {
     }
     if !dec.length_known() || bytes as f64 > limit as f64 * 4.0 {
         return Length::Unknown;
+    }
+    let frames = info.frames as f64 * f64::from(rate) / f64::from(info.sample_rate);
+    if frames * channels >= super::session::stream_min_samples() as f64 {
+        return Length::Long;
     }
     Length::Fits
 }
@@ -734,9 +766,9 @@ impl WavSink {
     }
 }
 
-/// Decodes the file at `path` a block at a time for a session at `rate`. While `hold` allows and
-/// the audio stays within [`import_limit`] it is kept in memory, and the result is what an
-/// in-memory decode gives; past that (or from the first block when `hold` is false) everything is
+/// Decodes the file at `path` a block at a time for a session at `rate`. While the audio stays
+/// within `hold` samples at `rate` (and [`import_limit`] at its own) it is kept in memory, and the
+/// result is what an in-memory decode gives; past that (or from the first block when `hold` is 0) everything is
 /// converted to `rate` and written to a WAV file in `large.dir`, never holding more than a few
 /// blocks, and the audio plays from that file (its path is returned). A failure or a cancel
 /// removes the part written.
@@ -746,7 +778,7 @@ fn decode_streaming(
     name: &str,
     rate: u32,
     large: &LargeImport,
-    hold: bool,
+    hold: usize,
 ) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
     let io = |e: String| EngineError::Io(format!("{name}: {e}"));
     let file = super::open_read(path)?;
@@ -785,7 +817,7 @@ fn decode_streaming(
             };
             if sink.is_none() {
                 let frames = held[0].len() + block.first().map_or(0, Vec::len);
-                let fits = hold && frames * width <= limit && holds(frames as f64, width as f64, from, rate, limit);
+                let fits = frames * width <= limit && holds(frames as f64, width as f64, from, rate, hold);
                 if fits && held.iter_mut().zip(&block).all(|(h, b)| h.try_reserve(b.len()).is_ok()) {
                     held.iter_mut().zip(block).for_each(|(h, b)| h.extend(b));
                     continue;
@@ -895,7 +927,14 @@ pub(crate) fn place_decoded(
         }
         return Ok((r, Placed(None)));
     }
-    let Some(file) = d.converted else { return Ok((place_import(e, name, d.metadata, d.audio, path, target, at)?, Placed(None))) };
+    let Some(file) = d.converted else {
+        let mut r = place_import(e, name, d.metadata, d.audio, path, target, at)?;
+        if let Some(why) = d.held {
+            r["warning"] = json!(why);
+            e.message(why);
+        }
+        return Ok((r, Placed(None)));
+    };
     // On failure `file` is dropped unplaced and removed: nothing plays it.
     // Stored absolute, as a link's path is: a session opened by a relative path keeps that path,
     // and a relative source path means one beside the session file.

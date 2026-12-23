@@ -188,7 +188,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     let name = file_name(&path);
     let rate = app.engine.session().sample_rate.hz();
     let session = app.engine.session_serial();
-    // A file too long to hold in memory is converted into the session's media folder (#675).
+    // A long file that can't play from disk as it is gets converted into the session's media folder (#675).
     // When that folder can't be made, a file that fits in memory still imports; one that doesn't
     // is refused as too large, with the reason there is nowhere to convert it.
     // An import linked, or copied into a Media Folder, is never converted.

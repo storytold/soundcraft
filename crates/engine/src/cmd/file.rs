@@ -387,8 +387,9 @@ fn with_warning(mut result: Value, why: &[String]) -> Value {
 fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
     let rate = e.session().sample_rate.hz();
     match to {
-        // A file too long to hold in memory is converted into the saved session's folder; a
-        // session never saved has none here, so such a file is refused as before.
+        // A long file that can't play from disk as it is gets converted into the saved session's
+        // folder. A session never saved has none here: the file is held in memory, or refused when
+        // it is too long for that.
         ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
         ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
