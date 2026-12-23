@@ -104,9 +104,11 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
 
 /// The session file that `s`, read from `path`, is a backup of (`Song.scraft` for
 /// `Backups/Song backup 3.scraft`): a backup is a copy of that file, so its paths mean that file's
-/// folder. A session saved in `Backups/` by hand has the name of its own file and is no backup.
+/// folder. A session saved in `Backups/` by hand has the name of its own file and is no backup, and
+/// neither is one renamed there to look like one, with no such original and another name in it.
 pub(crate) fn backup_original(path: &Path, s: &Session) -> Option<PathBuf> {
-    let path = std::path::absolute(path).ok()?;
+    // (as given when the working directory is gone: the names below are all it takes)
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
     // Windows and Mac open a file by its name in any case.
     let (name, number) = stem.split_at_checked(stem.to_ascii_lowercase().rfind(" backup ")?)?;
@@ -114,7 +116,12 @@ pub(crate) fn backup_original(path: &Path, s: &Session) -> Option<PathBuf> {
     let folder = path.parent().filter(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Backups")))?;
     // Only the numbers `back_up` gives count, written as it writes them.
     let numbered = number.parse::<u32>().is_ok_and(|n| (1..=super::BACKUP_RUN_LIMIT).contains(&n) && n.to_string() == number);
-    (numbered && !s.name.eq_ignore_ascii_case(stem)).then(|| folder.with_file_name(format!("{name}.{ext}")))
+    if !numbered || s.name.eq_ignore_ascii_case(stem) {
+        return None;
+    }
+    let original = folder.with_file_name(format!("{name}.{ext}"));
+    // A backup of a file renamed outside SoundCraft still has the older name in it.
+    (s.name.eq_ignore_ascii_case(name) || super::is_file(&original)).then_some(original)
 }
 
 /// Decode one source's audio file at the session rate.
@@ -980,6 +987,15 @@ mod save_tests {
         let mut other = Engine::default();
         let imported = other.execute("file.import_session_data", &json!({"path": backup})).unwrap();
         assert_eq!(imported["missing"], json!([]), "{imported}");
+
+        // The original renamed outside SoundCraft: its backups have the older name in them.
+        let renamed = dir.join("Backups/Tune backup 1.scraft");
+        std::fs::copy(&backup, &renamed).unwrap();
+        assert!(open_session(&mut Engine::default(), &renamed).is_ok_and(|missing| !missing.is_empty()), "no Tune.scraft: a session of its own");
+        std::fs::copy(&path, dir.join("Tune.scraft")).unwrap();
+        let mut t = Engine::default();
+        assert_eq!(open_session(&mut t, &renamed).unwrap(), Vec::<String>::new());
+        assert!(t.path.is_none());
 
         // Saved in `Backups/` on purpose, a session has its audio beside it and stays where it is.
         b.execute("session.save_as", &json!({"path": backup, "replace": true})).unwrap();
