@@ -5,7 +5,7 @@
 
 use crate::localization::text;
 use crate::{SoundApp, keymap, shortcuts};
-use craft_keymap::{Binding, CommandDef, CommandRef, Keymap};
+use craft_keymap::{Binding, CommandRef, Keymap};
 use craft_menu::shortcuts::{FixedRow, HostedShortcuts, Options, Outcome};
 use craft_ui::dialog::DialogResult;
 
@@ -89,7 +89,7 @@ fn options(mac: bool) -> Options {
         o.summary = false;
         o.visible = Some(|c| !c.paths.is_empty() || !c.defaults.is_empty());
         o.fixed = fixed(mac);
-        o.accept = Some(Box::new(accept));
+        o.accept = Some(Box::new(move |_, binding| accept(binding, mac)));
         o.after_edit = Some(Box::new(take_back));
         o.instructions = Some(text("Choose a command's shortcut and press the new keys. Esc leaves it as it is.").to_owned());
     })
@@ -108,8 +108,8 @@ fn fixed(mac: bool) -> Vec<FixedRow> {
 }
 
 /// Refuses keys that SoundCraft could not tell a press of.
-fn accept(_: &CommandDef, binding: &Binding) -> Result<(), String> {
-    let chord = keymap::registry_chord(&binding.trigger.chord);
+fn accept(binding: &Binding, mac: bool) -> Result<(), String> {
+    let chord = keymap::registry_chord(&binding.trigger.chord, mac);
     if shortcuts::parse(&chord).is_some() { Ok(()) } else { Err(crate::localized_format!("{keys} cannot be a shortcut here.", keys = chord)) }
 }
 

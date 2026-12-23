@@ -51,6 +51,24 @@ fn mods_match(want: Modifiers, got: Modifiers, mac: bool) -> bool {
     want.command == got.command && want.shift == got.shift && want.alt == got.alt && ctrl
 }
 
+/// Whether Ctrl in a shortcut is the Ctrl key off macOS too, where the Mac's Control key otherwise has no like: with Up
+/// and Down, for Track Height and Clip Gain, which [`fixed_more`] answers there.
+fn ctrl_arrow(m: Modifiers, key: Key) -> bool {
+    m.ctrl && !m.command && !m.alt && matches!(key, Key::ArrowUp | Key::ArrowDown)
+}
+
+/// The modifiers a shortcut is pressed with here: off macOS the Ctrl key is Cmd, also where the shortcut has Ctrl.
+fn pressed(m: Modifiers, key: Key, mac: bool) -> Modifiers {
+    if !mac && ctrl_arrow(m, key) { Modifiers { ctrl: false, command: true, ..m } } else { m }
+}
+
+/// The modifiers the registry writes for a chord pressed here, the other way round from [`pressed`]. A changed shortcut
+/// is kept in this form, so that it is found to be the default of the command that has those keys.
+pub(crate) fn written(m: Modifiers, key: Key, mac: bool) -> Modifiers {
+    let ctrl = Modifiers { ctrl: true, command: false, ..m };
+    if !mac && m.command && !m.ctrl && ctrl_arrow(ctrl, key) { ctrl } else { m }
+}
+
 /// Cmd+Ctrl+S opens Search. Off macOS Ctrl+S is Save (Cmd+S), so Search is reached from the Window menu.
 fn search_chord(m: Modifiers, mac: bool) -> bool {
     mac && m.command && m.ctrl
@@ -397,7 +415,7 @@ fn released(key: Key, mods: Modifiers, mac: bool) -> bool {
 
 /// The command a shortcut the person set (`keymap`) runs for this press.
 fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
-    crate::keymap::rebound_command(|m, k| k == key && mods_match(m, mods, mac))
+    crate::keymap::rebound_command(|m, k| k == key && mods_match(pressed(m, k, mac), mods, mac))
 }
 
 /// The key by which a shortcut the person set names this press: the one reported or, for a shifted character, the one it
@@ -937,7 +955,7 @@ fn digit(key: Key) -> u8 {
 /// modifier is the Ctrl key. Mac-only Control chords ("Cmd+Ctrl+S") have no key there, so they show nothing.
 pub fn shortcut_label(s: &str, mac: bool) -> String {
     let has = |m: &str| s.split('+').any(|p| p == m);
-    if mac || (!has("Cmd") && !has("Ctrl")) || PC_CTRL_CHORDS.contains(&s) {
+    if mac || (!has("Cmd") && !has("Ctrl")) || parse(s).is_some_and(|(m, k)| ctrl_arrow(m, k)) {
         return s.to_string();
     }
     if has("Ctrl") {
@@ -959,9 +977,6 @@ pub fn display_shortcut(s: &str, mac: bool) -> String {
         .collect::<Vec<_>>()
         .join("+")
 }
-
-/// Mac Control chords that `fixed` also maps to Ctrl off macOS.
-const PC_CTRL_CHORDS: [&str; 4] = ["Ctrl+Up", "Ctrl+Down", "Ctrl+Shift+Up", "Ctrl+Shift+Down"];
 
 #[cfg(test)]
 mod label_tests {

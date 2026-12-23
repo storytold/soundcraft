@@ -16,7 +16,7 @@
 //! commands and the changes, and [`Rebinds::follow`] takes the edited one back.
 
 use crate::localization::text;
-use crate::shortcuts::parse;
+use crate::shortcuts::{parse, written};
 use craft_keymap::{Binding, Chord, CommandDef, Keymap, Mods, Overrides, Platform, Scope, Scopes};
 use egui::{Key, Modifiers};
 use std::cell::RefCell;
@@ -222,7 +222,7 @@ impl Rebinds {
         let ids = || keymap.catalog().iter().map(|c| c.command.id.as_ref());
         for id in ids().filter(|id| was.get(id) != now.get(id)) {
             let chords = now.get(id).unwrap_or_default().iter().filter_map(|c| Binding::parse(c).ok());
-            let chords: Vec<String> = chords.map(|b| registry_chord(&b.trigger.chord)).collect();
+            let chords: Vec<String> = chords.map(|b| registry_chord(&b.trigger.chord, mac)).collect();
             if chords.is_empty() {
                 self.0.remove(id);
             } else {
@@ -313,9 +313,9 @@ fn shared_binding(shortcut: &str, mac: bool) -> Option<Binding> {
 }
 
 /// A chord of the shared keymap in the registry's form.
-pub(crate) fn registry_chord(chord: &Chord) -> String {
-    let m = chord.mods;
-    chord_text(Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd }, chord.key.to_egui())
+pub(crate) fn registry_chord(chord: &Chord, mac: bool) -> String {
+    let (m, key) = (chord.mods, chord.key.to_egui());
+    chord_text(written(Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd }, key, mac), key)
 }
 
 /// The commands that can be given a shortcut, for the shared dialog: named and filed in the
@@ -388,9 +388,11 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
         Value::String(s) => Some(s.as_str()),
         _ => return Err("`shortcut` must be a chord such as \"Cmd+Shift+X\", or null for none".into()),
     };
+    let mac = on_mac(app);
+    let chord = chord.map(|c| parse(c).map_or_else(|| c.to_owned(), |(mods, key)| chord_text(written(mods, key, mac), key)));
+    let chord = chord.as_deref();
     if let Some(c) = chord
-        && !on_mac(app)
-        && parse(c).is_some_and(|(mods, _)| mods.ctrl)
+        && crate::shortcuts::shortcut_label(c, mac).is_empty()
         && !default_of(id).is_some_and(|d| same_chord(d, c))
     {
         return Err(format!("`{c}` cannot be pressed here: Ctrl in a shortcut is the Mac's Control key. Write Cmd for the Ctrl key"));
@@ -527,7 +529,7 @@ mod tests {
                 let Some(default) = default.filter(|d| !crate::shortcuts::shortcut_label(d, mac).is_empty()) else { continue };
                 let bindings = shared.bindings(&id.into());
                 let [binding] = bindings.as_slice() else { panic!("{id}: {default} is {bindings:?}") };
-                assert!(same_chord(&registry_chord(&binding.trigger.chord), default), "{id}: {default} came back as {binding}");
+                assert!(same_chord(&registry_chord(&binding.trigger.chord, mac), default), "{id}: {default} came back as {binding}");
             }
         }
     }

@@ -386,7 +386,7 @@ fn an_older_clipboard_chord_can_be_given_away_on_windows() {
 /// runs; the default a command has with it can still be given back.
 #[test]
 fn a_mac_control_chord_is_refused_where_it_cannot_be_pressed() {
-    for os in [OperatingSystem::Mac, OperatingSystem::Windows, OperatingSystem::Nix] {
+    for os in SYSTEMS {
         let mut h = harness(demo());
         h.ctx.set_os(os);
         let app = h.state_mut();
@@ -398,6 +398,53 @@ fn a_mac_control_chord_is_refused_where_it_cannot_be_pressed() {
         app.run("ui.shortcut", json!({"command": "track.height_up", "shortcut": null})).unwrap();
         app.run("ui.shortcut", json!({"command": "track.height_up", "shortcut": height})).unwrap();
         assert!(!app.ui.shortcuts.is_changed("track.height_up"), "{os:?}");
+    }
+}
+
+const SYSTEMS: [OperatingSystem; 3] = [OperatingSystem::Mac, OperatingSystem::Windows, OperatingSystem::Nix];
+/// Track Height and Clip Gain. Their shortcuts have the Mac's Control key and off macOS the Ctrl key, which is Cmd in every
+/// other shortcut.
+const CTRL_ARROWS: [&str; 4] = ["track.height_up", "track.height_down", "clip.gain_nudge_up", "clip.gain_nudge_down"];
+
+/// `ui.shortcut` says whose keys Ctrl with an arrow are off macOS, and that command shows none until it has them back. On a
+/// Mac Cmd with an arrow is free.
+#[test]
+fn the_ctrl_arrows_are_taken_from_the_command_that_has_them_off_macos() {
+    for (os, id) in SYSTEMS.into_iter().flat_map(|os| CTRL_ARROWS.map(|id| (os, id))) {
+        let mac = os == OperatingSystem::Mac;
+        let mut h = harness(demo());
+        h.ctx.set_os(os);
+        let app = h.state_mut();
+        let pressed = keymap::default_of(id).unwrap().replace("Ctrl", "Cmd");
+        let r = app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": pressed})).unwrap();
+        assert_eq!(r["replaced"], if mac { json!(null) } else { json!(id) }, "{os:?}: {id}");
+        assert_eq!(app.ui.shortcuts.shortcut_of(id).is_some(), mac, "{os:?}: {id}");
+        app.run("ui.shortcut", json!({"command": id, "reset": true})).unwrap();
+        assert!(app.ui.shortcuts.shortcut_of(id).is_some(), "{os:?}: {id}");
+        assert_eq!(app.ui.shortcuts.shortcut_of("window.shortcuts").is_some(), mac, "{os:?}: {id}");
+    }
+}
+
+/// Taken in the dialog, they run the new command, and go back to the one that had them when that lets them go.
+#[test]
+fn ctrl_arrows_taken_in_the_dialog_go_back_when_they_are_let_go() {
+    for (os, id) in [OperatingSystem::Windows, OperatingSystem::Nix].into_iter().flat_map(|os| CTRL_ARROWS.map(|id| (os, id))) {
+        let (default, key) = soundcraft_ui_egui::shortcuts::parse(keymap::default_of(id).unwrap()).unwrap();
+        let mods = Modifiers { command: true, ctrl: true, ..default };
+        let mut h = harness(demo());
+        h.ctx.set_os(os);
+        h.state_mut().ui.show_shortcuts = true;
+        h.run_steps(3);
+        search(&mut h, "window.shortcuts");
+        edit(&mut h, "window.shortcuts");
+        press(&mut h, mods, key);
+        click(&mut h, "Take It");
+        assert_eq!(h.state().ui.shortcuts.shortcut_of(id), None, "{os:?}: {id}");
+        click(&mut h, "OK");
+        press(&mut h, mods, key);
+        assert!(h.state().ui.show_shortcuts, "{os:?}: the keys {id} had open the window they were given to");
+        h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "reset": true})).unwrap();
+        assert!(h.state().ui.shortcuts.shortcut_of(id).is_some(), "{os:?}: {id} has its keys again");
     }
 }
 
