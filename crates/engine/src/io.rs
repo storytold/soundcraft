@@ -1317,14 +1317,26 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
     }
 }
 
-/// Whether the mix still plays a send of the muted track `t`: one before the fader that is on and turned up, there or by
-/// automation, into a bus an aux or folder listens to.
-fn sends_while_muted(s: &Session, t: &soundcraft_model::Track) -> bool {
-    let lane = |param| t.mixer.automation_mode.reads() && t.lane(&param).is_some_and(|l| !l.points.is_empty());
+/// Whether the mix still plays a send of the muted track `t` somewhere in `r`: one before the fader that is on and
+/// turned up, there or by automation, into a bus an aux or folder listens to.
+fn sends_while_muted(s: &Session, t: &soundcraft_model::Track, r: Range) -> bool {
+    use soundcraft_model::AutoParam;
+    let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
     t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
         send.as_ref().is_some_and(|send| {
-            let on = (!send.mute || lane(soundcraft_model::AutoParam::SendMute(slot)))
-                && (soundcraft_dsp::db_to_gain(send.level_db) > 0.0 || lane(soundcraft_model::AutoParam::SendLevel(slot)));
+            let (mute, level) = (lane(AutoParam::SendMute(slot)), lane(AutoParam::SendLevel(slot)));
+            // Between two points a mute stays as it is and a level only rises or falls: the points in the range,
+            // its ends and the middles between those show whether the send is ever heard.
+            let last = (r.end - 1).max(r.start);
+            let mut at: Vec<_> =
+                mute.iter().chain(&level).flat_map(|l| l.points.iter().map(|p| p.at)).filter(|at| (r.start..last).contains(at)).collect();
+            at.extend([r.start, last]);
+            at.sort_unstable();
+            let middles: Vec<_> = at.iter().zip(at.iter().skip(1)).map(|(a, b)| a + (b - a) / 2).collect();
+            let on = at.into_iter().chain(middles).any(|at| {
+                !mute.map_or(send.mute, |l| l.value_at(at, 0.0) >= 0.5)
+                    && soundcraft_dsp::db_to_gain(level.map_or(send.level_db, |l| l.value_at(at, send.level_db))) > 0.0
+            });
             let heard =
                 |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
             send.pre_fader && on && matches!(send.target, soundcraft_model::Route::Bus(_)) && s.tracks.iter().any(heard)
@@ -1352,13 +1364,17 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         .tracks
         .iter()
         .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
-        .filter(|t| !t.mixer.mute || sends_while_muted(s, t))
+        .filter(|t| !t.mixer.mute || sends_while_muted(s, t, r))
         .map(|t| (t.id, t.name.clone()))
         .collect();
     for (id, name) in stems {
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
+            // Solo Safe keeps the returns sounding, not the other tracks: those have stems of their own.
+            if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+                t.mixer.solo_safe = false;
+            }
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the

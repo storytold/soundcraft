@@ -993,7 +993,8 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
     let nowhere = s.add_bus("Nowhere", soundcraft_model::ChannelFormat::Stereo);
     let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
     s.track_mut(ret).unwrap().mixer.input = soundcraft_model::Route::Bus(verb);
-    // Name, whether it is muted, and its send: the bus, pre-fader, the send's own mute, and its level.
+    // Name, whether it is muted, and its send: the bus, pre-fader, the send's own mute, and its level. "Lane" ones
+    // get automation of the send below.
     let tracks = [
         ("Drums", false, None),
         ("Vocal", true, Some((verb, true, false, -6.0))),
@@ -1001,6 +1002,10 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
         ("Off", true, Some((verb, true, true, -6.0))),
         ("Down", true, Some((verb, true, false, -144.0))),
         ("Unheard", true, Some((nowhere, true, false, -6.0))),
+        ("Lane muted", true, Some((verb, true, false, -6.0))),
+        ("Lane down", true, Some((verb, true, false, -6.0))),
+        ("Lane later", true, Some((verb, true, false, -6.0))),
+        ("Lane rises", true, Some((verb, true, true, -6.0))),
         ("Plain", true, None),
     ];
     for (i, (name, mute, send)) in tracks.into_iter().enumerate() {
@@ -1018,19 +1023,40 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
             send
         });
     }
+    let half = frames as i64 / 2;
+    for (name, param, points) in [
+        ("Lane muted", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0), (half, 1.0)]),
+        ("Lane down", soundcraft_model::AutoParam::SendLevel(0), vec![(0, -144.0)]),
+        // It is only on after the range that is bounced.
+        ("Lane later", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0), (4 * half, 0.0)]),
+        // Heard while the level rises, until the mute: neither point has it both on and turned up.
+        ("Lane rises", soundcraft_model::AutoParam::SendMute(0), vec![(0, 0.0), (half, 1.0)]),
+        ("Lane rises", soundcraft_model::AutoParam::SendLevel(0), vec![(0, -144.0), (half, 0.0)]),
+    ] {
+        let track = s.tracks.iter_mut().find(|t| t.name == name).unwrap();
+        let lane = track.lane_mut(&param);
+        for (at, value) in points {
+            lane.set_point(at, value);
+        }
+    }
+    // Solo Safe is for playing on under a solo: it puts neither track into the other's stem.
+    for track in s.tracks.iter_mut().filter(|t| ["Drums", "Vocal"].contains(&t.name.as_str())) {
+        track.mixer.solo_safe = true;
+    }
     let dir = scratch("bounce-stems-muted");
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
     let range = Range::new(0, frames as i64);
     let files = bounce_stems(&e, &dir.to_string_lossy(), range, &opts).unwrap();
     let names: Vec<&str> = files.iter().filter_map(|f| f.rsplit(" - ").next()).collect();
-    assert_eq!(names, ["Drums.wav", "Vocal.wav"]);
+    assert_eq!(names, ["Drums.wav", "Vocal.wav", "Lane rises.wav"]);
 
     let read = |path: &str| craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels.swap_remove(0);
     let mix = dir.join("Mix.wav").to_string_lossy().into_owned();
     Bounce::new(e.session_arc(), std::path::Path::new(&mix), range, &opts, None, false, false).unwrap().run().unwrap();
-    let (drums, vocal) = (read(&files[0]), read(&files[1]));
+    let (drums, vocal, rises) = (read(&files[0]), read(&files[1]), read(&files[2]));
     assert!(vocal.iter().any(|v| v.abs() > 0.01), "the muted track's send is in its stem");
-    let off = read(&mix).iter().zip(drums.iter().zip(&vocal)).map(|(m, (d, v))| (m - d - v).abs()).fold(0.0, f32::max);
+    let stems = drums.iter().zip(&vocal).zip(&rises).map(|((d, v), r)| d + v + r);
+    let off = read(&mix).iter().zip(stems).map(|(m, sum)| (m - sum).abs()).fold(0.0, f32::max);
     assert!(off < 1e-4, "the stems add up to the mix, off by {off}");
     let _ = std::fs::remove_dir_all(&dir);
 }
