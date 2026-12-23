@@ -1,7 +1,7 @@
-use super::automation::{Level, apply_gain, transport_at, volume_level};
+use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
-use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
+use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::routing::solo_muted;
@@ -121,10 +121,9 @@ pub(crate) struct Strip {
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
     pub(crate) gr: f32,
-    /// The static fader level (dB) the previous block ended on, so a fader move between blocks
-    /// ramps across the next block instead of stepping. `None` before the first block and while
-    /// volume automation drives the fader.
-    pub(crate) fader_db: Option<f32>,
+    /// The level the faders ended the previous block on, so a fader move between blocks ramps
+    /// across the next block instead of stepping. `None` before the first block.
+    pub(crate) fader_db: Option<FaderEnd>,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     clipbuf: Vec<Vec<f32>>,
@@ -319,6 +318,9 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) ports: Option<&'a MidiPorts>,
     /// Ports whose events were dropped before this block.
     pub(crate) midi_lost: u64,
+    /// The editor's auditions for this block, and whether some were dropped before it.
+    pub(crate) audition: &'a [Audition],
+    pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
     /// Where in the block record-armed tracks hear their input while recording.
@@ -481,6 +483,8 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         if chased {
             let from_clips = chase_controllers(s, t, pos, inst);
             strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
+            strip.live.resend_controllers(inst.plugin.as_mut());
         }
         // Live sources that went away (a port that lost input, an input the track no longer
         // listens to) let go first, before anything of this block reaches the instrument. The
@@ -497,6 +501,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }
+        // The editor's auditions reach this track whatever it listens to. They sound at the start
+        // of the block, so they take or let go of their pitches before the clips' and the live
+        // events of the block are weighed against what holds them.
+        let tail = (s.sample_rate.as_f64() * AUDITION_TAIL_SECS) as usize;
+        let mine = live.audition.iter().filter(|a| a.track == t.id).map(|a| a.event);
+        strip.live.audition(inst.plugin.as_mut(), mine, live.audition_lost, frames, tail);
         if !live.monitor_only {
             schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live, chase);
             strip.clips_played = true;
@@ -541,7 +551,62 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         if contain_failure(inst, &mut strip.buf, frames) {
             strip.failures.record(INSTRUMENT_SLOT);
         }
+        // After an audition's tail, a stopped track goes on rendering while its instrument, or the
+        // inserts and auxes after it, are still heard, so a long release rings out instead of
+        // freezing where it was cut and sounding again with the next audition. When that ends,
+        // this block is faded out and the instrument reset.
+        if strip.live.auditioning() {
+            let peak = loudest(&strip.buf, frames);
+            let sr = s.sample_rate.as_f64();
+            let limits = ((sr * AUDITION_QUIET_SECS) as usize, (sr * AUDITION_RING_CAP_SECS) as usize);
+            if strip.live.audition_rendered(!live.monitor_only, peak, frames, limits) {
+                let step = 1.0 / frames.max(1) as f32;
+                for c in strip.buf.iter_mut() {
+                    for (i, x) in c.iter_mut().take(frames).enumerate() {
+                        *x *= 1.0 - i as f32 * step;
+                    }
+                }
+                inst.plugin.all_notes_off();
+                inst.plugin.reset();
+                // The reset also cleared the controllers: set them again now, as when a live
+                // source goes away (the clips' values here, then live input's, a held bend or the
+                // mod wheel), and not by a chase in a later block, whose controller reset would
+                // undo live input's. Stopped, the clips' pedal is not held (as above).
+                let from_clips = chase_controllers(s, t, pos, inst);
+                inst.plugin.midi(0, [0xB0, 64, 0]);
+                strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+                strip.live.resend_controllers(inst.plugin.as_mut());
+            }
+        }
     }
+}
+
+/// Runs a hosted instrument on `frames` of silence, at most `max_block` at a time, with the
+/// parameters in effect at `pos` and the transport stopped. The caller resets it. Some instruments play
+/// at full level only after they processed a little audio; waiting does not help them. Built-in
+/// instruments need none of this. True when there was one to run. Allocates.
+pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, max_block: usize) -> bool {
+    let Some(inst) = strip.instrument.as_mut().filter(|i| !i.failed && is_third_party(&i.id)) else { return false };
+    if let Some(ins) = &t.instrument {
+        apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
+    }
+    inst.plugin.set_transport(&transport_at(s, pos, false, false));
+    let mut silence = vec![vec![0.0f32; max_block]; inst.ch.max(1)];
+    let mut left = frames;
+    while left > 0 && max_block > 0 {
+        let n = left.min(max_block);
+        for c in &mut silence {
+            c.fill(0.0);
+        }
+        inst.plugin.process(&mut silence, n);
+        left -= n;
+    }
+    true
+}
+
+/// The loudest sample of the first `frames` of `buf`.
+pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
+    buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()))
 }
 
 /// Run the active inserts in order; records their latency and the first gain reduction.
@@ -576,10 +641,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.send_post_age = send_age;
 }
 
-/// Fader gain (volume, trim and VCA automation), read at every sample of the block. A static
-/// fader that moved since the previous block (a fader drag during playback) ramps linearly in dB
-/// across this block from its previous level, so the change does not step at the block boundary.
-/// A fresh strip (every offline bounce) has no previous level and renders as before.
+/// Fader gain (volume, trim and VCA automation), read at every sample of the block.
 fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     // Trim automation (an offset on top of the volume curve).
@@ -589,34 +651,20 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
         .filter(|l| !l.points.is_empty())
         .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0));
-    // VCA master: its fader offsets the member's, and its mute mutes the member.
+    // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
     if let Some(vid) = t.mixer.vca
-        && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca)
+        && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca && !x.inactive)
     {
         vca_level = volume_level(vca);
         if vca.mixer.mute {
             strip.muted = true;
         }
     }
-    let mut volume = volume_level(t);
-    // An empty block renders nothing, so it must not consume a pending ramp.
-    if frames > 0 {
-        if let Level::Fixed(db) = volume {
-            if let Some(previous) = strip.fader_db.filter(|p| *p != db && p.is_finite() && db.is_finite()) {
-                // A one-frame block has no room for a ramp, so the new level applies at once;
-                // a ramp with from == to would keep the old level for that frame.
-                if frames > 1 {
-                    let to = pos.saturating_add(i64::try_from(frames - 1).unwrap_or(i64::MAX));
-                    volume = Level::Ramp { from: pos, to, start: previous, end: db };
-                }
-            }
-            strip.fader_db = Some(db);
-        } else {
-            strip.fader_db = None;
-        }
-    }
-    let levels = if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level] };
+    let volume = volume_level(t);
+    let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], pos, frames);
+    let levels =
+        if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
 
@@ -705,8 +753,13 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // The strip is already zeroed.
         TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
-        // doing so, to release its notes).
-        TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
+        // doing so, to release its notes), and one the editor auditions a note on.
+        TrackKind::Instrument | TrackKind::Midi
+            if live.monitor_only
+                && !midi_thru(t)
+                && !strip.live.touched()
+                && !strip.live.auditioning()
+                && !live.audition.iter().any(|a| a.track == t.id) => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
@@ -722,6 +775,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     run_inserts(t, strip, blk, &transport, input_age);
+    if strip.live.auditioning() {
+        strip.live.hear(loudest(&strip.buf, frames));
+    }
     let soloed_out = solo_muted(s, t, any_solo);
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
