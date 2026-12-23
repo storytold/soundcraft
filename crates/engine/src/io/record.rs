@@ -93,6 +93,17 @@ fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
     craft_media_catalog::ManagedWave::from_capture(path)
 }
 
+/// Whether `src` plays the take recorded at `path` under the name it got in its Media Folder.
+pub(crate) fn plays_take(src: &soundcraft_model::Source, path: &Path) -> bool {
+    #[cfg(any(unix, windows))]
+    return capture(path).is_some_and(|wave| src.media_identity == Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid())));
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src, path);
+        false
+    }
+}
+
 /// Every name the take recorded at `path` can have: `path` itself and, for one in a Media Folder,
 /// the name it is published under, whether or not either can be seen now.
 pub(crate) fn take_names(path: &Path) -> Vec<PathBuf> {
@@ -315,7 +326,7 @@ fn add_recording_in(
             if let Some((_, len)) = placed.into_iter().flatten().find(|(done, _)| *done == path) {
                 // Already in the session: only its length is needed, for where the next file goes.
                 // The file itself may be gone by now.
-                let len = measure_take_file(&file, hz).map_or(*len, |file| file.len);
+                let len = measure_take_file(&file, hz).map_or(*len, |file| file.len.max(*len));
                 files.push(TakeFile { placed: true, ..TakeFile::new(&file, len, false, None) });
                 continue;
             }
