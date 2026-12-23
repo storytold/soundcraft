@@ -47,7 +47,8 @@ fn run_tone(p: &mut dyn Plugin, freq: f32) -> f32 {
 fn scan_lists_apple_units() {
     let all = soundcraft_au_host::scan();
     if std::env::var_os("SOUNDCRAFT_AU_APPLE_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        assert!(all.iter().all(|d| d.manufacturer == "appl"));
+        assert!(!all.is_empty(), "the isolated scan found no built-in Audio Unit");
+        assert!(all.iter().all(|d| d.manufacturer == "appl"), "{all:?}");
     }
     for d in &all {
         assert!(d.id.starts_with(soundcraft_au_host::ID_PREFIX), "{d:?}");
