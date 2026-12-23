@@ -79,8 +79,8 @@ impl Runner {
         c.arg("run").current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file("settings")).env("SOUNDCRAFT_NO_PREFS", "0");
         // The CLI runs in another folder: one named from here would be looked for there.
         for var in ["CLAP_PATH", "VST3_PATH"] {
-            if let Some(folders) = std::env::var_os(var).and_then(|v| whole_paths(&v)) {
-                c.env(var, folders);
+            if let Some(folders) = std::env::var_os(var) {
+                c.env(var, whole_paths(&folders).map_err(|e| format!("{var}: {e}"))?);
             }
         }
         if let Some(from) = from {
@@ -119,8 +119,8 @@ impl Runner {
 }
 
 /// A list of folders, as `PATH` has them, with each written out from the root.
-fn whole_paths(list: &OsStr) -> Option<OsString> {
-    std::env::join_paths(std::env::split_paths(list).filter(|p| !p.as_os_str().is_empty()).map(|p| std::path::absolute(&p).unwrap_or(p))).ok()
+fn whole_paths(list: &OsStr) -> Result<OsString, std::env::JoinPathsError> {
+    std::env::join_paths(std::env::split_paths(list).filter(|p| !p.as_os_str().is_empty()).map(|p| std::path::absolute(&p).unwrap_or(p)))
 }
 
 /// Ends `child` and what it started: a plugin is first loaded in a helper process, and that one can
