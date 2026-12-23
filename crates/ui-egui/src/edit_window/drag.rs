@@ -85,6 +85,21 @@ fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: 
     drag.delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
 }
 
+/// A clip move's last steer on release: see `drive_drag`.
+fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: u64, to_track: Option<TrackId>, tl: Rect, p: Option<Pos2>) {
+    let at = p.map_or(drag.at, |p| sample_at(s, tl, p.x).max(0));
+    if drag.plan_rev == revision {
+        steer_clips(drag, ctx, s, revision, to_track, at);
+    } else {
+        let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
+        if drag.copy != alt {
+            let delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
+            drag.stale_turn = move_landings(&drag.plan, delta, alt) != move_landings(&drag.plan, drag.delta, drag.copy);
+            (drag.copy, drag.delta) = (alt, delta);
+        }
+    }
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -92,11 +107,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
-    if !ctx.input(|i| i.pointer.any_down()) {
-        // A gain-line drag applies where the pointer was released, in the same undo step, before it ends.
-        if let Some(p) = p {
-            super::gain_line::drive(app, &s, tl, p, sample_at(&s, tl, p.x).max(0));
-        }
+    // A button may be down again since the release, pressed in the same input.
+    let released = released_at(ctx);
+    if released.is_some() || !ctx.input(|i| i.pointer.any_down()) {
+        // The pointer may have moved in the same input as the release: before it, and on after it.
+        let p = released.or(p);
         // A move, or an Alt press or let-go, in the same input as the release still decides the
         // drop: where it lands, on which track, and whether it copies. If the document changed
         // since the last frame, the painted plan stands, so the drop commits what was shown or
@@ -104,24 +119,51 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         // stands only if copying or not lands the clips where the ghost was drawn. A release with
         // no pointer position keeps the last one, and still reads Alt.
         if let Some(Gesture::MoveClips(drag)) = &mut app.gesture {
-            let at = p.map_or(drag.at, |p| sample_at(&s, tl, p.x).max(0));
-            if drag.plan_rev == app.engine.revision {
-                steer_clips(drag, ctx, &s, app.engine.revision, p.and_then(|p| track_under(&app.edit_layout.rows, tl, p)), at);
-            } else {
-                let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
-                if drag.copy != alt {
-                    let delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, flip, alt);
-                    drag.stale_turn = move_landings(&drag.plan, delta, alt) != move_landings(&drag.plan, drag.delta, drag.copy);
-                    (drag.copy, drag.delta) = (alt, delta);
-                }
-            }
+            let to_track = p.and_then(|p| track_under(&app.edit_layout.rows, tl, p));
+            steer_released_clips(drag, ctx, &s, app.engine.revision, to_track, tl, p);
+        } else if let Some(p) = released {
+            // Every other drag ends where the button was let go too, in the same undo step.
+            follow_pointer(app, ctx, p, false);
         }
         finish_drag(app, &s, tl, p);
+        // What a press in the same input begins is an undo step of its own.
+        app.end_idle_merge();
         return;
     }
-    let Some(p) = p else { return };
+    if let Some(p) = p {
+        follow_pointer(app, ctx, p, true);
+    }
+}
+
+/// Where the first release that left no button down was, if that is in this input. A drag goes on while any button is down,
+/// so another one may have been clicked before, and any of them pressed after.
+fn released_at(ctx: &egui::Context) -> Option<Pos2> {
+    use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
+    ctx.input(|i| {
+        // Back from the end of the input, with how many buttons are down there.
+        let mut down = [Primary, Secondary, Middle, Extra1, Extra2].into_iter().filter(|b| i.pointer.button_down(*b)).count();
+        let mut at = None;
+        for event in i.events.iter().rev() {
+            match event {
+                egui::Event::PointerButton { pressed: true, .. } => down = down.saturating_sub(1),
+                egui::Event::PointerButton { pos, .. } => {
+                    if down == 0 {
+                        at = Some(*pos);
+                    }
+                    down += 1;
+                }
+                _ => {}
+            }
+        }
+        at
+    })
+}
+
+/// Take the gesture to where the pointer is, or was let go: `p`. Held past the edge of the timeline, it scrolls.
+fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) {
+    let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let at = sample_at(&s, tl, p.x).max(0);
-    if super::gain_line::drive(app, &s, tl, p, at) {
+    if super::gain_line::drive(app, &s, tl, p, at) || super::input::drive_clip_gain(app, ctx, &s, p) {
         return;
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
@@ -133,12 +175,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             let row_of = |t: TrackId| rows.iter().position(|(i, _)| *i == t.0);
             if let (Some(a), Some(b)) = (row_of(*track), to_track.and_then(row_of)) {
                 let spanned = a.min(b)..=a.max(b);
-                *tracks = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, (i, _))| spanned.contains(k) || kept.contains(&TrackId(*i)))
-                    .map(|(_, (i, _))| TrackId(*i))
-                    .collect();
+                // Session order, as edit.select stores it; a kept track without a row (hidden) stays selected.
+                // One set per update, so a long session is not searched once per track.
+                let mut wanted: std::collections::HashSet<u64> = rows.get(spanned).into_iter().flatten().map(|(i, _)| *i).collect();
+                wanted.extend(edit_group_members(&s, &wanted).into_iter().chain(kept.iter().map(|t| t.0)));
+                *tracks = s.tracks.iter().map(|t| t.id).filter(|t| wanted.contains(&t.0)).collect();
             }
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
@@ -176,24 +217,35 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             {
                 let lane = lane_rect(&s, t, rect(*row), tl);
                 let after = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |pt| pt.at.saturating_add(1));
-                let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
-                let to = snap(&s, at).clamp(after, before.max(after));
+                // The last point stops one sample short of the end of the timeline: past it the engine
+                // would clamp the point and the drag would lose track of it, and at the very end it
+                // could no longer move (see below).
+                let before = points.get(i + 1).map_or(soundcraft_time::MAX_POSITION - 1, |pt| pt.at.saturating_sub(1));
+                // `automation.clear` can't name a point at the last possible position on its own: the
+                // range would be empty, and an empty range clears the whole lane. Such a point keeps
+                // its place, and only its value follows the drag.
+                let to = if from.saturating_add(1) > soundcraft_time::MAX_POSITION { *from } else { snap(&s, at).clamp(after, before.max(after)) };
                 let value = auto_value(lane, lane_range(t, param), p.y);
                 if to != *from || points.get(i).is_some_and(|pt| (pt.value - value).abs() > 1e-6) {
                     let (key, pid) = (format!("breakpoint:{}", track.0), automation_id(param));
-                    if to != *from {
-                        let clear = json!({"track": track.0, "param": pid, "start": *from, "end": from.saturating_add(1)});
-                        let _ = app.engine.execute_merged("automation.clear", &clear, &key);
+                    // The new point first: if the engine refuses it, the old one stays and the user is told.
+                    match app.engine.execute_merged("automation.set_point", &json!({"track": track.0, "param": pid, "at": to, "value": value}), &key)
+                    {
+                        Ok(_) => {
+                            if to != *from {
+                                let clear = json!({"track": track.0, "param": pid, "start": *from, "end": from.saturating_add(1)});
+                                let _ = app.engine.execute_merged("automation.clear", &clear, &key);
+                            }
+                            *from = to;
+                        }
+                        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
                     }
-                    let _ =
-                        app.engine.execute_merged("automation.set_point", &json!({"track": track.0, "param": pid, "at": to, "value": value}), &key);
-                    *from = to;
                 }
             }
         }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
-                && let Some(param) = AutoParam::parse(&t.view)
+                && let Some(param) = soundcraft_model::parse_auto_param(&t.view)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
                 let lane = lane_rect(&s, t, rect(*row), tl);
@@ -222,11 +274,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         let r = Range::new(lo, hi);
         if *tracks != s.edit.selected_tracks || r != s.edit.selection {
             let ids: Vec<u64> = tracks.iter().map(|x| x.0).collect();
-            let _ = app.run("edit.select", json!({"tracks": ids, "start": r.start, "end": r.end}));
+            let _ = app.run("edit.select", json!({"tracks": ids, "start": r.start, "end": r.end, "exact": true}));
         }
     }
     let out = p - inside;
-    if out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_))) {
+    if held && out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_))) {
         let k = 12.0 * ctx.input(|i| i.stable_dt).min(0.1);
         if out.x != 0.0 {
             let _ = app.engine.execute("view.scroll", &json!({"by_px": out.x * k}));
@@ -234,6 +286,16 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         app.edit_layout.scroll_by(out.y * k, tl.height());
         ctx.request_repaint();
     }
+}
+
+/// Members of the active edit groups that touch `of`. A Shift selection adds them only for the tracks the press or drag
+/// reaches and is sent exact: `edit.select` would otherwise expand the groups of every kept track, hidden ones too.
+pub(super) fn edit_group_members(s: &Session, of: &std::collections::HashSet<u64>) -> Vec<u64> {
+    s.groups
+        .iter()
+        .filter(|g| g.active && g.edit && g.members.iter().any(|m| of.contains(&m.0)))
+        .flat_map(|g| g.members.iter().map(|m| m.0))
+        .collect()
 }
 
 fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
@@ -264,7 +326,7 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
-            if let Some(param) = s.track(track).and_then(|t| AutoParam::parse(&t.view)) {
+            if let Some(param) = s.track(track).and_then(|t| soundcraft_model::parse_auto_param(&t.view)) {
                 let pid = automation_id(&param);
                 for (a, v) in points {
                     let _ = app.run("automation.set_point", json!({"track": track.0, "param": pid, "at": a, "value": v}));

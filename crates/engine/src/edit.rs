@@ -797,6 +797,18 @@ pub fn heal(s: &mut Session, track: TrackId, range: Range) -> usize {
     healed
 }
 
+/// Whether Heal Separation would join any clips of `tracks` inside `range`, without changing the
+/// session: the plan the command makes, so the clip menu and the command can't disagree.
+pub fn can_heal(s: &Session, tracks: &[TrackId], range: Range) -> bool {
+    plan_heal(s, tracks, range).report.healed > 0
+}
+
+/// The range Heal Separation acts on for an edit selection: an insertion point widens to cover a
+/// seam that sits exactly on it.
+pub fn heal_range(r: Range) -> Range {
+    if r.is_empty() { Range::new(r.start.saturating_sub(1), r.start.saturating_add(1)) } else { r }
+}
+
 /// Give `l` the gain envelope of `l` followed by `r`, which starts at or after where `l` ends, so
 /// every sample keeps its gain. Call it before `l.length` grows to cover `r`.
 fn join_gain_env(l: &mut Clip, r: &Clip) {
