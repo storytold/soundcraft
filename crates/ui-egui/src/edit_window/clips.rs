@@ -2,8 +2,8 @@ use super::drag::fade_drag_preview;
 use super::input::{clip_gain_icon, near_fade_midpoint};
 use super::layout::{sample_at, x_of};
 use super::{
-    Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
-    Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
+    Align2, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp, Stroke,
+    StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
 use crate::theme::selected_body_over;
 use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
@@ -305,15 +305,19 @@ pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> O
     Some((preview, on_top))
 }
 
+/// Where the pass's plan will place `len` recorded samples; the selection and Loop Record can change while it runs.
+pub(super) fn live_take_span(app: &SoundApp, len: Samples) -> Option<(Samples, Range)> {
+    let (start, pass) = app.take_plan.as_ref().map_or((app.record_start, None), |plan| (plan.start, plan.pass));
+    soundcraft_engine::io::live_span(start, pass, app.punch, len)
+}
+
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let Some(rec) = &app.recorder else { return };
     let Some(take) = rec.live_take(track.id) else { return };
     let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
-    let sel = s.edit.selection;
-    let (start, pass) = if s.edit.loop_record && !sel.is_empty() { (sel.start, Some(sel.len())) } else { (app.record_start, None) };
-    let Some((origin, span)) = soundcraft_engine::io::live_span(start, pass, app.punch, len) else { return };
+    let Some((origin, span)) = live_take_span(app, len) else { return };
     let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
@@ -708,7 +712,8 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
+        if !dim && s.edit.tool == Tool::Smart && soundcraft_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint)
+        {
             // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
             // ring brightens; the dark ring on a selected body grows and thickens instead.
             let covered = in_covered(midpoint.x);
