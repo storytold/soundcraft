@@ -198,9 +198,10 @@ pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
 }
 
 /// Whether SoundCraft waits for an answer in a dialog that holds back everything behind it. Menus, popups and the
-/// tool windows that leave the rest usable are none.
+/// tool windows that leave the rest usable are none. A bounce counts from its start, a pass before its progress shows.
 pub(crate) fn question_open(app: &SoundApp, ctx: &egui::Context) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
+        || app.bounce.is_some()
         || app.ui.show_preferences
         || app.ui.show_search
         || ctx.memory(|memory| memory.top_modal_layer()).is_some()

@@ -571,3 +571,31 @@ fn a_plugins_own_editor_steps_aside_for_a_question() {
     h.run_steps(4);
     assert_eq!(steps(1).last(), Some(&true), "Preferences holds the rest back too");
 }
+
+/// Bounce in the dialog leads to the progress window: a plugin's own window stays aside from one to the other.
+#[test]
+fn a_plugins_own_editor_stays_aside_from_the_bounce_question_to_its_progress() {
+    let mut h = harness();
+    let (vox, told) = (track(&h, "Vox"), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let player = soundcraft_playback::Player::new(std::sync::Arc::new(h.state().engine.session().clone()));
+    player.set_editor(vox, 0, Box::new(AsideEditor(Editor(Default::default()), told.clone())));
+    h.state_mut().set_player(Some(player));
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 0, "end": 48_000 * 600})).unwrap();
+    h.run_steps(2);
+    told.lock().unwrap().clear();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(soundcraft_ui_egui::dialogs::Dialog::Bounce { path, .. }) = &mut app.dialogs.open {
+        *path = std::env::temp_dir().join(format!("aside-{}.wav", std::process::id())).to_string_lossy().into_owned();
+    }
+    h.run_steps(4);
+    assert_eq!(*told.lock().unwrap(), [true], "aside for the Bounce dialog");
+    h.get_by_label("Bounce").click();
+    h.run_steps(4);
+    assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);
+    let steps = told.lock().unwrap().clone();
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert_eq!(steps, [true], "and still aside for its progress");
+}
