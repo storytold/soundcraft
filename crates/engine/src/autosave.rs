@@ -505,12 +505,13 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     *e.session_mut() = s;
     e.renew_state_generations();
     e.path = origin;
-    let clips = |e: &Engine| e.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
-    let saved_clips = clips(e);
+    let mut with_audio = false;
     if let Some((plan, takes, placed)) = unfinished {
+        let (clips, unread) = crate::io::place_recording_reporting(e, &plan, takes, &placed);
+        with_audio = !clips.is_empty();
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
-        for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed).1 {
+        for unread in unread {
             if unread.managed {
                 keep_plan.get_or_insert(PlanKept::Away);
             }
@@ -519,7 +520,6 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
         }
     }
     if let Some((plan, events, playhead)) = midi_log::read(&left.dir) {
-        let with_audio = clips(e) > saved_clips;
         crate::io::place_midi_recording(e, &plan, &events, playhead, with_audio);
     }
     Ok((missing, keep_plan))
@@ -2226,5 +2226,39 @@ mod tests {
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audio and MIDI of one pass are one undo step after Recover too, also over an earlier clip.
+    #[test]
+    fn a_recovered_pass_of_audio_and_midi_is_one_undo_step() {
+        use crate::io::Take;
+        let dir = Gone(folder("autosave-one-step"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        let new = |e: &mut Engine, p| soundcraft_model::TrackId(e.execute("track.new", &p).unwrap()["tracks"][0].as_u64().unwrap());
+        let vox = new(&mut e, json!({"name": "Vox", "format": "mono"}));
+        let keys = new(&mut e, json!({"name": "Keys", "kind": "instrument", "format": "stereo"}));
+        e.execute("mix.record_arm", &json!({"tracks": [keys.0], "value": true})).unwrap();
+        let audio = take_folder(&root, &e.session().name, None);
+        std::fs::create_dir_all(&audio).unwrap();
+        let plan = |name: &str, frames: usize| {
+            let path = audio.join(name);
+            std::fs::write(&path, [take_header(1, 48_000, frames as u64).unwrap(), vec![0; frames * 4]].concat()).unwrap();
+            Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track: vox, path, channels: 1 }] }
+        };
+        let first = plan("Vox_01.wav", 240);
+        crate::io::place_recording(&mut e, &first, vec![(vox, first.takes[0].path.clone())]);
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan("Vox_02.wav", 480)));
+        let inputs = crate::io::midi_record_inputs(&e);
+        w.begin_midi(MidiRecording { start: 0, punch: None, looped: None, devices: vec!["Keys".into()], inputs });
+        w.midi_played(vec![MidiTakeEvent { at: 100, device: 0, status: 0x90, data1: 60, data2: 100 }], 480);
+        drop(w);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        let lengths = |r: &Engine, t| r.session().track(t).unwrap().clips().iter().map(|c| c.length).collect::<Vec<_>>();
+        assert_eq!((lengths(&r, vox), lengths(&r, keys)), (vec![480], vec![480]));
+        r.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((lengths(&r, vox), lengths(&r, keys)), (vec![240], vec![]), "after one Undo");
     }
 }
