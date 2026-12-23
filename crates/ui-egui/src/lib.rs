@@ -501,12 +501,15 @@ pub enum Gesture {
 /// commands before it polls editor edits, so a command can change that stored value before the
 /// flush. The flush drops the entry when the stored value no longer matches: the command owns
 /// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot.
+/// `generation` is the slot's state generation then: another one means the instrument the value
+/// came from has been replaced, and the entry is dropped too.
 #[derive(Debug, Clone)]
 pub(crate) struct QueuedInstrumentParam {
     pub(crate) track: TrackId,
     pub(crate) param: String,
     pub(crate) value: f32,
     pub(crate) session_at_queue: Option<f32>,
+    pub(crate) generation: u64,
 }
 
 /// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
@@ -750,6 +753,9 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests stand in for the player's live instances: the state generation they were made for.
+    #[cfg(test)]
+    live_generation_fixture: Option<u64>,
     /// Instrument parameters changed in their editors that the session also holds (set by
     /// command): stored with the instrument's state (see `store_plugin_states`), or by
     /// `mix.insert_params` when a due capture returns no state. Each entry remembers the

@@ -145,10 +145,12 @@ impl SoundApp {
         self.engine.session().track(track).and_then(|tr| tr.instrument.as_ref()).and_then(|i| i.params.get(param).copied())
     }
 
-    /// The session still holds the value recorded when `entry` was queued. A mismatch means a
-    /// later command wrote the parameter; flushing the editor value would overwrite that command.
+    /// The session still holds the instrument and the value recorded when `entry` was queued. A
+    /// mismatch means a later command replaced the instrument or wrote the parameter; flushing the
+    /// editor value would overwrite that command.
     fn queued_param_matches_session(&self, entry: &QueuedInstrumentParam) -> bool {
-        self.session_instrument_param(entry.track, &entry.param) == entry.session_at_queue
+        self.engine.state_generation(entry.track, soundcraft_mix::INSTRUMENT_SLOT) == entry.generation
+            && self.session_instrument_param(entry.track, &entry.param) == entry.session_at_queue
     }
 
     /// Puts held editor values back after a store command failed. Drops an entry whose instrument
@@ -173,14 +175,27 @@ impl SoundApp {
         self.editor_instrument_params.extend(still);
     }
 
+    /// The state generation the live instance in this slot was made for.
+    fn live_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(live) = self.live_generation_fixture {
+            return Some(live);
+        }
+        self.player.as_ref().and_then(|p| p.state_generation(track, slot))
+    }
+
     /// Remember an editor edit for a parameter the session also holds. A second edit of the same
     /// parameter replaces `value` and keeps the session value recorded the first time.
     fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
         let Some(current) = self.session_instrument_param(track, &param) else { return };
-        let session_at_queue =
-            self.editor_instrument_params.iter().find(|e| e.track == track && e.param == param).map_or(Some(current), |e| e.session_at_queue);
+        let generation = self.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
+        let session_at_queue = self
+            .editor_instrument_params
+            .iter()
+            .find(|e| e.track == track && e.param == param && e.generation == generation)
+            .map_or(Some(current), |e| e.session_at_queue);
         self.editor_instrument_params.retain(|e| e.track != track || e.param != param);
-        self.editor_instrument_params.push(QueuedInstrumentParam { track, param, value, session_at_queue });
+        self.editor_instrument_params.push(QueuedInstrumentParam { track, param, value, session_at_queue, generation });
     }
 
     /// Stores queued held parameters for `tracks` with `mix.insert_params` (slot `"instrument"`).
@@ -315,18 +330,17 @@ impl SoundApp {
             if !value.is_finite() {
                 continue;
             }
+            // Made in the editor of an instance the slot has since been given a new one for (the
+            // player not yet told): the value belongs to the plugin that was there, not this one.
+            if self.live_generation(t, slot).is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 // The instrument's state carries its edits. A value the session holds as well (set
                 // by command) follows the editor when the state is stored, or it would undo the edit
                 // on top of the state when the session is opened again. A command that changes the
                 // stored value after the queue owns the parameter instead.
                 self.queue_editor_instrument_param(t, param, value);
-                continue;
-            }
-            // Made in the editor of an instance the slot has since been given a new one for (the
-            // player not yet told): the value belongs to the plugin that was there, not this one.
-            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
-            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
                 continue;
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
