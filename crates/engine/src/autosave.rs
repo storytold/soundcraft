@@ -214,6 +214,9 @@ impl Autosave {
         let base = origin.and_then(|p| Path::new(p).parent()).and_then(|p| std::path::absolute(p).ok());
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
+        // Recovery opens the stored paths from the session file the autosave came from.
+        let home = origin.map_or_else(|| self.dir.join(SESSION), PathBuf::from);
+        let opens = |path: &str| crate::io::stored_path(path, &home).is_ok();
         let mut copies = BTreeMap::new();
         // Copies made in this write, by the audio they hold: sources sharing one decoded buffer
         // (a session may name one file under many ids) share one file.
@@ -226,8 +229,16 @@ impl Autosave {
             if let Some(f) = &file
                 && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
-                src.path = f.to_string_lossy().into_owned();
-                continue;
+                let full = f.to_string_lossy().into_owned();
+                // A folder above the file can have a name that a stored path may not (`AUX`). Its
+                // path from the session's folder still opens; without one the audio is copied.
+                if !opens(&full) && opens(&src.path) {
+                    continue;
+                }
+                if opens(&full) || crate::io::linked(src) || audio.is_none() {
+                    src.path = full;
+                    continue;
+                }
             }
             let Some(audio) = audio.filter(|_| !crate::io::linked(src)) else { continue };
             let name = match self.copies.get(&src.id) {
@@ -1073,6 +1084,38 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&dir)[0]).unwrap();
         assert_eq!(levels(&r), [-0.25]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows can't make a folder with a device's name; elsewhere a song may be in one.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_session_in_a_folder_named_like_a_device_is_recovered_with_its_audio() {
+        let dir = folder("autosave-device-folder");
+        let root = dir.join("Autosave");
+        std::fs::create_dir_all(dir.join("AUX")).unwrap();
+        let path = dir.join("AUX/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path).unwrap();
+        backdate(Path::new(&path));
+        e.session_mut().name = "Changed".into();
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), Some(&path), None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
+        // Never saved, playing a file there: nothing to be relative to.
+        let take = dir.join("AUX/Audio Files").join(Path::new(&e.session().sources[0].path).file_name().unwrap());
+        e.session_mut().sources[0].path = take.to_string_lossy().into_owned();
+        let root = dir.join("Unsaved");
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
