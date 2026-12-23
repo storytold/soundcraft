@@ -1559,6 +1559,26 @@ fn a_long_import_into_a_session_never_saved_is_copied_by_the_first_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A long import still being read while its session is saved for the first time was started without
+/// a folder to copy into: it plays the original, and says so. The next save copies it.
+#[test]
+fn a_long_import_read_during_the_first_save_says_it_plays_its_original() {
+    let dir = fresh_dir("import-stream-during-save");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    let read = crate::io::decode_import(&wav, 48_000).unwrap();
+    crate::io::save_session(&mut e, &session).unwrap();
+    e.offer_import(read);
+    let imported = e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    assert!(imported["warning"].as_str().is_some_and(|w| w.starts_with("long.wav plays from the original file")), "{imported}");
+    assert_eq!(only_stream(&e).path(), std::path::Path::new(&wav));
+    crate::io::save_session(&mut e, &session).unwrap();
+    std::fs::remove_file(&wav).unwrap();
+    assert!(same_samples(&only_stream(&e).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An original that changes or goes away before the first save must neither put other audio in the
 /// session nor keep the rest of it from being saved or autosaved.
 #[test]
