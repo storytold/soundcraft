@@ -207,7 +207,11 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    "markers.recall" | "markers.next" | "markers.previous" => self.show_marker_gone_to(&v),
+                    "markers.recall" => self.show_marker_gone_to(&v),
+                    "markers.next" | "markers.previous" => {
+                        self.show_marker_gone_to(&v);
+                        self.say_marker_gone_to(id == "markers.next", &v);
+                    }
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
                 }
@@ -271,6 +275,17 @@ impl SoundApp {
         {
             self.scroll_into_view(at, 0.25);
         }
+    }
+
+    /// Says which marker Next or Previous Marker went to, or that there was none.
+    fn say_marker_gone_to(&mut self, next: bool, result: &Value) {
+        let s = self.engine.session();
+        let marker = result["at"].as_i64().and_then(|at| s.markers.iter().find(|m| m.start == at));
+        self.ui.status = match marker {
+            Some(m) => crate::edit_window::position_line(s, m),
+            None => crate::localization::text(if next { "No next marker" } else { "No previous marker" }).to_owned(),
+        };
+        self.ui.announce_status();
     }
 
     /// Zoom In / Out centre the insertion point on the timeline, whose width only the window knows.

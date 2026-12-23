@@ -1023,10 +1023,9 @@ impl Engine {
         // then calls `end_merge`. Ending it here would put those points in the step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self
-                .transport_requests
-                .get(side_effects.2.len()..)
-                .is_some_and(|new| new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero)));
+            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| {
+                new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::PlayFrom(_) | TransportRequest::ReturnToZero))
+            });
         if !Arc::ptr_eq(&before, &self.doc) && !locates {
             // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;

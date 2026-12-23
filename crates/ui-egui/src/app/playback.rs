@@ -790,6 +790,8 @@ impl SoundApp {
                     if self.is_playing() {
                         // The pass's lanes end where the playhead leaves, as at a locate.
                         self.leave_pass(self.engine.transport.position);
+                        // In the departed ride's own undo step, as at a locate.
+                        self.engine.end_merge();
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);

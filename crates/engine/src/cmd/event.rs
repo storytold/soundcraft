@@ -116,8 +116,8 @@ pub fn specs() -> Vec<CommandSpec> {
             edit_marker
         ),
         cmd!(noundo "markers.recall", "Recall Memory Location", [], Some("Period + n + Period"), "{number}", always, recall_marker),
-        cmd!(noundo "markers.next", "Go to Next Marker", ["Event"], Some("Alt+."), "{}", always, |e, _| step_marker(e, 1)),
-        cmd!(noundo "markers.previous", "Go to Previous Marker", ["Event"], Some("Alt+,"), "{}", always, |e, _| step_marker(e, -1)),
+        cmd!(noundo "markers.next", "Go to Next Marker", ["Event"], Some("Alt+."), "{}", not_recording, |e, _| step_marker(e, 1)),
+        cmd!(noundo "markers.previous", "Go to Previous Marker", ["Event"], Some("Alt+,"), "{}", not_recording, |e, _| step_marker(e, -1)),
     ]
 }
 
@@ -586,22 +586,27 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"at": m.start}))
 }
 
+/// Refuses a jump that would move the playhead under a take, or under one a Record still waiting in this pass starts.
+fn not_recording(e: &Engine) -> std::result::Result<(), String> {
+    let starting = e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record));
+    if e.transport.recording || starting { Err("stop recording first".into()) } else { Ok(()) }
+}
+
 /// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing and
 /// from the insertion point while stopped. Playback goes on from there, past the end of the
 /// selection or loop it started with. Refused while recording, where a jump would move the take.
 fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
-    if e.transport.recording {
-        let id = if dir > 0 { "markers.next" } else { "markers.previous" };
-        return Err(crate::EngineError::Disabled(id.to_string(), "stop recording first".into()));
-    }
     let s = e.session();
-    let playing = e.transport.playing;
+    // As it will be once the requests before this one have run: a Stop just asked for stays a stop.
+    let playing = super::midi::plays_on(e);
     // A jump the host hasn't made yet counts, so two quick steps go two markers on.
     let pending = e.transport_requests.iter().rev().find_map(|r| match r {
         crate::TransportRequest::Locate(at) | crate::TransportRequest::PlayFrom(at) if playing => Some(*at),
+        crate::TransportRequest::ReturnToZero if playing => Some(0),
         _ => None,
     });
-    let cur = pending.unwrap_or(if playing { e.transport.position } else { s.edit.selection.start });
+    // Play that hasn't started yet will start at the insertion point.
+    let cur = pending.unwrap_or(if playing && e.transport.playing { e.transport.position } else { s.edit.selection.start });
     let starts = || s.markers.iter().map(|m| m.start);
     let before = |at: i64| starts().filter(|t| *t < at).max();
     let target = if dir > 0 {
@@ -609,7 +614,7 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     } else {
         // Playback has moved on since the last step back: a marker only just passed is where that
         // step went, so go to the one before it when there is one.
-        let grace = if playing && pending.is_none() { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
+        let grace = if playing && e.transport.playing && pending.is_none() { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
         before(cur).map(|near| if cur.saturating_sub(near) <= grace { before(near).unwrap_or(near) } else { near })
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
@@ -930,10 +935,26 @@ mod tests {
         e.transport.position = 6 * second + second / 5;
         assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second - second / 5));
 
-        // A take isn't moved.
+        // Return to Zero just before counts: the next marker is the first one.
+        e.transport_requests.clear();
+        e.transport.position = 9 * second;
+        e.execute("transport.rtz", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(2 * second));
+
+        // A Stop just before stays a stop.
+        e.transport_requests.clear();
+        e.execute("transport.stop", &json!({})).unwrap();
+        e.execute("markers.next", &json!({})).unwrap();
+        assert!(matches!(e.transport_requests.last(), Some(crate::TransportRequest::Locate(_))), "{:?}", e.transport_requests);
+
+        // A take isn't moved, nor one about to start.
+        e.transport_requests.clear();
         e.transport.recording = true;
         assert!(e.execute("markers.next", &json!({})).is_err());
         e.transport.recording = false;
+        e.transport_requests.push(crate::TransportRequest::Record);
+        assert!(e.execute("markers.next", &json!({})).is_err());
+        e.transport_requests.clear();
 
         // Stopped, they count from the edit cursor as before, however close the marker is.
         e.transport.playing = false;
