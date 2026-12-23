@@ -62,7 +62,7 @@ mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
 #[cfg(test)]
-use callback::{STALL, copy_meter_snapshot};
+use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
@@ -586,13 +586,7 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         side.collect_garbage();
-        let mut out = Vec::new();
-        for (&(t, slot), e) in side.editors.iter_mut() {
-            for (id, v) in e.idle() {
-                out.push((t, slot, id, v));
-            }
-        }
-        out
+        side.editor_edits()
     }
 
     /// True when the plugin in this slot has an editor window. Parameter-only handles (Audio Units)

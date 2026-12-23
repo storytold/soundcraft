@@ -1276,6 +1276,8 @@ pub(crate) struct Side {
     rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
+    /// When each editor's reports are edits (see [`Side::editor_edits`]).
+    pub(crate) heard: HashMap<(TrackId, usize), Heard>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     /// Instances that refused their stored state: saves keep that state until the plugin's editor
@@ -1290,6 +1292,19 @@ pub(crate) struct Side {
     failed: Vec<(TrackId, usize)>,
 }
 
+/// How long after a plugin's window opens its reports are still the plugin's own.
+pub(crate) const OPENING: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long after a value is set from here the plugin may report others that moved with it.
+const AFTER_SET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What tells the edits made in one editor from what its plugin reports by itself.
+#[derive(Default)]
+pub(crate) struct Heard {
+    pub(crate) opened: Option<std::time::Instant>,
+    was_open: bool,
+    pub(crate) set: Option<std::time::Instant>,
+}
+
 impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
@@ -1298,6 +1313,7 @@ impl Side {
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
+            heard: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
             garbage,
@@ -1341,6 +1357,7 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.heard.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
@@ -1385,6 +1402,27 @@ impl Side {
         (read, failed)
     }
 
+    /// Services the editors; returns the parameter edits made in them since the last call. A plugin
+    /// also reports values nobody turned, as when it loads or builds its window, and taken as edits
+    /// those would replace the ones the session holds. So a report counts only from a window that has
+    /// been open for a moment (or closed since the last call), or just after a value was set from
+    /// here, which can move other parameters of the same plugin.
+    pub(crate) fn editor_edits(&mut self) -> Vec<super::EditorEdit> {
+        let mut out = Vec::new();
+        for (&key, e) in &mut self.editors {
+            let edits = e.idle();
+            let heard = self.heard.entry(key).or_default();
+            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
+            let is_open = e.is_open();
+            let set_here = heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
+            if ((is_open || heard.was_open) && settled) || set_here {
+                out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
+            }
+            heard.was_open = is_open;
+        }
+        out
+    }
+
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
         self.editors.iter_mut().filter_map(|(k, e)| e.state_changed().then_some(*k)).collect()
     }
@@ -1400,6 +1438,7 @@ impl Side {
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
     pub(crate) fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
         let _ = e.state_changed();
+        self.heard.remove(&key);
         self.editors.insert(key, e);
     }
 
@@ -1408,12 +1447,17 @@ impl Side {
     pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
         let Some(e) = self.editors.get_mut(&key) else { return false };
         e.set_param(id, value);
+        self.heard.entry(key).or_default().set = Some(std::time::Instant::now());
         e.shows_host_values()
     }
 
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
+        let was_open = e.is_open();
         e.open()?;
+        if !was_open {
+            self.heard.entry(key).or_default().opened = Some(std::time::Instant::now());
+        }
         self.refused.remove(&key);
         Ok(())
     }
