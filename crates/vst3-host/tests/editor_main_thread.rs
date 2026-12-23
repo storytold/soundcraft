@@ -55,6 +55,8 @@ fn main() {
     assert_eq!(ed.value_from_text("13", "-6.0 dB"), None, "the plugin is gone");
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
+    a_playing_plugins_unannounced_latency_is_followed(&gain);
+    a_plugin_without_a_controller_has_a_handle_but_no_window(dir);
     println!("editor_main_thread: ok");
 }
 
@@ -69,6 +71,44 @@ fn the_view_is_probed_and_resizes_within_its_constraints(p: &mut soundcraft_vst3
     // A resizable view: user resizes of the host window are negotiated with the view.
     assert_eq!(p.editor_resize(640, 480), Ok(Some((640, 480))), "a size the view accepts stands");
     assert_eq!(p.editor_resize(50, 2000), Ok(Some((200, 900))), "checkSizeConstraint clamps the request");
+}
+
+/// The fixture's latency depends on its mode, and it never says so. While another thread plays it,
+/// `idle` finds the new one.
+fn a_playing_plugins_unannounced_latency_is_followed(gain: &str) {
+    let mut p = soundcraft_vst3_host::create(gain).expect("instantiate");
+    p.prepare(48_000.0, 64, 2);
+    let mut ed = p.editor().expect("editor handle");
+    let before = p.latency();
+    assert!(p.set_param("3", 2.0), "mode C takes longer");
+    let after = std::thread::scope(|s| {
+        let audio = s.spawn(|| {
+            let mut io = vec![vec![0.5f32; 64]; 2];
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while p.latency() == before && std::time::Instant::now() < give_up {
+                p.process(&mut io, 64);
+                std::thread::yield_now();
+            }
+            p.latency()
+        });
+        while !audio.is_finished() {
+            ed.idle();
+            std::thread::yield_now();
+        }
+        audio.join().expect("audio thread")
+    });
+    assert!(after > before, "the playing plugin's latency went from {before} to {after}");
+    drop(p);
+    ed.idle();
+}
+
+/// Its handle is there for the latency only.
+fn a_plugin_without_a_controller_has_a_handle_but_no_window(dir: &std::path::Path) {
+    let echo = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Echo").expect("fixture").id;
+    let mut p = soundcraft_vst3_host::create(&echo).expect("instantiate");
+    let mut ed = p.editor().expect("handle");
+    assert!(!ed.has_window());
+    assert!(ed.open().is_err());
 }
 
 /// The first introspection runs off the main thread, where the controller's text cannot be read:

@@ -52,12 +52,13 @@ User report #152: a saved instrument level does not reach the bounce.
 | Sidechain / key input | ✅ | ❌ | All three hosts |
 | ARA 2 (pitch/time editors in the timeline) | ✅ | ❌ | Menu leaves Track/Clip/Window ▸ ARA still missing |
 | Crash isolation | in-process (DSP on HDX) | in-process | Out-of-process hosting would beat Pro Tools |
-| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins that announce it, and CLAP plugins, which get the restart they ask for while they play (silent for that moment). Not yet: VST3 plugins that announce it late or never, and Audio Units |
+| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins (asked on the main thread every UI frame, or ten times a second behind another window, so also those that announce it late or never), and CLAP plugins, which get the restart they ask for while they play (silent for that moment). Not yet: Audio Units |
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | trivial | Playback follows a VST3 plugin's latency change it never announces, and the audio thread no longer asks the plugin for it |
 | 2026-12-23 | trivial | Playback follows a CLAP plugin's latency change, and the other tracks stay lined up through any latency change without a gap |
 | 2026-12-22 | trivial | In the app, `mix.plugin_params` with `probe` no longer loads a hosted plugin that isn't running in its slot; `track.view` stores a plugin parameter given by name under its id, so the lane on show is the one edits write to |
 | 2026-12-21 | minor | Reverb: IR Reverb (`ir_reverb`) plays an impulse response from an audio file (#1118); 29 processors + 3 instruments |

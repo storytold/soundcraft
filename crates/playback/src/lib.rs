@@ -575,7 +575,7 @@ impl Player {
     }
 
     /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their
-    /// editors (a CLAP plugin's new latency counts after the restart it gets here). Returns
+    /// editors (a hosted plugin's new latency is found here, a CLAP plugin's after a restart). Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
@@ -589,8 +589,13 @@ impl Player {
         out
     }
 
-    /// True when the plugin in this slot has an editor window. Handles without one (Audio Units,
-    /// CLAP plugins) stay in the map so text can be read and the plugin serviced, and do not count.
+    /// Whether any plugin needs [`Player::idle`], with or without an editor.
+    pub fn has_hosted_plugins(&self) -> bool {
+        !self.side().editors.is_empty()
+    }
+
+    /// True when the plugin in this slot has an editor window. Handles without one (some
+    /// hosted plugins) stay in the map so text can be read and the plugin serviced, and do not count.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
         self.side().editors.get(&(track, slot)).is_some_and(|editor| editor.has_window())
     }
