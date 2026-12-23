@@ -85,6 +85,27 @@ fn a_record_that_cannot_start_keeps_the_redo_list() {
     assert_eq!(h.state().engine.session().tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Guitar"]);
 }
 
+/// With the Undo history full, the attempt pushes the oldest step out, and taking it back brings that step back.
+#[test]
+fn a_record_that_cannot_start_keeps_the_oldest_undo_step() {
+    let mut h = harness(Engine::default());
+    h.state_mut().engine.set_history_limit(4);
+    for _ in 0..3 {
+        h.state_mut().run("track.new", serde_json::json!({})).unwrap();
+        let track = h.state().engine.session().tracks[0].id;
+        h.state_mut().run("track.delete", serde_json::json!({"tracks": [track.0]})).unwrap();
+    }
+    h.run_steps(3);
+    let before = h.state().engine.undo_history();
+    assert_eq!(before.len(), 4, "the history is full");
+    click_record(&mut h);
+    assert!(h.state().ui.status.starts_with("Cannot record"), "{}", h.state().ui.status);
+    assert_eq!(h.state().engine.undo_history(), before);
+    for _ in 0..4 {
+        assert!(h.state_mut().engine.undo());
+    }
+}
+
 #[test]
 fn beside_the_hint_a_double_click_still_opens_new_tracks() {
     let mut h = harness(Engine::default());

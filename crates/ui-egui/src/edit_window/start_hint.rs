@@ -1,6 +1,7 @@
 //! The empty session's hint: with no tracks, the edit window offers the ways to start (a new track, imported audio,
 //! a recording, a recent session) as the shared empty state ([`Notice`] in its centred layout). Each action runs the
-//! command its menu item runs, so the hint adds no path of its own.
+//! command its menu item runs, except Record, which makes a track and starts recording on it at once
+//! ([`record_on_new_track`]).
 
 use crate::SoundApp;
 use craft_theme::variant::Tone;
