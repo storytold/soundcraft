@@ -108,6 +108,21 @@ impl SoundApp {
         }
     }
 
+    /// Stores what a track's comments box holds now, in one undo step with what was typed there before. The box takes
+    /// what a comment can hold and no more, so a pasted text can lose its end there: a full box says so.
+    pub(crate) fn store_track_comments(&mut self, track: soundcraft_model::TrackId, comments: &str) {
+        let max = soundcraft_model::MAX_COMMENT_CHARS;
+        if comments.chars().count() >= max {
+            self.ui.say(crate::localized_format!("Comments can hold {} characters", max));
+        }
+        // The box counts a key as a change also when it is full and takes none.
+        if self.engine.session().track(track).is_none_or(|t| t.comments == comments) {
+            return;
+        }
+        let params = serde_json::json!({"track": track.0, "comments": comments});
+        let _ = self.engine.execute_merged("track.comments", &params, &format!("comments:{}", track.0));
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -273,10 +288,10 @@ impl SoundApp {
         }
     }
 
-    /// Zoom In / Out centre the insertion point on the timeline, whose width only the window knows.
+    /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
-        if matches!(id, "view.zoom_in" | "view.zoom_out")
+        if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")
             && x1 > x0
             && let Some(p) = params.as_object_mut()
         {
