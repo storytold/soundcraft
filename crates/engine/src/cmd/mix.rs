@@ -199,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
@@ -2107,6 +2107,10 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
         let params = if all {
             let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
+            // A stereo track's right panner. A master fader and a VCA aren't panned, so they get no new lane.
+            if tr.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(tr.kind) {
+                v.push(AutoParam::Pan(1));
+            }
             v.extend(tr.automation.iter().map(|l| l.param.clone()));
             v.sort();
             v.dedup();
