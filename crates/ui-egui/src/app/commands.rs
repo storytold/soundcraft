@@ -102,7 +102,7 @@ impl SoundApp {
     /// After command `id` succeeded, say on the status line what its result alone doesn't show.
     fn explain_result(&mut self, id: &str, params: &Value, result: &Value) {
         match id {
-            "edit.move_clips" => self.announce_clip_move(result),
+            "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(result),
             "edit.invert_clip_mute" => self.announce_clip_mute_inversion(result),
             "automation.write_to_current" | "automation.write_to_all" => self.explain_skipped_lanes(result),
             c if c.starts_with("edit.automation_trim") || c.starts_with("edit.automation_glide") => self.explain_skipped_lanes(result),
@@ -129,7 +129,7 @@ impl SoundApp {
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
-        if id == "edit.move_clips" {
+        if matches!(id, "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down") {
             // A refused drop is heard, like one that lands.
             self.ui.announce_status();
         }
